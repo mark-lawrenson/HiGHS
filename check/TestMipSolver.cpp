@@ -4904,3 +4904,68 @@ TEST_CASE("variable-bound-cut-removes-optimum", "[highs_test_mip_solver]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 25) < 1e-5);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("long-implication-chain", "[highs_test_mip_solver]") {
+  // Fixing a binary column applies its implications, which fix further ones.
+  // Each step used to be a call inside the one before, so that a long chain
+  // overflowed the stack. A step fixes the next column of the chain and two
+  // more that hang off it, so that several columns wait at the depth limit.
+  const HighsInt length = 200000;
+  const HighsInt ncols = 3 * length;
+  HighsLp lp;
+  lp.num_col_ = ncols;
+  lp.num_row_ = 0;
+  lp.col_cost_.assign(ncols, 0.0);
+  lp.col_lower_.assign(ncols, 0.0);
+  lp.col_upper_.assign(ncols, 1.0);
+  lp.integrality_.assign(ncols, HighsVarType::kInteger);
+  lp.a_matrix_.start_.assign(ncols + 1, 0);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->feastol = 1e-6;
+  mipsolver.mipdata_->setupDomainPropagation();
+  HighsCliqueTable& cliquetable = mipsolver.mipdata_->cliquetable;
+
+  // column "from" at 0 forces column "to" to 0
+  auto addImplication = [&](const HighsInt from, const HighsInt to) {
+    HighsCliqueTable::CliqueVar clique[] = {{from, 0}, {to, 1}};
+    cliquetable.doAddClique(clique, 2);
+  };
+  for (HighsInt i = 0; i != length; ++i) {
+    addImplication(3 * i, 3 * i + 1);
+    if (i + 1 != length) addImplication(3 * i, 3 * i + 3);
+    addImplication(3 * i + 1, 3 * i + 2);
+  }
+
+  HighsDomain domain = mipsolver.mipdata_->getDomain();
+  domain.changeBound(HighsBoundType::kUpper, 0, 0.0);
+  REQUIRE(!domain.infeasible());
+  HighsInt numFixed = 0;
+  for (HighsInt i = 0; i != ncols; ++i) numFixed += domain.col_upper_[i] == 0.0;
+  REQUIRE(numFixed == ncols);
+
+  // Two columns at the end can't both be 0. The conflict is found, and nothing
+  // of it is left after backtracking.
+  HighsCliqueTable::CliqueVar clique[] = {{ncols - 1, 0}, {ncols - 4, 0}};
+  cliquetable.doAddClique(clique, 2);
+  domain.backtrack();
+  REQUIRE(domain.col_upper_[ncols - 1] == 1.0);
+  domain.changeBound(HighsBoundType::kUpper, 0, 0.0);
+  REQUIRE(domain.infeasible());
+  domain.backtrack();
+  REQUIRE(!domain.infeasible());
+  domain.changeBound(HighsBoundType::kUpper, 1, 0.0);
+  REQUIRE(!domain.infeasible());
+  REQUIRE(domain.col_upper_[2] == 0.0);
+  REQUIRE(domain.col_upper_[3] == 1.0);
+
+  highs.resetThreadScheduler(true);
+}
