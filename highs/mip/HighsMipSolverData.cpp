@@ -634,7 +634,15 @@ double HighsMipSolverData::limitsToGap(const double use_lower_bound,
 double HighsMipSolverData::computeNewUpperLimit(double ub, double mip_abs_gap,
                                                 double mip_rel_gap) const {
   double new_upper_limit;
-  if (objectiveFunction.isIntegral()) {
+  // With an integral objective, every solution of the current model has an
+  // objective that is a multiple of 1/integralScale(), and the limits below
+  // are the multiples under ub. They assume ub is such a multiple, as it is
+  // for an incumbent found in this model. An incumbent carried over a restart
+  // need not be: presolve can move part of its objective into the offset, and
+  // then rounding ub down to a multiple cuts off solutions better than it.
+  if (objectiveFunction.isIntegral() &&
+      fractionality(objectiveFunction.integralScale() * ub) <=
+          feastol * objectiveFunction.integralScale()) {
     new_upper_limit =
         (std::floor(objectiveFunction.integralScale() * ub - 0.5) /
          objectiveFunction.integralScale());
