@@ -53,6 +53,8 @@ class HighsCutGeneration {
 
   std::vector<HighsInt> integerinds;
   std::vector<double> deltas;
+  std::vector<double> intDownCoef;
+  std::vector<double> intFracCoef;
 
   std::vector<double> tmpVals;
   std::vector<HighsInt> tmpInds;
@@ -82,7 +84,15 @@ class HighsCutGeneration {
   void removeComplementation();
 
   void updateViolationAndNorm(HighsInt index, double aj, double& violation,
-                              double& norm) const;
+                              double& norm) const {
+    // update violation
+    violation += aj * solval[index];
+
+    // update norm
+    if (aj > 0 && solval[index] <= feastol) return;
+    if (aj < 0 && solval[index] >= upper[index] - feastol) return;
+    norm += aj * aj;
+  }
 
   bool tryGenerateCut(std::vector<HighsInt>& inds, std::vector<double>& vals,
                       bool hasUnboundedInts, bool hasGeneralInts,
