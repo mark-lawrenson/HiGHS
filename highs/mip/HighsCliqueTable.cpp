@@ -509,6 +509,21 @@ void HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
   numEntries += cliqueLen;
   addSizeTwoClique(cliqueid);
 }
+// queryNeighbourhood marks what the queried literal reaches when that takes at
+// most this many marks per lookup it saves: a mark is a write to an array, a
+// lookup a search in hash trees
+static constexpr HighsInt kMarksPerLookup = 4;
+
+// scratch storage of queryNeighbourhood: an entry is current if the literal
+// (by index()) or the clique (by id) is reached by the queried literal. one
+// per thread, since several threads query one clique table
+struct NeighbourhoodMarks {
+  std::vector<uint32_t> literals;
+  std::vector<uint32_t> cliques;
+  uint32_t current = 0;
+};
+static thread_local NeighbourhoodMarks neighbourhoodMarks;
+
 struct ThreadNeighbourhoodQueryData {
   int64_t numQueries;
   std::vector<HighsInt> neighbourhoodInds;
@@ -523,8 +538,77 @@ void HighsCliqueTable::queryNeighbourhood(
 
   if (!allowParallel ||
       numEntries - sizeTwoCliques.size() * 2 < minEntriesForParallelism) {
+    // a candidate u of another column is a neighbour of v if one of the
+    // cliques in its lists is in the lists of v. instead of looking that up
+    // in hash trees for each candidate, mark what v reaches once and read the
+    // marks, which gives the same neighbourhood and query count:
+    // - if the cliques of v have few entries for the number of candidates,
+    //   mark their literals. an entry that is fixed to zero or deleted stays
+    //   in the clique but its lists are empty, so it is no neighbour.
+    // - otherwise, if v has few cliques for the number of candidates, mark
+    //   the cliques and walk the lists of each candidate that has not many
+    //   more cliques than v; look up the others as before.
+    const HighsInt numVCliques = numCliques(v);
+    HighsInt numVEntries = 0;
+    auto countEntries = [&](HighsInt cliqueid) {
+      numVEntries += cliques[cliqueid].end - cliques[cliqueid].start;
+      return numVEntries > kMarksPerLookup * N;
+    };
+    const bool markLiterals =
+        !invertedHashListSizeTwo[v.index()].for_each(countEntries) &&
+        !invertedHashList[v.index()].for_each(countEntries);
+    const bool markCliques =
+        !markLiterals && numVCliques <= kMarksPerLookup * N;
+    if (!markLiterals && !markCliques) {
+      for (HighsInt i = 0; i < N; ++i)
+        if (haveCommonClique(numQueries, v, q[i]))
+          neighbourhoodInds.push_back(i);
+      return;
+    }
+
+    NeighbourhoodMarks& m = neighbourhoodMarks;
+    std::vector<uint32_t>& marks = markLiterals ? m.literals : m.cliques;
+    const size_t numMarks =
+        markLiterals ? numcliquesvar.size() : cliques.size();
+    if (marks.size() < numMarks) marks.resize(numMarks, 0);
+    if (++m.current == 0) {
+      std::fill(m.literals.begin(), m.literals.end(), 0);
+      std::fill(m.cliques.begin(), m.cliques.end(), 0);
+      m.current = 1;
+    }
+    const uint32_t current = m.current;
+    auto mark = [&](HighsInt cliqueid) {
+      if (markCliques) {
+        marks[cliqueid] = current;
+        return;
+      }
+      for (HighsInt i = cliques[cliqueid].start; i != cliques[cliqueid].end;
+           ++i)
+        marks[cliqueentries[i].index()] = current;
+    };
+    invertedHashListSizeTwo[v.index()].for_each(mark);
+    invertedHashList[v.index()].for_each(mark);
+
+    auto isMarked = [&](HighsInt cliqueid) {
+      return marks[cliqueid] == current;
+    };
     for (HighsInt i = 0; i < N; ++i) {
-      if (haveCommonClique(numQueries, v, q[i])) neighbourhoodInds.push_back(i);
+      const CliqueVar u = q[i];
+      if (u.col == v.col) continue;
+      bool neighbour;
+      if (markLiterals)
+        neighbour = marks[u.index()] == current &&
+                    (!invertedHashList[u.index()].empty() ||
+                     !invertedHashListSizeTwo[u.index()].empty());
+      else if (numCliques(u) > kMarksPerLookup * numVCliques) {
+        if (findCommonCliqueId(numQueries, v, u) != -1)
+          neighbourhoodInds.push_back(i);
+        continue;
+      } else
+        neighbour = invertedHashListSizeTwo[u.index()].for_each(isMarked) ||
+                    invertedHashList[u.index()].for_each(isMarked);
+      ++numQueries;
+      if (neighbour) neighbourhoodInds.push_back(i);
     }
   } else {
     auto neighbourhoodData =
