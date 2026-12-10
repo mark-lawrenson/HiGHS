@@ -643,12 +643,29 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
 
   assert(bestdelta != -1);
 
-  // try to flip complementation of integers to increase efficacy
-  for (HighsInt k : integerinds) {
+  // try to flip complementation of integers to increase efficacy. The scale
+  // stays 1 / bestdelta throughout, so the rounded-down scaled coefficients
+  // and their fractional parts are computed once and updated only for the
+  // flipped column.
+  const double bestscale = 1.0 / bestdelta;
+  const size_t numIntegers = integerinds.size();
+  intDownCoef.resize(numIntegers);
+  intFracCoef.resize(numIntegers);
+  auto scaleIntegerCoef = [&](size_t p) {
+    double scalaj = vals[integerinds[p]] * bestscale;
+    double downaj = fast_floor(scalaj + kHighsTiny);
+    intDownCoef[p] = downaj;
+    intFracCoef[p] = scalaj - downaj;
+  };
+  for (size_t p = 0; p != numIntegers; ++p) scaleIntegerCoef(p);
+
+  for (size_t pk = 0; pk != numIntegers; ++pk) {
+    HighsInt k = integerinds[pk];
     if (upper[k] == kHighsInf) continue;
     if (solval[k] <= feastol) continue;
 
     flipComplementation(k);
+    scaleIntegerCoef(pk);
 
     double delta = bestdelta;
     double scale = 1.0 / delta;
@@ -658,12 +675,14 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     double f0 = scalrhs - downrhs;
     if (f0 < f0min || f0 > f0max) {
       flipComplementation(k);
+      scaleIntegerCoef(pk);
       continue;
     }
 
     double oneoveroneminusf0 = 1.0 / (1.0 - f0);
     if (oneoveroneminusf0 > maxCMirScale) {
       flipComplementation(k);
+      scaleIntegerCoef(pk);
       continue;
     }
 
@@ -671,12 +690,10 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     double sqrnorm = contscale * contscale * continuoussqrnorm;
     double viol = contscale * continuouscontribution - downrhs;
 
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
+    for (size_t p = 0; p != numIntegers; ++p) {
+      double aj = intDownCoef[p] +
+                  std::max(0.0, (intFracCoef[p] - f0) * oneoveroneminusf0);
+      updateViolationAndNorm(integerinds[p], aj, viol, sqrnorm);
     }
 
     double efficacy = viol / sqrt(sqrnorm);
@@ -684,6 +701,7 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
       bestefficacy = efficacy;
     } else {
       flipComplementation(k);
+      scaleIntegerCoef(pk);
     }
   }
 
@@ -1368,18 +1386,6 @@ void HighsCutGeneration::removeComplementation() {
   for (HighsInt i = 0; i != rowlen; ++i) {
     if (complementation[i]) flipComplementation(i);
   }
-}
-
-void HighsCutGeneration::updateViolationAndNorm(HighsInt index, double aj,
-                                                double& violation,
-                                                double& norm) const {
-  // update violation
-  violation += aj * solval[index];
-
-  // update norm
-  if (aj > 0 && solval[index] <= feastol) return;
-  if (aj < 0 && solval[index] >= upper[index] - feastol) return;
-  norm += aj * aj;
 }
 
 bool HighsCutGeneration::tryGenerateCut(std::vector<HighsInt>& inds_,
