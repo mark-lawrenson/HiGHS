@@ -1235,6 +1235,15 @@ void HighsMipSolver::cleanupSolve() {
       mipdata_->upper_bound, false);
   profiling_->start(kPostsolveTime);
 
+  if (mipdata_->unbounded_node_found.load(std::memory_order_relaxed) &&
+      (modelstatus_ == HighsModelStatus::kNotset ||
+       modelstatus_ == HighsModelStatus::kInfeasible)) {
+    modelstatus_ = solution_objective_ != kHighsInf
+                       ? HighsModelStatus::kUnbounded
+                       : HighsModelStatus::kUnboundedOrInfeasible;
+    mipdata_->lower_bound = -kHighsInf;
+  }
+
   bool havesolution = solution_objective_ != kHighsInf;
   bool feasible;
   if (havesolution) {

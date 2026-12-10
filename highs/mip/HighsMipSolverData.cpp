@@ -85,6 +85,7 @@ HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
   cliquetable.setAllowParallel(!mipsolver.submip);
   worker_lp_iterations_stop.store(std::numeric_limits<int64_t>::max(),
                                   std::memory_order_relaxed);
+  unbounded_node_found.store(false, std::memory_order_relaxed);
 }
 
 std::string HighsMipSolverData::solutionSourceToString(
@@ -805,6 +806,7 @@ void HighsMipSolverData::init() {
   optimality_limit = mipsolver.options_mip_->objective_bound;
   worker_lp_iterations_stop.store(std::numeric_limits<int64_t>::max(),
                                   std::memory_order_relaxed);
+  unbounded_node_found.store(false, std::memory_order_relaxed);
   primal_dual_integral.initialise();
   // The P-D integral is measured from the start of the MIP solver
   primal_dual_integral.prev_time = mipsolver.timer_.read();
@@ -2755,6 +2757,9 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset) const {
   // This MIP instance may have been terminated
   if (terminatorActive())
     if (this->terminatorTerminated()) return true;
+
+  // The search has shown that the MIP is unbounded
+  if (unbounded_node_found.load(std::memory_order_relaxed)) return true;
 
   // Possible user interrupt
   if (!mipsolver.submip && !parallelLockActive() &&

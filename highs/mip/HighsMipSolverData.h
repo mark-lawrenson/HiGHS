@@ -79,6 +79,9 @@ struct HighsMipSolverData {
   std::deque<HighsMipWorker> workers;
   bool parallel_lock;
   std::atomic<int64_t> worker_lp_iterations_stop;
+  // Set when the search finds a node whose integer columns are all fixed
+  // and whose LP is unbounded at a feasible point: the MIP is unbounded
+  std::atomic<bool> unbounded_node_found;
 
   HighsPrimalHeuristics heuristics;
   HighsCliqueTable cliquetable;

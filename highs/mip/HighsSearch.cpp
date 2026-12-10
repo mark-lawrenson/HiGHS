@@ -1425,6 +1425,22 @@ HighsSearch::NodeResult HighsSearch::branch() {
   }
 
   if (currnode.branchingdecision.column == -1) {
+    // With all integer columns fixed, an LP that is unbounded at a
+    // primal feasible point gives a feasible point of the MIP and a ray
+    // in the continuous columns alone, so the MIP is unbounded. Pruning
+    // the node as infeasible instead would discard that proof and could
+    // let the search conclude "optimal".
+    auto lpUnbounded = [&]() {
+      if (lp->getStatus() != HighsLpRelaxation::Status::kUnbounded ||
+          lp->getLpSolver().getInfo().primal_solution_status !=
+              kSolutionStatusFeasible)
+        return false;
+      mipsolver.mipdata_->unbounded_node_found.store(
+          true, std::memory_order_relaxed);
+      currnode.opensubtrees = 0;
+      return true;
+    };
+    if (lpUnbounded()) return NodeResult::kLpInfeasible;
     if (lp->getStatus() == HighsLpRelaxation::Status::kOptimal) {
       // if the LP was solved to optimality and all columns are fixed, then this
       // particular assignment is not feasible or has a worse objective in the
@@ -1454,6 +1470,8 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // reevaluate the node with LP presolve enabled
     lp->getLpSolver().setOptionValue("presolve", kHighsOnString);
     result = evaluateNode();
+    if (result == NodeResult::kOpen && lpUnbounded())
+      result = NodeResult::kLpInfeasible;
 
     if (result == NodeResult::kOpen) {
       // LP still not solved, reevaluate with primal simplex
@@ -1463,11 +1481,15 @@ HighsSearch::NodeResult HighsSearch::branch() {
       result = evaluateNode();
       lp->getLpSolver().setOptionValue("simplex_strategy",
                                        kSimplexStrategyDual);
+      if (result == NodeResult::kOpen && lpUnbounded())
+        result = NodeResult::kLpInfeasible;
       if (result == NodeResult::kOpen) {
         // LP still not solved, reevaluate with IPM instead of simplex
         lp->getLpSolver().clearSolver();
         lp->getLpSolver().setOptionValue("solver", "ipm");
         result = evaluateNode();
+        if (result == NodeResult::kOpen && lpUnbounded())
+          result = NodeResult::kLpInfeasible;
 
         if (result == NodeResult::kOpen) {
           highsLogUser(mipsolver.options_mip_->log_options,
