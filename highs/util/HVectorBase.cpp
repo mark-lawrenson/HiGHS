@@ -13,6 +13,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 
 #include "lp_data/HConst.h"
 #include "stdio.h"  //Just for temporary printf
@@ -120,6 +121,81 @@ void HVectorBase<Real>::pack() {
   }
 }
 
+// Write the indices of the nonzeros of values[0..dim) to indices in
+// increasing order and return their number. Counts in a local: stores to
+// indices could alias a member count, which would make the compiler keep it
+// in memory. Branch-free, since on a vector that is not very sparse whether
+// an entry is zero is unpredictable.
+template <typename Real>
+static HighsInt scanNonzeros(const Real* values, const HighsInt dim,
+                             HighsInt* indices) {
+  HighsInt num_nz = 0;
+  for (HighsInt i = 0; i < dim; i++) {
+    indices[num_nz] = i;
+    num_nz += (double)values[i] != 0;
+  }
+  return num_nz;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(HIGHSINT64)
+#include <immintrin.h>
+
+// For each mask of 8 bits, the positions of its set bits, one per byte
+struct ReIndexTable {
+  uint64_t positions[256];
+  ReIndexTable() {
+    for (int mask = 0; mask < 256; mask++) {
+      uint64_t packed = 0;
+      int num = 0;
+      for (int bit = 0; bit < 8; bit++)
+        if (mask >> bit & 1) packed |= uint64_t(bit) << (8 * num++);
+      positions[mask] = packed;
+    }
+  }
+};
+static const ReIndexTable kReIndexTable;
+static bool reIndexAvx2() {
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
+}
+static const bool kReIndexAvx2 = reIndexAvx2();
+
+// The same as the scalar scan, eight entries at a time. An entry counts as
+// nonzero exactly when (double)value != 0 does: NaN does, -0 does not. Each
+// step stores eight indices at indices[num_nz], and num_nz <= i, so no
+// store passes indices[dim - 1].
+__attribute__((target("avx2,popcnt"))) static HighsInt scanNonzerosAvx2(
+    const double* values, const HighsInt dim, HighsInt* indices) {
+  const __m256d zero = _mm256_setzero_pd();
+  HighsInt num_nz = 0;
+  HighsInt i = 0;
+  for (; i + 8 <= dim; i += 8) {
+    const int lo = _mm256_movemask_pd(
+        _mm256_cmp_pd(_mm256_loadu_pd(values + i), zero, _CMP_NEQ_UQ));
+    const int hi = _mm256_movemask_pd(
+        _mm256_cmp_pd(_mm256_loadu_pd(values + i + 4), zero, _CMP_NEQ_UQ));
+    const int mask = lo | (hi << 4);
+    const __m256i positions = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+        (const __m128i*)&kReIndexTable.positions[mask]));
+    _mm256_storeu_si256((__m256i*)(indices + num_nz),
+                        _mm256_add_epi32(_mm256_set1_epi32(i), positions));
+    num_nz += _mm_popcnt_u32(mask);
+  }
+  for (; i < dim; i++) {
+    indices[num_nz] = i;
+    num_nz += values[i] != 0;
+  }
+  return num_nz;
+}
+
+static HighsInt scanNonzeros(const double* values, const HighsInt dim,
+                             HighsInt* indices) {
+  if (kReIndexAvx2) return scanNonzerosAvx2(values, dim, indices);
+  return scanNonzeros<double>(values, dim, indices);
+}
+#endif
+
 template <typename Real>
 void HVectorBase<Real>::reIndex() {
   /*
@@ -128,18 +204,7 @@ void HVectorBase<Real>::reIndex() {
    */
   // Don't do it if there are relatively few nonzeros
   if (count >= 0 && count <= size * 0.1) return;
-  // Count in a local: stores to index could alias the member count, which
-  // would make the compiler keep it in memory. Branch-free, since on a vector
-  // that is not very sparse whether an entry is zero is unpredictable.
-  const HighsInt dim = size;
-  const Real* values = array.data();
-  HighsInt* indices = index.data();
-  HighsInt num_nz = 0;
-  for (HighsInt i = 0; i < dim; i++) {
-    indices[num_nz] = i;
-    num_nz += (double)values[i] != 0;
-  }
-  count = num_nz;
+  count = scanNonzeros(array.data(), size, index.data());
 }
 
 template <typename Real>
