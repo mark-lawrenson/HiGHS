@@ -855,6 +855,14 @@ void HighsImplications::separateImpliedBounds(
     for (HighsInt val = 0; val != 2; val++) {
       implications[ImplIdx{col, val}].for_each(
           [&](HighsInt implCol, Implication implic) {
+            // An implied bound of an integer column can be fractional, since
+            // columnTransformed divides it by the scale of the column. Round
+            // it, so that the cut below has integral coefficients and right
+            // hand side, as tryAddCut tells the cut pool it does.
+            if (!mipsolver.isColContinuous(implCol)) {
+              implic.lb = std::ceil(implic.lb - feastol);
+              implic.ub = std::floor(implic.ub + feastol);
+            }
             if (val == 1) {
               if (implic.ub + feastol < globaldom.col_upper_[implCol]) {
                 vals[0] = 1.0;
