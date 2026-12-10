@@ -3012,3 +3012,20 @@ TEST_CASE("issue-3768", "[highs_test_mip_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("clique-fixed-to-one", "[highs_test_mip_solver]") {
+  // presolve added an equality clique that held a column and its complement
+  // (after resolving a substitution) as a wrong equality clique on the other
+  // entries, and declared this model infeasible. its optimum, proven by exact
+  // SCIP, is 9581/96
+  const std::string model_file =
+      std::string(HIGHS_DIR) + "/check/instances/clique-fixed-to-one.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 9581.0 / 96) <
+          1e-6);
+  h.resetThreadScheduler(true);
+}
