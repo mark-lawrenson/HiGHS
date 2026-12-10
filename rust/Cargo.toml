@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["highs"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+# Tests run optimised: many solve real models. Overflow checks stay on, because an
+# overflow that C++ wraps silently is a bug to find, and intended wrapping is written
+# with wrapping_* in the port.
+[profile.dev]
+opt-level = 1
+overflow-checks = true
+
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"

@@ -1,0 +1,27 @@
+//! Port of the C++ in `qpsolver`: see rust/PORTING.md.
+pub mod a_asm;
+pub mod a_quass;
+pub mod basis;
+pub mod dantzigpricing;
+pub mod devexpricing;
+pub mod eventhandler;
+pub mod factor;
+pub mod feasibility_bounded;
+pub mod feasibility_highs;
+pub mod gradient;
+pub mod instance;
+pub mod matrix;
+pub mod pricing;
+pub mod qp_asm_wrapper;
+pub mod qpconst;
+pub mod qpvector;
+pub mod quass;
+pub mod ratiotest;
+pub mod reducedcosts;
+pub mod reducedgradient;
+pub mod runtime;
+pub mod scaling;
+pub mod settings;
+pub mod snippets;
+pub mod statistics;
+pub mod steepestedgepricing;

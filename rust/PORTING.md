@@ -1,0 +1,166 @@
+# HiGHS in Rust
+
+This directory is a port of HiGHS from the C++ in this repository to Rust. Done is a
+solver with no C++ in it that passes HiGHS's own test suite (`check/`, ported to
+`highs/tests/check`) and the gates of [mip-torture](https://github.com/mark-lawrenson/mip-torture),
+and then gets faster than upstream C++ HiGHS 1.16.1.
+
+The port follows the fork's `master`, not upstream: `master` has fixes for wrong
+answers that upstream still gives. `PORT_BASE` names the commit of `master` the Rust
+code matches. The C++ under `highs/` stays on this branch untouched, as the oracle.
+
+## The port is faithful
+
+Every function is ported line by line, with the same algorithm, the same constants,
+the same order of floating-point operations and the same order of iteration. With one
+thread the Rust solver must take exactly the path the C++ takes: the same simplex
+iterations, the same nodes, the same cuts, the same answer to the last bit. That is
+what makes 200k lines checkable: when the Rust and the C++ differ on a model, the
+first point where their traces part is the bug. Redesign comes later, while climbing
+on speed, one measured change at a time.
+
+What that takes:
+
+- `HighsInt` is `i32` (`util::highs_int::HighsInt`), as in the default C++ build.
+  Hashes, random numbers and tie-breaks depend on integer widths. Index with
+  `x as usize` at the point of use; keep `-1` sentinels where the C++ has them.
+- Integer arithmetic that the C++ lets wrap (hashing, random numbers) uses
+  `wrapping_*` explicitly. Tests and `dev` builds run with overflow checks, so an
+  accidental overflow is found.
+- No reordering of sums, no `mul_add` unless the C++ calls `std::fma`, no
+  `-ffast-math` thinking. `HighsCDouble` is ported exactly. `f64::sqrt`, `abs`,
+  `floor`, `ceil` match C++; for `exp`, `log`, `pow` call the same libm functions.
+- Sorting and heaps: the C++ uses `pdqsort` (port it exactly: `ext::pdqsort`),
+  `std::sort`, `std::nth_element`, `std::make_heap`/`push_heap`/`pop_heap`,
+  `std::priority_queue` and `std::shuffle`. On ties these give an order that a Rust
+  sort does not. `util::std_algo` holds exact ports of libstdc++'s algorithms; use
+  them wherever the C++ uses the std one. `std::stable_sort` may be any stable sort.
+- `std::map`/`std::set` become `BTreeMap`/`BTreeSet`. Where the C++ iterates a
+  `std::unordered_map` and the order reaches the result, say so in a comment and tell
+  the coordinator: that order is libstdc++'s and needs emulating.
+- HiGHS's own containers (`HighsHashTable`, `HighsHashTree`, `HighsRbTree`,
+  `HighsSplay`, `HighsDataStack`, ...) are ported, not replaced by std ones, because
+  their iteration order is part of the path.
+- The task scheduler (`parallel/`) is ported with its semantics. With one thread it
+  must give exactly the serial result; the benchmark times one thread.
+
+## Conventions
+
+- Module tree: one Rust file per C++ stem, in the mirrored directory, already
+  created: `highs/simplex/HEkkDual.cpp` -> `src/simplex/h_ekk_dual.rs`,
+  `extern/metis/libmetis/fm.c` -> `src/ext/metis/libmetis/fm.rs`. A class whose
+  methods are spread over several `.cpp` files keeps them spread: an `impl` block may
+  live in any module. Do not edit `mod.rs` or `lib.rs` unless you add a file that
+  has no C++ counterpart (then add it next to the code that uses it).
+- Names: types keep their C++ names (`HighsLp`, `HEkkDual`). Functions, methods,
+  fields and locals are snake_case of the C++ name (`passModel` -> `pass_model`,
+  `col_cost_` -> `col_cost_`). Constants keep their C++ name (`kHighsInf`), and so do
+  enum variants (`HighsModelStatus::kOptimal`). Free functions stay free functions
+  in the module of the file that defines them.
+- Overloads: when C++ overloads differ only in the type of a value
+  (`setOptionValue(name, bool|int|double|string)`), one generic method takes a trait
+  (`set_option_value(name, value: impl Into<OptionValue>)`). Other overloads take
+  the C API's name for them (`Highs_changeColsBoundsByRange` ->
+  `change_cols_bounds_by_range`). Default arguments become explicit arguments.
+- Fields are `pub`. Structs that C++ value-initialises implement `Default` with the
+  C++ initial values.
+- Back-pointers and shared mutable state (`HighsMipSolver` <-> `mipdata_` <->
+  `HighsDomain`, `HEkk` <-> `HighsSimplexAnalysis`, ...): pass the context as an
+  argument where that is natural; where the C++ object graph is cyclic and a faithful
+  port would fight the borrow checker, a raw pointer is allowed, with one line of
+  `// SAFETY:` saying who owns the target and why it outlives the user. Correct
+  first; it is cleaned up later, measured.
+- Logging, timers and debug checks are ported, but only as far as something reads
+  them: `HighsTimer` drives time limits and must work; analysis/report code that only
+  prints may be a no-op until a test needs it.
+- No dependencies beyond std, except where the C++ uses an external library:
+  `flate2` may stand in for zlib (`zstr`). Ask the coordinator before adding any.
+- No C++ is linked into the Rust crate, ever. The C++ is a separate oracle binary.
+
+## Tests first
+
+`highs/tests/check/` is HiGHS's own suite, one module per C++ file (`check/TestFactor.cpp`
+-> `tests/check/test_factor.rs`), one `#[test]` per Catch2 `TEST_CASE`, named as the
+snake_case of the case's name. A `SECTION` becomes either its own test or a block,
+as the C++ structure allows. Port the test exactly: the same models, the same options,
+the same `REQUIRE`s, including exact iteration counts and exact floating-point
+comparisons. A faithful port makes them hold.
+
+- Port the tests of an area before its code. A test may call an API that does not
+  exist yet: add the signature where it belongs, with a body of `todo!()`. A test
+  then fails with a panic until the code exists. The test target must always
+  compile.
+- Instances: `crate::instance("afiro.mps")` is `check/instances/afiro.mps`.
+- What cannot be ported (the C, Fortran, C#, Python and CUDA tests, a test of a
+  build option we do not have) is listed in `TESTS.md` with the reason, and so is
+  each `#[ignore]`d test.
+- Progress is the count of tests that pass:
+  `cargo nextest run --release --test check` (install with
+  `cargo install cargo-nextest --locked`). The config in `.config/nextest.toml`
+  kills a test that hangs.
+
+## Workflow
+
+- Everyone works on the branch `rust` of https://github.com/mark-lawrenson/HiGHS.
+  Never push to `master`, never force-push, never rewrite pushed history. Commit
+  small and often; `git pull --rebase` and push at least every hour, so that other
+  threads see your types early. Push types and signatures before their bodies.
+- Before every push: `cargo build --release --all-targets` passes on the rebased
+  tree, and `cargo nextest run --release --test check` passes no fewer tests than
+  before (except a test that was passing by accident, said in the commit).
+- Each thread owns the files listed for it below. Do not edit another thread's
+  files beyond adding a missing signature with a `todo!()` body (say so in the
+  commit) or fixing a compile break your rebase exposed. To get something else
+  changed, message the owner with `send_thread_message`.
+- Commit messages say what the commit makes work, in a sentence ("Port HFactor::build
+  and its kernel; TestFactor passes 3 of 5").
+- `PORT_BASE` moves only with a merge of `origin/master` into `rust` (never the
+  other way), done by the integration thread, which ports the C++ diff or hands
+  each part to its owner.
+
+## The oracle
+
+The integration thread builds the C++ of `PORT_BASE` (`cmake -DCMAKE_BUILD_TYPE=Release`)
+and keeps `rust/tools/` with:
+
+- `highs-rs` (workspace member `rust/cli`), a command line like the C++ `highs`
+  (`--model_file`, `--options_file`, `--solution_file`);
+- `diff.sh <model> [options]`: runs both with one thread and compares the model
+  status, the objective to the bit, and the simplex iterations, the MIP nodes and
+  the MIP LP iterations. Equal counts are the strongest evidence a port has;
+- `progress.sh`: the test count, per area.
+
+## The harness
+
+The Rust worker (`rust/worker`, binary `highs-rs-worker`) speaks the protocol of
+mip-torture's `crates/mip-torture/src/protocol.rs`, as `workers/highs-shim/shim.cpp`
+does for C++: the same options, statuses and fields. `MT_CANDIDATE` is its path.
+Gate in this order, as soon as a worker answers: `run light`, `run wide`, then
+`run gate`, `run corpus`. Never change the harness to get something through; report
+what looks wrong in it to the coordinator.
+
+Speed comes after `gate` and `corpus` pass. Until the Rust is as fast as upstream,
+track the ratio from `bench` and compare each change with the previous build on the
+same `--seed`. A speed claim counts only when it is measured twice: on the orb that
+found it, and again on a fresh orb with another explicit `--seed`. Nothing else may
+run on an orb while it times.
+
+## Who owns what
+
+Each area is one child thread on its own orb. The coordinator is
+https://ampcode.com/threads/T-01a261bb-fbf7-71f2-b763-e10664ff191f.
+
+| Area | C++ it ports | Tests it ports first |
+| --- | --- | --- |
+| util | `highs/util` except HFactor*, HVector*, HighsSolverSelect*; `highs/parallel`; `extern/pdqsort`; `util::std_algo` | HighsCDouble, HighsHash, HighsRbTree, Sort, HSet, HighsSparseMatrix, SparseGraphUtils, HighsIntegers, HighsParallel |
+| api | `highs/Highs.h`, `lp_data/` Highs, HighsLp, HighsOptions, HighsInfo, HighsStatus, HConst, HStruct, HighsSolve, HighsInterface, HighsModelUtils, HighsSolution, HighsDebug, HighsDeprecated, HighsAnalysis; `highs/model`; `highs/io` | Filereader, LpFileFormat, Options, Info, IO, HighsModel, HighsHessian, HighsVersion, Logging, Setup, Throw, Names, ModelProperties, LpOrientation |
+| api-checks | `lp_data/` HighsLpUtils, HighsIis, HighsCallback*, HighsRunData, HighsSolutionDebug, HighsInfoDebug; `util/HighsSolverSelect*` | LpValidation, LpModification, CheckSolution, RunData, UserScale, MultiObjective, Callbacks, Iis, SolverSelect |
+| factor | `util/HFactor*`, `util/HVector*`, `simplex/HSimplexNla*` | Factor, BasisSolves |
+| simplex | the rest of `highs/simplex`, `lp_data/HighsRanging` | Ekk, Basis, AlienBasis, Rays, Ranging, SpecialLps, LpSolvers, Dualize |
+| presolve | `highs/presolve` (with HighsSymmetry and ICrash) | Presolve, PresolveRules, ICrash, Symmetry |
+| mip-core | `highs/mip`: MipSolver, MipSolverData, MipWorker, Search, NodeQueue, LpRelaxation, Domain, DomainChange, Pseudocost, ConflictPool, CutPool, RedcostFixing, ObjectiveFunction, DebugSol, DynamicRowMatrix, CliqueTable, Implications | MipSolver, SemiVariables, TspSolver |
+| mip-cuts | `highs/mip`: CutGeneration, Separation, Separator, Modk, Path, Tableau, MachineSched separators, TransformedLp, LpAggregator, GFkSolve, PrimalHeuristics, FeasibilityJump | HighsGFkSolve |
+| ipx | `ipm/ipx`, `ipm/basiclu`, `ipm/IpxWrapper` | Ipx, Ipm, Crossover |
+| hipo | `ipm/hipo`, `extern/amd`, `extern/metis`, `extern/rcm`, `extern/qdldl`, `extern/blas` | Hipo, HighsExternalDeps |
+| pdlp-qp | `highs/pdlp`, `highs/qpsolver` | Pdlp, HiPdlp, QpSolver, QpOracle |
+| integration | `rust/worker`, `rust/cli`, `rust/tools`, `PORT_BASE`, `TESTS.md`; the oracle, the harness runs, tracking `master` | none: it runs everyone's |
