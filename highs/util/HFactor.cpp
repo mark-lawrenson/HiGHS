@@ -538,6 +538,42 @@ void HFactor::ftranCall(std::vector<double>& vector,
   factor_timer.stop(FactorFtran, factor_timer_clock_pointer);
 }
 
+template <typename T>
+static void appendBytes(std::vector<char>& bytes, const T* data,
+                        const size_t count) {
+  const char* begin = reinterpret_cast<const char*>(data);
+  bytes.insert(bytes.end(), begin, begin + count * sizeof(T));
+}
+
+template <typename T>
+static void appendBytes(std::vector<char>& bytes, const std::vector<T>& v) {
+  const size_t size = v.size();
+  appendBytes(bytes, &size, 1);
+  appendBytes(bytes, v.data(), size);
+}
+
+void HFactor::appendBtranInputs(std::vector<char>& bytes) const {
+  appendBytes(bytes, &num_row, 1);
+  appendBytes(bytes, &update_method, 1);
+  appendBytes(bytes, l_pivot_index);
+  appendBytes(bytes, l_pivot_lookup);
+  appendBytes(bytes, lr_start);
+  appendBytes(bytes, lr_index);
+  appendBytes(bytes, lr_value);
+  appendBytes(bytes, u_pivot_lookup);
+  appendBytes(bytes, u_pivot_index);
+  appendBytes(bytes, u_pivot_value);
+  appendBytes(bytes, ur_start);
+  appendBytes(bytes, ur_lastp);
+  appendBytes(bytes, ur_index);
+  appendBytes(bytes, ur_value);
+  appendBytes(bytes, pf_start);
+  appendBytes(bytes, pf_index);
+  appendBytes(bytes, pf_value);
+  appendBytes(bytes, pf_pivot_index);
+  appendBytes(bytes, pf_pivot_value);
+}
+
 void HFactor::btranCall(HVector& vector, const double expected_density,
                         HighsTimerClock* factor_timer_clock_pointer) const {
   const bool use_indices = vector.count >= 0;

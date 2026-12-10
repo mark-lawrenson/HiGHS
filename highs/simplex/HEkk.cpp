@@ -2081,11 +2081,49 @@ void HEkk::computeDualSteepestEdgeWeights(const bool initial) {
     analysis_.simplexTimerStart(DseIzClock);
   }
   const HighsInt num_row = lp_.num_row_;
-  HVector row_ep;
-  row_ep.setup(num_row);
   assert((HighsInt)dual_edge_weight_.size() >= num_row);
-  for (HighsInt iRow = 0; iRow < num_row; iRow++)
-    dual_edge_weight_[iRow] = computeDualSteepestEdgeWeight(iRow, row_ep);
+  // The weights follow from the factor and the density that chooses
+  // each btran, so the same bytes give the same weights
+  std::vector<char>& inputs = dual_edge_weight_inputs_;
+  inputs.clear();
+  inputs.insert(inputs.end(), reinterpret_cast<const char*>(&num_row),
+                reinterpret_cast<const char*>(&num_row + 1));
+  inputs.insert(inputs.end(),
+                reinterpret_cast<const char*>(&info_.row_ep_density),
+                reinterpret_cast<const char*>(&info_.row_ep_density + 1));
+  simplex_nla_.factor_.appendBtranInputs(inputs);
+  const HighsInt kNumRecord = 2;
+  HighsInt found = -1;
+  for (HighsInt i = 0; i < (HighsInt)dual_edge_weight_record_.size(); i++)
+    if (dual_edge_weight_record_[i].inputs == inputs) {
+      found = i;
+      break;
+    }
+  if (found >= 0) {
+    const DualEdgeWeightRecord& record = dual_edge_weight_record_[found];
+    std::copy(record.weight.begin(), record.weight.end(),
+              dual_edge_weight_.begin());
+    info_.row_ep_density = record.row_ep_density;
+    // Keep the records in order of last use
+    std::rotate(dual_edge_weight_record_.begin(),
+                dual_edge_weight_record_.begin() + found,
+                dual_edge_weight_record_.begin() + found + 1);
+  } else {
+    HVector row_ep;
+    row_ep.setup(num_row);
+    for (HighsInt iRow = 0; iRow < num_row; iRow++)
+      dual_edge_weight_[iRow] = computeDualSteepestEdgeWeight(iRow, row_ep);
+    if ((HighsInt)dual_edge_weight_record_.size() < kNumRecord)
+      dual_edge_weight_record_.emplace_back();
+    std::rotate(dual_edge_weight_record_.begin(),
+                dual_edge_weight_record_.end() - 1,
+                dual_edge_weight_record_.end());
+    DualEdgeWeightRecord& record = dual_edge_weight_record_[0];
+    std::swap(record.inputs, inputs);
+    record.weight.assign(dual_edge_weight_.begin(),
+                         dual_edge_weight_.begin() + num_row);
+    record.row_ep_density = info_.row_ep_density;
+  }
   if (analysis_.analyse_simplex_time) {
     analysis_.simplexTimerStop(SimplexIzDseWtClock);
     analysis_.simplexTimerStop(DseIzClock);

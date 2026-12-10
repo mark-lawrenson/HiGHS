@@ -344,6 +344,12 @@ class HFactor {
    * Data of the factor
    */
 
+  /**
+   * @brief Append the bytes of everything btranCall reads, so that two
+   * factors with the same bytes give the same btran results
+   */
+  void appendBtranInputs(std::vector<char>& bytes) const;
+
   // private:
   // Problem size, coefficient matrix and update method
   HighsInt num_row;

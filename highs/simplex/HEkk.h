@@ -190,6 +190,17 @@ class HEkk {
   std::vector<double> dual_edge_weight_;
   std::vector<double> scattered_dual_edge_weight_;
 
+  // The DSE weights of the last few computations from scratch, with the
+  // bytes of their inputs: the MIP solver restores a factor whose weights
+  // it did not keep, and computing them again gives the same weights
+  struct DualEdgeWeightRecord {
+    std::vector<char> inputs;
+    std::vector<double> weight;
+    double row_ep_density;
+  };
+  std::vector<DualEdgeWeightRecord> dual_edge_weight_record_;
+  std::vector<char> dual_edge_weight_inputs_;
+
   bool simplex_in_scaled_space_;
   HighsSparseMatrix ar_matrix_;
   HighsSparseMatrix scaled_a_matrix_;
