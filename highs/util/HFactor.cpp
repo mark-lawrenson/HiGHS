@@ -10,6 +10,7 @@
  */
 #include "util/HFactor.h"
 
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 
@@ -56,6 +57,46 @@ static void solveMatrixT(const HighsInt X_Start, const HighsInt x_end,
 
     *rhs_count = work_count;
   }
+}
+
+// Largest share of the rows a sparse solve visits pivot by pivot
+const double kReachedPivotsLimit = 0.05;
+
+// Finds the pivots that a solve can reach from the nonzeros of rhs:
+// h_lookup maps a row to its pivot, and the entries of pivot i are
+// h_index[h_start[i]..h_end[i]). Returns their number, sorted increasing in
+// reached[0..), or -1 if there are more than max_reach. A sparse solve
+// that visits only these pivots, in the order of the full loop, computes
+// what the full loop does: every other pivot has a zero value throughout.
+static HighsInt reachedPivots(const HighsInt num_row, const HighsInt* h_lookup,
+                              const HighsInt* h_start, const HighsInt* h_end,
+                              const HighsInt* h_index, HVector& rhs,
+                              const HighsInt max_reach) {
+  HighsBool* mark = rhs.cwork.data();
+  HighsInt* queue = rhs.iwork.data();
+  HighsInt* reached = &rhs.iwork[num_row];
+  HighsInt tail = 0;
+  for (HighsInt i = 0; i < rhs.count && tail <= max_reach; i++) {
+    const HighsInt iRow = rhs.index[i];
+    if (mark[iRow]) continue;
+    mark[iRow] = true;
+    queue[tail++] = iRow;
+  }
+  for (HighsInt head = 0; head < tail && tail <= max_reach; head++) {
+    const HighsInt i_pivot = h_lookup[queue[head]];
+    reached[head] = i_pivot;
+    const HighsInt end = h_end[i_pivot];
+    for (HighsInt k = h_start[i_pivot]; k < end; k++) {
+      const HighsInt iRow = h_index[k];
+      if (mark[iRow]) continue;
+      mark[iRow] = true;
+      queue[tail++] = iRow;
+    }
+  }
+  for (HighsInt i = 0; i < tail; i++) mark[queue[i]] = false;
+  if (tail > max_reach) return -1;
+  std::sort(reached, reached + tail);
+  return tail;
 }
 
 static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
@@ -1728,7 +1769,7 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
     // Local accumulation of RHS count
     HighsInt rhs_count = 0;
     // Transform
-    for (HighsInt i = num_row - 1; i >= 0; i--) {
+    auto pivot = [&](const HighsInt i) {
       HighsInt pivotRow = l_pivot_index[i];
       const double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
@@ -1740,6 +1781,19 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
           rhs_array[lr_index[k]] -= pivot_multiplier * lr_value[k];
       } else
         rhs_array[pivotRow] = 0;
+    };
+    // Visit only the pivots the solve can reach if they are few, in the
+    // same decreasing order
+    const HighsInt num_reached =
+        rhs.count < 0 ? -1
+                      : reachedPivots(num_row, l_pivot_lookup.data(), lr_start,
+                                      &lr_start[1], lr_index, rhs,
+                                      kReachedPivotsLimit * num_row);
+    if (num_reached >= 0) {
+      const HighsInt* reached = &rhs.iwork[num_row];
+      for (HighsInt i = num_reached - 1; i >= 0; i--) pivot(reached[i]);
+    } else {
+      for (HighsInt i = num_row - 1; i >= 0; i--) pivot(i);
     }
     // Save the count
     rhs.count = rhs_count;
@@ -1914,10 +1968,7 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
     HighsInt rhs_count = 0;
     // Transform
     HighsInt u_pivot_count = u_pivot_index.size();
-    for (HighsInt i_logic = 0; i_logic < u_pivot_count; i_logic++) {
-      // Skip void
-      if (u_pivot_index[i_logic] == -1) continue;
-      // Normal part
+    auto pivot = [&](const HighsInt i_logic) {
       const HighsInt pivotRow = u_pivot_index[i_logic];
       double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
@@ -1933,6 +1984,22 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
           rhs_array[ur_index[k]] -= pivot_multiplier * ur_value[k];
       } else
         rhs_array[pivotRow] = 0;
+    };
+    // Visit only the pivots the solve can reach if they are few
+    const HighsInt num_reached =
+        rhs.count < 0 ? -1
+                      : reachedPivots(num_row, u_pivot_lookup.data(), ur_start,
+                                      ur_end, ur_index, rhs,
+                                      kReachedPivotsLimit * num_row);
+    if (num_reached >= 0) {
+      const HighsInt* reached = &rhs.iwork[num_row];
+      for (HighsInt i = 0; i < num_reached; i++) pivot(reached[i]);
+    } else {
+      for (HighsInt i_logic = 0; i_logic < u_pivot_count; i_logic++) {
+        // Skip void
+        if (u_pivot_index[i_logic] == -1) continue;
+        pivot(i_logic);
+      }
     }
     // Save the count
     rhs.count = rhs_count;
