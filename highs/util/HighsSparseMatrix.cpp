@@ -1383,25 +1383,64 @@ void HighsSparseMatrix::priceByColumn(const bool quad_precision,
   assert(this->isColwise());
   if (debug_report >= kDebugReportAll)
     printf("\nHighsSparseMatrix::priceByColumn:\n");
-  result.count = 0;
-  for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
-    double value = 0;
-    if (quad_precision) {
-      HighsCDouble quad_value = 0.0;
-      for (HighsInt iEl = this->start_[iCol]; iEl < this->start_[iCol + 1];
-           iEl++)
-        quad_value += column.array[this->index_[iEl]] * this->value_[iEl];
-      value = (double)quad_value;
-    } else {
-      for (HighsInt iEl = this->start_[iCol]; iEl < this->start_[iCol + 1];
-           iEl++)
-        value += column.array[this->index_[iEl]] * this->value_[iEl];
-    }
-    if (fabs(value) > kHighsTiny) {
-      result.array[iCol] = value;
-      result.index[result.count++] = iCol;
+  // The count is kept in a local: a store into result.index might
+  // otherwise change result.count or num_col_ as far as the compiler
+  // knows, so both would be reloaded for every column
+  const HighsInt num_col = this->num_col_;
+  const HighsInt* start = this->start_.data();
+  const HighsInt* index = this->index_.data();
+  const double* value = this->value_.data();
+  const double* column_array = column.array.data();
+  double* result_array = result.array.data();
+  HighsInt* result_index = result.index.data();
+  HighsInt result_count = 0;
+  HighsInt iCol = 0;
+  if (!quad_precision) {
+    // Two columns at a time. Each dot product adds its terms in the
+    // order of its column, exactly as one at a time, but the two chains
+    // of additions are independent, so their latencies overlap
+    for (; iCol + 1 < num_col; iCol += 2) {
+      const HighsInt start0 = start[iCol];
+      const HighsInt start1 = start[iCol + 1];
+      const HighsInt end1 = start[iCol + 2];
+      const HighsInt both = std::min(start1 - start0, end1 - start1);
+      double value0 = 0;
+      double value1 = 0;
+      for (HighsInt k = 0; k < both; k++) {
+        value0 += column_array[index[start0 + k]] * value[start0 + k];
+        value1 += column_array[index[start1 + k]] * value[start1 + k];
+      }
+      for (HighsInt iEl = start0 + both; iEl < start1; iEl++)
+        value0 += column_array[index[iEl]] * value[iEl];
+      for (HighsInt iEl = start1 + both; iEl < end1; iEl++)
+        value1 += column_array[index[iEl]] * value[iEl];
+      if (fabs(value0) > kHighsTiny) {
+        result_array[iCol] = value0;
+        result_index[result_count++] = iCol;
+      }
+      if (fabs(value1) > kHighsTiny) {
+        result_array[iCol + 1] = value1;
+        result_index[result_count++] = iCol + 1;
+      }
     }
   }
+  for (; iCol < num_col; iCol++) {
+    double col_value = 0;
+    if (quad_precision) {
+      HighsCDouble quad_value = 0.0;
+      for (HighsInt iEl = start[iCol]; iEl < start[iCol + 1]; iEl++)
+        quad_value += column_array[index[iEl]] * value[iEl];
+      col_value = (double)quad_value;
+    } else {
+      for (HighsInt iEl = start[iCol]; iEl < start[iCol + 1]; iEl++)
+        col_value += column_array[index[iEl]] * value[iEl];
+    }
+    if (fabs(col_value) > kHighsTiny) {
+      result_array[iCol] = col_value;
+      result_index[result_count++] = iCol;
+    }
+  }
+  result.count = result_count;
 }
 
 void HighsSparseMatrix::priceByRow(const bool quad_precision, HVector& result,
@@ -1447,6 +1486,12 @@ void HighsSparseMatrix::priceByRowWithSwitch(
   assert(HighsInt(result.index.size()) == this->num_col_);
   if (expected_density <= kHyperPriceDensity) {
     double inv_num_col = 1.0 / this->num_col_;
+    // The count is kept in a local, written back after the loop: a store
+    // into result.index might otherwise change result.count as far as the
+    // compiler knows
+    HighsInt* result_index = result.index.data();
+    double* result_array = result.array.data();
+    HighsInt result_count = result.count;
     for (HighsInt ix = next_index; ix < column.count; ix++) {
       HighsInt iRow = column.index[ix];
       // Determine whether p_end_ or the next start_ ends the loop
@@ -1458,8 +1503,8 @@ void HighsSparseMatrix::priceByRowWithSwitch(
       }
       // Possibly switch to standard row-wise price
       HighsInt row_num_nz = to_iEl - this->start_[iRow];
-      double local_density = (1.0 * result.count) * inv_num_col;
-      bool switch_to_dense = result.count + row_num_nz >= this->num_col_ ||
+      double local_density = (1.0 * result_count) * inv_num_col;
+      bool switch_to_dense = result_count + row_num_nz >= this->num_col_ ||
                              local_density > switch_density;
       if (switch_to_dense) break;
       double multiplier = column.array[iRow];
@@ -1471,18 +1516,21 @@ void HighsSparseMatrix::priceByRowWithSwitch(
             sum.add(this->index_[iEl], multiplier * this->value_[iEl]);
           }
         } else {
+          const HighsInt* index = this->index_.data();
+          const double* value = this->value_.data();
           for (HighsInt iEl = this->start_[iRow]; iEl < to_iEl; iEl++) {
-            HighsInt iCol = this->index_[iEl];
-            double value0 = result.array[iCol];
-            double value1 = value0 + multiplier * this->value_[iEl];
-            if (value0 == 0) result.index[result.count++] = iCol;
-            result.array[iCol] =
+            HighsInt iCol = index[iEl];
+            double value0 = result_array[iCol];
+            double value1 = value0 + multiplier * value[iEl];
+            if (value0 == 0) result_index[result_count++] = iCol;
+            result_array[iCol] =
                 (fabs(value1) < kHighsTiny) ? kHighsZero : value1;
           }
         }
       }
       next_index = ix + 1;
     }
+    result.count = result_count;
   }
   if (quad_precision)
     sum.cleanup([](HighsInt, double x) { return std::abs(x) <= kHighsTiny; });
@@ -1504,16 +1552,20 @@ void HighsSparseMatrix::priceByRowWithSwitch(
       }
     } else {
       this->priceByRowDenseResult(result.array, column, next_index);
-      // Determine indices of nonzeros in result
-      result.count = 0;
-      for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
-        double value1 = result.array[iCol];
+      // Determine indices of nonzeros in result, counting in a local
+      const HighsInt num_col = this->num_col_;
+      double* result_array = result.array.data();
+      HighsInt* result_index = result.index.data();
+      HighsInt result_count = 0;
+      for (HighsInt iCol = 0; iCol < num_col; iCol++) {
+        double value1 = result_array[iCol];
         if (fabs(value1) < kHighsTiny) {
-          result.array[iCol] = 0;
+          result_array[iCol] = 0;
         } else {
-          result.index[result.count++] = iCol;
+          result_index[result_count++] = iCol;
         }
       }
+      result.count = result_count;
     }
   } else {
     if (quad_precision) {
