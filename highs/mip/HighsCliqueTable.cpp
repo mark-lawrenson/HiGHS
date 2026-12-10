@@ -760,19 +760,26 @@ void HighsCliqueTable::addClique(const HighsMipSolver& mipsolver,
     }
   };
 
-  // lambda for analysing the clique to see if all variables can be fixed
-  auto fixAllVarsInClique = [&](bool& hasNewEdge) {
+  // lambda that fixes every other entry to zero if an entry is fixed to one;
+  // returns true if it did, or if it detected infeasibility
+  auto fixOthersIfOneIsSet = [&]() {
     for (HighsInt i = 0; i != numcliquevars; ++i) {
       if (!globaldom.isFixedToVal(cliquevars[i].col, cliquevars[i].val))
         continue;
       // column is fixed to 1, every other entry can be fixed to zero
       for (HighsInt k = 0; k != numcliquevars; ++k) {
         if (k == i) continue;
-        if (!fixCol(globaldom, cliquevars[k])) return false;
+        if (!fixCol(globaldom, cliquevars[k])) return true;
       }
       processInfeasibleVertices(globaldom);
       return true;
     }
+    return false;
+  };
+
+  // lambda for analysing the clique to see if all variables can be fixed
+  auto fixAllVarsInClique = [&](bool& hasNewEdge) {
+    if (fixOthersIfOneIsSet()) return !globaldom.infeasible();
 
     if (numcliquevars > maxNumCliqueVars) return false;
 
@@ -900,6 +907,12 @@ void HighsCliqueTable::addClique(const HighsMipSolver& mipsolver,
   }
 
   if (!hasNewEdge && origin == kHighsIInf) return;
+
+  // processing the new edges above may have fixed an entry to one (e.g. a
+  // column and its complement after resolving substitutions). then every
+  // other entry is zero, and dropping the fixed entries below would leave a
+  // wrong equality clique
+  if (fixOthersIfOneIsSet()) return;
 
   CliqueVar* unfixedend =
       std::remove_if(cliquevars, cliquevars + numcliquevars,
