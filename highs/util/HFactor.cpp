@@ -78,40 +78,49 @@ static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
   HighsInt count_pivot = 0;
   HighsInt count_entry = 0;
 
+  // Pivots are marked by their row, which h_lookup maps one to one to
+  // pivots (h_pivot_index[h_lookup[row]] == row), so that h_lookup is
+  // read once for each pivot reached rather than for each entry.
   for (HighsInt i = 0; i < rhs_count; i++) {
     // Skip touched index
-    HighsInt i_trans =
-        h_lookup[rhs_index[i]];  // XXX: this contains a bug iTran
-    if (list_mark[i_trans])      // XXX bug here
-      continue;
+    const HighsInt i_row = rhs_index[i];
+    if (list_mark[i_row]) continue;
 
-    HighsInt Hi = i_trans;      // H matrix pivot index
-    HighsInt Hk = h_start[Hi];  // H matrix non zero position
-    HighsInt n_stack = -1;      // Usage of the stack (-1 not used)
+    HighsInt Hi = h_lookup[i_row];  // H matrix pivot index
+    HighsInt Hk = h_start[Hi];      // H matrix non zero position
+    HighsInt n_stack = -1;          // Usage of the stack (-1 not used)
 
-    list_mark[Hi] = true;  // Mark this as touched
+    list_mark[i_row] = true;  // Mark this as touched
 
     for (;;) {
-      if (Hk < h_end[Hi]) {
-        HighsInt Hi_sub = h_lookup[h_index[Hk++]];
-        if (!list_mark[Hi_sub]) {      // Go to a child
-          list_mark[Hi_sub] = true;    // Mark as touched
-          list_stack[++n_stack] = Hi;  // Store current into stack
-          list_stack[++n_stack] = Hk;
-          Hi = Hi_sub;  // Replace current with child
-          Hk = h_start[Hi];
-          if (Hi >= h_size) {
-            count_pivot++;
-            count_entry += h_end[Hi] - h_start[Hi];
-          }
+      HighsInt end = h_end[Hi];
+      while (Hk < end) {
+        const HighsInt sub_row = h_index[Hk++];
+        if (list_mark[sub_row]) continue;
+        list_mark[sub_row] = true;  // Mark as touched
+        const HighsInt Hi_sub = h_lookup[sub_row];
+        const HighsInt sub_start = h_start[Hi_sub];
+        const HighsInt sub_end = h_end[Hi_sub];
+        if (Hi_sub >= h_size) {
+          count_pivot++;
+          count_entry += sub_end - sub_start;
         }
-      } else {
-        list_index[list_count++] = Hi;
-        if (n_stack == -1)  // Quit on empty stack
-          break;
-        Hk = list_stack[n_stack--];  // Back to last in stack
-        Hi = list_stack[n_stack--];
+        if (sub_start == sub_end) {
+          // A child without entries is finished as soon as it is reached
+          list_index[list_count++] = Hi_sub;
+          continue;
+        }
+        list_stack[++n_stack] = Hi;  // Store current into stack
+        list_stack[++n_stack] = Hk;
+        Hi = Hi_sub;  // Replace current with child
+        Hk = sub_start;
+        end = sub_end;
       }
+      list_index[list_count++] = Hi;
+      if (n_stack == -1)  // Quit on empty stack
+        break;
+      Hk = list_stack[n_stack--];  // Back to last in stack
+      Hi = list_stack[n_stack--];
     }
   }
 
@@ -122,8 +131,8 @@ static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
     rhs_count = 0;
     for (HighsInt iList = list_count - 1; iList >= 0; iList--) {
       HighsInt i = list_index[iList];
-      list_mark[i] = false;
       HighsInt pivotRow = h_pivot_index[i];
+      list_mark[pivotRow] = false;
       double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
         rhs_index[rhs_count++] = pivotRow;
@@ -139,8 +148,8 @@ static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
     rhs_count = 0;
     for (HighsInt iList = list_count - 1; iList >= 0; iList--) {
       HighsInt i = list_index[iList];
-      list_mark[i] = false;
       HighsInt pivotRow = h_pivot_index[i];
+      list_mark[pivotRow] = false;
       double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
         pivot_multiplier /= h_pivot_value[i];
