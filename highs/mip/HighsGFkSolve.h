@@ -90,6 +90,12 @@ class HighsGFkSolve {
   std::vector<int8_t> colBasisStatus;
   std::vector<HighsBool> rowUsed;
 
+  // rows of the factor sorted by column, for the back substitution
+  std::vector<HighsInt> factorRowStart;
+  std::vector<std::pair<HighsInt, unsigned int>> factorRowEntries;
+  // weight of each column in the solution being computed, 0 if not in it
+  std::vector<unsigned int> solutionWeight;
+
   // working memory
   std::vector<HighsInt> iterstack;
   std::vector<HighsInt> rowpositions;
@@ -370,6 +376,37 @@ class HighsGFkSolve {
       }
     }
 
+    // The rows of the factor do not change while the basic solutions are
+    // iterated. Copy each into an array sorted by column, so that the back
+    // substitution below needs no lookups in the splay trees.
+    factorRowStart.resize(numFactorRows + 1);
+    factorRowEntries.clear();
+    for (HighsInt i = 0; i != numFactorRows; ++i) {
+      factorRowStart[i] = factorRowEntries.size();
+      iterstack.push_back(rowroot[factorRowPerm[i]]);
+      while (!iterstack.empty()) {
+        HighsInt rowpos = iterstack.back();
+        iterstack.pop_back();
+        if (ARleft[rowpos] != -1) iterstack.push_back(ARleft[rowpos]);
+        if (ARright[rowpos] != -1) iterstack.push_back(ARright[rowpos]);
+        factorRowEntries.emplace_back(Acol[rowpos], Avalue[rowpos]);
+      }
+      std::sort(factorRowEntries.begin() + factorRowStart[i],
+                factorRowEntries.end());
+    }
+    factorRowStart[numFactorRows] = factorRowEntries.size();
+    solutionWeight.assign(size_t{kNumRhs} * numCol, 0);
+
+    // position of a column in the sorted factor row i, or -1
+    auto findInFactorRow = [&](HighsInt i, HighsInt col) -> HighsInt {
+      auto rowEnd = factorRowEntries.begin() + factorRowStart[i + 1];
+      auto it = std::lower_bound(
+          factorRowEntries.begin() + factorRowStart[i], rowEnd,
+          std::make_pair(col, 0u));
+      if (it == rowEnd || it->first != col) return -1;
+      return it - factorRowEntries.begin();
+    };
+
     HighsInt basisSwapPos = 0;
 
     bool performedBasisSwap;
@@ -381,6 +418,8 @@ class HighsGFkSolve {
 
       for (HighsInt i = numFactorRows - 1; i >= 0; --i) {
         HighsInt row = factorRowPerm[i];
+        const HighsInt rowStart = factorRowStart[i];
+        const HighsInt rowLen = factorRowStart[i + 1] - rowStart;
 
         std::array<unsigned int, kNumRhs> solval;
 
@@ -388,9 +427,23 @@ class HighsGFkSolve {
           if (!hasSolution[rhsIndex]) continue;
           solval[rhsIndex] = 0;
 
-          for (const SolutionEntry& solentry : solution[rhsIndex]) {
-            HighsInt pos = findNonzero(row, solentry.index);
-            if (pos != -1) solval[rhsIndex] += Avalue[pos] * solentry.weight;
+          // the sum over the columns in both the row and the solution:
+          // scan the row when it is short, and look up each solution entry
+          // in the row otherwise
+          const auto& sol = solution[rhsIndex];
+          if (rowLen <= 8 * (HighsInt)sol.size()) {
+            for (HighsInt p = rowStart; p != rowStart + rowLen; ++p)
+              solval[rhsIndex] +=
+                  factorRowEntries[p].second *
+                  solutionWeight[kNumRhs * factorRowEntries[p].first +
+                                 rhsIndex];
+          } else {
+            for (const SolutionEntry& solentry : sol) {
+              HighsInt pos = findInFactorRow(i, solentry.index);
+              if (pos != -1)
+                solval[rhsIndex] +=
+                    factorRowEntries[pos].second * solentry.weight;
+            }
           }
 
           solval[rhsIndex] =
@@ -398,9 +451,10 @@ class HighsGFkSolve {
         }
 
         HighsInt col = factorColPerm[i];
-        HighsInt pos = findNonzero(row, col);
+        HighsInt pos = findInFactorRow(i, col);
         assert(pos != -1);
-        unsigned int colValInverse = HighsGFk<k>::inverse(Avalue[pos]);
+        unsigned int colValInverse =
+            HighsGFk<k>::inverse(factorRowEntries[pos].second);
 
         for (int rhsIndex = 0; rhsIndex < kNumRhs; ++rhsIndex) {
           if (!hasSolution[rhsIndex]) continue;
@@ -412,11 +466,17 @@ class HighsGFkSolve {
           assert(solval[rhsIndex] >= 0 && solval[rhsIndex] < k);
 
           // only record nonzero solution values
-          if (solval[rhsIndex] != 0)
+          if (solval[rhsIndex] != 0) {
             solution[rhsIndex].emplace_back(
                 SolutionEntry{col, solval[rhsIndex]});
+            solutionWeight[kNumRhs * col + rhsIndex] = solval[rhsIndex];
+          }
         }
       }
+
+      for (int rhsIndex = 0; rhsIndex < kNumRhs; ++rhsIndex)
+        for (const SolutionEntry& solentry : solution[rhsIndex])
+          solutionWeight[kNumRhs * solentry.index + rhsIndex] = 0;
 
       for (int rhsIndex = 0; rhsIndex < kNumRhs; ++rhsIndex)
         if (hasSolution[rhsIndex]) reportSolution(solution[rhsIndex], rhsIndex);
