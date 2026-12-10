@@ -2143,11 +2143,34 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
   row_ep.index[0] = iRow;
   row_ep.array[iRow] = 1;
   row_ep.packFlag = false;
-  simplex_nla_.btranInScaledSpace(row_ep, info_.row_ep_density,
-                                  analysis_.pointer_serial_factor_clocks);
-  const double local_row_ep_density = (1.0 * row_ep.count) / lp_.num_row_;
+  simplex_nla_.factor_.btranCallUnindexed(
+      row_ep, info_.row_ep_density, analysis_.pointer_serial_factor_clocks);
+  // btranCall would end with reIndex, which leaves a sparse result as it
+  // is and lists the nonzeros of a denser one in increasing order. For the
+  // latter, one pass sums the squares in that order (a zero adds nothing),
+  // counts the nonzeros and clears the array
+  double weight;
+  HighsInt result_count = row_ep.count;
+  if (result_count <= row_ep.size * 0.1) {
+    weight = row_ep.norm2();
+  } else {
+    double* array = row_ep.array.data();
+    const HighsInt size = row_ep.size;
+    HighsInt num_nz = 0;
+    weight = 0;
+    for (HighsInt i = 0; i < size; i++) {
+      const double value = array[i];
+      weight += value * value;
+      num_nz += value != 0;
+      array[i] = 0;
+    }
+    // The array is clear already
+    row_ep.count = 0;
+    result_count = num_nz;
+  }
+  const double local_row_ep_density = (1.0 * result_count) / lp_.num_row_;
   updateOperationResultDensity(local_row_ep_density, info_.row_ep_density);
-  return row_ep.norm2();
+  return weight;
 }
 
 // Update the DSE weights

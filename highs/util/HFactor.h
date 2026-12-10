@@ -226,6 +226,14 @@ class HFactor {
                  HighsTimerClock* factor_timer_clock_pointer = NULL);
 
   /**
+   * @brief btranCall without the final reIndex, for a caller that reads
+   * the result in its own order
+   */
+  void btranCallUnindexed(HVector& vector, const double expected_density,
+                          HighsTimerClock* factor_timer_clock_pointer =
+                              NULL) const;
+
+  /**
    * @brief Update according to
    * \f$B'=B+(\mathbf{a}_q-B\mathbf{e}_p)\mathbf{e}_p^T\f$
    */

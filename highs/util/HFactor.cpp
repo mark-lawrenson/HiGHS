@@ -586,6 +586,16 @@ void HFactor::btranCall(HVector& vector, const double expected_density,
   factor_timer.stop(FactorBtran, factor_timer_clock_pointer);
 }
 
+void HFactor::btranCallUnindexed(
+    HVector& vector, const double expected_density,
+    HighsTimerClock* factor_timer_clock_pointer) const {
+  FactorTimer factor_timer;
+  factor_timer.start(FactorBtran, factor_timer_clock_pointer);
+  btranU(vector, expected_density, factor_timer_clock_pointer);
+  btranL(vector, expected_density, factor_timer_clock_pointer);
+  factor_timer.stop(FactorBtran, factor_timer_clock_pointer);
+}
+
 void HFactor::btranCall(std::vector<double>& vector,
                         HighsTimerClock* factor_timer_clock_pointer) {
   // Only have to clear the scalars of the local HVector, since the
