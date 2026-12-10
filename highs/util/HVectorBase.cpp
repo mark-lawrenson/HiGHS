@@ -128,9 +128,18 @@ void HVectorBase<Real>::reIndex() {
    */
   // Don't do it if there are relatively few nonzeros
   if (count >= 0 && count <= size * 0.1) return;
-  count = 0;
-  for (HighsInt i = 0; i < size; i++)
-    if ((double)array[i]) index[count++] = i;
+  // Count in a local: stores to index could alias the member count, which
+  // would make the compiler keep it in memory. Branch-free, since on a vector
+  // that is not very sparse whether an entry is zero is unpredictable.
+  const HighsInt dim = size;
+  const Real* values = array.data();
+  HighsInt* indices = index.data();
+  HighsInt num_nz = 0;
+  for (HighsInt i = 0; i < dim; i++) {
+    indices[num_nz] = i;
+    num_nz += (double)values[i] != 0;
+  }
+  count = num_nz;
 }
 
 template <typename Real>
