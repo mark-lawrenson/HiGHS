@@ -2924,13 +2924,18 @@ void HEkk::fullPrice(const HVector& full_col, HVector& full_row) {
   analysis_.simplexTimerStop(PriceFullClock);
 }
 
+// Set up the buffer only if its dimension has changed
+static void setupBufferForDim(HVector& buffer, const HighsInt dim) {
+  if (buffer.array.size() != static_cast<size_t>(dim)) buffer.setup(dim);
+}
+
 void HEkk::computePrimal() {
   analysis_.simplexTimerStart(ComputePrimalClock);
   const HighsInt num_row = lp_.num_row_;
   const HighsInt num_col = lp_.num_col_;
-  // Setup a local buffer for the values of basic variables
-  HVector primal_col;
-  primal_col.setup(num_row);
+  // Buffer for the values of basic variables
+  HVector& primal_col = compute_primal_col_;
+  setupBufferForDim(primal_col, num_row);
   primal_col.clear();
   for (HighsInt i = 0; i < num_col + num_row; i++) {
     if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
@@ -2963,9 +2968,9 @@ void HEkk::computePrimal() {
 
 void HEkk::computeDual() {
   analysis_.simplexTimerStart(ComputeDualClock);
-  // Create a local buffer for the pi vector
-  HVector dual_col;
-  dual_col.setup(lp_.num_row_);
+  // Buffer for the pi vector
+  HVector& dual_col = compute_dual_col_;
+  setupBufferForDim(dual_col, lp_.num_row_);
   dual_col.clear();
   for (HighsInt iRow = 0; iRow < lp_.num_row_; iRow++) {
     const double value = info_.workCost_[basis_.basicIndex_[iRow]] +
@@ -2988,9 +2993,9 @@ void HEkk::computeDual() {
 
   if (dual_col.count) {
     fullBtran(dual_col);
-    // Create a local buffer for the values of reduced costs
-    HVector dual_row;
-    dual_row.setup(lp_.num_col_);
+    // Buffer for the values of reduced costs, cleared by fullPrice()
+    HVector& dual_row = compute_dual_row_;
+    setupBufferForDim(dual_row, lp_.num_col_);
     fullPrice(dual_col, dual_row);
     for (HighsInt i = 0; i < lp_.num_col_; i++)
       info_.workDual_[i] -= dual_row.array[i];
