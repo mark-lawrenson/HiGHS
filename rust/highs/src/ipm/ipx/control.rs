@@ -5,6 +5,7 @@ use super::ipx_internal::*;
 use super::ipx_status::*;
 use super::multistream::Multistream;
 use super::timer::Timer;
+use crate::parallel::highs_task_executor::HighsTaskExecutor;
 use crate::io::highs_io::{highs_log_user, HighsLogOptions};
 use crate::lp_data::h_const::{kCallbackIpmInterrupt, HighsLogType};
 use crate::lp_data::highs_callback::HighsCallback;
@@ -43,10 +44,9 @@ impl Control {
     /// Return IPX_ERROR_time_interrupt or IPX_ERROR_user_interrupt if the solve
     /// must stop, else 0.
     pub fn interrupt_check(&self, ipm_iteration_count: Int) -> Int {
-        // The C++ first calls HighsTaskExecutor::getThisWorkerDeque()->
-        // checkInterrupt() when the scheduler runs; it cancels a task from
-        // another thread and never changes a single-threaded path.
-        // TODO(ipx): call it once util ports HighsTaskExecutor.
+        if HighsTaskExecutor::is_running() {
+            HighsTaskExecutor::get_this_worker_deque().check_interrupt();
+        }
         if self.parameters_.time_limit >= 0.0 && self.parameters_.time_limit < self.elapsed() {
             return IPX_ERROR_time_interrupt;
         }

@@ -1,7 +1,6 @@
 //! Port of `check/TestIpx.cpp`: IPX from its own interface, on afiro.
-// Off until the types these tests call are pushed: HighsCallback (api-checks),
-// highs::parallel::initialize_scheduler (util) and Highs (api). Remove this line
-// then, and fix the calls to the real signatures.
+// Off until ipx's LpSolver is ported (the scheduler, HighsCallback and
+// Highs::reset_thread_scheduler are in). Remove this line then.
 #![cfg(any())]
 
 use highs::highs_api::highs::Highs;
@@ -54,7 +53,7 @@ fn test_ipx() {
         lps.load_model(NUM_VAR as Int, OFFSET, &OBJ, &LB, &UB, NUM_CONSTR as Int, &AP, &AI, &AX, &RHS, &CONSTR_TYPE);
     assert!(load_status == 0);
 
-    parallel::initialize_scheduler();
+    parallel::initialize_scheduler(0);
 
     // set empty callback to avoid issues
     let mut callback = HighsCallback::new(None);
