@@ -103,6 +103,7 @@ pub fn basiclu_obj_initialize(obj: &mut basiclu_object, m: lu_int) -> lu_int {
     let xmemsize = (BASICLU_SIZE_XSTORE_1 + BASICLU_SIZE_XSTORE_M * m) as usize;
     let fmemsize = m as usize; // initial length of Li, Lx, Ui, Ux, Wi, Wx
     obj.istore = vec![0; imemsize];
+    // Differs from the C, which mallocs xstore: lu_reset clears only half of work0, so the C can read stale memory; zeroing keeps the port deterministic.
     obj.xstore = vec![0.0; xmemsize];
     obj.Li = vec![0; fmemsize];
     obj.Lx = vec![0.0; fmemsize];
