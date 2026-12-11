@@ -11,7 +11,8 @@
 //! (`mipdata_.domains`, `HighsSearch::localdom`). The C++ copy constructor is
 //! [`HighsDomain::clone_boxed`], which fixes the back-pointers of the copy in
 //! its final place, and `operator=` is [`HighsDomain::assign_from`].
-use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsTiny};
+use crate::ext::pdqsort::pdqsort::pdqsort_by;
+use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsInvMacheps, kHighsTiny};
 use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
@@ -116,7 +117,7 @@ pub struct ConflictSet {
     pub reconvergence_frontier: Frontier,
     /// `std::vector<std::set<LocalDomChg>::iterator>`: the `pos` keys of
     /// entries of `reason_side_frontier`, kept as a heap.
-    pub resolve_queue: Vec<HighsInt>,
+    pub resolve_queue: std::collections::BinaryHeap<HighsInt>,
     pub resolved_domain_changes: Vec<LocalDomChg>,
     pub resolve_buffer: Vec<ResolveCandidate>,
 }
@@ -2283,12 +2284,21 @@ impl HighsDomain {
         ub
     }
 
-    /// `conflictAnalysis(conflictPool, globaldom, pseudocost)`.
     pub fn conflict_analysis(&mut self, conflictPool: &mut HighsConflictPool, globaldom: &mut HighsDomain, pseudocost: &mut HighsPseudocost) {
-        todo!("HighsDomain::conflictAnalysis")
+        if std::ptr::eq(globaldom as *const HighsDomain, self) {
+            return;
+        }
+        if globaldom.infeasible() || !self.infeasible_ {
+            return;
+        }
+        globaldom.propagate();
+        if globaldom.infeasible() {
+            return;
+        }
+        let mut conflict_set = ConflictSet::new(self, globaldom);
+        conflict_set.conflict_analysis(conflictPool, pseudocost);
     }
 
-    /// `conflictAnalysis(proofinds, proofvals, prooflen, proofrhs, conflictPool, globaldom, pseudocost)`.
     pub fn conflict_analysis_proof(
         &mut self,
         proofinds: &[HighsInt],
@@ -2298,7 +2308,18 @@ impl HighsDomain {
         globaldom: &mut HighsDomain,
         pseudocost: &mut HighsPseudocost,
     ) {
-        todo!("HighsDomain::conflictAnalysis")
+        if std::ptr::eq(globaldom as *const HighsDomain, self) {
+            return;
+        }
+        if globaldom.infeasible() {
+            return;
+        }
+        globaldom.propagate();
+        if globaldom.infeasible() {
+            return;
+        }
+        let mut conflict_set = ConflictSet::new(self, globaldom);
+        conflict_set.conflict_analysis_proof(proofinds, proofvals, proofrhs, conflictPool, pseudocost);
     }
 
     pub fn conflict_analyze_reconvergence(
@@ -2311,7 +2332,60 @@ impl HighsDomain {
         globaldom: &mut HighsDomain,
         pseudocost: &mut HighsPseudocost,
     ) {
-        todo!("HighsDomain::conflictAnalyzeReconvergence")
+        if std::ptr::eq(globaldom as *const HighsDomain, self) {
+            return;
+        }
+        if globaldom.infeasible() {
+            return;
+        }
+        globaldom.propagate();
+        if globaldom.infeasible() {
+            return;
+        }
+
+        let mut conflict_set = ConflictSet::new(self, globaldom);
+
+        let mut ninfmin: HighsInt = 0;
+        let mut activitymin = HighsCDouble::default();
+        globaldom.compute_min_activity(0, proofinds.len() as HighsInt, proofinds, proofvals, &mut ninfmin, &mut activitymin);
+        if ninfmin != 0 {
+            return;
+        }
+
+        let frontier = std::mem::take(&mut conflict_set.reconvergence_frontier);
+        let explained = conflict_set.explain_bound_change_leq(
+            &frontier,
+            &LocalDomChg { pos: self.domchgstack_.len() as HighsInt, domchg: *domchg },
+            proofinds,
+            proofvals,
+            proofrhs,
+            f64::from(activitymin),
+        );
+        conflict_set.reconvergence_frontier = frontier;
+        if !explained {
+            return;
+        }
+
+        if 10 * conflict_set.resolved_domain_changes.len() > 1000 + 3 * self.md().integral_cols.len() {
+            return;
+        }
+
+        for ldc in &conflict_set.resolved_domain_changes {
+            conflict_set.reconvergence_frontier.entry(ldc.pos).or_insert(ldc.domchg);
+        }
+
+        let mut depth = self.branch_pos_.len() as HighsInt;
+        while depth > 0 {
+            let branch_pos = self.branch_pos_[depth as usize - 1] as usize;
+            if self.domchgstack_[branch_pos].boundval != self.prevboundval_[branch_pos].0 {
+                break;
+            }
+            depth -= 1;
+        }
+
+        let mut frontier = std::mem::take(&mut conflict_set.reconvergence_frontier);
+        conflict_set.resolve_depth(&mut frontier, depth, 0, pseudocost, 0, false);
+        conflictPool.add_reconvergence_cut(self, &frontier, domchg);
     }
 
     pub fn tighten_coefficients(&self, inds: &mut [HighsInt], vals: &mut [f64], rhs: &mut f64) {
@@ -3650,7 +3724,7 @@ impl ConflictSet {
             globaldom,
             reason_side_frontier: Frontier::new(),
             reconvergence_frontier: Frontier::new(),
-            resolve_queue: Vec::new(),
+            resolve_queue: std::collections::BinaryHeap::new(),
             resolved_domain_changes: Vec::new(),
             resolve_buffer: Vec::new(),
         }
@@ -3658,7 +3732,23 @@ impl ConflictSet {
 
     /// `conflictAnalysis(conflictPool, pseudocost)`.
     pub fn conflict_analysis(&mut self, conflictPool: &mut HighsConflictPool, pseudocost: &mut HighsPseudocost) {
-        todo!("HighsDomain::ConflictSet::conflictAnalysis")
+        let n = self.ld().domchgstack_.len();
+        self.resolved_domain_changes.reserve(n);
+
+        if !self.explain_infeasibility() {
+            return;
+        }
+        if !self.score_resolved(pseudocost) {
+            return;
+        }
+
+        let mut frontier = std::mem::take(&mut self.reason_side_frontier);
+        for locdomchg in &self.resolved_domain_changes {
+            Self::insert_into_frontier(&mut frontier, locdomchg);
+        }
+        self.reason_side_frontier = frontier;
+
+        self.resolve_depths(conflictPool, pseudocost);
     }
 
     /// `conflictAnalysis(proofinds, proofvals, prooflen, proofrhs, conflictPool, pseudocost)`.
@@ -3670,7 +3760,945 @@ impl ConflictSet {
         conflictPool: &mut HighsConflictPool,
         pseudocost: &mut HighsPseudocost,
     ) {
-        todo!("HighsDomain::ConflictSet::conflictAnalysis")
+        let n = self.ld().domchgstack_.len();
+        self.resolved_domain_changes.reserve(n);
+
+        let mut ninfmin: HighsInt = 0;
+        let mut activitymin = HighsCDouble::default();
+        self.gd().compute_min_activity(0, proofinds.len() as HighsInt, proofinds, proofvals, &mut ninfmin, &mut activitymin);
+        if ninfmin != 0 {
+            return;
+        }
+
+        if !self.explain_infeasibility_leq(proofinds, proofvals, proofrhs, f64::from(activitymin)) {
+            return;
+        }
+        if !self.score_resolved(pseudocost) {
+            return;
+        }
+
+        // `std::set::insert` of a range: the first entry of a position stays
+        for ldc in &self.resolved_domain_changes {
+            self.reason_side_frontier.entry(ldc.pos).or_insert(ldc.domchg);
+        }
+
+        self.resolve_depths(conflictPool, pseudocost);
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    fn ld<'a>(&self) -> &'a mut HighsDomain {
+        // SAFETY: see the field.
+        unsafe { &mut *self.localdom }
+    }
+
+    #[inline]
+    fn gd<'a>(&self) -> &'a HighsDomain {
+        // SAFETY: see the field.
+        unsafe { &*self.globaldom }
+    }
+
+    /// The bound of the explained change, relaxed as `explainBoundChange*` do
+    /// and multiplied by its coefficient.
+    fn relax_b0(&self, domchg: &LocalDomChg, domchg_val: f64) -> f64 {
+        let ld = self.ld();
+        let mut b0 = domchg.domchg.boundval;
+        if !ld.mipsolver().is_col_continuous(domchg.domchg.column) {
+            // in case of an integral variable the bound was rounded and can be
+            // relaxed by 1-feastol. We use 1 - 10 * feastol for numerical safety.
+            if domchg.domchg.boundtype == HighsBoundType::kLower {
+                b0 -= 1.0 - 10.0 * ld.feastol();
+            } else {
+                b0 += 1.0 - 10.0 * ld.feastol();
+            }
+        } else {
+            // for a continuous variable we relax the bound by epsilon to
+            // accommodate for tiny rounding errors
+            if domchg.domchg.boundtype == HighsBoundType::kLower {
+                b0 -= ld.epsilon();
+            } else {
+                b0 += ld.epsilon();
+            }
+        }
+        b0 * domchg_val
+    }
+
+    pub fn explain_bound_change_geq(
+        &mut self,
+        current_frontier: &Frontier,
+        domchg: &LocalDomChg,
+        inds: &[HighsInt],
+        vals: &[f64],
+        rhs: f64,
+        maxAct: f64,
+    ) -> bool {
+        if maxAct == kHighsInf || maxAct.abs() > kHighsInvMacheps {
+            return false;
+        }
+        let ld = self.ld();
+        let gd = self.gd();
+        let mut domchg_val = 0.0;
+        self.resolve_buffer.reserve(inds.len());
+        self.resolve_buffer.clear();
+        let nodequeue = &ld.md().nodequeue;
+        let mut m = HighsCDouble::from(maxAct);
+        for i in 0..inds.len() {
+            let col = inds[i];
+            let cu = col as usize;
+            if col == domchg.domchg.column {
+                domchg_val = vals[i];
+                continue;
+            }
+            let mut cand = ResolveCandidate { value_pos: i as HighsInt, ..Default::default() };
+            if vals[i] > 0.0 {
+                let ub = ld.get_col_upper_pos(col, domchg.pos, &mut cand.bound_pos);
+                if gd.col_upper_[cu] <= ub || cand.bound_pos == -1 {
+                    continue;
+                }
+                if let Some(it) = current_frontier.get(&cand.bound_pos) {
+                    cand.base_bound = it.boundval;
+                    if cand.base_bound != gd.col_upper_[cu] {
+                        m += vals[i] * (HighsCDouble::from(cand.base_bound) - gd.col_upper_[cu]);
+                    }
+                    if cand.base_bound <= ub {
+                        continue;
+                    }
+                } else {
+                    cand.base_bound = gd.col_upper_[cu];
+                }
+                cand.delta = vals[i] * (ub - cand.base_bound);
+                cand.prio = compute_prio(vals[i], ub, gd.col_upper_[cu], nodequeue.num_nodes_down(col));
+            } else {
+                let lb = ld.get_col_lower_pos(col, domchg.pos, &mut cand.bound_pos);
+                if gd.col_lower_[cu] >= lb || cand.bound_pos == -1 {
+                    continue;
+                }
+                if let Some(it) = current_frontier.get(&cand.bound_pos) {
+                    cand.base_bound = it.boundval;
+                    if cand.base_bound != gd.col_lower_[cu] {
+                        m += vals[i] * (HighsCDouble::from(cand.base_bound) - gd.col_lower_[cu]);
+                    }
+                    if cand.base_bound >= lb {
+                        continue;
+                    }
+                } else {
+                    cand.base_bound = gd.col_lower_[cu];
+                }
+                cand.delta = vals[i] * (lb - cand.base_bound);
+                cand.prio = compute_prio(vals[i], lb, gd.col_lower_[cu], nodequeue.num_nodes_up(col));
+            }
+            self.resolve_buffer.push(cand);
+        }
+
+        if domchg_val == 0.0 {
+            return false;
+        }
+
+        pdqsort_by(&mut self.resolve_buffer, resolve_candidate_less);
+
+        let b0 = self.relax_b0(domchg, domchg_val);
+        // compute the lower bound of M that is necessary
+        let m_upper = rhs - b0;
+
+        // M is the current residual activity initially
+        let c = domchg.domchg.column as usize;
+        if domchg_val < 0.0 {
+            m -= HighsCDouble::from(domchg_val) * gd.col_lower_[c];
+        } else {
+            m -= HighsCDouble::from(domchg_val) * gd.col_upper_[c];
+        }
+
+        self.resolve_linear_geq(m, m_upper, vals)
+    }
+
+    pub fn explain_bound_change_leq(
+        &mut self,
+        current_frontier: &Frontier,
+        domchg: &LocalDomChg,
+        inds: &[HighsInt],
+        vals: &[f64],
+        rhs: f64,
+        minAct: f64,
+    ) -> bool {
+        if minAct == -kHighsInf || minAct.abs() > kHighsInvMacheps {
+            return false;
+        }
+        let ld = self.ld();
+        let gd = self.gd();
+        let mut domchg_val = 0.0;
+        self.resolve_buffer.reserve(inds.len());
+        self.resolve_buffer.clear();
+        let nodequeue = &ld.md().nodequeue;
+        let mut m = HighsCDouble::from(minAct);
+        for i in 0..inds.len() {
+            let col = inds[i];
+            let cu = col as usize;
+            if col == domchg.domchg.column {
+                domchg_val = vals[i];
+                continue;
+            }
+            let mut cand = ResolveCandidate { value_pos: i as HighsInt, ..Default::default() };
+            if vals[i] > 0.0 {
+                let lb = ld.get_col_lower_pos(col, domchg.pos, &mut cand.bound_pos);
+                if gd.col_lower_[cu] >= lb || cand.bound_pos == -1 {
+                    continue;
+                }
+                if let Some(it) = current_frontier.get(&cand.bound_pos) {
+                    cand.base_bound = it.boundval;
+                    if cand.base_bound != gd.col_lower_[cu] {
+                        m += vals[i] * (HighsCDouble::from(cand.base_bound) - gd.col_lower_[cu]);
+                    }
+                    if cand.base_bound >= lb {
+                        continue;
+                    }
+                } else {
+                    cand.base_bound = gd.col_lower_[cu];
+                }
+                cand.delta = vals[i] * (lb - cand.base_bound);
+                cand.prio = compute_prio(vals[i], lb, gd.col_lower_[cu], nodequeue.num_nodes_up(col));
+            } else {
+                let ub = ld.get_col_upper_pos(col, domchg.pos, &mut cand.bound_pos);
+                if gd.col_upper_[cu] <= ub || cand.bound_pos == -1 {
+                    continue;
+                }
+                if let Some(it) = current_frontier.get(&cand.bound_pos) {
+                    cand.base_bound = it.boundval;
+                    if cand.base_bound != gd.col_upper_[cu] {
+                        m += vals[i] * (HighsCDouble::from(cand.base_bound) - gd.col_upper_[cu]);
+                    }
+                    if cand.base_bound <= ub {
+                        continue;
+                    }
+                } else {
+                    cand.base_bound = gd.col_upper_[cu];
+                }
+                cand.delta = vals[i] * (ub - cand.base_bound);
+                cand.prio = compute_prio(vals[i], ub, gd.col_upper_[cu], nodequeue.num_nodes_down(col));
+            }
+            self.resolve_buffer.push(cand);
+        }
+
+        if domchg_val == 0.0 {
+            return false;
+        }
+
+        pdqsort_by(&mut self.resolve_buffer, resolve_candidate_less);
+
+        let b0 = self.relax_b0(domchg, domchg_val);
+        // compute the lower bound of M that is necessary
+        let m_lower = rhs - b0;
+
+        // M is the global residual activity initially
+        let c = domchg.domchg.column as usize;
+        if domchg_val < 0.0 {
+            m -= HighsCDouble::from(domchg_val) * gd.col_upper_[c];
+        } else {
+            m -= HighsCDouble::from(domchg_val) * gd.col_lower_[c];
+        }
+
+        self.resolve_linear_leq(m, m_lower, vals)
+    }
+
+    pub fn resolve_linear_geq(&mut self, mut m: HighsCDouble, m_upper: f64, vals: &[f64]) -> bool {
+        let ld = self.ld();
+        self.resolved_domain_changes.clear();
+        let mut covered = f64::from(m - m_upper);
+        if covered > 0.0 {
+            for reason_domchg in &self.resolve_buffer {
+                let pos = reason_domchg.bound_pos;
+                m += reason_domchg.delta;
+                self.resolved_domain_changes.push(LocalDomChg { pos, domchg: ld.domchgstack_[pos as usize] });
+                covered = f64::from(m - m_upper);
+                if covered <= 0.0 {
+                    break;
+                }
+            }
+
+            if covered > 0.0 {
+                return false;
+            }
+
+            if covered < -ld.feastol() {
+                // there is room for relaxing bounds / dropping unneeded bound
+                // changes from the explanation
+                let mut k = self.resolved_domain_changes.len() as HighsInt - 1;
+                while k >= 0 {
+                    let ku = k as usize;
+                    k -= 1;
+                    let reason_domchg = self.resolve_buffer[ku];
+                    let i = reason_domchg.value_pos as usize;
+                    let col = self.resolved_domain_changes[ku].domchg.column;
+                    if self.resolved_domain_changes[ku].domchg.boundtype == HighsBoundType::kLower {
+                        let lb = self.resolved_domain_changes[ku].domchg.boundval;
+                        let glb = reason_domchg.base_bound;
+                        let mut relax_lb = f64::from(((m_upper - (m - reason_domchg.delta)) / vals[i]) + glb);
+                        if !ld.mipsolver().is_col_continuous(col) {
+                            relax_lb = relax_lb.ceil();
+                        }
+                        if relax_lb - lb >= -ld.feastol() {
+                            continue;
+                        }
+                        self.resolved_domain_changes[ku].domchg.boundval = relax_lb;
+
+                        // only drop if explanation stays valid without this entry
+                        if relax_lb - glb <= ld.epsilon() && m - reason_domchg.delta - m_upper <= ld.feastol() {
+                            // domain change can be fully removed from conflict
+                            self.resolved_domain_changes.swap_remove(ku);
+                            m -= reason_domchg.delta;
+                        } else {
+                            if !ld.walk_bound_chain(&mut self.resolved_domain_changes[ku].pos, relax_lb, 1) {
+                                return false;
+                            }
+                            // bound can be relaxed
+                            m += vals[i] * (HighsCDouble::from(relax_lb) - lb);
+                        }
+
+                        covered = f64::from(m - m_upper);
+                        if covered >= -ld.feastol() {
+                            break;
+                        }
+                    } else {
+                        let ub = self.resolved_domain_changes[ku].domchg.boundval;
+                        let gub = reason_domchg.base_bound;
+                        let mut relax_ub = f64::from(((m_upper - (m - reason_domchg.delta)) / vals[i]) + gub);
+                        if !ld.mipsolver().is_col_continuous(col) {
+                            relax_ub = relax_ub.floor();
+                        }
+                        if relax_ub - ub <= ld.feastol() {
+                            continue;
+                        }
+                        self.resolved_domain_changes[ku].domchg.boundval = relax_ub;
+
+                        // only drop if explanation stays valid without this entry
+                        if relax_ub - gub >= -ld.epsilon() && m - reason_domchg.delta - m_upper <= ld.feastol() {
+                            // domain change can be fully removed from conflict
+                            self.resolved_domain_changes.swap_remove(ku);
+                            m -= reason_domchg.delta;
+                        } else {
+                            // bound can be relaxed
+                            if !ld.walk_bound_chain(&mut self.resolved_domain_changes[ku].pos, relax_ub, -1) {
+                                return false;
+                            }
+                            m += vals[i] * (HighsCDouble::from(relax_ub) - ub);
+                        }
+
+                        covered = f64::from(m - m_upper);
+                        if covered >= -ld.feastol() {
+                            break;
+                        }
+                    }
+                }
+                debug_assert!(covered <= ld.feastol());
+            }
+        }
+        true
+    }
+
+    pub fn resolve_linear_leq(&mut self, mut m: HighsCDouble, m_lower: f64, vals: &[f64]) -> bool {
+        let ld = self.ld();
+        self.resolved_domain_changes.clear();
+        let mut covered = f64::from(m - m_lower);
+        if covered < 0.0 {
+            for reason_domchg in &self.resolve_buffer {
+                let pos = reason_domchg.bound_pos;
+                m += reason_domchg.delta;
+                self.resolved_domain_changes.push(LocalDomChg { pos, domchg: ld.domchgstack_[pos as usize] });
+                covered = f64::from(m - m_lower);
+                if covered >= 0.0 {
+                    break;
+                }
+            }
+
+            if covered < 0.0 {
+                return false;
+            }
+
+            if covered > ld.feastol() {
+                // there is room for relaxing bounds / dropping unneeded bound
+                // changes from the explanation
+                let mut k = self.resolved_domain_changes.len() as HighsInt - 1;
+                while k >= 0 {
+                    let ku = k as usize;
+                    k -= 1;
+                    let reason_domchg = self.resolve_buffer[ku];
+                    let i = reason_domchg.value_pos as usize;
+                    let col = self.resolved_domain_changes[ku].domchg.column;
+                    if self.resolved_domain_changes[ku].domchg.boundtype == HighsBoundType::kLower {
+                        let lb = self.resolved_domain_changes[ku].domchg.boundval;
+                        let glb = reason_domchg.base_bound;
+                        let mut relax_lb = f64::from(((m_lower - (m - reason_domchg.delta)) / vals[i]) + glb);
+                        if !ld.mipsolver().is_col_continuous(col) {
+                            relax_lb = relax_lb.ceil();
+                        }
+                        if relax_lb - lb >= -ld.feastol() {
+                            continue;
+                        }
+                        self.resolved_domain_changes[ku].domchg.boundval = relax_lb;
+
+                        // only drop if explanation stays valid without this entry
+                        if relax_lb - glb <= ld.epsilon() && m - reason_domchg.delta - m_lower >= -ld.feastol() {
+                            // domain change can be fully removed from conflict
+                            self.resolved_domain_changes.swap_remove(ku);
+                            m -= reason_domchg.delta;
+                        } else {
+                            // bound can be relaxed
+                            if !ld.walk_bound_chain(&mut self.resolved_domain_changes[ku].pos, relax_lb, 1) {
+                                return false;
+                            }
+                            m += vals[i] * (HighsCDouble::from(relax_lb) - lb);
+                        }
+
+                        covered = f64::from(m - m_lower);
+                        if covered <= ld.feastol() {
+                            break;
+                        }
+                    } else {
+                        let ub = self.resolved_domain_changes[ku].domchg.boundval;
+                        let gub = reason_domchg.base_bound;
+                        let mut relax_ub = f64::from(((m_lower - (m - reason_domchg.delta)) / vals[i]) + gub);
+                        if !ld.mipsolver().is_col_continuous(col) {
+                            relax_ub = relax_ub.floor();
+                        }
+                        if relax_ub - ub <= ld.feastol() {
+                            continue;
+                        }
+                        self.resolved_domain_changes[ku].domchg.boundval = relax_ub;
+
+                        // only drop if explanation stays valid without this entry
+                        if relax_ub - gub >= -ld.epsilon() && m - reason_domchg.delta - m_lower >= -ld.feastol() {
+                            // domain change can be fully removed from conflict
+                            self.resolved_domain_changes.swap_remove(ku);
+                            m -= reason_domchg.delta;
+                        } else {
+                            // bound can be relaxed
+                            if !ld.walk_bound_chain(&mut self.resolved_domain_changes[ku].pos, relax_ub, -1) {
+                                return false;
+                            }
+                            m += vals[i] * (HighsCDouble::from(relax_ub) - ub);
+                        }
+
+                        covered = f64::from(m - m_lower);
+                        if covered <= ld.feastol() {
+                            break;
+                        }
+                    }
+                }
+                debug_assert!(covered >= -ld.feastol());
+            }
+        }
+        true
+    }
+
+    pub fn explain_infeasibility(&mut self) -> bool {
+        let ld = self.ld();
+        let gd = self.gd();
+        let reason = ld.infeasible_reason;
+        match reason.type_ {
+            Reason::kUnknown | Reason::kBranching => false,
+            Reason::kConflictingBounds => {
+                self.resolved_domain_changes.clear();
+                let conflicting_bound_pos = reason.index;
+                let ch = ld.domchgstack_[conflicting_bound_pos as usize];
+                self.resolved_domain_changes.push(LocalDomChg { pos: conflicting_bound_pos, domchg: ch });
+                let mut other_bound_pos: HighsInt = -1;
+                if ch.boundtype == HighsBoundType::kLower {
+                    ld.get_col_upper_pos(ch.column, conflicting_bound_pos, &mut other_bound_pos);
+                } else {
+                    ld.get_col_lower_pos(ch.column, conflicting_bound_pos, &mut other_bound_pos);
+                }
+                if other_bound_pos != -1 {
+                    self.resolved_domain_changes
+                        .push(LocalDomChg { pos: other_bound_pos, domchg: ld.domchgstack_[other_bound_pos as usize] });
+                }
+                true
+            }
+            Reason::kCliqueTable => {
+                debug_assert!(false);
+                false
+            }
+            Reason::kModelRowLower => {
+                let row = reason.index;
+                let (inds, vals) = ld.md().get_row(row);
+                let max_act = gd.get_max_activity(row);
+                self.explain_infeasibility_geq(inds, vals, ld.mipsolver().row_lower(row), max_act)
+            }
+            Reason::kModelRowUpper => {
+                let row = reason.index;
+                let (inds, vals) = ld.md().get_row(row);
+                let min_act = gd.get_min_activity(row);
+                self.explain_infeasibility_leq(inds, vals, ld.mipsolver().row_upper(row), min_act)
+            }
+            Reason::kObjective => {
+                let (vals, inds, rhs) = ld.obj_prop_.get_propagation_constraint(ld.infeasible_pos, -1);
+                let mut ninfmin: HighsInt = 0;
+                let mut min_act = HighsCDouble::default();
+                gd.compute_min_activity(0, inds.len() as HighsInt, inds, vals, &mut ninfmin, &mut min_act);
+                // This case should only happen when a globally unbounded column is
+                // bounded in the local domain, e.g., by a branching choice in some
+                // heuristic.
+                if ninfmin > 0 {
+                    return false;
+                }
+                self.explain_infeasibility_leq(inds, vals, rhs, f64::from(min_act))
+            }
+            t => {
+                let ncut = ld.cutpoolpropagation.len() as HighsInt;
+                if t < ncut {
+                    let cut_index = reason.index;
+                    let pool = ld.cutpoolpropagation[t as usize].cp();
+                    let (inds, vals) = pool.get_cut(cut_index);
+                    let min_act = gd.get_min_cut_activity(pool, cut_index);
+                    self.explain_infeasibility_leq(inds, vals, pool.get_rhs()[cut_index as usize], min_act)
+                } else {
+                    let cpp = &ld.conflict_pool_propagation[(t - ncut) as usize];
+                    let conflict_index = reason.index as usize;
+                    if cpp.conflict_flag_[conflict_index] & 8 != 0 {
+                        return false;
+                    }
+                    // SAFETY: see the field `conflictpool_`.
+                    let pool = unsafe { &*cpp.conflictpool_ };
+                    let (start, end) = pool.get_conflict_ranges()[conflict_index];
+                    let conflict = &pool.get_conflict_entry_vector()[start as usize..end as usize];
+                    self.explain_infeasibility_conflict(conflict)
+                }
+            }
+        }
+    }
+
+    pub fn explain_infeasibility_conflict(&mut self, conflict: &[HighsDomainChange]) -> bool {
+        let ld = self.ld();
+        let gd = self.gd();
+        self.resolved_domain_changes.clear();
+        for c in conflict {
+            if gd.is_active(c) {
+                continue;
+            }
+            let mut pos: HighsInt = -1;
+            if c.boundtype == HighsBoundType::kLower {
+                let lb = ld.get_col_lower_pos(c.column, ld.infeasible_pos, &mut pos);
+                if pos == -1 || lb < c.boundval {
+                    return false;
+                }
+                if !ld.walk_bound_chain(&mut pos, c.boundval, 1) {
+                    return false;
+                }
+            } else {
+                let ub = ld.get_col_upper_pos(c.column, ld.infeasible_pos, &mut pos);
+                if pos == -1 || ub > c.boundval {
+                    return false;
+                }
+                if !ld.walk_bound_chain(&mut pos, c.boundval, -1) {
+                    return false;
+                }
+            }
+            self.resolved_domain_changes.push(LocalDomChg { pos, domchg: *c });
+        }
+        true
+    }
+
+    pub fn explain_infeasibility_geq(&mut self, inds: &[HighsInt], vals: &[f64], rhs: f64, maxAct: f64) -> bool {
+        if maxAct == kHighsInf || maxAct.abs() > kHighsInvMacheps {
+            return false;
+        }
+        let ld = self.ld();
+        let gd = self.gd();
+        let mut infeasible_pos = kHighsIInf;
+        if ld.infeasible_ {
+            infeasible_pos = ld.infeasible_pos;
+        }
+        self.resolve_buffer.reserve(inds.len());
+        self.resolve_buffer.clear();
+        let nodequeue = &ld.md().nodequeue;
+        for i in 0..inds.len() {
+            let col = inds[i];
+            let cu = col as usize;
+            let mut cand = ResolveCandidate { value_pos: i as HighsInt, ..Default::default() };
+            if vals[i] > 0.0 {
+                let ub = ld.get_col_upper_pos(col, infeasible_pos, &mut cand.bound_pos);
+                cand.base_bound = gd.col_upper_[cu];
+                if cand.base_bound <= ub || cand.bound_pos == -1 {
+                    continue;
+                }
+                cand.delta = vals[i] * (ub - cand.base_bound);
+                cand.prio = compute_prio(vals[i], ub, gd.col_upper_[cu], nodequeue.num_nodes_down(col));
+            } else {
+                let lb = ld.get_col_lower_pos(col, infeasible_pos, &mut cand.bound_pos);
+                cand.base_bound = gd.col_lower_[cu];
+                if cand.base_bound >= lb || cand.bound_pos == -1 {
+                    continue;
+                }
+                cand.delta = vals[i] * (lb - cand.base_bound);
+                cand.prio = compute_prio(vals[i], lb, gd.col_lower_[cu], nodequeue.num_nodes_up(col));
+            }
+            self.resolve_buffer.push(cand);
+        }
+
+        pdqsort_by(&mut self.resolve_buffer, resolve_candidate_less);
+
+        // compute the lower bound of M that is necessary
+        let m_upper = rhs - dmax(10.0, rhs.abs()) * ld.feastol();
+
+        debug_assert!(self.reason_side_frontier.is_empty());
+        self.resolve_linear_geq(HighsCDouble::from(maxAct), m_upper, vals)
+    }
+
+    pub fn explain_infeasibility_leq(&mut self, inds: &[HighsInt], vals: &[f64], rhs: f64, minAct: f64) -> bool {
+        if minAct == -kHighsInf || minAct.abs() > kHighsInvMacheps {
+            return false;
+        }
+        let ld = self.ld();
+        let gd = self.gd();
+        let mut infeasible_pos = kHighsIInf;
+        if ld.infeasible_ {
+            infeasible_pos = ld.infeasible_pos;
+        }
+        self.resolve_buffer.reserve(inds.len());
+        self.resolve_buffer.clear();
+        let nodequeue = &ld.md().nodequeue;
+        for i in 0..inds.len() {
+            let col = inds[i];
+            let cu = col as usize;
+            let mut cand = ResolveCandidate { value_pos: i as HighsInt, ..Default::default() };
+            if vals[i] > 0.0 {
+                let lb = ld.get_col_lower_pos(col, infeasible_pos, &mut cand.bound_pos);
+                cand.base_bound = gd.col_lower_[cu];
+                if cand.base_bound >= lb || cand.bound_pos == -1 {
+                    continue;
+                }
+                cand.delta = vals[i] * (lb - cand.base_bound);
+                cand.prio = compute_prio(vals[i], lb, gd.col_lower_[cu], nodequeue.num_nodes_up(col));
+            } else {
+                let ub = ld.get_col_upper_pos(col, infeasible_pos, &mut cand.bound_pos);
+                cand.base_bound = gd.col_upper_[cu];
+                if cand.base_bound <= ub || cand.bound_pos == -1 {
+                    continue;
+                }
+                cand.delta = vals[i] * (ub - cand.base_bound);
+                cand.prio = compute_prio(vals[i], ub, gd.col_upper_[cu], nodequeue.num_nodes_down(col));
+            }
+            self.resolve_buffer.push(cand);
+        }
+
+        pdqsort_by(&mut self.resolve_buffer, resolve_candidate_less);
+
+        // compute the lower bound of M that is necessary
+        let m_lower = rhs + dmax(10.0, rhs.abs()) * ld.feastol();
+
+        self.resolve_linear_leq(HighsCDouble::from(minAct), m_lower, vals)
+    }
+
+    pub fn explain_bound_change(&mut self, current_frontier: &Frontier, domchg: LocalDomChg) -> bool {
+        let ld = self.ld();
+        let gd = self.gd();
+        let reason = ld.domchgreason_[domchg.pos as usize];
+        match reason.type_ {
+            Reason::kUnknown | Reason::kBranching | Reason::kConflictingBounds => false,
+            Reason::kCliqueTable => {
+                let col = reason.index >> 1;
+                let val = reason.index & 1;
+                self.resolved_domain_changes.clear();
+                let mut bound_pos: HighsInt = -1;
+                if val != 0 {
+                    ld.get_col_lower_pos(col, domchg.pos, &mut bound_pos);
+                } else {
+                    ld.get_col_upper_pos(col, domchg.pos, &mut bound_pos);
+                }
+                if bound_pos != -1 {
+                    self.resolved_domain_changes.push(LocalDomChg { pos: bound_pos, domchg: ld.domchgstack_[bound_pos as usize] });
+                }
+                true
+            }
+            Reason::kModelRowLower => {
+                let row = reason.index;
+                let (inds, vals) = ld.md().get_row(row);
+                let max_act = gd.get_max_activity(row);
+                self.explain_bound_change_geq(current_frontier, &domchg, inds, vals, ld.mipsolver().row_lower(row), max_act)
+            }
+            Reason::kModelRowUpper => {
+                let row = reason.index;
+                let (inds, vals) = ld.md().get_row(row);
+                let min_act = gd.get_min_activity(row);
+                self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, ld.mipsolver().row_upper(row), min_act)
+            }
+            Reason::kObjective => {
+                let (vals, inds, rhs) = ld.obj_prop_.get_propagation_constraint(domchg.pos, domchg.domchg.column);
+                let mut ninfmin: HighsInt = 0;
+                let mut min_act = HighsCDouble::default();
+                gd.compute_min_activity(0, inds.len() as HighsInt, inds, vals, &mut ninfmin, &mut min_act);
+                // todo: treat case with a single infinite contribution
+                if ninfmin > 0 {
+                    return false;
+                }
+                self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, rhs, f64::from(min_act))
+            }
+            t => {
+                let ncut = ld.cutpoolpropagation.len() as HighsInt;
+                if t < ncut {
+                    let cut_index = reason.index;
+                    let pool = ld.cutpoolpropagation[t as usize].cp();
+                    let (inds, vals) = pool.get_cut(cut_index);
+                    let min_act = gd.get_min_cut_activity(pool, cut_index);
+                    self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, pool.get_rhs()[cut_index as usize], min_act)
+                } else {
+                    let cpp = &ld.conflict_pool_propagation[(t - ncut) as usize];
+                    let conflict_index = reason.index as usize;
+                    if cpp.conflict_flag_[conflict_index] & 8 != 0 {
+                        return false;
+                    }
+                    // SAFETY: see the field `conflictpool_`.
+                    let pool = unsafe { &*cpp.conflictpool_ };
+                    let (start, end) = pool.get_conflict_ranges()[conflict_index];
+                    let conflict = &pool.get_conflict_entry_vector()[start as usize..end as usize];
+                    self.explain_bound_change_conflict(&domchg, conflict)
+                }
+            }
+        }
+    }
+
+    pub fn explain_bound_change_conflict(&mut self, locdomchg: &LocalDomChg, conflict: &[HighsDomainChange]) -> bool {
+        let ld = self.ld();
+        let gd = self.gd();
+        self.resolved_domain_changes.clear();
+        let domchg = ld.flip(&locdomchg.domchg);
+        let mut found_domchg = false;
+        for c in conflict {
+            if !found_domchg && c.column == domchg.column && c.boundtype == domchg.boundtype {
+                if c.boundtype == HighsBoundType::kLower {
+                    if c.boundval <= domchg.boundval {
+                        found_domchg = true;
+                        continue;
+                    }
+                } else if c.boundval >= domchg.boundval {
+                    found_domchg = true;
+                    continue;
+                }
+            }
+            if gd.is_active(c) {
+                continue;
+            }
+            let mut pos: HighsInt = -1;
+            if c.boundtype == HighsBoundType::kLower {
+                let lb = ld.get_col_lower_pos(c.column, locdomchg.pos - 1, &mut pos);
+                if pos == -1 || lb < c.boundval {
+                    return false;
+                }
+                if !ld.walk_bound_chain(&mut pos, c.boundval, 1) {
+                    return false;
+                }
+            } else {
+                let ub = ld.get_col_upper_pos(c.column, locdomchg.pos - 1, &mut pos);
+                if pos == -1 || ub > c.boundval {
+                    return false;
+                }
+                if !ld.walk_bound_chain(&mut pos, c.boundval, -1) {
+                    return false;
+                }
+            }
+            self.resolved_domain_changes.push(LocalDomChg { pos, domchg: ld.domchgstack_[pos as usize] });
+        }
+        found_domchg
+    }
+
+    pub fn resolvable(&self, dom_chg_pos: HighsInt) -> bool {
+        !matches!(self.ld().domchgreason_[dom_chg_pos as usize].type_, Reason::kBranching | Reason::kUnknown)
+    }
+
+    /// `insertIntoFrontier`: true if the position was new. The frontier is
+    /// ordered by stack position only, so if an entry for the same position
+    /// already exists, keep the stronger of the two relaxed bounds.
+    pub fn insert_into_frontier(frontier: &mut Frontier, locdomchg: &LocalDomChg) -> bool {
+        match frontier.entry(locdomchg.pos) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(locdomchg.domchg);
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let bound = &mut e.get_mut().boundval;
+                if locdomchg.domchg.boundtype == HighsBoundType::kLower {
+                    *bound = dmax(*bound, locdomchg.domchg.boundval);
+                } else if locdomchg.domchg.boundval < *bound {
+                    // std::min(bound, new): `bound` unless `new < bound`
+                    *bound = locdomchg.domchg.boundval;
+                }
+                false
+            }
+        }
+    }
+
+    pub fn resolve_depth(
+        &mut self,
+        frontier: &mut Frontier,
+        mut depth_level: HighsInt,
+        stop_size: HighsInt,
+        pseudocost: &mut HighsPseudocost,
+        min_resolve: HighsInt,
+        increase_conflict_score: bool,
+    ) -> HighsInt {
+        let ld = self.ld();
+        self.resolve_queue.clear();
+        let start_pos = if depth_level == 0 { 0 } else { ld.branch_pos_[depth_level as usize - 1] + 1 };
+        while depth_level < ld.branch_pos_.len() as HighsInt {
+            let branch_pos = ld.branch_pos_[depth_level as usize] as usize;
+            if ld.domchgstack_[branch_pos].boundval != ld.prevboundval_[branch_pos].0 {
+                break;
+            }
+            depth_level += 1;
+        }
+
+        let mut empty = true;
+        let range: Vec<HighsInt> = if depth_level == ld.branch_pos_.len() as HighsInt {
+            frontier.range(start_pos..).map(|(&p, _)| p).collect()
+        } else {
+            let end = ld.branch_pos_[depth_level as usize];
+            if end < start_pos { Vec::new() } else { frontier.range(start_pos..=end).map(|(&p, _)| p).collect() }
+        };
+        for p in range {
+            empty = false;
+            if self.resolvable(p) {
+                self.resolve_queue.push(p);
+            }
+        }
+
+        if empty {
+            return -1;
+        }
+
+        let mut num_resolved: HighsInt = 0;
+
+        while self.resolve_queue.len() as HighsInt > stop_size || (!self.resolve_queue.is_empty() && num_resolved < min_resolve) {
+            let pos = self.resolve_queue.pop().unwrap();
+            let ldc = LocalDomChg { pos, domchg: frontier[&pos] };
+            if !self.explain_bound_change(frontier, ldc) {
+                continue;
+            }
+
+            num_resolved += 1;
+            frontier.remove(&pos);
+            for k in 0..self.resolved_domain_changes.len() {
+                let i = self.resolved_domain_changes[k];
+                if Self::insert_into_frontier(frontier, &i) {
+                    if increase_conflict_score {
+                        let ch = ld.domchgstack_[i.pos as usize];
+                        if ch.boundtype == HighsBoundType::kLower {
+                            pseudocost.increase_conflict_score_up(ch.column);
+                        } else {
+                            pseudocost.increase_conflict_score_down(ch.column);
+                        }
+                    }
+                    if i.pos >= start_pos && self.resolvable(i.pos) {
+                        self.resolve_queue.push(i.pos);
+                    }
+                }
+            }
+        }
+
+        num_resolved
+    }
+
+    pub fn compute_cuts(&mut self, depth_level: HighsInt, conflict_pool: &mut HighsConflictPool, pseudocost: &mut HighsPseudocost) -> HighsInt {
+        let ld = self.ld();
+        let mut frontier = std::mem::take(&mut self.reason_side_frontier);
+        let min_resolve = if depth_level == ld.branch_pos_.len() as HighsInt { 1 } else { 0 };
+        let num_resolved = self.resolve_depth(&mut frontier, depth_level, 1, pseudocost, min_resolve, true);
+        self.reason_side_frontier = frontier;
+        if num_resolved == -1 {
+            return -1;
+        }
+        let mut num_conflicts: HighsInt = 0;
+        if num_resolved > 0 {
+            // add conflict cut
+            ld.md().debug_solution.check_conflict_reason_frontier(&self.reason_side_frontier, &ld.domchgstack_);
+            conflict_pool.add_conflict_cut(ld, &self.reason_side_frontier);
+            num_conflicts += 1;
+        }
+
+        // if the queue size is 1 then we have a resolvable UIP that is not the
+        // branch vertex
+        if self.resolve_queue.len() == 1 {
+            let uip_pos = self.resolve_queue.pop().unwrap();
+            let uip = LocalDomChg { pos: uip_pos, domchg: self.reason_side_frontier[&uip_pos] };
+            self.resolve_queue.clear();
+
+            // compute the UIP reconvergence cut
+            let mut frontier = std::mem::take(&mut self.reconvergence_frontier);
+            frontier.clear();
+            frontier.insert(uip.pos, uip.domchg);
+            let num_resolved = self.resolve_depth(&mut frontier, depth_level, 0, pseudocost, 0, false);
+
+            if num_resolved > 0 && !frontier.contains_key(&uip.pos) {
+                conflict_pool.add_reconvergence_cut(ld, &frontier, &uip.domchg);
+                num_conflicts += 1;
+            }
+            self.reconvergence_frontier = frontier;
+        }
+
+        num_conflicts
+    }
+
+    /// The loop over the depth levels both `conflictAnalysis` end with.
+    fn resolve_depths(&mut self, conflict_pool: &mut HighsConflictPool, pseudocost: &mut HighsPseudocost) {
+        let ld = self.ld();
+        ld.md().debug_solution.check_conflict_reason_frontier(&self.reason_side_frontier, &ld.domchgstack_);
+
+        let mut num_conflicts: HighsInt = 0;
+        let mut last_depth = ld.branch_pos_.len() as HighsInt;
+        let mut curr_depth = last_depth;
+        while curr_depth >= 0 {
+            if curr_depth > 0 {
+                // skip redundant branching changes which are just added for
+                // symmetry handling
+                let branchpos = ld.branch_pos_[curr_depth as usize - 1] as usize;
+                if ld.domchgstack_[branchpos].boundval == ld.prevboundval_[branchpos].0 {
+                    last_depth -= 1;
+                    curr_depth -= 1;
+                    continue;
+                }
+            }
+            let num_new_conflicts = self.compute_cuts(curr_depth, conflict_pool, pseudocost);
+            // if the depth level was empty, do not consider it
+            if num_new_conflicts == -1 {
+                last_depth -= 1;
+                curr_depth -= 1;
+                continue;
+            }
+
+            num_conflicts += num_new_conflicts;
+            // if no conflict was found in the first non-empty depth level we stop
+            // here
+            if num_conflicts == 0 {
+                break;
+            }
+            // if no conflict was found in this depth level and all conflicts of
+            // the first 5 non-empty depth levels are generated we stop here
+            if last_depth - curr_depth >= 4 && num_new_conflicts == 0 {
+                break;
+            }
+            curr_depth -= 1;
+        }
+
+        // if we stopped in the highest non-empty depth it means no conflicts
+        // where added yet. We want to at least add the current conflict frontier
+        // as it means the bound change leading to infeasibility was the last
+        // branching itself and hence should have been propagated in the previous
+        // depth but was not, e.g. because the threshold for an integral variable
+        // was not reached.
+        if curr_depth == last_depth {
+            conflict_pool.add_conflict_cut(ld, &self.reason_side_frontier);
+        }
+    }
+
+    /// The conflict weight and scores both `conflictAnalysis` add; false if the
+    /// explanation is too long to go on.
+    fn score_resolved(&mut self, pseudocost: &mut HighsPseudocost) -> bool {
+        pseudocost.increase_conflict_weight();
+        for locdomchg in &self.resolved_domain_changes {
+            if locdomchg.domchg.boundtype == HighsBoundType::kLower {
+                pseudocost.increase_conflict_score_up(locdomchg.domchg.column);
+            } else {
+                pseudocost.increase_conflict_score_down(locdomchg.domchg.column);
+            }
+        }
+        10 * self.resolved_domain_changes.len() <= 1000 + 3 * self.ld().md().integral_cols.len()
     }
 }
 
@@ -3790,4 +4818,21 @@ impl RbTree for ObjectiveContributionTree {
     fn set_cached_first(&mut self, first: HighsInt) {
         self.op().contribution_partition_sets[self.partition].1 = first
     }
+}
+
+#[inline]
+fn compute_prio(val: f64, bound: f64, globalbound: f64, numnodes: i64) -> f64 {
+    (val * (bound - globalbound) * ((1 + numnodes) as f64)).abs()
+}
+
+/// `ResolveCandidate::operator<`.
+#[inline]
+fn resolve_candidate_less(a: &ResolveCandidate, b: &ResolveCandidate) -> bool {
+    if a.prio > b.prio {
+        return true;
+    }
+    if b.prio > a.prio {
+        return false;
+    }
+    a.bound_pos < b.bound_pos
 }
