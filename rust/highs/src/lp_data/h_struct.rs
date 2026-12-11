@@ -225,46 +225,180 @@ impl Default for HighsProfiling {
 }
 
 impl HighsProfiling {
-    /// Signature added by simplex (solveLpSimplex); api ports the body.
     /// `getHighsProfilingRecord(record_type = kChooseRecord)`.
     pub fn get_highs_profiling_record(&mut self, record_type: HighsInt) -> &mut HighsProfilingRecord {
-        todo!()
+        let thread = self.my_thread() as usize;
+        if record_type == kSubMipRecord as HighsInt || (record_type == kChooseRecord as HighsInt && self.submip[thread] != 0) {
+            return &mut self.submip_record[thread];
+        }
+        &mut self.record[thread]
     }
 
-    /// Signature added by mip-cuts (HighsSeparator::run); api ports the body.
     pub fn start(&mut self, profiling_clock: HighsInt, restart: bool) {
-        todo!()
+        debug_assert!(profiling_clock >= 0);
+        if !self.valid_clock(profiling_clock) {
+            return;
+        }
+        // For a sub-MIP, don't start the clock for anything but a
+        // sub-solver
+        if self.is_sub_mip() && profiling_clock >= kToSubSolver as HighsInt {
+            return;
+        }
+        // Start timing sub-solver profiling_clock
+        let thread = self.my_thread();
+        // SAFETY: see the field.
+        let time_start = unsafe { (*self.timer).read(0) };
+        let submip_thread = self.submip[thread as usize] != 0;
+        let pc = profiling_clock as usize;
+
+        if profiling_clock == crate::mip::mip_timer::kMipClockSubMipSolve as HighsInt {
+            print!(
+                "HighsProfiling::start SubMipSolve on thread {:2} with submip = {}\n",
+                thread as i32,
+                if submip_thread { "T" } else { "F" }
+            );
+        }
+        let clock_running = self.get_highs_profiling_record(kChooseRecord as HighsInt).start_time[pc].is_sign_negative();
+        if clock_running
+            && profiling_clock != kSubSolverHipoAc as HighsInt
+            && profiling_clock != kSubSolverIpxAc as HighsInt
+        {
+            // Check for starting a clock that's currently running - except
+            // for analytic centre calculation that may by stopped by
+            // terminating the task
+            print!(
+                "HighsProfiling: clock running for thread {} when starting clock {} ({}) and subMip = {}\n",
+                thread as i32,
+                profiling_clock as i32,
+                self.name[pc],
+                if submip_thread { "T" } else { "F" }
+            );
+            debug_assert!(!clock_running);
+        }
+        let thread_record = self.get_highs_profiling_record(kChooseRecord as HighsInt);
+        thread_record.start_time[pc] = -time_start;
+        if restart {
+            thread_record.num_call[pc] -= 1;
+        }
     }
 
-    /// Signature added by mip-cuts (HighsSeparator::run); api ports the body.
     pub fn stop(&mut self, profiling_clock: HighsInt) {
-        todo!()
+        debug_assert!(profiling_clock >= 0);
+        if !self.valid_clock(profiling_clock) {
+            return;
+        }
+        // For a sub-MIP, don't start the clock for anything but a
+        // sub-solver
+        if self.is_sub_mip() && profiling_clock >= kToSubSolver as HighsInt {
+            return;
+        }
+        let thread = self.my_thread();
+        let pc = profiling_clock as usize;
+        // SAFETY: see the field.
+        let time_stop = unsafe { (*self.timer).read(0) };
+        let time_start = self.get_highs_profiling_record(kChooseRecord as HighsInt).start_time[pc];
+        let clock_running = time_start.is_sign_negative();
+        if !clock_running {
+            // Check for stopping a clock that's currently stopped
+            print!(
+                "HighsProfiling: clock not running for thread {} when stopping clock {} ({}) \n",
+                thread as i32, profiling_clock as i32, self.name[pc]
+            );
+            debug_assert!(clock_running);
+        }
+        let thread_record = self.get_highs_profiling_record(kChooseRecord as HighsInt);
+        if clock_running {
+            thread_record.num_call[pc] += 1;
+            thread_record.run_time[pc] += time_stop + time_start;
+        }
+        thread_record.start_time[pc] = time_stop;
     }
 
-    /// Signature added by mip-cuts (solveSubMip); api ports the body.
     pub fn my_thread(&mut self) -> HighsInt {
-        todo!()
+        if self.multi_threaded { crate::parallel::highs_parallel::thread_num() } else { 0 }
     }
 
-    /// Signature added by mip-cuts (HighsLpRelaxation::run); api ports the body.
     pub fn is_sub_mip(&mut self) -> bool {
-        todo!()
+        let thread = self.my_thread() as usize;
+        self.submip[thread] != 0
     }
 
-    /// Signature added by mip-cuts (solveSubMip); api ports the body.
     pub fn set_sub_mip(&mut self, submip: bool) {
-        todo!()
+        let thread = self.my_thread() as usize;
+        self.submip[thread] = submip as u8;
     }
 
-    /// Signature added by mip-cuts (solveSubMip); api ports the body.
     /// `running(profiling_clock, record_type = kChooseRecord)`.
     pub fn running(&mut self, profiling_clock: HighsInt, record_type: HighsInt) -> bool {
-        todo!()
+        debug_assert!(profiling_clock >= 0);
+        if !self.valid_clock(profiling_clock) {
+            return false;
+        }
+        let thread_record = self.get_highs_profiling_record(record_type);
+        thread_record.start_time[profiling_clock as usize].is_sign_negative()
     }
 
-    /// Signature added by mip-cuts (solveSubMip); api ports the body.
     pub fn solve_call(&mut self, model: &str, submip: bool) {
-        todo!()
+        const PRINTING: bool = false;
+        if self.num_profiling_clock_ <= kToPresolveSolvePostsolve as HighsInt {
+            return;
+        }
+        let local_submip_ok = self.is_sub_mip() == submip;
+        let thread = self.my_thread();
+        if !local_submip_ok {
+            let is_sub = self.is_sub_mip();
+            print!(
+                "Solving {:>3} for {:>4}MIP on thread {} with isSubMip() = {:>4}MIP\n",
+                model,
+                if submip { "sub-" } else { "" },
+                thread as i32,
+                if is_sub { "sub-" } else { "" }
+            );
+        }
+        debug_assert!(local_submip_ok);
+        if thread != 0 || submip {
+            if model == "MIP" {
+                if PRINTING {
+                    print!("Solving MIP for {:>4}MIP on thread {}\n", if submip { "sub-" } else { "" }, thread as i32);
+                }
+            } else if PRINTING {
+                print!(
+                    "Solving {:>3} for {:>4}MIP on thread {}\n",
+                    model,
+                    if submip { "sub-" } else { "" },
+                    thread as i32
+                );
+            }
+        }
+    }
+
+    pub fn num_thread(&mut self) -> HighsInt {
+        if self.multi_threaded { crate::parallel::highs_parallel::num_threads() } else { 1 }
+    }
+
+    /// `read(profiling_clock, record_type = kChooseRecord)`.
+    pub fn read(&mut self, profiling_clock: HighsInt, record_type: HighsInt) -> f64 {
+        debug_assert!(profiling_clock >= 0);
+        if !self.valid_clock(profiling_clock) {
+            return -crate::lp_data::h_const::kHighsInf;
+        }
+        let running = self.running(profiling_clock, record_type);
+        // SAFETY: see the field.
+        let now = if running { unsafe { (*self.timer).read(0) } } else { 0.0 };
+        let thread_record = self.get_highs_profiling_record(record_type);
+        // If the clock is running, work out current running time
+        let current_running_time = if running { thread_record.start_time[profiling_clock as usize] + now } else { 0.0 };
+        thread_record.run_time[profiling_clock as usize] + current_running_time
+    }
+
+    /// `numCall(profiling_clock, record_type = kChooseRecord)`.
+    pub fn num_call(&mut self, profiling_clock: HighsInt, record_type: HighsInt) -> HighsInt {
+        debug_assert!(profiling_clock >= 0);
+        if !self.valid_clock(profiling_clock) {
+            return -crate::lp_data::h_const::kHighsIInf;
+        }
+        let this_call_counts = self.running(profiling_clock, record_type) as HighsInt;
+        self.get_highs_profiling_record(record_type).num_call[profiling_clock as usize] + this_call_counts
     }
 
     /// Whether profiling_clock is one of the clocks being profiled
