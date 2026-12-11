@@ -10,6 +10,7 @@ use crate::lp_data::h_struct::*;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::highs_status::{highs_status_to_string, interpret_call_status, HighsStatus};
+use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 use crate::util::highs_utils::*;
@@ -1860,9 +1861,42 @@ pub fn assess_col_primal_solution(
     col_infeasibility: &mut f64,
     integer_infeasibility: &mut f64,
 ) {
-    todo!()
+    let kPrimalFeasibilityTolerance =
+        if assess_as_mip { options.mip_feasibility_tolerance } else { options.primal_feasibility_tolerance };
+    // @primal_infeasibility calculation
+    *col_infeasibility = 0.0;
+    if primal < lower - kPrimalFeasibilityTolerance {
+        *col_infeasibility = lower - primal;
+    } else if primal > upper + kPrimalFeasibilityTolerance {
+        *col_infeasibility = primal - upper;
+    }
+    *integer_infeasibility = 0.0;
+    if assess_as_mip {
+        if type_ == HighsVarType::kInteger || type_ == HighsVarType::kSemiInteger {
+            *integer_infeasibility = fractionality(primal, None);
+            debug_assert!(*integer_infeasibility >= 0.0);
+            if *integer_infeasibility <= options.mip_feasibility_tolerance {
+                *integer_infeasibility = 0.0;
+            }
+        }
+        if *col_infeasibility > 0.0 && (type_ == HighsVarType::kSemiContinuous || type_ == HighsVarType::kSemiInteger) {
+            // Semi-variables at zero will have positive col infeasibility,
+            // so possibly zero this
+            if primal.abs() <= options.mip_feasibility_tolerance {
+                *col_infeasibility = 0.0;
+            }
+            // If there is (still) column infeasibility due to value being off
+            // zero or below lower bound, then this counts as an integer
+            // infeasibility
+            if *col_infeasibility != 0.0 && primal < upper {
+                *integer_infeasibility = cpp_max(*col_infeasibility, *integer_infeasibility);
+            }
+        }
+    }
 }
 
+/// Determine validity, primal feasibility and (when relevant) integer
+/// feasibility of a solution
 pub fn assess_lp_primal_solution(
     message: &str,
     options: &HighsOptions,
@@ -1872,7 +1906,217 @@ pub fn assess_lp_primal_solution(
     integral: &mut bool,
     feasible: &mut bool,
 ) -> HighsStatus {
-    todo!()
+    *valid = false;
+    *integral = false;
+    *feasible = false;
+    let mut num_col_infeasibilities: HighsInt = 0;
+    let mut max_col_infeasibility = 0.0_f64;
+    let mut sum_col_infeasibilities = 0.0_f64;
+    let mut num_integer_infeasibilities: HighsInt = 0;
+    let mut max_integer_infeasibility = 0.0_f64;
+    let mut sum_integer_infeasibilities = 0.0_f64;
+    let mut num_row_infeasibilities: HighsInt = 0;
+    let mut max_row_infeasibility = 0.0_f64;
+    let mut sum_row_infeasibilities = 0.0_f64;
+    let mut num_row_residuals: HighsInt = 0;
+    let mut max_row_residual = 0.0_f64;
+    let mut sum_row_residuals = 0.0_f64;
+    let kRowResidualTolerance = options.primal_feasibility_tolerance;
+    let assess_as_mip = lp.is_mip() && !options.solve_relaxation;
+    let kPrimalFeasibilityTolerance =
+        if assess_as_mip { options.mip_feasibility_tolerance } else { options.primal_feasibility_tolerance };
+    // Warning logging is done if an infeasibility or row residual exceeding
+    // the tolerance is found. Ultimately, if no warnings have been issued,
+    // warning is set to false, and a one-line OK logging message is issued.
+    let mut warning = true;
+    let mut logged_header = false;
+
+    let log_header = |logged_header: &mut bool, warning: bool, feasible: bool| {
+        if *logged_header {
+            return;
+        }
+        highs_log_user(
+            &options.log_options,
+            if warning { HighsLogType::kWarning } else { HighsLogType::kInfo },
+            &format!(
+                "{}Assessing feasibility of {} of {}{}\n",
+                message,
+                if assess_as_mip {
+                    "MIP solution using primal feasibility and integrality tolerances"
+                } else {
+                    "LP solution using primal feasibility tolerance"
+                },
+                c_format_g(kPrimalFeasibilityTolerance, 4),
+                if feasible { ": feasible" } else { "" }
+            ),
+        );
+        *logged_header = true;
+    };
+
+    let mut row_value: Vec<f64> = vec![0.0; lp.num_row_ as usize];
+    let have_integrality = !lp.integrality_.is_empty();
+    if !solution.value_valid {
+        return HighsStatus::kError;
+    }
+    let have_col_names = lp.col_names_.len() == lp.num_col_ as usize;
+    for i_col in 0..lp.num_col_ as usize {
+        let name_string = if have_col_names { format!(" ({})", lp.col_names_[i_col]) } else { String::new() };
+        let primal = solution.col_value[i_col];
+        let lower = lp.col_lower_[i_col];
+        let upper = lp.col_upper_[i_col];
+        let type_ = if have_integrality { lp.integrality_[i_col] } else { HighsVarType::kContinuous };
+
+        let mut col_infeasibility = 0.0;
+        let mut integer_infeasibility = 0.0;
+
+        assess_col_primal_solution(
+            assess_as_mip,
+            options,
+            primal,
+            lower,
+            upper,
+            type_,
+            &mut col_infeasibility,
+            &mut integer_infeasibility,
+        );
+        if col_infeasibility > 0.0 {
+            if col_infeasibility > kPrimalFeasibilityTolerance {
+                if col_infeasibility > 2.0 * max_col_infeasibility {
+                    log_header(&mut logged_header, warning, *feasible);
+                    highs_log_user(
+                        &options.log_options,
+                        HighsLogType::kWarning,
+                        &format!(
+                            "Col {:>6}{} has         infeasibility of {} from [lower, value, upper] = [{}; {}; {}]\n",
+                            i_col,
+                            name_string,
+                            gwp(col_infeasibility, 11, 4),
+                            gwp(lower, 15, 8),
+                            gwp(primal, 15, 8),
+                            gwp(upper, 15, 8)
+                        ),
+                    );
+                }
+                num_col_infeasibilities += 1;
+            }
+            max_col_infeasibility = cpp_max(col_infeasibility, max_col_infeasibility);
+            sum_col_infeasibilities += col_infeasibility;
+        }
+        if integer_infeasibility > 0.0 {
+            if integer_infeasibility > options.mip_feasibility_tolerance {
+                if integer_infeasibility > 2.0 * max_integer_infeasibility {
+                    log_header(&mut logged_header, warning, *feasible);
+                    highs_log_user(
+                        &options.log_options,
+                        HighsLogType::kWarning,
+                        &format!(
+                            "Col {:>6}{} has integer infeasibility of {}\n",
+                            i_col,
+                            name_string,
+                            gwp(integer_infeasibility, 11, 4)
+                        ),
+                    );
+                }
+                num_integer_infeasibilities += 1;
+            }
+            max_integer_infeasibility = cpp_max(integer_infeasibility, max_integer_infeasibility);
+            sum_integer_infeasibilities += integer_infeasibility;
+        }
+    }
+    let return_status = calculate_row_values_quad(lp, &solution.col_value, &mut row_value, -1);
+    if return_status != HighsStatus::kOk {
+        return return_status;
+    }
+    let have_row_names = lp.row_names_.len() >= lp.num_row_ as usize;
+    for i_row in 0..lp.num_row_ as usize {
+        let primal = solution.row_value[i_row];
+        let lower = lp.row_lower_[i_row];
+        let upper = lp.row_upper_[i_row];
+        let name_string = if have_row_names { format!(" ({})", lp.row_names_[i_row]) } else { String::new() };
+        // @primal_infeasibility calculation
+        let mut row_infeasibility = 0.0;
+        if primal < lower - kPrimalFeasibilityTolerance {
+            row_infeasibility = lower - primal;
+        } else if primal > upper + kPrimalFeasibilityTolerance {
+            row_infeasibility = primal - upper;
+        }
+        if row_infeasibility > 0.0 {
+            if row_infeasibility > kPrimalFeasibilityTolerance {
+                if row_infeasibility > 2.0 * max_row_infeasibility {
+                    log_header(&mut logged_header, warning, *feasible);
+                    highs_log_user(
+                        &options.log_options,
+                        HighsLogType::kWarning,
+                        &format!(
+                            "Row {:>6}{} has         infeasibility of {} from [lower, value, upper] = [{}; {}; {}]\n",
+                            i_row,
+                            name_string,
+                            gwp(row_infeasibility, 11, 4),
+                            gwp(lower, 15, 8),
+                            gwp(primal, 15, 8),
+                            gwp(upper, 15, 8)
+                        ),
+                    );
+                }
+                num_row_infeasibilities += 1;
+            }
+            max_row_infeasibility = cpp_max(row_infeasibility, max_row_infeasibility);
+            sum_row_infeasibilities += row_infeasibility;
+        }
+        let mut row_residual = (primal - row_value[i_row]).abs();
+        if row_residual > kRowResidualTolerance {
+            if row_residual > 2.0 * max_row_residual {
+                log_header(&mut logged_header, warning, *feasible);
+                highs_log_user(
+                    &options.log_options,
+                    HighsLogType::kWarning,
+                    &format!(
+                        "Row {:>6}{} has         residual      of {}\n",
+                        i_row,
+                        name_string,
+                        gwp(row_residual, 11, 4)
+                    ),
+                );
+            }
+            num_row_residuals += 1;
+        } else {
+            row_residual = 0.0;
+        }
+        max_row_residual = cpp_max(row_residual, max_row_residual);
+        sum_row_residuals += row_residual;
+    }
+    *valid = num_row_residuals == 0;
+    *integral = *valid && num_integer_infeasibilities == 0;
+    *feasible = *valid && num_col_infeasibilities == 0 && num_integer_infeasibilities == 0 && num_row_infeasibilities == 0;
+    warning = !(*integral && *feasible);
+    if !warning {
+        // Issue the "OK" logging message
+        log_header(&mut logged_header, warning, *feasible);
+        return HighsStatus::kOk;
+    }
+    debug_assert!(logged_header);
+    let lo = &options.log_options;
+    highs_log_user(lo, HighsLogType::kWarning, "Solution has               num          max          sum\n");
+    let line = |what: &str, num: HighsInt, max: f64, sum: f64| {
+        highs_log_user(
+            lo,
+            HighsLogType::kWarning,
+            &format!("{}{:>6}  {}  {}\n", what, num, gwp(max, 11, 4), gwp(sum, 11, 4)),
+        );
+    };
+    if num_col_infeasibilities > 0 {
+        line("Col     infeasibilities ", num_col_infeasibilities, max_col_infeasibility, sum_col_infeasibilities);
+    }
+    if lp.is_mip() && num_integer_infeasibilities > 0 {
+        line("Integer infeasibilities ", num_integer_infeasibilities, max_integer_infeasibility, sum_integer_infeasibilities);
+    }
+    if num_row_infeasibilities > 0 {
+        line("Row     infeasibilities ", num_row_infeasibilities, max_row_infeasibility, sum_row_infeasibilities);
+    }
+    if num_row_residuals > 0 {
+        line("Row     residuals       ", num_row_residuals, max_row_residual, sum_row_residuals);
+    }
+    HighsStatus::kWarning
 }
 
 /// `calculateRowValuesQuad(lp, col_value, row_value, report_row)`
@@ -1882,16 +2126,73 @@ pub fn calculate_row_values_quad(
     row_value: &mut Vec<f64>,
     report_row: HighsInt,
 ) -> HighsStatus {
-    todo!()
+    let correct_size = col_value.len() as HighsInt == lp.num_col_;
+    let is_colwise = lp.a_matrix_.is_colwise();
+    let data_error = !correct_size || !is_colwise;
+    debug_assert!(!data_error);
+    if data_error {
+        return HighsStatus::kError;
+    }
+
+    let mut row_value_quad: Vec<HighsCDouble> = vec![HighsCDouble::from(0.0); lp.num_row_ as usize];
+    let m = &lp.a_matrix_;
+    for col in 0..lp.num_col_ as usize {
+        for i in m.start_[col] as usize..m.start_[col + 1] as usize {
+            let row = m.index_[i];
+            debug_assert!(row >= 0 && row < lp.num_row_);
+            row_value_quad[row as usize] += HighsCDouble::from(col_value[col]) * m.value_[i];
+            if row == report_row {
+                println!(
+                    "calculateRowValuesQuad: Row {} becomes {} due to contribution of .col_value[{}] = {}",
+                    row,
+                    g(row_value_quad[row as usize].to_f64()),
+                    col,
+                    g(col_value[col])
+                );
+            }
+        }
+    }
+
+    // assign quad values to double vector
+    row_value.resize(lp.num_row_ as usize, 0.0);
+    for (r, q) in row_value.iter_mut().zip(row_value_quad.iter()) {
+        *r = q.to_f64();
+    }
+    HighsStatus::kOk
 }
 
 /// `calculateRowValuesQuad(lp, solution, report_row)`
 pub fn calculate_row_values_quad_solution(lp: &HighsLp, solution: &mut HighsSolution, report_row: HighsInt) -> HighsStatus {
-    todo!()
+    let HighsSolution { col_value, row_value, .. } = solution;
+    calculate_row_values_quad(lp, col_value, row_value, report_row)
 }
 
 pub fn calculate_col_duals_quad(lp: &HighsLp, solution: &mut HighsSolution) -> HighsStatus {
-    todo!()
+    let correct_size = solution.row_dual.len() as HighsInt == lp.num_row_;
+    let is_colwise = lp.a_matrix_.is_colwise();
+    let data_error = !correct_size || !is_colwise;
+    debug_assert!(!data_error);
+    if data_error {
+        return HighsStatus::kError;
+    }
+
+    let mut col_dual_quad: Vec<HighsCDouble> = vec![HighsCDouble::from(0.0); lp.num_col_ as usize];
+    let m = &lp.a_matrix_;
+    for col in 0..lp.num_col_ as usize {
+        for i in m.start_[col] as usize..m.start_[col + 1] as usize {
+            let row = m.index_[i];
+            debug_assert!(row >= 0 && row < lp.num_row_);
+            col_dual_quad[col] += HighsCDouble::from(solution.row_dual[row as usize]) * m.value_[i];
+        }
+        col_dual_quad[col] += lp.col_cost_[col];
+    }
+
+    // assign quad values to double vector
+    solution.col_dual.resize(lp.num_col_ as usize, 0.0);
+    for (d, q) in solution.col_dual.iter_mut().zip(col_dual_quad.iter()) {
+        *d = q.to_f64();
+    }
+    HighsStatus::kOk
 }
 
 /// `writeBasisFile` (ported by factor). `file` is the C++ `FILE*`: stdout
