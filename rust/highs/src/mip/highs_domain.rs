@@ -1065,11 +1065,128 @@ impl HighsDomain {
     }
 
     pub fn backtrack_to_global(&mut self) {
-        todo!("HighsDomain::backtrackToGlobal")
+        let mut k = self.domchgstack_.len() as HighsInt - 1;
+        let old_infeasible = self.infeasible_;
+        let old_reason = self.infeasible_reason;
+
+        if self.infeasible_ && self.infeasible_pos == self.domchgstack_.len() as HighsInt {
+            self.infeasible_ = false;
+            self.infeasible_reason = Reason::unspecified();
+        }
+
+        while k >= 0 {
+            let ku = k as usize;
+            let (prevbound, prevpos) = self.prevboundval_[ku];
+            debug_assert!(prevpos < k);
+            let ch = self.domchgstack_[ku];
+            self.md().debug_solution.bound_change_removed(self, &ch);
+
+            if ch.boundtype == HighsBoundType::kLower {
+                debug_assert!(self.col_lower_pos_[ch.column as usize] == k);
+                self.col_lower_pos_[ch.column as usize] = prevpos;
+            } else {
+                debug_assert!(self.col_upper_pos_[ch.column as usize] == k);
+                self.col_upper_pos_[ch.column as usize] = prevpos;
+            }
+
+            if prevbound != ch.boundval {
+                // change back to global bound
+                self.do_change_bound(&HighsDomainChange::new(prevbound, ch.column, ch.boundtype));
+            }
+
+            if self.infeasible_ && self.infeasible_pos == k {
+                self.infeasible_ = false;
+                self.infeasible_reason = Reason::unspecified();
+            }
+
+            k -= 1;
+        }
+
+        if old_infeasible {
+            self.mark_propagate_cut(old_reason);
+            self.infeasible_reason = Reason::unspecified();
+            self.infeasible_ = false;
+        }
+
+        let numreason = self.domchgreason_.len() as HighsInt;
+        for i in (k + 1)..numreason {
+            let r = self.domchgreason_[i as usize];
+            self.mark_propagate_cut(r);
+        }
+
+        self.domchgstack_.clear();
+        self.prevboundval_.clear();
+        self.domchgreason_.clear();
+        self.branch_pos_.clear();
     }
 
     pub fn backtrack(&mut self) -> HighsDomainChange {
-        todo!("HighsDomain::backtrack")
+        let mut k = self.domchgstack_.len() as HighsInt - 1;
+        let old_infeasible = self.infeasible_;
+        let old_reason = self.infeasible_reason;
+
+        if self.infeasible_ && self.infeasible_pos == self.domchgstack_.len() as HighsInt {
+            self.infeasible_ = false;
+            self.infeasible_reason = Reason::unspecified();
+        }
+        while k >= 0 {
+            let ku = k as usize;
+            let (prevbound, prevpos) = self.prevboundval_[ku];
+            debug_assert!(prevpos < k);
+            let ch = self.domchgstack_[ku];
+            self.md().debug_solution.bound_change_removed(self, &ch);
+
+            if ch.boundtype == HighsBoundType::kLower {
+                debug_assert!(self.col_lower_pos_[ch.column as usize] == k);
+                self.col_lower_pos_[ch.column as usize] = prevpos;
+            } else {
+                debug_assert!(self.col_upper_pos_[ch.column as usize] == k);
+                self.col_upper_pos_[ch.column as usize] = prevpos;
+            }
+
+            // change back to global bound
+            self.do_change_bound(&HighsDomainChange::new(prevbound, ch.column, ch.boundtype));
+
+            if self.infeasible_ && self.infeasible_pos == k {
+                self.infeasible_ = false;
+                self.infeasible_reason = Reason::unspecified();
+            }
+
+            if self.domchgreason_[ku].type_ == Reason::kBranching {
+                self.branch_pos_.pop();
+                break;
+            }
+
+            k -= 1;
+        }
+
+        if old_infeasible {
+            self.mark_propagate_cut(old_reason);
+            self.infeasible_reason = Reason::unspecified();
+            self.infeasible_ = false;
+        }
+
+        let numreason = self.domchgreason_.len() as HighsInt;
+        for i in (k + 1)..numreason {
+            let r = self.domchgreason_[i as usize];
+            self.mark_propagate_cut(r);
+        }
+
+        if k < 0 {
+            self.domchgstack_.clear();
+            self.prevboundval_.clear();
+            self.domchgreason_.clear();
+            self.branch_pos_.clear();
+            return HighsDomainChange::new(0.0, -1, HighsBoundType::kLower);
+        }
+
+        let ku = k as usize;
+        let backtrackboundchg = self.domchgstack_[ku];
+        self.domchgstack_.truncate(ku);
+        self.domchgreason_.truncate(ku);
+        self.prevboundval_.truncate(ku);
+
+        backtrackboundchg
     }
 
     pub fn get_branching_positions(&self) -> &Vec<HighsInt> {
@@ -1194,16 +1311,116 @@ impl HighsDomain {
 
     /// `setDomainChangeStack(domchgstack)`.
     pub fn set_domain_change_stack(&mut self, domchgstack: &[HighsDomainChange]) {
-        todo!("HighsDomain::setDomainChangeStack")
+        self.infeasible_ = false;
+        self.md().debug_solution.reset_domain(self);
+
+        self.reset_stack_positions();
+        for k in 0..domchgstack.len() {
+            let ch = domchgstack[k];
+            let c = ch.column as usize;
+            if ch.boundtype == HighsBoundType::kLower && ch.boundval <= self.col_lower_[c] {
+                continue;
+            }
+            if ch.boundtype == HighsBoundType::kUpper && ch.boundval >= self.col_upper_[c] {
+                continue;
+            }
+            self.change_bound(ch, Reason::unspecified());
+            if self.infeasible_ {
+                break;
+            }
+        }
     }
 
     /// `setDomainChangeStack(domchgstack, branchingPositions)`.
     pub fn set_domain_change_stack_with_branching(&mut self, domchgstack: &[HighsDomainChange], branchingPositions: &[HighsInt]) {
-        todo!("HighsDomain::setDomainChangeStack")
+        self.infeasible_ = false;
+        self.md().debug_solution.reset_domain(self);
+        let no_symmetry = !self.md().detect_symmetries;
+
+        self.reset_stack_positions();
+        let stacksize = domchgstack.len() as HighsInt;
+        let mut k: HighsInt = 0;
+        for &branch_pos in branchingPositions {
+            while k < branch_pos {
+                let ch = domchgstack[k as usize];
+                let c = ch.column as usize;
+                k += 1;
+                if ch.boundtype == HighsBoundType::kLower && ch.boundval <= self.col_lower_[c] {
+                    continue;
+                }
+                if ch.boundtype == HighsBoundType::kUpper && ch.boundval >= self.col_upper_[c] {
+                    continue;
+                }
+                self.change_bound(ch, Reason::unspecified());
+                if !self.infeasible_ {
+                    self.propagate();
+                }
+                if self.infeasible_ {
+                    return;
+                }
+            }
+
+            if k == stacksize {
+                return;
+            }
+
+            let ch = domchgstack[k as usize];
+            let c = ch.column as usize;
+            // Remove redundant branching changes unless symmetry is active
+            if no_symmetry {
+                if ch.boundtype == HighsBoundType::kLower {
+                    if ch.boundval <= self.col_lower_[c] {
+                        if ch.boundval < self.col_lower_[c] {
+                            continue;
+                        }
+                        if self.col_lower_pos_[c] != -1 {
+                            continue;
+                        }
+                    }
+                } else if ch.boundval >= self.col_upper_[c] {
+                    if ch.boundval > self.col_upper_[c] {
+                        continue;
+                    }
+                    if self.col_upper_pos_[c] != -1 {
+                        continue;
+                    }
+                }
+            }
+
+            self.change_bound(ch, Reason::branching());
+            if !self.infeasible_ {
+                self.propagate();
+            }
+            if self.infeasible_ {
+                return;
+            }
+        }
+
+        while k < stacksize {
+            let ch = domchgstack[k as usize];
+            let c = ch.column as usize;
+            k += 1;
+            if ch.boundtype == HighsBoundType::kLower && ch.boundval <= self.col_lower_[c] {
+                continue;
+            }
+            if ch.boundtype == HighsBoundType::kUpper && ch.boundval >= self.col_upper_[c] {
+                continue;
+            }
+            self.md().debug_solution.bound_change_added(self, &ch, true);
+            self.change_bound(ch, Reason::unspecified());
+            if !self.infeasible_ {
+                self.propagate();
+            }
+            if self.infeasible_ {
+                break;
+            }
+        }
     }
 
     pub fn propagate(&mut self) -> bool {
-        todo!("HighsDomain::propagate")
+        let this: *mut HighsDomain = self;
+        // SAFETY: `this` is the domain borrowed here.
+        unsafe { Self::propagate_raw(this) }
     }
 
     pub fn get_col_lower_pos(&self, col: HighsInt, stackpos: HighsInt, pos: &mut HighsInt) -> f64 {
@@ -1693,6 +1910,254 @@ impl HighsDomain {
                 }
             }
         }
+    }
+
+    /// The part both `setDomainChangeStack` start with: forget the positions of
+    /// the stack's changes and clear it.
+    fn reset_stack_positions(&mut self) {
+        for domchg in &self.domchgstack_ {
+            if domchg.boundtype == HighsBoundType::kLower {
+                self.col_lower_pos_[domchg.column as usize] = -1;
+            } else {
+                self.col_upper_pos_[domchg.column as usize] = -1;
+            }
+        }
+        self.prevboundval_.clear();
+        self.domchgstack_.clear();
+        self.domchgreason_.clear();
+        self.branch_pos_.clear();
+    }
+
+    fn have_propagation_rows(&self) -> bool {
+        if !self.propagateinds_.is_empty() {
+            return true;
+        }
+        if self.obj_prop_.is_active() && self.obj_prop_.should_be_propagated() {
+            return true;
+        }
+        for cutpoolprop in &self.cutpoolpropagation {
+            if !cutpoolprop.propagatecutinds_.is_empty() {
+                return true;
+            }
+        }
+        for conflictprop in &self.conflict_pool_propagation {
+            if !conflictprop.propagate_conflict_inds_.is_empty() {
+                return true;
+            }
+        }
+        if !self.infeasible_ && self.dual_fix_probing_propagation.is_active() {
+            return true;
+        }
+        false
+    }
+
+    /// The body of `propagate`. As in `update_activity_raw`, the reference `d` is
+    /// local, because the propagation objects write the domain through their own
+    /// pointers.
+    unsafe fn propagate_raw(this: *mut HighsDomain) -> bool {
+        let d = unsafe { &mut *this };
+        let mut propagateinds: Vec<HighsInt> = Vec::new();
+
+        if !d.have_propagation_rows() {
+            return false;
+        }
+
+        let md = d.md();
+        let mut changedboundsize = 2 * md.ar_value_.len();
+        for cutpoolprop in &d.cutpoolpropagation {
+            changedboundsize = changedboundsize.max(cutpoolprop.cp().get_matrix().nonzero_capacity());
+        }
+        let mut changedbounds = vec![HighsDomainChange::default(); changedboundsize];
+
+        while d.have_propagation_rows() {
+            if d.obj_prop_.is_active() {
+                let op: *mut ObjectivePropagation = &mut d.obj_prop_;
+                // SAFETY: a field of the domain, which stays in place.
+                unsafe { (*op).propagate() };
+            }
+
+            let num_conflict_pools = d.conflict_pool_propagation.len();
+            for conflict_pool in 0..num_conflict_pools {
+                let cp: *mut ConflictPoolPropagation = &mut *d.conflict_pool_propagation[conflict_pool];
+                // SAFETY: the box is owned by the domain and stays in place.
+                let conflictprop = unsafe { &mut *cp };
+                while !conflictprop.propagate_conflict_inds_.is_empty() {
+                    std::mem::swap(&mut propagateinds, &mut conflictprop.propagate_conflict_inds_);
+                    for &conflict in &propagateinds {
+                        conflictprop.propagate_conflict(conflict);
+                    }
+                    propagateinds.clear();
+                }
+            }
+
+            if !d.propagateinds_.is_empty() {
+                std::mem::swap(&mut propagateinds, &mut d.propagateinds_);
+
+                let numproprows = propagateinds.len();
+                for &row in &propagateinds {
+                    d.propagateflags_[row as usize] = 0;
+                }
+
+                if !d.infeasible_ {
+                    d.prop_row_num_changed_bounds_.clear();
+                    d.prop_row_num_changed_bounds_.resize(numproprows, (0, 0));
+
+                    for k in 0..numproprows {
+                        let i = propagateinds[k];
+                        let iu = i as usize;
+                        let start = md.ar_start_[iu] as usize;
+                        let end = md.ar_start_[iu + 1] as usize;
+                        let rindex = &md.ar_index_[start..end];
+                        let rvalue = &md.ar_value_[start..end];
+                        let mut recompute_cap_threshold = false;
+
+                        if !d.is_row_upper_redundant(i) {
+                            d.activitymin_[iu].renormalize();
+                            let act = d.activitymin_[iu];
+                            let n = d.propagate_row_upper(
+                                rindex,
+                                rvalue,
+                                d.mipsolver().row_upper(i),
+                                &act,
+                                d.activitymininf_[iu],
+                                &mut changedbounds[2 * start..],
+                            );
+                            d.prop_row_num_changed_bounds_[k].0 = n;
+                            recompute_cap_threshold = true;
+                        }
+
+                        if !d.is_row_lower_redundant(i) {
+                            d.activitymax_[iu].renormalize();
+                            let act = d.activitymax_[iu];
+                            let off = 2 * start + d.prop_row_num_changed_bounds_[k].0 as usize;
+                            let n = d.propagate_row_lower(
+                                rindex,
+                                rvalue,
+                                d.mipsolver().row_lower(i),
+                                &act,
+                                d.activitymaxinf_[iu],
+                                &mut changedbounds[off..],
+                            );
+                            d.prop_row_num_changed_bounds_[k].1 = n;
+                            recompute_cap_threshold = true;
+                        }
+
+                        if recompute_cap_threshold {
+                            d.recompute_capacity_threshold(i);
+                        }
+                    }
+
+                    for k in 0..numproprows {
+                        let i = propagateinds[k];
+                        let (first, second) = d.prop_row_num_changed_bounds_[k];
+
+                        if first != 0 {
+                            let start = 2 * md.ar_start_[i as usize];
+                            let end = start + first;
+                            let mut j = start;
+                            while j != end && !d.infeasible_ {
+                                d.change_bound(changedbounds[j as usize], Reason::model_row_upper(i));
+                                j += 1;
+                            }
+                            if d.infeasible_ {
+                                break;
+                            }
+                        }
+                        if second != 0 {
+                            let start = 2 * md.ar_start_[i as usize] + first;
+                            let end = start + second;
+                            let mut j = start;
+                            while j != end && !d.infeasible_ {
+                                d.change_bound(changedbounds[j as usize], Reason::model_row_lower(i));
+                                j += 1;
+                            }
+                            if d.infeasible_ {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                propagateinds.clear();
+            }
+
+            let numpools = d.cutpoolpropagation.len();
+            for cutpool in 0..numpools {
+                let pp: *mut CutpoolPropagation = &mut *d.cutpoolpropagation[cutpool];
+                // SAFETY: the box is owned by the domain and stays in place.
+                let cutpoolprop = unsafe { &mut *pp };
+                if cutpoolprop.propagatecutinds_.is_empty() {
+                    continue;
+                }
+                std::mem::swap(&mut propagateinds, &mut cutpoolprop.propagatecutinds_);
+
+                let numproprows = propagateinds.len();
+                for &cut in &propagateinds {
+                    cutpoolprop.propagatecutflags_[cut as usize] &= 2;
+                }
+
+                if !d.infeasible_ {
+                    d.prop_row_num_changed_bounds_.clear();
+                    d.prop_row_num_changed_bounds_.resize(numproprows, (0, 0));
+
+                    let pool = cutpoolprop.cp();
+                    for k in 0..numproprows {
+                        let i = propagateinds[k];
+                        let iu = i as usize;
+                        // first check if cut is marked as deleted
+                        if cutpoolprop.propagatecutflags_[iu] & 2 != 0 {
+                            continue;
+                        }
+                        let (rindex, rvalue) = pool.get_cut(i);
+                        cutpoolprop.activitycuts_[iu].renormalize();
+                        let act = cutpoolprop.activitycuts_[iu];
+                        let off = pool.get_matrix().get_row_start(i) as usize;
+                        let n = d.propagate_row_upper(
+                            rindex,
+                            rvalue,
+                            pool.get_rhs()[iu],
+                            &act,
+                            cutpoolprop.activitycutsinf_[iu],
+                            &mut changedbounds[off..],
+                        );
+                        d.prop_row_num_changed_bounds_[k].0 = n;
+                        cutpoolprop.recompute_capacity_threshold(i);
+                    }
+
+                    for k in 0..numproprows {
+                        let i = propagateinds[k];
+                        let first = d.prop_row_num_changed_bounds_[k].0;
+                        if first != 0 {
+                            pool.reset_age(i, d.md().parallel_lock_active());
+                            let start = pool.get_matrix().get_row_start(i);
+                            let end = start + first;
+                            let mut j = start;
+                            while j != end && !d.infeasible_ {
+                                d.change_bound(changedbounds[j as usize], Reason::cut(cutpool as HighsInt, i));
+                                j += 1;
+                            }
+                        }
+                        if d.infeasible_ {
+                            break;
+                        }
+                    }
+                }
+
+                propagateinds.clear();
+            }
+
+            if !d.infeasible_ && d.dual_fix_probing_propagation.is_active() {
+                let dp: *mut DualFixProbingPropagation = &mut d.dual_fix_probing_propagation;
+                // SAFETY: a field of the domain, which stays in place.
+                unsafe { (*dp).propagate() };
+            }
+            if !d.infeasible_ && d.dual_fix_probing_propagation.is_enabled() && !d.have_propagation_rows() {
+                let dp: *mut DualFixProbingPropagation = &mut d.dual_fix_probing_propagation;
+                unsafe { (*dp).propagate_zero_costs() };
+            }
+        }
+
+        true
     }
 }
 
