@@ -102,13 +102,129 @@ pub fn assess_user_col_values(
     todo!("assessUserColValues")
 }
 
-/// `formSimplexLpBasisAndFactor` (simplex's, declared here by simplex; todo!()
-/// until simplex ports it with considerScaling and accommodateAlienBasis)
+fn form_simplex_lp_basis_and_factor_return(
+    return_status: crate::lp_data::highs_status::HighsStatus,
+    solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
+) -> crate::lp_data::highs_status::HighsStatus {
+    let lp = solver_object.lp();
+    let ekk_lp = &mut solver_object.ekk_instance().lp_;
+    if lp.is_moved_ {
+        lp.move_back_lp_and_unapply_scaling(ekk_lp);
+    }
+    return_status
+}
+
+/// `formSimplexLpBasisAndFactor`, ported by simplex. Ideally forms a
+/// SimplexBasis from the HighsBasis in the solver object; with
+/// only_from_known_basis false the basis is completed with logicals if it
+/// is rank deficient.
 pub fn form_simplex_lp_basis_and_factor(
     solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
     only_from_known_basis: bool,
 ) -> crate::lp_data::highs_status::HighsStatus {
-    todo!()
+    use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
+    let mut return_status = HighsStatus::kOk;
+    let lp = solver_object.lp();
+    let basis = solver_object.basis();
+    let options = solver_object.options();
+    let ekk_instance = solver_object.ekk_instance();
+    lp.ensure_colwise();
+    let passed_scaled = lp.is_scaled_;
+    if !passed_scaled {
+        crate::lp_data::highs_lp_utils::consider_scaling(options, lp);
+    }
+    let check_basis = basis.alien || (!basis.valid && basis.useful);
+    if check_basis {
+        basis.alien = true;
+        debug_assert!(!only_from_known_basis);
+        accommodate_alien_basis(solver_object);
+        basis.alien = false;
+        if !passed_scaled {
+            lp.unapply_scale();
+        }
+        debug_assert!(lp.is_scaled_ == passed_scaled);
+        return HighsStatus::kOk;
+    }
+    ekk_instance.move_lp(solver_object);
+    if !ekk_instance.status_.has_basis {
+        let call_status = ekk_instance.set_basis_from(basis);
+        return_status = interpret_call_status(&options.log_options, call_status, return_status, "setBasis");
+        if return_status == HighsStatus::kError {
+            return form_simplex_lp_basis_and_factor_return(return_status, solver_object);
+        }
+    }
+    debug_assert!(ekk_instance.status_.has_basis);
+    let call_status = ekk_instance.initialise_simplex_lp_basis_and_factor(only_from_known_basis);
+    if call_status != HighsStatus::kOk {
+        return form_simplex_lp_basis_and_factor_return(HighsStatus::kError, solver_object);
+    }
+    form_simplex_lp_basis_and_factor_return(HighsStatus::kOk, solver_object)
+}
+
+/// `accommodateAlienBasis`, ported by simplex with formSimplexLpBasisAndFactor
+pub fn accommodate_alien_basis(solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject) {
+    use crate::util::h_factor::HFactor;
+    use crate::util::h_factor_const::{kDefaultPivotThreshold, kDefaultPivotTolerance};
+    let lp = solver_object.lp();
+    let basis = solver_object.basis();
+    let options = solver_object.options();
+    debug_assert!(basis.alien);
+    let num_row = lp.num_row_;
+    let num_col = lp.num_col_;
+    debug_assert!(basis.col_status.len() as HighsInt >= num_col);
+    debug_assert!(basis.row_status.len() as HighsInt >= num_row);
+    let mut basic_index: Vec<HighsInt> = Vec::new();
+    for i_col in 0..num_col {
+        if basis.col_status[i_col as usize] == HighsBasisStatus::kBasic {
+            basic_index.push(i_col);
+        }
+    }
+    for i_row in 0..num_row {
+        if basis.row_status[i_row as usize] == HighsBasisStatus::kBasic {
+            basic_index.push(num_col + i_row);
+        }
+    }
+    let mut num_basic_variables = basic_index.len() as HighsInt;
+    let mut factor = HFactor::default();
+    factor.setup_general(
+        &lp.a_matrix_,
+        num_basic_variables,
+        basic_index.as_mut_ptr(),
+        kDefaultPivotThreshold,
+        kDefaultPivotTolerance,
+        kHighsDebugLevelMin,
+        Some(&options.log_options),
+    );
+    let rank_deficiency = factor.build(None);
+    debug_assert!(rank_deficiency >= 0);
+    for s in basis.col_status[..num_col as usize].iter_mut() {
+        if *s == HighsBasisStatus::kBasic {
+            *s = HighsBasisStatus::kNonbasic;
+        }
+    }
+    for s in basis.row_status[..num_row as usize].iter_mut() {
+        if *s == HighsBasisStatus::kBasic {
+            *s = HighsBasisStatus::kNonbasic;
+        }
+    }
+    let use_basic_variables = std::cmp::min(num_row, num_basic_variables);
+    num_basic_variables = 0;
+    for i_row in 0..use_basic_variables as usize {
+        let i_var = basic_index[i_row];
+        if i_var < num_col {
+            basis.col_status[i_var as usize] = HighsBasisStatus::kBasic;
+        } else {
+            basis.row_status[(i_var - num_col) as usize] = HighsBasisStatus::kBasic;
+        }
+        num_basic_variables += 1;
+    }
+    let num_missing = num_row - num_basic_variables;
+    for k in 0..num_missing {
+        let i_row = factor.row_with_no_pivot[(rank_deficiency + k) as usize];
+        basis.row_status[i_row as usize] = HighsBasisStatus::kBasic;
+        num_basic_variables += 1;
+    }
+    debug_assert!(num_basic_variables == num_row);
 }
 
 /// `isBasisConsistent` (ported by factor, for Highs::setBasis/readBasis)
