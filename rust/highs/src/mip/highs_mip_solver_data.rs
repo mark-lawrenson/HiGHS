@@ -21,7 +21,8 @@ use crate::mip::highs_mip_worker::HighsMipWorker;
 use crate::mip::highs_node_queue::HighsNodeQueue;
 use crate::mip::highs_objective_function::HighsObjectiveFunction;
 use crate::mip::highs_primal_heuristics::HighsPrimalHeuristics;
-use crate::mip::highs_pseudocost::HighsPseudocost;
+use crate::mip::highs_pseudocost::{HighsPseudocost, HighsPseudocostInitialization};
+use crate::lp_data::h_const::HighsBasisStatus;
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
 use crate::mip::highs_separation::HighsSeparation;
 use crate::parallel::highs_parallel::TaskGroup;
@@ -893,7 +894,30 @@ impl HighsMipSolverData {
         };
     }
     pub fn basis_transfer(&mut self) {
-        todo!("HighsMipSolverData::basisTransfer")
+        // if a root basis is given, construct a basis for the root LP from
+        // in the reduced problem space after presolving
+        let ms = self.mipsolver();
+        if !ms.rootbasis.is_null() {
+            // SAFETY: performRestart keeps the basis alive while it is set.
+            let rootbasis = unsafe { &*ms.rootbasis };
+            let num_row = ms.num_row() as usize;
+            let num_col = ms.num_col() as usize;
+            self.firstrootbasis.col_status = vec![HighsBasisStatus::kNonbasic; num_col];
+            self.firstrootbasis.row_status = vec![HighsBasisStatus::kNonbasic; num_row];
+            self.firstrootbasis.valid = true;
+            self.firstrootbasis.alien = true;
+            self.firstrootbasis.useful = true;
+
+            for i in self.post_solve_stack.get_orig_rows() {
+                let status = rootbasis.row_status[self.post_solve_stack.get_orig_row_index(i) as usize];
+                self.firstrootbasis.row_status[i as usize] = status;
+            }
+
+            for i in self.post_solve_stack.get_orig_cols() {
+                let status = rootbasis.col_status[self.post_solve_stack.get_orig_col_index(i) as usize];
+                self.firstrootbasis.col_status[i as usize] = status;
+            }
+        }
     }
     pub fn check_obj_integrality(&mut self) {
         todo!("HighsMipSolverData::checkObjIntegrality")
@@ -1625,7 +1649,161 @@ impl HighsMipSolverData {
                     / self.numintegercols as f64)
     }
     pub fn perform_restart(&mut self) {
-        todo!("HighsMipSolverData::performRestart")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &mut *self.mipsolver };
+        let mut root_basis = HighsBasis::default();
+        let pscostinit = HighsPseudocostInitialization::new_postsolve(
+            &self.pseudocosts[0],
+            ms.options().mip_pscost_minreliable,
+            &self.post_solve_stack,
+        );
+
+        ms.pscostinit = &pscostinit;
+        self.num_restarts += 1;
+        self.num_leaves_before_run = self.num_leaves;
+        self.num_nodes_before_run = self.num_nodes;
+        self.total_lp_iterations_before_run = self.total_lp_iterations;
+        self.heuristic_lp_iterations_before_run = self.heuristic_lp_iterations;
+        self.sepa_lp_iterations_before_run = self.sepa_lp_iterations;
+        self.sb_lp_iterations_before_run = self.sb_lp_iterations;
+        let num_lp_rows = self.lps[0].get_lp().num_row_;
+        let num_model_rows = ms.num_row();
+        let num_cuts = num_lp_rows - num_model_rows;
+        self.post_solve_stack.append_cuts_to_model(num_cuts);
+        let integrality = std::mem::take(&mut self.presolved_model.integrality_);
+        let offset = self.presolved_model.offset_;
+        self.presolved_model = self.lps[0].get_lp().clone();
+        self.presolved_model.offset_ = offset;
+        self.presolved_model.integrality_ = integrality;
+
+        let basis = &self.firstrootbasis;
+        if basis.valid {
+            // if we have a basis after solving the root LP, we expand it to the
+            // original space so that it can be used for constructing a starting
+            // basis for the presolved model after the restart
+            root_basis.col_status.resize(self.post_solve_stack.get_next_col_index() as usize, HighsBasisStatus::default());
+            root_basis.row_status.resize(self.post_solve_stack.get_next_row_index() as usize, HighsBasisStatus::kBasic);
+            root_basis.valid = true;
+            root_basis.useful = true;
+
+            for i in 0..basis.col_status.len() {
+                root_basis.col_status[self.post_solve_stack.get_orig_col_index(i as HighsInt) as usize] = basis.col_status[i];
+            }
+
+            for i in 0..basis.row_status.len() {
+                root_basis.row_status[self.post_solve_stack.get_orig_row_index(i as HighsInt) as usize] = basis.row_status[i];
+            }
+
+            ms.rootbasis = &root_basis;
+        }
+
+        // Transform the reference of the objective limit and lower/upper
+        // bounds to the original model, since offset will generally change
+        // in presolve. Bound changes are transitory, so no real gap change,
+        // and no update to P-D integral is necessary
+        let model_offset = ms.model().offset_;
+        self.upper_limit += model_offset;
+        self.optimality_limit += model_offset;
+
+        self.upper_bound += model_offset;
+        self.lower_bound += model_offset;
+
+        // remove the current incumbent. Any incumbent is already transformed
+        // into the original space and kept there
+        self.incumbent.clear();
+        self.pruned_treeweight = HighsCDouble::from(0.0);
+        self.nodequeue.clear();
+        self.global_orbits = None;
+
+        // Need to be able to set presolve reduction limit separately when
+        // restarting - so that bugs in presolve restart can be investigated
+        // independently (see #1553)
+        //
+        // However, when restarting, presolve is (naturally) applied to the
+        // presolved problem, so have to control the number of _further_
+        // presolve reductions
+        //
+        // The number of further presolve reductions must be positive,
+        // otherwise the MIP solver cycles, hence
+        // restart_presolve_reduction_limit cannot be zero
+        let num_reductions = self.post_solve_stack.num_reductions() as HighsInt;
+        let restart_presolve_reduction_limit = ms.options().restart_presolve_reduction_limit;
+        debug_assert!(restart_presolve_reduction_limit != 0);
+        let further_presolve_reduction_limit =
+            if restart_presolve_reduction_limit >= 0 { num_reductions + restart_presolve_reduction_limit } else { -1 };
+        self.run_mip_presolve(further_presolve_reduction_limit);
+
+        if ms.modelstatus_ != HighsModelStatus::kNotset {
+            // transform the objective limit to the current model
+            let model_offset = ms.model().offset_;
+            self.upper_limit -= model_offset;
+            self.optimality_limit -= model_offset;
+
+            if ms.modelstatus_ == HighsModelStatus::kOptimal {
+                self.upper_bound = 0.0;
+                self.transform_new_integer_feasible_solution(&[], true);
+            } else {
+                self.upper_bound -= model_offset;
+            }
+
+            // lower_bound still relates to the original model, and the offset
+            // is never applied, since MIP solving is complete, and
+            // lower_bound is set to upper_bound, so apply the offset now, so
+            // that housekeeping in updatePrimalDualIntegral is correct
+            self.lower_bound -= model_offset;
+
+            // There must be a gap change, since it's now zero, so always call
+            // updatePrimalDualIntegral (unless solving a sub-MIP)
+            //
+            // Surely there must be a lower bound change
+            let not_optimal = ms.modelstatus_ != HighsModelStatus::kOptimal;
+            self.update_lower_bound(self.upper_bound, true, not_optimal);
+            if ms.solution_objective_ != kHighsInf && ms.modelstatus_ == HighsModelStatus::kInfeasible {
+                ms.modelstatus_ = HighsModelStatus::kOptimal;
+            }
+            // the C++ leaves pscostinit and rootbasis pointing at its locals
+            // here; neither is read before the next restart sets them
+            ms.pscostinit = std::ptr::null();
+            if std::ptr::eq(ms.rootbasis, &root_basis) {
+                ms.rootbasis = std::ptr::null();
+            }
+            return;
+        }
+        // Bounds are currently in the original space since presolve will have
+        // changed offset_
+        self.run_setup();
+        if ms.terminate() {
+            ms.pscostinit = std::ptr::null();
+            if std::ptr::eq(ms.rootbasis, &root_basis) {
+                ms.rootbasis = std::ptr::null();
+            }
+            return;
+        }
+
+        self.post_solve_stack.remove_cuts_from_model(num_cuts);
+
+        // Ensure master worker is pointing to the correct cut and conflict pools
+        if !self.workers.is_empty() {
+            let cutpool: *mut HighsCutPool = &mut *self.cutpools[0];
+            let conflictpool: *mut HighsConflictPool = &mut *self.conflictpools[0];
+            let domain: *mut HighsDomain = &mut *self.domains[0];
+            let pseudocost: *mut HighsPseudocost = &mut *self.pseudocosts[0];
+            let (ub, ul, ol) = (self.upper_bound, self.upper_limit, self.optimality_limit);
+            let w = &mut self.workers[0];
+            w.set_cut_pool(cutpool);
+            w.set_conflict_pool(conflictpool);
+            w.set_global_domain(domain);
+            w.set_pseudocost(pseudocost);
+            w.upper_bound = ub;
+            w.upper_limit = ul;
+            w.optimality_limit = ol;
+        }
+
+        // remove the pointer into the stack-space of this function
+        if std::ptr::eq(ms.rootbasis, &root_basis) {
+            ms.rootbasis = std::ptr::null();
+        }
+        ms.pscostinit = std::ptr::null();
     }
     pub fn check_solution(&self, solution: &[f64]) -> bool {
         let ms = self.mipsolver();

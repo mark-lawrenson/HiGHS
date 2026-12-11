@@ -60,8 +60,51 @@ impl HighsPseudocostInitialization {
         s
     }
 
-    // HighsPseudocostInitialization(pscost, maxCount, postsolveStack) is
-    // `new_with_postsolve_stack`; it is added with the presolve types.
+    /// `HighsPseudocostInitialization(pscost, maxCount, postsolveStack)`:
+    /// the statistics of `pscost` in the columns of the original model.
+    pub fn new_postsolve(
+        pscost: &HighsPseudocost,
+        maxCount: HighsInt,
+        postsolve_stack: &crate::presolve::highs_postsolve_stack::HighsPostsolveStack,
+    ) -> Self {
+        let n = postsolve_stack.get_orig_num_col() as usize;
+        let mut s = HighsPseudocostInitialization {
+            pseudocostup: vec![0.0; n],
+            pseudocostdown: vec![0.0; n],
+            nsamplesup: vec![0; n],
+            nsamplesdown: vec![0; n],
+            inferencesup: vec![0.0; n],
+            inferencesdown: vec![0.0; n],
+            ninferencesup: vec![0; n],
+            ninferencesdown: vec![0; n],
+            conflictscoreup: vec![0.0; n],
+            conflictscoredown: vec![0.0; n],
+            cost_total: pscost.cost_total,
+            inferences_total: pscost.inferences_total,
+            conflict_avg_score: pscost.conflict_avg_score,
+            nsamplestotal: 1i64.min(pscost.nsamplestotal),
+            ninferencestotal: 1i64.min(pscost.ninferencestotal),
+        };
+
+        let ncols = pscost.pseudocostup.len() as HighsInt;
+        s.conflict_avg_score /= ncols as f64 * pscost.conflict_weight;
+
+        for i in postsolve_stack.get_orig_cols() {
+            let o = postsolve_stack.get_orig_col_index(i) as usize;
+            let i = i as usize;
+            s.pseudocostup[o] = pscost.pseudocostup[i];
+            s.pseudocostdown[o] = pscost.pseudocostdown[i];
+            s.nsamplesup[o] = maxCount.min(pscost.nsamplesup[i]);
+            s.nsamplesdown[o] = maxCount.min(pscost.nsamplesdown[i]);
+            s.inferencesup[o] = pscost.inferencesup[i];
+            s.inferencesdown[o] = pscost.inferencesdown[i];
+            s.ninferencesup[o] = 1;
+            s.ninferencesdown[o] = 1;
+            s.conflictscoreup[o] = pscost.conflictscoreup[i] / pscost.conflict_weight;
+            s.conflictscoredown[o] = pscost.conflictscoredown[i] / pscost.conflict_weight;
+        }
+        s
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
