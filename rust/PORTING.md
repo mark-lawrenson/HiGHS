@@ -44,6 +44,14 @@ What that takes:
 - The task scheduler (`parallel/`) is ported with its semantics. With one thread it
   must give exactly the serial result; the benchmark times one thread.
 
+### Deviations to revisit when climbing on speed
+
+- HiPO (`ipm/hipo/factorhighs`): the tree and node parallelism of the factorisation
+  (`Factorise::processTreeParallel`, `dgemmParallel`) and of the solves
+  (`HybridSolveHandler` forward, backward and diagonal tasks) run serially, in the order
+  the C++ spawns its tasks. Each task's result does not depend on the order, so the
+  answer is the C++'s with any number of threads; only the speed differs.
+
 ## Conventions
 
 - Module tree: one Rust file per C++ stem, in the mirrored directory, already
