@@ -48,7 +48,9 @@ impl<T, F: Fn() -> T> HighsCombinable<T, F> {
         }
     }
 
-    /// As in the C++, this combines the first two copies only
+    /// As in the C++, this combines the first two copies only. The copies it
+    /// moves from stay initialized (the C++ moved-from objects, here
+    /// `T::default()`), so a later `combine_each` still visits them.
     pub fn combine<C: FnMut(T, T) -> T>(&mut self, mut combine: C) -> T
     where
         T: Default,
@@ -57,7 +59,7 @@ impl<T, F: Fn() -> T> HighsCombinable<T, F> {
         let n = self.thread_copies.len();
         let mut i = 0;
         while i < n {
-            if let Some(d) = self.thread_copies[i].get_mut().take() {
+            if let Some(d) = self.thread_copies[i].get_mut().as_mut().map(std::mem::take) {
                 combined = d;
                 break;
             }
@@ -65,7 +67,7 @@ impl<T, F: Fn() -> T> HighsCombinable<T, F> {
         }
         i += 1;
         while i < n {
-            if let Some(d) = self.thread_copies[i].get_mut().take() {
+            if let Some(d) = self.thread_copies[i].get_mut().as_mut().map(std::mem::take) {
                 combined = combine(combined, d);
                 break;
             }
