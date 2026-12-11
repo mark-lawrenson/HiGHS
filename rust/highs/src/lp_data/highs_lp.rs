@@ -150,10 +150,11 @@ impl HighsLp {
         todo!()
     }
     pub fn set_matrix_dimensions(&mut self) {
-        todo!()
+        self.a_matrix_.num_col_ = self.num_col_;
+        self.a_matrix_.num_row_ = self.num_row_;
     }
     pub fn set_format(&mut self, format: MatrixFormat) {
-        todo!()
+        self.a_matrix_.set_format(format);
     }
     pub fn set_empty_colwise(&mut self, num_col: HighsInt) {
         self.a_matrix_.set_empty_colwise(num_col);
@@ -177,7 +178,8 @@ impl HighsLp {
         todo!()
     }
     pub fn reset_scale(&mut self) {
-        todo!()
+        // Should allow user-supplied scale to be retained
+        self.clear_scale();
     }
     pub fn clear_scale(&mut self) {
         self.scale_.strategy = kSimplexScaleStrategyOff;
@@ -229,10 +231,187 @@ impl HighsLp {
         self.row_hash_.clear();
     }
     pub fn legal_dimensions(&self, message: &str, log_options: &HighsLogOptions) -> bool {
-        todo!()
+        use crate::io::highs_io::highs_log_user;
+        let mut ok = true;
+        let num_col = self.num_col_;
+        let num_row = self.num_row_;
+        let err = |m: String| highs_log_user(log_options, HighsLogType::kError, &m);
+        if !(num_col >= 0) {
+            err(format!("LP dimension validation ({}) fails on num_col = {} >= 0\n", message, num_col));
+        }
+        ok = num_col >= 0 && ok;
+        if !(num_row >= 0) {
+            err(format!("LP dimension validation ({}) fails on num_row = {} >= 0\n", message, num_row));
+        }
+        ok = num_row >= 0 && ok;
+        if !ok {
+            return ok;
+        }
+
+        let col_cost_size = self.col_cost_.len() as HighsInt;
+        let col_lower_size = self.col_lower_.len() as HighsInt;
+        let col_upper_size = self.col_upper_.len() as HighsInt;
+        let col_names_size = self.col_names_.len() as HighsInt;
+        let integrality_size = self.integrality_.len() as HighsInt;
+        let legal_col_cost_size = col_cost_size >= num_col;
+        let legal_col_lower_size = col_lower_size >= num_col;
+        let legal_col_upper_size = col_upper_size >= num_col;
+        let legal_col_names_size = col_names_size == 0 || col_names_size >= num_col;
+        let legal_integrality_size = integrality_size == 0 || integrality_size >= num_col;
+        if !legal_col_cost_size {
+            err(format!(
+                "LP dimension validation ({}) fails on col_cost_.size() = {} < {} = num_col\n",
+                message, col_cost_size, num_col
+            ));
+        }
+        ok = legal_col_cost_size && ok;
+        if !legal_col_lower_size {
+            err(format!(
+                "LP dimension validation ({}) fails on col_lower_.size() = {} < {} = num_col\n",
+                message, col_lower_size, num_col
+            ));
+        }
+        ok = legal_col_lower_size && ok;
+        if !legal_col_upper_size {
+            err(format!(
+                "LP dimension validation ({}) fails on col_upper_.size() = {} < {} = num_col\n",
+                message, col_upper_size, num_col
+            ));
+        }
+        ok = legal_col_upper_size && ok;
+        if !legal_integrality_size {
+            err(format!(
+                "LP dimension validation ({}) fails on integrality_.size() = {} < {} = num_col\n",
+                message, integrality_size, num_col
+            ));
+        }
+        ok = legal_integrality_size && ok;
+        if !legal_col_names_size {
+            err(format!(
+                "LP dimension validation ({}) fails on col_names_.size() = {} < {} = num_col\n",
+                message, col_names_size, num_col
+            ));
+        }
+        ok = legal_col_names_size && ok;
+
+        let legal_format =
+            self.a_matrix_.format_ == MatrixFormat::kColwise || self.a_matrix_.format_ == MatrixFormat::kRowwise;
+        if !legal_format {
+            err(format!("LP dimension validation ({}) fails on a_matrix_.format\n", message));
+        }
+        ok = legal_format && ok;
+        let legal_matrix_dimensions = self.a_matrix_.legal_dimensions(log_options);
+        if !legal_matrix_dimensions {
+            err(format!("LP dimension validation ({}) fails on a_matrix dimensions\n", message));
+        }
+        ok = legal_matrix_dimensions && ok;
+
+        let row_lower_size = self.row_lower_.len() as HighsInt;
+        let row_upper_size = self.row_upper_.len() as HighsInt;
+        let row_names_size = self.row_names_.len() as HighsInt;
+        let legal_row_lower_size = row_lower_size >= num_row;
+        let legal_row_upper_size = row_upper_size >= num_row;
+        let legal_row_names_size = row_names_size == 0 || row_names_size >= num_row;
+        if !legal_row_lower_size {
+            err(format!(
+                "LP dimension validation ({}) fails on row_lower_.size() = {} < {} = num_row\n",
+                message, row_lower_size, num_row
+            ));
+        }
+        ok = legal_row_lower_size && ok;
+        if !legal_row_upper_size {
+            err(format!(
+                "LP dimension validation ({}) fails on row_upper_.size() = {} < {} = num_row\n",
+                message, row_upper_size, num_row
+            ));
+        }
+        ok = legal_row_upper_size && ok;
+        if !legal_row_names_size {
+            err(format!(
+                "LP dimension validation ({}) fails on row_names_.size() = {} < {} = num_row\n",
+                message, row_names_size, num_row
+            ));
+        }
+        ok = legal_row_names_size && ok;
+
+        let legal_a_matrix_num_col = self.a_matrix_.num_col_ == num_col;
+        let legal_a_matrix_num_row = self.a_matrix_.num_row_ == num_row;
+        if !legal_a_matrix_num_col {
+            err(format!(
+                "LP dimension validation ({}) fails on a_matrix.num_col_ = {} != {} = num_col\n",
+                message, self.a_matrix_.num_col_, num_col
+            ));
+        }
+        ok = legal_a_matrix_num_col && ok;
+        if !legal_a_matrix_num_row {
+            err(format!(
+                "LP dimension validation ({}) fails on a_matrix.num_row_ = {} != {} = num_row\n",
+                message, self.a_matrix_.num_row_, num_row
+            ));
+        }
+        ok = legal_a_matrix_num_row && ok;
+        ok
     }
     pub fn trim_dimensions(&mut self, log_options: &HighsLogOptions) -> HighsStatus {
-        todo!()
+        use crate::io::highs_io::{highs_int_to_plural, highs_log_user};
+        let num_col = self.num_col_ as usize;
+        let num_row = self.num_row_ as usize;
+        let mut status = HighsStatus::kOk;
+        let mut lp_name = String::new();
+        if !self.model_name_.is_empty() {
+            lp_name = self.model_name_.clone();
+            if !self.origin_name_.is_empty() {
+                lp_name += "+";
+                lp_name += &self.origin_name_;
+            }
+            lp_name += " ";
+        } else if !self.origin_name_.is_empty() {
+            lp_name = self.origin_name_.clone() + " ";
+        }
+        let mut log_trimming = |trimmed: usize, name: &str| {
+            if trimmed == 0 {
+                return;
+            }
+            let trimmed = trimmed as HighsInt;
+            highs_log_user(
+                log_options,
+                HighsLogType::kWarning,
+                &format!(
+                    "Trimmed {} excess entr{} from {}HighsLp data member {}\n",
+                    trimmed,
+                    highs_int_to_plural(trimmed, true),
+                    lp_name,
+                    name
+                ),
+            );
+            status = HighsStatus::kWarning;
+        };
+        fn trim_vec<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> usize {
+            let t = v.len().wrapping_sub(n);
+            if t != 0 {
+                v.resize(n, T::default());
+            }
+            t
+        }
+        log_trimming(trim_vec(&mut self.col_cost_, num_col), "col_cost_");
+        log_trimming(trim_vec(&mut self.col_lower_, num_col), "col_lower_");
+        log_trimming(trim_vec(&mut self.col_upper_, num_col), "col_upper_");
+        log_trimming(trim_vec(&mut self.row_lower_, num_row), "row_lower_");
+        log_trimming(trim_vec(&mut self.row_upper_, num_row), "row_upper_");
+        if !self.col_names_.is_empty() {
+            log_trimming(trim_vec(&mut self.col_names_, num_col), "col_names_");
+        }
+        if !self.row_names_.is_empty() {
+            log_trimming(trim_vec(&mut self.row_names_, num_row), "row_names_");
+        }
+        if !self.integrality_.is_empty() {
+            log_trimming(trim_vec(&mut self.integrality_, num_col), "integrality_");
+        }
+        let matrix_trim_status = self.a_matrix_.trim_dimensions(log_options);
+        if matrix_trim_status == HighsStatus::kWarning {
+            return matrix_trim_status;
+        }
+        status
     }
     pub fn assess(&mut self, options: &HighsOptions) -> HighsStatus {
         todo!()

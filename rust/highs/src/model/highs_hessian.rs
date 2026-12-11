@@ -120,10 +120,34 @@ impl HighsHessian {
         todo!()
     }
     pub fn legal_dimensions(&self, log_options: &HighsLogOptions) -> bool {
-        todo!()
+        debug_assert!(!self.is_oracle());
+        let hessian_p_end: Vec<HighsInt> = Vec::new();
+        crate::util::highs_matrix_utils::legal_matrix_dimensions(
+            log_options,
+            "HighsHessian",
+            &self.name_,
+            self.dim_,
+            false,
+            &self.start_,
+            &hessian_p_end,
+            &self.index_,
+            &self.value_,
+        )
     }
     pub fn trim_dimensions(&mut self, log_options: &HighsLogOptions) -> HighsStatus {
-        todo!()
+        debug_assert!(!self.is_oracle());
+        let mut hessian_p_end: Vec<HighsInt> = Vec::new();
+        crate::util::highs_matrix_utils::trim_matrix_dimensions(
+            log_options,
+            "HighsHessian",
+            &self.name_,
+            self.dim_,
+            false,
+            &mut self.start_,
+            &mut hessian_p_end,
+            &mut self.index_,
+            &mut self.value_,
+        )
     }
     pub fn assess(&mut self, options: &HighsOptions, col_names: Option<&[String]>) -> HighsStatus {
         todo!()

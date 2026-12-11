@@ -712,7 +712,18 @@ impl HighsSparseMatrix {
 
     /// `assess(const HighsOptions&, bool structure_only = false)`
     pub fn assess(&mut self, options: &HighsOptions, structure_only: bool) -> HighsStatus {
-        todo!()
+        let sum_duplicates = false;
+        let small_matrix_value = if structure_only { 0.0 } else { options.small_matrix_value };
+        let large_matrix_value =
+            if structure_only { crate::lp_data::h_const::kHighsInf } else { options.large_matrix_value };
+        self.assess_with_log_options(
+            &options.log_options,
+            small_matrix_value,
+            large_matrix_value,
+            sum_duplicates,
+            None,
+            None,
+        )
     }
     /// `assess(const HighsLogOptions&, small, large, sum_duplicates, col_names, row_names)`
     pub fn assess_with_log_options(
@@ -724,7 +735,27 @@ impl HighsSparseMatrix {
         col_names: Option<&[String]>,
         row_names: Option<&[String]>,
     ) -> HighsStatus {
-        todo!()
+        debug_assert!(self.format_ok());
+        let vec_dim = self.vec_dim();
+        let num_vec = self.num_vec();
+        let partitioned = self.format_ == MatrixFormat::kRowwisePartitioned;
+        crate::util::highs_matrix_utils::assess_matrix_partitioned(
+            log_options,
+            "HighsSparseMatrix",
+            &self.name_.clone(),
+            vec_dim,
+            num_vec,
+            partitioned,
+            &mut self.start_,
+            &mut self.p_end_,
+            &mut self.index_,
+            &mut self.value_,
+            small_matrix_value,
+            large_matrix_value,
+            sum_duplicates,
+            col_names,
+            row_names,
+        )
     }
     pub fn assess_structure(&mut self, options: &HighsOptions) -> HighsStatus {
         self.assess(options, true)
@@ -1581,10 +1612,32 @@ impl HighsSparseMatrix {
         }
     }
     pub fn legal_dimensions(&self, log_options: &HighsLogOptions) -> bool {
-        todo!()
+        crate::util::highs_matrix_utils::legal_matrix_dimensions(
+            log_options,
+            "HighsSparseMatrix",
+            &self.name_,
+            self.num_vec(),
+            self.format_ == MatrixFormat::kRowwisePartitioned,
+            &self.start_,
+            &self.p_end_,
+            &self.index_,
+            &self.value_,
+        )
     }
     pub fn trim_dimensions(&mut self, log_options: &HighsLogOptions) -> HighsStatus {
-        todo!()
+        let num_vec = self.num_vec();
+        let partitioned = self.format_ == MatrixFormat::kRowwisePartitioned;
+        crate::util::highs_matrix_utils::trim_matrix_dimensions(
+            log_options,
+            "HighsSparseMatrix",
+            &self.name_,
+            num_vec,
+            partitioned,
+            &mut self.start_,
+            &mut self.p_end_,
+            &mut self.index_,
+            &mut self.value_,
+        )
     }
 
     // private in C++

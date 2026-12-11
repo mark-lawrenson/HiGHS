@@ -48,7 +48,19 @@ impl HighsModel {
         self.lp_.has_mods()
     }
     pub fn lp_hessian_dimensions_compatible(&self, log_options: &HighsLogOptions) -> HighsStatus {
-        todo!()
+        if !self.hessian_.is_empty() && self.lp_.num_col_ < self.hessian_.dim() {
+            crate::io::highs_io::highs_log_user(
+                log_options,
+                crate::lp_data::h_const::HighsLogType::kError,
+                &format!(
+                    "HighsModel: LP column dimension = {} is less than Hessian dimension = {}\n",
+                    self.lp_.num_col_,
+                    self.hessian_.dim()
+                ),
+            );
+            return HighsStatus::kError;
+        }
+        HighsStatus::kOk
     }
     pub fn assess(&mut self, options: &HighsOptions) -> HighsStatus {
         todo!()

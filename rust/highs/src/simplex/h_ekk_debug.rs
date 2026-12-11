@@ -145,3 +145,50 @@ impl HEkk {
         }
     }
 }
+
+// debugRetainedDataOk, which Highs::returnFromHighs calls, ported by the api
+// thread with simplex's agreement.
+impl HEkk {
+    pub fn debug_retained_data_ok(&self, lp: &HighsLp) -> HighsDebugStatus {
+        use crate::lp_data::highs_debug::debug_debug_to_highs_status;
+        use crate::lp_data::highs_status::HighsStatus;
+        if !self.status_.initialised_for_new_lp || self.options().highs_debug_level < kHighsDebugLevelCostly {
+            return HighsDebugStatus::kNotChecked;
+        }
+        let mut return_status = HighsDebugStatus::kOk;
+        let options = self.options();
+        if self.status_.has_basis {
+            let call_status = self.debug_basis_correct(Some(lp));
+            let basis_correct = debug_debug_to_highs_status(call_status) != HighsStatus::kError;
+            if !basis_correct {
+                crate::io::highs_io::highs_log_dev(
+                    &options.log_options,
+                    HighsLogType::kError,
+                    "Supposed to be a Simplex basis, but incorrect\n",
+                );
+                debug_assert!(basis_correct);
+                return_status = HighsDebugStatus::kLogicalError;
+            }
+        }
+        if self.status_.has_invert {
+            let call_status = self.debug_nla_check_invert("HEkk::debugRetainedDataOk", -1);
+            let invert_ok = debug_debug_to_highs_status(call_status) != HighsStatus::kError;
+            if !invert_ok {
+                crate::io::highs_io::highs_log_dev(
+                    &options.log_options,
+                    HighsLogType::kError,
+                    "Supposed to be a simplex basis inverse, but too inaccurate\n",
+                );
+                debug_assert!(invert_ok);
+                return_status = HighsDebugStatus::kLogicalError;
+            }
+        }
+        return_status
+    }
+
+    /// `debugBasisCorrect` (HEkkDebug.cpp): simplex's to port; reached only at
+    /// highs_debug_level >= kHighsDebugLevelCheap with a basis.
+    pub fn debug_basis_correct(&self, lp: Option<&HighsLp>) -> HighsDebugStatus {
+        todo!()
+    }
+}
