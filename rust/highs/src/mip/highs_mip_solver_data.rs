@@ -30,6 +30,7 @@ use crate::presolve::highs_symmetry::{HighsSymmetries, HighsSymmetryDetection, S
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use std::sync::Arc;
+use crate::util::highs_utils::highs_sparse_transpose;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -353,7 +354,43 @@ impl HighsMipSolverData {
         todo!("HighsMipSolverData::runMipPresolve")
     }
     pub fn setup_domain_propagation(&mut self) {
-        todo!("HighsMipSolverData::setupDomainPropagation")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        let model = ms.model();
+        highs_sparse_transpose(
+            model.num_row_,
+            model.num_col_,
+            &model.a_matrix_.start_,
+            &model.a_matrix_.index_,
+            &model.a_matrix_.value_,
+            &mut self.ar_start_,
+            &mut self.ar_index_,
+            &mut self.ar_value_,
+        );
+
+        *self.pseudocosts[0] = *crate::mip::highs_mip_solver::new_pseudocost(ms);
+
+        // compute the maximal absolute coefficients to filter propagation
+        let nrow = ms.num_row();
+        self.max_abs_row_coef.resize(nrow as usize, 0.0);
+        for i in 0..nrow as usize {
+            let mut maxabsval = 0.0f64;
+
+            let start = self.ar_start_[i];
+            let end = self.ar_start_[i + 1];
+            for j in start..end {
+                let a = self.ar_value_[j as usize].abs();
+                if maxabsval < a {
+                    maxabsval = a;
+                }
+            }
+
+            self.max_abs_row_coef[i] = maxabsval;
+        }
+
+        let fresh = HighsDomain::new(self.mipsolver);
+        self.domains[0].assign_from(&fresh);
+        self.domains[0].compute_row_activities();
     }
     pub fn save_report_mip_solution(&mut self, new_upper_limit: f64) {
         todo!("HighsMipSolverData::saveReportMipSolution")
