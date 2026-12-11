@@ -331,11 +331,46 @@ impl HighsSparseMatrix {
         self.compute_dot(&column.array, use_col)
     }
     /// `computeDot(const std::vector<double>&, use_col)`
+    // compute_dot and collect_aj ported by the factor thread, as agreed
+    // with the coordinator
     pub fn compute_dot(&self, array: &[f64], use_col: HighsInt) -> f64 {
-        todo!()
+        debug_assert!(self.is_colwise());
+        let mut result = 0.0;
+        if use_col < self.num_col_ {
+            let u = use_col as usize;
+            for i_el in self.start_[u] as usize..self.start_[u + 1] as usize {
+                result += array[self.index_[i_el] as usize] * self.value_[i_el];
+            }
+        } else {
+            result = array[(use_col - self.num_col_) as usize];
+        }
+        result
     }
     pub fn collect_aj(&self, column: &mut HVector, use_col: HighsInt, multiplier: f64) {
-        todo!()
+        use crate::lp_data::h_const::{kHighsTiny, kHighsZero};
+        debug_assert!(self.is_colwise());
+        if use_col < self.num_col_ {
+            let u = use_col as usize;
+            for i_el in self.start_[u] as usize..self.start_[u + 1] as usize {
+                let i_row = self.index_[i_el];
+                let value0 = column.array[i_row as usize];
+                let value1 = value0 + multiplier * self.value_[i_el];
+                if value0 == 0.0 {
+                    column.index[column.count as usize] = i_row;
+                    column.count += 1;
+                }
+                column.array[i_row as usize] = if value1.abs() < kHighsTiny { kHighsZero } else { value1 };
+            }
+        } else {
+            let i_row = use_col - self.num_col_;
+            let value0 = column.array[i_row as usize];
+            let value1 = value0 + multiplier;
+            if value0 == 0.0 {
+                column.index[column.count as usize] = i_row;
+                column.count += 1;
+            }
+            column.array[i_row as usize] = if value1.abs() < kHighsTiny { kHighsZero } else { value1 };
+        }
     }
     pub fn legal_dimensions(&self, log_options: &HighsLogOptions) -> bool {
         todo!()
