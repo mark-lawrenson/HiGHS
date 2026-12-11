@@ -39,6 +39,9 @@ use crate::mip::highs_domain::Reason;
 use crate::mip::highs_domain_change::HighsBoundType;
 use crate::pdlp::cupdlp::cupdlp_utils::fmt_g;
 use crate::presolve::highs_symmetry::StabilizerOrbitWorkspace;
+use crate::lp_data::h_const::{kCallbackMipSolution, kHighsIInf, ObjSense};
+use crate::io::highs_io::highs_int_to_plural;
+use crate::parallel::highs_parallel::num_threads;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -755,13 +758,135 @@ impl HighsMipSolverData {
         new_upper_limit
     }
     pub fn more_heuristics_allowed(&self) -> bool {
-        todo!("HighsMipSolverData::moreHeuristicsAllowed")
+        // in the beginning of the search and in sub-MIP heuristics we only allow
+        // what is proportionally for the currently spent effort plus an initial
+        // offset. This is because in a sub-MIP we usually do a truncated search
+        // and therefore should not extrapolate the time we spent for heuristics
+        // as in the other case. Moreover, since we estimate the total effort for
+        // exploring the tree based on the weight of the already pruned nodes, the
+        // estimated effort the is not expected to be a good prediction in the
+        // beginning.
+        let ptw = f64::from(self.pruned_treeweight);
+        if self.mipsolver().submip {
+            return (self.heuristic_lp_iterations as f64) < self.total_lp_iterations as f64 * self.heuristic_effort;
+        } else if self.pruned_treeweight < 1e-3
+            && self.num_leaves - self.num_leaves_before_run < 10
+            && self.num_nodes - self.num_nodes_before_run < 1000
+        {
+            // in the main MIP solver allow an initial offset of 10000 heuristic
+            // LP iterations
+            if (self.heuristic_lp_iterations as f64) < self.total_lp_iterations as f64 * self.heuristic_effort + 10000.0 {
+                return true;
+            }
+        } else if self.heuristic_lp_iterations
+            < 100000 + ((self.total_lp_iterations - self.heuristic_lp_iterations - self.sb_lp_iterations) >> 1)
+        {
+            // compute the node LP iterations in the current run as only those
+            // should be used when estimating the total required LP iterations to
+            // complete the search
+            let heur_iters_curr_run = self.heuristic_lp_iterations - self.heuristic_lp_iterations_before_run;
+            let sb_iters_curr_run = self.sb_lp_iterations - self.sb_lp_iterations_before_run;
+            let node_iters_curr_run =
+                self.total_lp_iterations - self.total_lp_iterations_before_run - heur_iters_curr_run - sb_iters_curr_run;
+            // now estimate the total fraction of LP iterations that we have spent
+            // on heuristics by assuming the node iterations of the current run
+            // will grow proportional to the pruned weight of the current tree and
+            // the iterations spent for anything else are just added as an offset
+            let total_heuristic_effort_estim = self.heuristic_lp_iterations as f64
+                / ((self.total_lp_iterations - node_iters_curr_run) as f64 + node_iters_curr_run as f64 / dmax(0.01, ptw));
+            // since heuristics help most in the beginning of the search, we want
+            // to spent the time we have for heuristics in the first 80% of the
+            // tree exploration. Additionally we want to spent the proportional
+            // effort of heuristics that is allowed in the first 30% of tree
+            // exploration as fast as possible, which is why we have the
+            // max(0.3/0.8,...).
+            if total_heuristic_effort_estim < dmax(0.3 / 0.8, dmin(ptw, 0.8) / 0.8) * self.heuristic_effort {
+                return true;
+            }
+        }
+
+        false
     }
     pub fn remove_fixed_indices(&mut self) {
-        todo!("HighsMipSolverData::removeFixedIndices")
+        let dom = &self.domains[0];
+        self.integral_cols.retain(|&col| !dom.is_fixed(col));
+        self.integer_cols.retain(|&col| !dom.is_fixed(col));
+        self.implint_cols.retain(|&col| !dom.is_fixed(col));
+        self.continuous_cols.retain(|&col| !dom.is_fixed(col));
     }
     pub fn init(&mut self) {
-        todo!("HighsMipSolverData::init")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &mut *self.mipsolver };
+        self.post_solve_stack.initialize_index_maps(ms.num_row(), ms.num_col());
+        ms.orig_model_ = ms.model_;
+        let opts = ms.options();
+        self.feastol = opts.mip_feasibility_tolerance;
+        self.epsilon = opts.small_matrix_value;
+        if !ms.clqtableinit.is_null() {
+            // SAFETY: the caller's clique table outlives the sub-MIP.
+            let init = unsafe { &*ms.clqtableinit };
+            self.cliquetable.build_from(ms.orig_model(), init);
+        }
+        self.cliquetable.set_min_entries_for_parallelism(if num_threads() > 1 {
+            opts.mip_min_cliquetable_entries_for_parallelism
+        } else {
+            kHighsIInf
+        });
+        if !ms.implicinit.is_null() {
+            // SAFETY: as for clqtableinit.
+            let init = unsafe { &*ms.implicinit };
+            self.implications.build_from(init);
+        }
+        self.heuristic_effort = opts.mip_heuristic_effort;
+        self.detect_symmetries = opts.mip_detect_symmetry;
+
+        self.firstlpsolobj = -kHighsInf;
+        self.rootlpsolobj = -kHighsInf;
+        self.analytic_center_computed = false;
+        self.analytic_center_status = HighsModelStatus::kNotset;
+        self.max_tree_size_log2 = 0;
+        self.num_restarts = 0;
+        self.num_restarts_root = 0;
+        self.num_improving_sols = 0;
+        self.pruned_treeweight = HighsCDouble::from(0.0);
+        self.avgrootlpiters = 0.0;
+        self.num_nodes = 0;
+        self.num_nodes_before_run = 0;
+        self.num_leaves = 0;
+        self.num_leaves_before_run = 0;
+        self.total_repair_lp = 0;
+        self.total_repair_lp_feasible = 0;
+        self.total_repair_lp_iterations = 0;
+        self.total_lp_iterations = 0;
+        self.heuristic_lp_iterations = 0;
+        self.sepa_lp_iterations = 0;
+        self.sb_lp_iterations = 0;
+        self.total_lp_iterations_before_run = 0;
+        self.heuristic_lp_iterations_before_run = 0;
+        self.sepa_lp_iterations_before_run = 0;
+        self.sb_lp_iterations_before_run = 0;
+        self.num_disp_lines = 0;
+        self.num_clique_entries_after_presolve = 0;
+        self.num_clique_entries_after_first_presolve = 0;
+        self.cliques_extracted = false;
+        self.row_matrix_set = false;
+        self.lower_bound = -kHighsInf;
+        self.upper_bound = kHighsInf;
+        self.upper_limit = opts.objective_bound;
+        self.optimality_limit = opts.objective_bound;
+        self.worker_lp_iterations_stop.store(i64::MAX, Ordering::Relaxed);
+        self.unbounded_node_found.store(false, Ordering::Relaxed);
+        self.primal_dual_integral.initialise();
+        // The P-D integral is measured from the start of the MIP solver
+        self.primal_dual_integral.prev_time = ms.timer_.read(0);
+
+        self.dispfreq = if opts.mip_report_level == 0 {
+            0
+        } else if opts.mip_report_level == 1 {
+            2000
+        } else {
+            100
+        };
     }
     pub fn basis_transfer(&mut self) {
         todo!("HighsMipSolverData::basisTransfer")
@@ -814,9 +939,236 @@ impl HighsMipSolverData {
     pub fn save_report_mip_solution(&mut self, new_upper_limit: f64) {
         todo!("HighsMipSolverData::saveReportMipSolution")
     }
-    /// `checkAddSolution(from_cleanup_solve = false)`.
     pub fn check_add_solution(&mut self, from_cleanup_solve: bool) {
-        todo!("HighsMipSolverData::checkAddSolution")
+        // Run when (re-)starting the MIP solver, or in cleanupSolve
+        //
+        // The call in cleanupSolve is for cases such as #3118(a) when the
+        // MIP is found infeasible in presolve, but a start solution is
+        // feasible within the tolerances. Hence the solution in the reduced
+        // space cannot be expected to be feasible. Indeed, in #3118 the MIP
+        // after presolve is trivially infeasible.
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &mut *self.mipsolver };
+        if ms.solution_objective_ == kHighsInf {
+            return;
+        }
+        // Assigning new incumbent
+        self.incumbent = self.post_solve_stack.get_reduced_primal_solution(&ms.solution_);
+        let reduced = self.post_solve_stack.num_reductions() > 0;
+        // Determine the corresponding objective used by the MIP solver in
+        // the reduced space - being the objective for the reduced problem
+        // scaled by the sense (since the MIP solver only minimizes) less
+        // the offset for the reduced problem - which can be deduced from
+        // the objective for the problem in the original space
+        let mut solobj = ms.solution_objective_ * (ms.orig_model().sense_ as i32 as f64) - ms.model().offset_;
+        let tol = ms.options().mip_feasibility_tolerance;
+        let saved_solution_feasible = ms.bound_violation_ <= tol && ms.integrality_violation_ <= tol && ms.row_violation_ <= tol;
+        if self.num_restarts == 0 && !from_cleanup_solve {
+            let log = ms.options().log_options.clone();
+            let compare_solution_and_objective = |s0: &[f64], v0: f64, s1: &[f64], v1: f64| {
+                let num_col = s0.len();
+                let num_col1 = s1.len();
+                if num_col1 != num_col {
+                    println!("\nERROR: compareSolutionAndObjective: s0 and s1 have sizes {} and {}", num_col, num_col1);
+                    debug_assert!(num_col1 == num_col);
+                }
+                let mut num_differences: HighsInt = 0;
+                let mut max_difference = 0.0;
+                let mut sum_differences = 0.0;
+                const MAX_LOGGED_DIFFERENCES: HighsInt = 3;
+                let mut logged_header = false;
+
+                let log_header = |logged_header: &mut bool| {
+                    highs_log_user(
+                        &log,
+                        HighsLogType::kInfo,
+                        "MIP start solution and its postsolved reduced space image differ\n   Col   start solution   postsolved image       |diff|\n",
+                    );
+                    *logged_header = true;
+                };
+
+                let abs_difference = (v0 - v1).abs();
+                let rel_difference = abs_difference / (1.0 + 0.5 * (v0.abs() + v1.abs()));
+                if rel_difference > 1e-6 {
+                    log_header(&mut logged_header);
+                    highs_log_user(
+                        &log,
+                        HighsLogType::kInfo,
+                        &format!("   Obj     {}       {}     {}\n", fmt_g(v0, 12, 6), fmt_g(v1, 12, 6), fmt_g(abs_difference, 8, 2)),
+                    );
+                }
+                for i_col in 0..num_col {
+                    let abs_difference = (s0[i_col] - s1[i_col]).abs();
+                    let rel_difference = abs_difference / (1.0 + 0.5 * (s0[i_col].abs() + s1[i_col].abs()));
+                    if rel_difference > 1e-6 {
+                        num_differences += 1;
+                        max_difference = dmax(abs_difference, max_difference);
+                        sum_differences += abs_difference;
+                        if !logged_header {
+                            log_header(&mut logged_header);
+                        }
+                        if num_differences <= MAX_LOGGED_DIFFERENCES {
+                            highs_log_user(
+                                &log,
+                                HighsLogType::kInfo,
+                                &format!(
+                                    "   {:>3}     {}       {}     {}\n",
+                                    i_col,
+                                    fmt_g(s0[i_col], 12, 6),
+                                    fmt_g(s1[i_col], 12, 6),
+                                    fmt_g(abs_difference, 8, 2)
+                                ),
+                            );
+                        }
+                    }
+                }
+                let num_unlogged_differences = num_differences - MAX_LOGGED_DIFFERENCES;
+                if num_unlogged_differences > 0 {
+                    highs_log_user(
+                        &log,
+                        HighsLogType::kInfo,
+                        &format!(
+                            "   Further {} unlogged difference{}\n",
+                            num_unlogged_differences,
+                            highs_int_to_plural(num_unlogged_differences, false)
+                        ),
+                    );
+                }
+                highs_log_user(
+                    &log,
+                    HighsLogType::kInfo,
+                    &format!(
+                        "   Num / max / sum differences of {} / {} / {}\n",
+                        num_differences,
+                        fmt_g(max_difference, 0, 4),
+                        fmt_g(sum_differences, 0, 4)
+                    ),
+                );
+            };
+
+            if !saved_solution_feasible {
+                // The current MIP solution should be feasible in the original
+                // space, since it's already been tested
+                highs_log_user(
+                    &log,
+                    HighsLogType::kError,
+                    &format!(
+                        "MIP start solution is not feasible: objective value is {} with violations: variable bound = {}; constraint bound = {}; integrality = {}\n",
+                        fmt_g(ms.solution_objective_, 0, 6),
+                        fmt_g(ms.bound_violation_, 0, 4),
+                        fmt_g(ms.row_violation_, 0, 4),
+                        fmt_g(ms.integrality_violation_, 0, 4)
+                    ),
+                );
+                // Reset the solution objecive and clear the saved solution
+                ms.solution_objective_ = kHighsInf;
+                ms.solution_.clear();
+                ms.bound_violation_ = 0.0;
+                ms.integrality_violation_ = 0.0;
+                ms.row_violation_ = 0.0;
+                // The following values should not yet have been changed from
+                // their values corresponding to no start solution
+                debug_assert!(self.lower_bound == -kHighsInf);
+                debug_assert!(self.upper_bound == kHighsInf);
+                debug_assert!(self.upper_limit == kHighsInf);
+                debug_assert!(self.optimality_limit == kHighsInf);
+                return;
+            }
+            let incumbent = self.incumbent.clone();
+            let reduced_solution_feasible = self.check_solution(&incumbent);
+            if reduced_solution_feasible {
+                // Since the supplied solution (mipsolver.solution_) may not
+                // correspond to postsolve applied to incumbent (#3510),
+                // determine the solution in the original space that is
+                // postsolve applied to incumbent - checking its feasibility
+                // (and possibly solving a "repair LP" to try to achieve
+                // feasibility, as in transformNewIntegerFeasibleSolution)
+                let mut mipsolver_reduced_objective_value = 0.0;
+                let mut original_space_objective_value = 0.0;
+                let mut original_space_solution = HighsSolution::default();
+                let mut original_space_violation = MipViolation::default();
+                if self.feasible_in_original_space(
+                    &incumbent,
+                    &mut mipsolver_reduced_objective_value,
+                    &mut original_space_solution,
+                    &mut original_space_objective_value,
+                    &mut original_space_violation,
+                ) {
+                    // The solution in the original space is feasible so, if it's
+                    // an improvement on the start solution (as it may well be
+                    // since some column values in the start solution that
+                    // contradict presolve fixings will have been ``corrected'')
+                    // it and its objective value replace the solution objecive
+                    // and saved solution, as required to fix #3634
+                    //
+                    // Record the previous saved objective to check for changes
+                    let previous_mipsolver_solution_objective = ms.solution_objective_;
+                    let new_solution_better = if ms.model().sense_ == ObjSense::kMinimize {
+                        original_space_objective_value < ms.solution_objective_
+                    } else {
+                        original_space_objective_value > ms.solution_objective_
+                    };
+                    if new_solution_better {
+                        // This should only happen if the problem is reduced by
+                        // presolve
+                        debug_assert!(reduced);
+                        // Update the saved objective and solution
+                        compare_solution_and_objective(
+                            &ms.solution_,
+                            ms.solution_objective_,
+                            &original_space_solution.col_value,
+                            original_space_objective_value,
+                        );
+                        ms.solution_objective_ = original_space_objective_value;
+                        ms.solution_ = original_space_solution.col_value.clone();
+                        original_space_violation.copy(&mut ms.bound_violation_, &mut ms.row_violation_, &mut ms.integrality_violation_);
+                        // The objective used by the MIP solver in the reduced
+                        // space may have changed
+                        solobj = mipsolver_reduced_objective_value;
+                        highs_log_user(
+                            &log,
+                            HighsLogType::kInfo,
+                            &format!(
+                                "MIP start solution is has objective value {} in the original space, but {} in the reduced space\n",
+                                fmt_g(previous_mipsolver_solution_objective, 0, 6),
+                                fmt_g(ms.solution_objective_, 0, 6)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if !saved_solution_feasible {
+            return;
+        }
+        if solobj < self.upper_bound {
+            let prev_upper_bound = self.upper_bound;
+
+            self.upper_bound = solobj;
+
+            let bound_change = self.upper_bound != prev_upper_bound;
+            if !ms.submip && bound_change {
+                self.update_primal_dual_integral(self.lower_bound, self.lower_bound, prev_upper_bound, self.upper_bound, true, true);
+            }
+
+            let new_upper_limit = self.compute_new_upper_limit(solobj, 0.0, 0.0);
+
+            self.save_report_mip_solution(new_upper_limit);
+            if new_upper_limit < self.upper_limit {
+                self.upper_limit = new_upper_limit;
+                self.optimality_limit = self.compute_new_upper_limit(solobj, ms.options().mip_abs_gap, ms.options().mip_rel_gap);
+                self.nodequeue.set_optimality_limit(self.optimality_limit);
+            }
+        }
+        if !ms.submip {
+            let cb = ms.callback();
+            if cb.user_callback.is_some() && cb.active[kCallbackMipSolution as usize] != 0 {
+                cb.clear_highs_callback_output();
+                cb.data_out.mip_solution = ms.solution_.clone();
+                let interrupt = self.interrupt_from_callback_with_data(kCallbackMipSolution, ms.solution_objective_, "Feasible solution");
+                debug_assert!(!interrupt);
+            }
+        }
     }
     pub fn run_setup(&mut self) {
         todo!("HighsMipSolverData::runSetup")
@@ -1113,4 +1465,10 @@ unsafe impl<T> Send for SendPtr<T> {}
 #[inline]
 fn dmin(a: f64, b: f64) -> f64 {
     if b < a { b } else { a }
+}
+
+/// `std::max` on doubles: `(a < b) ? b : a`.
+#[inline]
+fn dmax(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
 }
