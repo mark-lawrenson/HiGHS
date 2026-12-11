@@ -503,3 +503,17 @@ pub struct StatusString {
     pub full_: String,
     pub s2_: String,
 }
+
+impl HighsScale {
+    /// `std::move(scale)`: returns the whole value and leaves self as a
+    /// C++ moved-from HighsScale: vectors emptied, scalars kept
+    pub fn take_moved(&mut self) -> HighsScale {
+        let moved = std::mem::take(self);
+        self.strategy = moved.strategy;
+        self.has_scaling = moved.has_scaling;
+        self.num_col = moved.num_col;
+        self.num_row = moved.num_row;
+        self.cost = moved.cost;
+        moved
+    }
+}

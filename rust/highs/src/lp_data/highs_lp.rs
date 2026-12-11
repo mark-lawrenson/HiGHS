@@ -267,6 +267,36 @@ impl HighsLp {
         self.scale_.col.clear();
         self.scale_.row.clear();
     }
+    /// `std::move(lp)`: returns the whole value and leaves self as a C++
+    /// moved-from HighsLp: vectors, strings and maps emptied, scalars kept
+    /// (including those of scale_ and a_matrix_)
+    pub fn take_moved(&mut self) -> HighsLp {
+        let scale = self.scale_.take_moved();
+        let mut moved = std::mem::take(self);
+        moved.scale_ = scale;
+        self.num_col_ = moved.num_col_;
+        self.num_row_ = moved.num_row_;
+        self.a_matrix_.format_ = moved.a_matrix_.format_;
+        self.a_matrix_.num_col_ = moved.a_matrix_.num_col_;
+        self.a_matrix_.num_row_ = moved.a_matrix_.num_row_;
+        self.sense_ = moved.sense_;
+        self.offset_ = moved.offset_;
+        self.col_name_suffix_ = moved.col_name_suffix_;
+        self.row_name_suffix_ = moved.row_name_suffix_;
+        // scale_ keeps its scalars from take_moved above, but mem::take
+        // reset them, so copy them back
+        self.scale_.strategy = moved.scale_.strategy;
+        self.scale_.has_scaling = moved.scale_.has_scaling;
+        self.scale_.num_col = moved.scale_.num_col;
+        self.scale_.num_row = moved.scale_.num_row;
+        self.scale_.cost = moved.scale_.cost;
+        self.is_scaled_ = moved.is_scaled_;
+        self.is_moved_ = moved.is_moved_;
+        self.cost_row_location_ = moved.cost_row_location_;
+        self.has_infinite_cost_ = moved.has_infinite_cost_;
+        self.fme_obj_col_ = moved.fme_obj_col_;
+        moved
+    }
     pub fn apply_scale(&mut self) {
         // Ensure that any scaling is applied
         if self.is_scaled_ {
@@ -312,7 +342,7 @@ impl HighsLp {
     /// C++ move leaves it empty
     pub fn move_back_lp_and_unapply_scaling(&mut self, lp: &mut HighsLp) {
         debug_assert!(self.is_moved_);
-        *self = std::mem::take(lp);
+        *self = lp.take_moved();
         self.unapply_scale();
         debug_assert!(!self.is_moved_);
     }
