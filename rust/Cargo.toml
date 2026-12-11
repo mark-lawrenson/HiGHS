@@ -1,9 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["highs"]
-# The worker and the command line join the workspace once the api thread has declared
-# the Highs API they call (Highs, HighsInfo, HighsModelStatus, HighsOptionType, ...).
-exclude = ["worker", "cli"]
+members = ["highs", "worker", "cli"]
 
 [workspace.package]
 edition = "2024"
