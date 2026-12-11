@@ -151,4 +151,35 @@ impl HessianOracle {
         let pv = &mut value as *mut f64;
         call(kHessianOracleCallTypeProduct, &mut num_nz, &mut index, pv, std::ptr::null_mut(), std::ptr::null_mut(), pv, self.data_) == 0
     }
+    pub fn form_from_oracle(&mut self) {
+        todo!()
+    }
+    pub fn diagonal(&self, i: HighsInt) -> f64 {
+        todo!()
+    }
+    pub fn entry(&self, i: HighsInt, j: HighsInt) -> f64 {
+        todo!()
+    }
+    pub fn get_packed_column(&self, col: HighsInt, col_num_entries: &mut HighsInt, col_index: &mut [HighsInt], col_value: &mut [f64]) {
+        todo!()
+    }
+    pub fn get_scattered_column(&self, col: HighsInt, col_num_entries: &mut HighsInt, col_index: &mut [HighsInt], col_value: &mut [f64]) {
+        todo!()
+    }
+    /// `product(const std::vector<double>&, std::vector<double>&)`
+    pub fn product(&self, x_value: &[f64], hessian_x_value: &mut Vec<f64>) {
+        todo!()
+    }
+    /// `product(const double* x_value, double* hessian_x_value)`: x is full.
+    pub fn product_full(&self, x_value: &[f64], hessian_x_value: &mut [f64]) {
+        todo!()
+    }
+    /// `product(x_num_entries, x_index, x_value, hessian_x_value)`: x_index None
+    /// is the C++ nullptr (x full).
+    pub fn product_sparse(&self, x_num_entries: HighsInt, x_index: Option<&[HighsInt]>, x_value: &[f64], hessian_x_value: &mut [f64]) {
+        todo!()
+    }
+    pub fn scale_and_shift(&self, x_num_entries: Option<&HighsInt>, x_index: Option<&[HighsInt]>, x_value: &[f64], hessian_x_value: &mut [f64]) {
+        todo!()
+    }
 }
