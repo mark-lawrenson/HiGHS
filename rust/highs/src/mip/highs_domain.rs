@@ -329,22 +329,328 @@ impl DualFixProbingPropagation {
     }
 
     pub fn recompute_locks(&mut self) {
-        todo!("HighsDomain::DualFixProbingPropagation::recomputeLocks")
+        self.mipsolver = self.domm().mipsolver;
+        let m = self.mipu();
+        let nrow = m.num_row() as usize;
+        let ncol = m.num_col() as usize;
+        self.redundant_row_flags_.clear();
+        self.redundant_row_flags_.resize(2 * nrow, 0);
+        self.redundant_row_inds_.clear();
+        self.redundant_row_inds_.reserve(2 * nrow);
+        self.zero_cost_directions_.clear();
+        self.zero_cost_directions_.resize(ncol, DualFixProbingFixDirection::FixUndecided);
+        self.fixed_zero_cost_columns_.clear();
+        self.fixed_zero_cost_columns_.reserve(ncol);
+
+        self.applying_zero_cost_fixings_ = false;
+        self.previous_redundant_row_size = 0;
+        self.num_global_redundant_rows_ = 0;
+        self.num_cached_global_redundant_rows_ = 0;
+
+        for v in [
+            &mut self.col_lower_locks_original_,
+            &mut self.col_upper_locks_original_,
+            &mut self.col_lower_reduced_num_locks_,
+            &mut self.col_upper_reduced_num_locks_,
+        ] {
+            v.clear();
+            v.resize(ncol, 0);
+        }
+
+        self.candidate_fixed_cols_.clear();
+        self.candidate_fixed_cols_.reserve(ncol);
+        self.candidate_col_fixed_flags_.clear();
+        self.candidate_col_fixed_flags_.resize(ncol, 0);
+        self.clear_col_num_reduced_locks_.clear();
+        self.clear_col_num_reduced_locks_.reserve(ncol);
+        self.global_candidate_fixed_cols_.clear();
+        self.global_candidate_fixed_cols_.reserve(ncol);
+
+        // compute the locks for each variable
+        let model = m.model();
+        let a = &model.a_matrix_;
+        for col in 0..a.num_col_ as usize {
+            for k in a.start_[col] as usize..a.start_[col + 1] as usize {
+                let row = a.index_[k] as usize;
+                let val = a.value_[k];
+                let lhs = model.row_lower_[row];
+                let rhs = model.row_upper_[row];
+                if (val > 0.0 && rhs != kHighsInf) || (val < 0.0 && lhs != -kHighsInf) {
+                    self.col_upper_locks_original_[col] += 1;
+                }
+                if (val > 0.0 && lhs != -kHighsInf) || (val < 0.0 && rhs != kHighsInf) {
+                    self.col_lower_locks_original_[col] += 1;
+                }
+            }
+        }
+
+        // Check for any pre-redundant rows
+        for row in 0..m.num_row() {
+            self.update_rhs_redundant(row);
+            self.update_lhs_redundant(row);
+        }
     }
     pub fn cache_global_redundant_rows(&mut self) {
-        todo!("HighsDomain::DualFixProbingPropagation::cacheGlobalRedundantRows")
+        let m = self.mipu();
+        let md = m.mipdata();
+        // Go through rows made redundant via domain changes made while
+        // dualFixProbingPropagation was not enabled
+        while self.num_cached_global_redundant_rows_ < self.num_global_redundant_rows_ {
+            let side = self.redundant_row_inds_[self.num_cached_global_redundant_rows_ as usize];
+            let start = md.ar_start_[side.row as usize];
+            let end = md.ar_start_[side.row as usize + 1];
+            for i in start..end {
+                let val = md.ar_value_[i as usize];
+                if val == 0.0 {
+                    continue;
+                }
+                let col = md.ar_index_[i as usize];
+                let is_upper_lock = (val > 0.0) == side.is_rhs;
+                let locks = if is_upper_lock {
+                    &mut self.col_upper_locks_original_[col as usize]
+                } else {
+                    &mut self.col_lower_locks_original_[col as usize]
+                };
+                *locks -= 1;
+                let cost = m.model().col_cost_[col as usize];
+                if *locks == 0 && ((is_upper_lock && cost <= 0.0) || (!is_upper_lock && cost >= 0.0)) {
+                    self.global_candidate_fixed_cols_.push(col);
+                }
+            }
+            self.num_cached_global_redundant_rows_ += 1;
+        }
+
+        // Schedule candidate fixes. These will naturally get fixed in the
+        // global domain over time.
+        let dom = self.domm();
+        let mut num_candidates = 0usize;
+        for k in 0..self.global_candidate_fixed_cols_.len() {
+            let col = self.global_candidate_fixed_cols_[k];
+            if dom.is_fixed(col) || self.candidate_col_fixed_flags_[col as usize] != 0 {
+                continue;
+            }
+            self.global_candidate_fixed_cols_[num_candidates] = col;
+            num_candidates += 1;
+            self.candidate_col_fixed_flags_[col as usize] = 1;
+            self.candidate_fixed_cols_.push(col);
+        }
+        self.global_candidate_fixed_cols_.truncate(num_candidates);
     }
     pub fn update_rhs_redundant(&mut self, row: HighsInt) {
-        todo!("HighsDomain::DualFixProbingPropagation::updateRhsRedundant")
+        let idx = RowSide { row, is_rhs: true };
+        let dom = self.domm();
+        if dom.activitymaxinf_[row as usize] != 0
+            || self.redundant_row_flags_[idx.index()] != 0
+            || self.mipu().model().row_upper_[row as usize] == kHighsInf
+        {
+            return;
+        }
+        if dom.is_row_upper_redundant(row) {
+            self.redundant_row_inds_.push(idx);
+            self.redundant_row_flags_[idx.index()] = 1;
+            if !self.is_enabled() {
+                self.num_global_redundant_rows_ += 1;
+            }
+        }
     }
     pub fn update_lhs_redundant(&mut self, row: HighsInt) {
-        todo!("HighsDomain::DualFixProbingPropagation::updateLhsRedundant")
+        let idx = RowSide { row, is_rhs: false };
+        let dom = self.domm();
+        if dom.activitymininf_[row as usize] != 0
+            || self.redundant_row_flags_[idx.index()] != 0
+            || self.mipu().model().row_lower_[row as usize] == -kHighsInf
+        {
+            return;
+        }
+        if dom.is_row_lower_redundant(row) {
+            self.redundant_row_inds_.push(idx);
+            self.redundant_row_flags_[idx.index()] = 1;
+            if !self.is_enabled() {
+                self.num_global_redundant_rows_ += 1;
+            }
+        }
     }
+    #[inline(never)]
     pub fn propagate(&mut self) {
-        todo!("HighsDomain::DualFixProbingPropagation::propagate")
+        let this: *mut DualFixProbingPropagation = self;
+        // SAFETY: `this` is the object borrowed here; bound changes reach it
+        // again through the domain.
+        unsafe { Self::propagate_raw(this) }
     }
+    #[inline(never)]
     pub fn propagate_zero_costs(&mut self) {
-        todo!("HighsDomain::DualFixProbingPropagation::propagateZeroCosts")
+        let this: *mut DualFixProbingPropagation = self;
+        // SAFETY: as in `propagate`.
+        unsafe { Self::propagate_zero_costs_raw(this) }
+    }
+
+    /// The domain, mutable and not tied to `self`: bound changes made through it
+    /// come back into this object.
+    #[allow(clippy::mut_from_ref)]
+    fn domm<'a>(&self) -> &'a mut HighsDomain {
+        // SAFETY: see the field.
+        unsafe { &mut *self.domain }
+    }
+
+    fn mipu<'a>(&self) -> &'a HighsMipSolver {
+        // SAFETY: see the field.
+        unsafe { &*self.mipsolver }
+    }
+
+    fn add_candidate_fixing(&mut self, col: HighsInt) {
+        if self.candidate_col_fixed_flags_[col as usize] == 0 {
+            self.candidate_fixed_cols_.push(col);
+            self.candidate_col_fixed_flags_[col as usize] = 1;
+        }
+    }
+
+    unsafe fn propagate_raw(this: *mut DualFixProbingPropagation) {
+        let s = unsafe { &mut *this };
+        if !s.is_active() {
+            return;
+        }
+        let m = s.mipu();
+        let md = m.mipdata();
+        let dom = s.domm();
+        let cost_of = |col: HighsInt| m.model().col_cost_[col as usize];
+
+        let mut i = s.previous_redundant_row_size as usize;
+        while i != s.redundant_row_inds_.len() {
+            let idx = s.redundant_row_inds_[i];
+            let row = idx.row;
+            let is_lhs = !idx.is_rhs;
+            let start = md.ar_start_[row as usize];
+            let end = md.ar_start_[row as usize + 1];
+            for j in start..end {
+                let col = md.ar_index_[j as usize];
+                if dom.is_fixed(col) {
+                    continue;
+                }
+                let val = md.ar_value_[j as usize];
+                let cost = cost_of(col);
+                if val != 0.0 {
+                    let c = col as usize;
+                    // if LHS: Positive val removes a lower lock, negative an upper
+                    // if RHS: Negative val removes a lower lock, positive an upper
+                    let reduces_lower_lock = (val > 0.0) == is_lhs;
+                    if reduces_lower_lock && cost >= 0.0 {
+                        if s.col_lower_reduced_num_locks_[c] == 0 && s.col_upper_reduced_num_locks_[c] == 0 {
+                            s.clear_col_num_reduced_locks_.push(col);
+                        }
+                        s.col_lower_reduced_num_locks_[c] += 1;
+                        if s.col_lower_reduced_num_locks_[c] == s.col_lower_locks_original_[c] {
+                            s.add_candidate_fixing(col);
+                        }
+                    } else if !reduces_lower_lock && cost <= 0.0 {
+                        if s.col_lower_reduced_num_locks_[c] == 0 && s.col_upper_reduced_num_locks_[c] == 0 {
+                            s.clear_col_num_reduced_locks_.push(col);
+                        }
+                        s.col_upper_reduced_num_locks_[c] += 1;
+                        if s.col_upper_reduced_num_locks_[c] == s.col_upper_locks_original_[c] {
+                            s.add_candidate_fixing(col);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        s.previous_redundant_row_size = s.redundant_row_inds_.len() as HighsInt;
+
+        // The C++ iterates the vector by range-for; bound changes below only read
+        // it (they reach `update_*_redundant`, which push to other vectors).
+        let mut k = 0;
+        while k < s.candidate_fixed_cols_.len() {
+            let col = s.candidate_fixed_cols_[k];
+            k += 1;
+            let c = col as usize;
+            if dom.is_fixed(col) {
+                continue;
+            }
+            let can_be_fixed_to_lower = s.able_to_fix_to_lb(col) && s.col_lower_reduced_num_locks_[c] == s.col_lower_locks_original_[c];
+            let can_be_fixed_to_upper = s.able_to_fix_to_ub(col) && s.col_upper_reduced_num_locks_[c] == s.col_upper_locks_original_[c];
+            if !can_be_fixed_to_lower && !can_be_fixed_to_upper {
+                continue;
+            }
+            let cost = cost_of(col);
+            if cost == 0.0 {
+                let mut direction = s.zero_cost_directions_[c];
+                if direction == DualFixProbingFixDirection::FixUndecided {
+                    direction = if can_be_fixed_to_lower {
+                        DualFixProbingFixDirection::FixLowerBound
+                    } else {
+                        DualFixProbingFixDirection::FixUpperBound
+                    };
+                }
+                if direction == DualFixProbingFixDirection::FixLowerBound && can_be_fixed_to_lower {
+                    s.fixed_zero_cost_columns_.push(FixedZeroCostColumn { col, direction: DualFixProbingFixDirection::FixLowerBound });
+                } else if direction == DualFixProbingFixDirection::FixUpperBound && can_be_fixed_to_upper {
+                    s.fixed_zero_cost_columns_.push(FixedZeroCostColumn { col, direction: DualFixProbingFixDirection::FixUpperBound });
+                }
+            } else {
+                if can_be_fixed_to_lower {
+                    let v = dom.col_lower_[c];
+                    dom.change_bound_col(HighsBoundType::kUpper, col, v, Reason::unspecified());
+                } else if can_be_fixed_to_upper {
+                    let v = dom.col_upper_[c];
+                    dom.change_bound_col(HighsBoundType::kLower, col, v, Reason::unspecified());
+                }
+                if dom.infeasible() {
+                    break;
+                }
+            }
+        }
+
+        for k in 0..s.candidate_fixed_cols_.len() {
+            let x = s.candidate_fixed_cols_[k];
+            s.candidate_col_fixed_flags_[x as usize] = 0;
+        }
+        s.candidate_fixed_cols_.clear();
+    }
+
+    unsafe fn propagate_zero_costs_raw(this: *mut DualFixProbingPropagation) {
+        let s = unsafe { &mut *this };
+        if s.fixed_zero_cost_columns_.is_empty() {
+            return;
+        }
+
+        if let Some(mut f) = s.store_lifting_opportunity.take() {
+            f();
+        }
+
+        s.applying_zero_cost_fixings_ = true;
+        let dom = s.domm();
+        if s.zero_cost_start_pos_ == kHighsIInf {
+            s.set_zero_cost_fixing_position(dom.domchgstack_.len() as HighsInt);
+        }
+
+        let mut k = 0;
+        while k < s.fixed_zero_cost_columns_.len() {
+            let fixing = s.fixed_zero_cost_columns_[k];
+            k += 1;
+            let c = fixing.col as usize;
+            if dom.is_fixed(fixing.col) {
+                continue;
+            }
+            debug_assert!(
+                s.zero_cost_directions_[c] == DualFixProbingFixDirection::FixUndecided
+                    || s.zero_cost_directions_[c] == fixing.direction
+            );
+            if fixing.direction == DualFixProbingFixDirection::FixLowerBound {
+                let v = dom.col_lower_[c];
+                dom.change_bound_col(HighsBoundType::kUpper, fixing.col, v, Reason::unspecified());
+            } else {
+                let v = dom.col_upper_[c];
+                dom.change_bound_col(HighsBoundType::kLower, fixing.col, v, Reason::unspecified());
+            }
+            if !dom.infeasible() {
+                s.zero_cost_directions_[c] = fixing.direction;
+            } else {
+                break;
+            }
+        }
+
+        s.fixed_zero_cost_columns_.clear();
     }
 }
 
