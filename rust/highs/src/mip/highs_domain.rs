@@ -1311,14 +1311,80 @@ impl HighsDomain {
     }
 
     /// The C++ copy constructor: a copy in a box, whose propagation objects
-    /// point at it and are registered with their pools.
+    /// point at it and are registered with their pools. As in the C++, the
+    /// dual-fix probing state, the redundant rows and their flags are not
+    /// copied but start empty.
     pub fn clone_boxed(other: &HighsDomain) -> Box<HighsDomain> {
-        todo!("HighsDomain::HighsDomain(const HighsDomain&)")
+        let mut d = Box::new(HighsDomain {
+            changedcolsflags_: other.changedcolsflags_.clone(),
+            changedcols_: other.changedcols_.clone(),
+            prop_row_num_changed_bounds_: Vec::new(),
+            domchgstack_: other.domchgstack_.clone(),
+            domchgreason_: other.domchgreason_.clone(),
+            prevboundval_: other.prevboundval_.clone(),
+            activitymin_: other.activitymin_.clone(),
+            activitymax_: other.activitymax_.clone(),
+            activitymininf_: other.activitymininf_.clone(),
+            activitymaxinf_: other.activitymaxinf_.clone(),
+            capacity_threshold_: other.capacity_threshold_.clone(),
+            propagateflags_: other.propagateflags_.clone(),
+            propagateinds_: other.propagateinds_.clone(),
+            obj_prop_: other.obj_prop_.clone(),
+            mipsolver: other.mipsolver,
+            cutpoolpropagation: Vec::new(),
+            conflict_pool_propagation: Vec::new(),
+            dual_fix_probing_propagation: DualFixProbingPropagation::default(),
+            infeasible_: other.infeasible_,
+            infeasible_reason: other.infeasible_reason,
+            infeasible_pos: other.infeasible_pos,
+            col_lower_pos_: other.col_lower_pos_.clone(),
+            col_upper_pos_: other.col_upper_pos_.clone(),
+            branch_pos_: other.branch_pos_.clone(),
+            redundant_rows_: HighsHashTable::new(),
+            record_redundant_rows_: false,
+            dual_fix_probing_active_: false,
+            col_lower_: other.col_lower_.clone(),
+            col_upper_: other.col_upper_.clone(),
+        });
+        let p: *mut HighsDomain = &mut *d;
+        d.copy_propagations_from(other, p);
+        d
     }
 
-    /// `operator=`.
+    /// `operator=`. As in the C++, `infeasible_pos`, the redundant rows and the
+    /// dual-fix probing state stay; probing ends.
     pub fn assign_from(&mut self, other: &HighsDomain) {
-        todo!("HighsDomain::operator=")
+        if std::ptr::eq(self as *const HighsDomain, other) {
+            return;
+        }
+        self.changedcolsflags_ = other.changedcolsflags_.clone();
+        self.changedcols_ = other.changedcols_.clone();
+        self.domchgstack_ = other.domchgstack_.clone();
+        self.domchgreason_ = other.domchgreason_.clone();
+        self.prevboundval_ = other.prevboundval_.clone();
+        self.activitymin_ = other.activitymin_.clone();
+        self.activitymax_ = other.activitymax_.clone();
+        self.activitymininf_ = other.activitymininf_.clone();
+        self.activitymaxinf_ = other.activitymaxinf_.clone();
+        self.capacity_threshold_ = other.capacity_threshold_.clone();
+        self.propagateflags_ = other.propagateflags_.clone();
+        self.propagateinds_ = other.propagateinds_.clone();
+        self.obj_prop_ = other.obj_prop_.clone();
+        self.mipsolver = other.mipsolver;
+        // the old objects unregister from their pools when dropped
+        self.cutpoolpropagation.clear();
+        self.conflict_pool_propagation.clear();
+        self.infeasible_ = other.infeasible_;
+        self.infeasible_reason = other.infeasible_reason;
+        self.col_lower_pos_ = other.col_lower_pos_.clone();
+        self.col_upper_pos_ = other.col_upper_pos_.clone();
+        self.branch_pos_ = other.branch_pos_.clone();
+        self.col_lower_ = other.col_lower_.clone();
+        self.col_upper_ = other.col_upper_.clone();
+        let p: *mut HighsDomain = self;
+        self.copy_propagations_from(other, p);
+        self.dual_fix_probing_active_ = false;
+        self.dual_fix_probing_propagation.end_probing();
     }
 
     #[inline]
@@ -2932,6 +2998,22 @@ impl HighsDomain {
         }
 
         true
+    }
+
+    /// The part both copies share: the propagation objects of `other`, copied
+    /// and pointed at `p` (this domain).
+    fn copy_propagations_from(&mut self, other: &HighsDomain, p: *mut HighsDomain) {
+        for cp in &other.cutpoolpropagation {
+            self.cutpoolpropagation.push(CutpoolPropagation::clone_for(cp, p));
+        }
+        for cp in &other.conflict_pool_propagation {
+            self.conflict_pool_propagation.push(ConflictPoolPropagation::clone_for(cp, p));
+        }
+        if !self.obj_prop_.domain.is_null() {
+            self.obj_prop_.domain = p;
+        }
+        self.dual_fix_probing_propagation.domain = p;
+        self.dual_fix_probing_propagation.mipsolver = self.mipsolver;
     }
 }
 
