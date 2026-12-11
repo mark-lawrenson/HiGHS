@@ -60,3 +60,106 @@ pub fn increasing_set_ok_f64(set: &[f64], set_entry_lower: f64, set_entry_upper:
     }
     true
 }
+
+/// `addToDecreasingHeap` (ported by factor for HEkkPrimal's hyper-sparse
+/// CHUZC). Heap entries are 1-based; heap_ix[0] = 1 marks a heap.
+pub fn add_to_decreasing_heap(
+    n: &mut HighsInt,
+    mx_n: HighsInt,
+    heap_v: &mut [f64],
+    heap_ix: &mut [HighsInt],
+    v: f64,
+    ix: HighsInt,
+) {
+    let mut cd_p: usize;
+    let mut pa_p: usize;
+    if *n < mx_n {
+        // The new value goes at the end of the heap and sifts up
+        *n += 1;
+        cd_p = *n as usize;
+        pa_p = cd_p / 2;
+        while pa_p > 0 && v < heap_v[pa_p] {
+            heap_v[cd_p] = heap_v[pa_p];
+            heap_ix[cd_p] = heap_ix[pa_p];
+            cd_p = pa_p;
+            pa_p /= 2;
+        }
+        heap_v[cd_p] = v;
+        heap_ix[cd_p] = ix;
+    } else if v > heap_v[1] {
+        // The new value replaces the smallest at the root and sifts down
+        let n = *n as usize;
+        pa_p = 1;
+        cd_p = pa_p + pa_p;
+        while cd_p <= n {
+            if cd_p < n && heap_v[cd_p] > heap_v[cd_p + 1] {
+                cd_p += 1;
+            }
+            if v > heap_v[cd_p] {
+                heap_v[pa_p] = heap_v[cd_p];
+                heap_ix[pa_p] = heap_ix[cd_p];
+                pa_p = cd_p;
+                cd_p += cd_p;
+                continue;
+            }
+            break;
+        }
+        heap_v[pa_p] = v;
+        heap_ix[pa_p] = ix;
+    }
+    // Set heap_ix[0]=1 to indicate that the values form a heap
+    heap_ix[0] = 1;
+}
+
+/// `sortDecreasingHeap` (ported by factor)
+pub fn sort_decreasing_heap(n: HighsInt, heap_v: &mut [f64], heap_ix: &mut [HighsInt]) {
+    if n <= 1 {
+        return;
+    }
+    let mut fo_p: usize;
+    let mut srt_p: usize = n as usize;
+    if heap_ix[0] != 1 {
+        // Data are not a heap so set up the heap in phase 1
+        fo_p = n as usize / 2 + 1;
+    } else {
+        // Data are a heap so skip phase 1
+        fo_p = 1;
+    }
+    loop {
+        let v;
+        let ix;
+        if fo_p > 1 {
+            fo_p -= 1;
+            v = heap_v[fo_p];
+            ix = heap_ix[fo_p];
+        } else {
+            v = heap_v[srt_p];
+            ix = heap_ix[srt_p];
+            heap_v[srt_p] = heap_v[1];
+            heap_ix[srt_p] = heap_ix[1];
+            srt_p -= 1;
+            if srt_p == 1 {
+                heap_v[1] = v;
+                heap_ix[1] = ix;
+                return;
+            }
+        }
+        let mut pa_p = fo_p;
+        let mut cd_p = fo_p + fo_p;
+        while cd_p <= srt_p {
+            if cd_p < srt_p && heap_v[cd_p] > heap_v[cd_p + 1] {
+                cd_p += 1;
+            }
+            if v > heap_v[cd_p] {
+                heap_v[pa_p] = heap_v[cd_p];
+                heap_ix[pa_p] = heap_ix[cd_p];
+                pa_p = cd_p;
+                cd_p += cd_p;
+                continue;
+            }
+            break;
+        }
+        heap_v[pa_p] = v;
+        heap_ix[pa_p] = ix;
+    }
+}
