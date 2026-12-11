@@ -35,6 +35,13 @@ What that takes:
   `std::priority_queue` and `std::shuffle`. On ties these give an order that a Rust
   sort does not. `util::std_algo` holds exact ports of libstdc++'s algorithms; use
   them wherever the C++ uses the std one. `std::stable_sort` may be any stable sort.
+- `std::move` is not `mem::take`. A moved-from C++ object keeps its scalar members
+  (counts, flags, enums); only its vectors and strings are emptied. Where the C++
+  reads a moved-from object afterwards, as HApp reads `incumbent_lp` after
+  `ekk.lp_ = std::move(incumbent_lp)`, the Rust must leave those scalars in place:
+  use the type's `take_moved()` where it has one, and otherwise copy them back after
+  the take. `mem::take` resets every field to its default and silently changes the
+  path (this left every scaled LP unscaled until it was found).
 - `std::map`/`std::set` become `BTreeMap`/`BTreeSet`. Where the C++ iterates a
   `std::unordered_map` and the order reaches the result, say so in a comment and tell
   the coordinator: that order is libstdc++'s and needs emulating.
