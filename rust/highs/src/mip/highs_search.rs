@@ -11,7 +11,10 @@ use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Playground, Status};
-use crate::mip::highs_mip_solver_data::{kSolutionSourceBranching, kSolutionSourceHeuristic};
+use crate::mip::highs_mip_solver_data::{kSolutionSourceBranching, kSolutionSourceEvaluateNode, kSolutionSourceHeuristic};
+use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
+use crate::lp_data::h_const::{kHighsOnString, kSolutionStatusFeasible};
+use crate::simplex::simplex_const::{kSimplexStrategyDual, kSimplexStrategyPrimal};
 use crate::io::highs_io::{c_format_g, highs_log_user};
 use crate::lp_data::h_const::HighsLogType;
 use crate::mip::highs_mip_solver::HighsMipSolver;
@@ -622,9 +625,6 @@ impl HighsSearch {
         }
     }
 
-    pub fn eval_unreliable_branch_cands(&mut self) {
-        todo!("HighsSearch::evalUnreliableBranchCands")
-    }
 
     pub fn get_parent_node_data(&self) -> Option<&NodeData> {
         if self.nodestack.len() <= 1 {
@@ -634,11 +634,466 @@ impl HighsSearch {
     }
 
     pub fn evaluate_node(&mut self) -> NodeResult {
-        todo!("HighsSearch::evaluateNode")
+        debug_assert!(!self.nodestack.is_empty());
+        let top = self.nodestack.len() - 1;
+        let parent = self.parent_info();
+
+        if !self.inheuristic && self.nodestack[top].lower_bound > self.worker().get_optimality_limit() {
+            return NodeResult::kSubOptimal;
+        }
+
+        self.localdom.propagate();
+
+        if !self.inheuristic && !self.localdom.infeasible() {
+            let sym = self.get_symmetries();
+            if sym.num_perms > 0
+                && self.nodestack[top].stabilizer_orbits.is_none()
+                && parent.as_ref().map_or(true, |p| !p.has_orbits || !p.orbit_cols_empty)
+            {
+                let orbits = sym.compute_stabilizer_orbits(&self.localdom, &mut self.stabilizer_orbit_workspace);
+                self.nodestack[top].stabilizer_orbits = Some(orbits);
+            }
+            if let Some(o) = self.nodestack[top].stabilizer_orbits.clone() {
+                o.orbital_fixing(&mut self.localdom);
+            } else {
+                sym.propagate_orbitopes(&mut self.localdom);
+            }
+        }
+        if let Some(p) = &parent {
+            let inferences = self.localdom.get_domain_change_stack().len() as i64 - (self.nodestack[top].domgchg_stack_pos as i64 + 1);
+            self.pc().add_inference_observation(
+                p.branchingdecision.column,
+                inferences as HighsInt,
+                p.branchingdecision.boundtype == HighsBoundType::kLower,
+            );
+        }
+
+        let mut result = NodeResult::kOpen;
+
+        if self.localdom.infeasible() {
+            result = NodeResult::kDomainInfeasible;
+            self.node_domain_infeasible(&parent);
+        } else {
+            let lp = self.lpr();
+            lp.flush_domain(&mut self.localdom, false);
+            lp.set_objective_limit(self.get_upper_limit());
+
+            let oldnumiters = lp.get_num_lp_iterations();
+            let status = lp.resolve_lp(Some(&mut self.localdom));
+            self.lpiterations += lp.get_num_lp_iterations() - oldnumiters;
+
+            let olb = self.localdom.get_objective_lower_bound();
+            self.nodestack[top].lower_bound = smax(olb, self.nodestack[top].lower_bound);
+
+            if self.localdom.infeasible() {
+                result = NodeResult::kDomainInfeasible;
+                self.node_domain_infeasible(&parent);
+            } else if HighsLpRelaxation::scaled_optimal(status) {
+                lp.store_basis();
+                lp.perform_aging(false);
+
+                {
+                    let estimate = lp.compute_best_estimate(self.pc());
+                    let cn = &mut self.nodestack[top];
+                    cn.node_basis = lp.get_stored_basis();
+                    cn.estimate = estimate;
+                    cn.lp_objective = lp.get_objective();
+                }
+
+                if let Some(p) = &parent {
+                    if p.lp_objective != -kHighsInf && p.branching_point != p.branchingdecision.boundval {
+                        let delta = p.branchingdecision.boundval - p.branching_point;
+                        let objdelta = smax(0.0, self.nodestack[top].lp_objective - p.lp_objective);
+                        self.pc().add_observation(p.branchingdecision.column, delta, objdelta);
+                    }
+                }
+
+                if HighsLpRelaxation::unscaled_primal_feasible(status) && lp.get_fractional_integers().is_empty() {
+                    let cutoffbnd = self.get_cutoff_bound();
+                    let source = if self.inheuristic { kSolutionSourceHeuristic } else { kSolutionSourceEvaluateNode };
+                    let sol: &[f64] = &lp.get_lp_solver().get_solution().col_value;
+                    self.add_incumbent(sol, lp.get_objective(), source, true);
+                    if self.get_upper_limit() < cutoffbnd {
+                        lp.set_objective_limit(self.get_upper_limit());
+                    }
+                }
+
+                if result == NodeResult::kOpen {
+                    if HighsLpRelaxation::unscaled_dual_feasible(status) {
+                        let cn = &mut self.nodestack[top];
+                        cn.lower_bound = smax(cn.lp_objective, cn.lower_bound);
+
+                        if self.nodestack[top].lower_bound > self.get_cutoff_bound() {
+                            result = NodeResult::kBoundExceeding;
+                            self.add_bound_exceeding_conflict();
+                        } else if self.get_upper_limit() != kHighsInf {
+                            if !self.inheuristic {
+                                let gap = self.get_upper_limit() - lp.get_objective();
+                                let threshold = gap + smax(10.0 * self.get_feas_tol(), self.get_epsilon() * gap);
+                                let globaldom = self.get_domain();
+                                let pool = self.get_conflict_pool();
+                                let pc = self.worker().get_pseudocost();
+                                lp.compute_basic_degenerate_duals(threshold, &mut self.localdom, globaldom, pool, pc, true);
+                            }
+                            let globaldom = self.worker().get_global_domain();
+                            let pool = self.get_conflict_pool();
+                            let pc = self.worker().get_pseudocost();
+                            let ul = self.get_upper_limit();
+                            HighsRedcostFixing::propagate_red_cost(self.ms(), &mut self.localdom, globaldom, lp, pool, pc, ul);
+                            self.localdom.propagate();
+                            if self.localdom.infeasible() {
+                                result = NodeResult::kDomainInfeasible;
+                                self.node_domain_infeasible(&parent);
+                            } else if !self.localdom.get_changed_cols().is_empty() {
+                                return self.evaluate_node();
+                            }
+                        } else if !self.inheuristic {
+                            let globaldom = self.get_domain();
+                            let pool = self.get_conflict_pool();
+                            let pc = self.worker().get_pseudocost();
+                            lp.compute_basic_degenerate_duals(kHighsInf, &mut self.localdom, globaldom, pool, pc, true);
+                            self.localdom.propagate();
+                            if self.localdom.infeasible() {
+                                result = NodeResult::kDomainInfeasible;
+                                self.node_domain_infeasible(&parent);
+                            } else if !self.localdom.get_changed_cols().is_empty() {
+                                return self.evaluate_node();
+                            }
+                        }
+                    } else if lp.get_objective() > self.get_cutoff_bound() {
+                        // the LP is not solved to dual feasibility due to
+                        // scaling/numerics therefore we compute a conflict
+                        // constraint as if the LP was bound exceeding and
+                        // propagate the local domain again.
+                        self.add_bound_exceeding_conflict();
+                        self.localdom.propagate();
+                        if self.localdom.infeasible() {
+                            result = NodeResult::kBoundExceeding;
+                        }
+                    }
+                }
+            } else if status == Status::kInfeasible {
+                if *lp.get_lp_solver().get_model_status() == HighsModelStatus::kObjectiveBound {
+                    result = NodeResult::kBoundExceeding;
+                } else {
+                    result = NodeResult::kLpInfeasible;
+                }
+                self.add_infeasible_conflict();
+                self.parent_cutoff_observation(&parent);
+            }
+        }
+
+        if result != NodeResult::kOpen {
+            self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
+            self.treeweight += std_ldexp(1.0, 1 - self.get_current_depth());
+            self.nodestack[top].opensubtrees = 0;
+        } else if !self.inheuristic && self.nodestack[top].lower_bound > self.worker().get_optimality_limit() {
+            result = NodeResult::kSubOptimal;
+            self.add_bound_exceeding_conflict();
+        }
+
+        result
     }
 
     pub fn branch(&mut self) -> NodeResult {
-        todo!("HighsSearch::branch")
+        debug_assert!(self.localdom.get_changed_cols().is_empty());
+        debug_assert!(self.nodestack.last().unwrap().opensubtrees == 2);
+        self.nodestack.last_mut().unwrap().branchingdecision.column = -1;
+        self.inbranching = true;
+
+        let pc = self.pc();
+        let minrel = pc.get_min_reliable();
+        let mut child_lb = self.get_current_lower_bound();
+        let mut result = NodeResult::kOpen;
+        while self.nodestack.last().unwrap().opensubtrees == 2
+            && HighsLpRelaxation::scaled_optimal(self.lpr().get_status())
+            && !self.lpr().get_fractional_integers().is_empty()
+        {
+            let mut sbmaxiters: i64 = 0;
+            if minrel > 0 {
+                let sbiters = self.get_strong_branching_lp_iterations();
+                sbmaxiters = 100000
+                    + ((self.get_total_lp_iterations() - self.get_heuristic_lp_iterations() - self.get_strong_branching_lp_iterations()) >> 1);
+                if self.md().num_restarts <= 2 {
+                    sbmaxiters >>= 2;
+                }
+                if sbiters > sbmaxiters {
+                    pc.set_min_reliable(0);
+                } else if sbiters > (sbmaxiters >> 1) {
+                    let reductionratio = (sbiters - (sbmaxiters >> 1)) as f64 / (sbmaxiters - (sbmaxiters >> 1)) as f64;
+                    let minrelreduced = (minrel as f64 - reductionratio * (minrel - 1) as f64) as HighsInt;
+                    pc.set_min_reliable(minrel.min(minrelreduced));
+                }
+            }
+
+            let degeneracy_fac = self.lpr().compute_lp_degneracy(&self.localdom);
+            pc.set_degeneracy_factor(degeneracy_fac);
+            if degeneracy_fac >= 10.0 {
+                pc.set_min_reliable(0);
+            }
+            let mut down_node_lb = self.get_current_lower_bound();
+            let mut up_node_lb = self.get_current_lower_bound();
+            let branchcand = self.select_branching_candidate(sbmaxiters, &mut down_node_lb, &mut up_node_lb);
+            let top = self.nodestack.len() - 1;
+            child_lb = self.nodestack[top].lower_bound;
+            if branchcand != -1 {
+                let branching = self.lpr().get_fractional_integers()[branchcand as usize];
+                let col = branching.0;
+                let bp = branching.1;
+                self.nodestack[top].branchingdecision.column = col;
+                self.nodestack[top].branching_point = bp;
+
+                let eps = self.get_epsilon();
+                let feastol = self.get_feas_tol();
+                let up = match self.childselrule {
+                    ChildSelectionRule::kUp => true,
+                    ChildSelectionRule::kDown => false,
+                    ChildSelectionRule::kRootSol => {
+                        let mut down_prio = pc.get_avg_inferences_down(col) + eps;
+                        let mut up_prio = pc.get_avg_inferences_up(col) + eps;
+                        let down_val = bp.floor();
+                        let up_val = bp.ceil();
+                        if !self.subrootsol.is_empty() {
+                            let mut rootsol = self.subrootsol[col as usize];
+                            if rootsol < down_val {
+                                rootsol = down_val;
+                            } else if rootsol > up_val {
+                                rootsol = up_val;
+                            }
+                            up_prio *= 1.0 + (bp - rootsol);
+                            down_prio *= 1.0 + (rootsol - bp);
+                        } else {
+                            if self.nodestack[top].lp_objective != -kHighsInf {
+                                self.subrootsol = self.lpr().get_solution().col_value.clone();
+                            }
+                            if !self.get_root_lp_sol().is_empty() {
+                                let mut rootsol = self.get_root_lp_sol()[col as usize];
+                                if rootsol < down_val {
+                                    rootsol = down_val;
+                                } else if rootsol > up_val {
+                                    rootsol = up_val;
+                                }
+                                up_prio *= 1.0 + (bp - rootsol);
+                                down_prio *= 1.0 + (rootsol - bp);
+                            }
+                        }
+                        up_prio + eps >= down_prio
+                    }
+                    ChildSelectionRule::kObj => self.ms().col_cost(col) >= 0.0,
+                    ChildSelectionRule::kRandom => self.random.bit(),
+                    ChildSelectionRule::kBestCost => {
+                        !(pc.get_pseudocost_up_offset(col, bp, feastol) > pc.get_pseudocost_down_offset(col, bp, feastol))
+                    }
+                    ChildSelectionRule::kWorstCost => pc.get_pseudocost_up(col, bp) >= pc.get_pseudocost_down(col, bp),
+                    ChildSelectionRule::kDisjunction => {
+                        let nq = self.get_node_queue();
+                        let numnodesup = nq.num_nodes_up(col);
+                        let numnodesdown = nq.num_nodes_down(col);
+                        if numnodesup > numnodesdown {
+                            true
+                        } else if numnodesdown > numnodesup {
+                            false
+                        } else {
+                            self.ms().col_cost(col) >= 0.0
+                        }
+                    }
+                    ChildSelectionRule::kHybridInferenceCost => {
+                        let up_score = (1.0 + pc.get_avg_inferences_up(col)) / pc.get_pseudocost_up_offset(col, bp, feastol);
+                        let down_score = (1.0 + pc.get_avg_inferences_down(col)) / pc.get_pseudocost_down_offset(col, bp, feastol);
+                        up_score >= down_score
+                    }
+                };
+                let cn = &mut self.nodestack[top];
+                if up {
+                    cn.branchingdecision.boundtype = HighsBoundType::kLower;
+                    cn.branchingdecision.boundval = bp.ceil();
+                    cn.other_child_lb = down_node_lb;
+                    child_lb = up_node_lb;
+                } else {
+                    cn.branchingdecision.boundtype = HighsBoundType::kUpper;
+                    cn.branchingdecision.boundval = bp.floor();
+                    cn.other_child_lb = up_node_lb;
+                    child_lb = down_node_lb;
+                }
+                result = NodeResult::kBranched;
+                break;
+            }
+
+            debug_assert!(!self.localdom.get_changed_cols().is_empty());
+            result = self.evaluate_node();
+            if result == NodeResult::kSubOptimal {
+                break;
+            }
+        }
+        self.inbranching = false;
+        pc.set_min_reliable(minrel);
+        pc.set_degeneracy_factor(1.0);
+
+        let top = self.nodestack.len() - 1;
+        debug_assert!(self.nodestack[top].opensubtrees == 2 || self.nodestack[top].opensubtrees == 0);
+
+        if self.nodestack[top].opensubtrees != 2 || result == NodeResult::kSubOptimal {
+            return result;
+        }
+
+        if self.nodestack[top].branchingdecision.column == -1 {
+            let mut bestscore = -1.0;
+            // solution branching failed, so choose any integer variable to
+            // branch on in case we have a different solution status could happen
+            // due to a fail in the LP solution process
+            pc.set_degeneracy_factor(1e6);
+            let feastol = self.get_feas_tol();
+
+            for &i in self.get_integral_cols().to_vec().iter() {
+                let iu = i as usize;
+                let (lo, hi) = (self.localdom.col_lower_[iu], self.localdom.col_upper_[iu]);
+                if hi - lo < 0.5 {
+                    continue;
+                }
+                let fracval = if lo != -kHighsInf && hi != kHighsInf {
+                    (0.5 * (lo + hi + 0.5)).floor() + 0.5
+                } else if lo != -kHighsInf {
+                    lo + 0.5
+                } else if hi != kHighsInf {
+                    hi - 0.5
+                } else {
+                    0.5
+                };
+
+                let score = pc.get_score(i, fracval);
+                debug_assert!(score >= 0.0);
+
+                if score > bestscore {
+                    bestscore = score;
+                    let lp = self.lpr();
+                    let cost = if HighsLpRelaxation::unscaled_dual_feasible(lp.get_status()) {
+                        lp.get_solution().col_dual[iu]
+                    } else {
+                        self.ms().col_cost(i)
+                    };
+                    let branch_upwards = if cost.abs() > feastol && self.get_cutoff_bound() < kHighsInf {
+                        // branch in direction of worsening cost first
+                        cost > 0.0
+                    } else if pc.get_avg_inferences_up(i) > pc.get_avg_inferences_down(i) + feastol {
+                        true
+                    } else if pc.get_avg_inferences_up(i) < pc.get_avg_inferences_down(i) - feastol {
+                        false
+                    } else {
+                        // tie: branch in the direction with the less recent
+                        // domain change
+                        let mut col_lower_pos: HighsInt = -1;
+                        let mut col_upper_pos: HighsInt = -1;
+                        let nch = self.localdom.get_num_domain_changes();
+                        self.localdom.get_col_lower_pos(i, nch, &mut col_lower_pos);
+                        self.localdom.get_col_upper_pos(i, nch, &mut col_upper_pos);
+                        col_lower_pos <= col_upper_pos
+                    };
+                    let cn = &mut self.nodestack[top];
+                    if branch_upwards {
+                        let upval = fracval.ceil();
+                        cn.branching_point = upval;
+                        cn.branchingdecision.boundtype = HighsBoundType::kLower;
+                        cn.branchingdecision.column = i;
+                        cn.branchingdecision.boundval = upval;
+                    } else {
+                        let downval = fracval.floor();
+                        cn.branching_point = downval;
+                        cn.branchingdecision.boundtype = HighsBoundType::kUpper;
+                        cn.branchingdecision.column = i;
+                        cn.branchingdecision.boundval = downval;
+                    }
+                }
+            }
+
+            pc.set_degeneracy_factor(1.0);
+        }
+
+        if self.nodestack[top].branchingdecision.column == -1 {
+            if self.lp_unbounded() {
+                return NodeResult::kLpInfeasible;
+            }
+            if self.lpr().get_status() == Status::kOptimal {
+                // if the LP was solved to optimality and all columns are fixed,
+                // this assignment is not feasible or has a worse objective in the
+                // original space, otherwise the node would not be open
+                self.nodestack[top].opensubtrees = 0;
+                return NodeResult::kLpInfeasible;
+            }
+            self.lpr().set_iteration_limit(kHighsIInf);
+
+            // create a fresh LP only with model rows since all integer columns
+            // are fixed
+            let ms = self.ms();
+            let mut lp_copy = Box::new(HighsLpRelaxation::new(ms));
+            lp_copy.set_profiling(ms.profiling_);
+            lp_copy.load_model();
+            lp_copy
+                .get_lp_solver_mut()
+                .change_cols_bounds_by_range(0, ms.num_col() - 1, &self.localdom.col_lower_, &self.localdom.col_upper_);
+            // temporarily use the fresh LP for the HighsSearch class
+            let tmp_lp = std::mem::replace(&mut self.lp, &mut *lp_copy as *mut HighsLpRelaxation);
+
+            // reevaluate the node with LP presolve enabled
+            self.lpr().get_lp_solver_mut().set_option_value("presolve", kHighsOnString);
+            result = self.evaluate_node();
+            if result == NodeResult::kOpen && self.lp_unbounded() {
+                result = NodeResult::kLpInfeasible;
+            }
+
+            if result == NodeResult::kOpen {
+                // LP still not solved, reevaluate with primal simplex
+                self.lpr().get_lp_solver_mut().clear_solver();
+                self.lpr().get_lp_solver_mut().set_option_value("simplex_strategy", kSimplexStrategyPrimal);
+                result = self.evaluate_node();
+                self.lpr().get_lp_solver_mut().set_option_value("simplex_strategy", kSimplexStrategyDual);
+                if result == NodeResult::kOpen && self.lp_unbounded() {
+                    result = NodeResult::kLpInfeasible;
+                }
+                if result == NodeResult::kOpen {
+                    // LP still not solved, reevaluate with IPM instead of simplex
+                    self.lpr().get_lp_solver_mut().clear_solver();
+                    self.lpr().get_lp_solver_mut().set_option_value("solver", "ipm");
+                    result = self.evaluate_node();
+                    if result == NodeResult::kOpen && self.lp_unbounded() {
+                        result = NodeResult::kLpInfeasible;
+                    }
+                    if result == NodeResult::kOpen {
+                        highs_log_user(
+                            &ms.options().log_options,
+                            HighsLogType::kWarning,
+                            "Failed to solve node with all integer columns fixed. Declaring node infeasible.\n",
+                        );
+                        // LP still not solved, give up and declare as infeasible
+                        self.nodestack.last_mut().unwrap().opensubtrees = 0;
+                        result = NodeResult::kLpInfeasible;
+                    }
+                }
+            }
+
+            // restore old lp relaxation
+            self.lp = tmp_lp;
+            drop(lp_copy);
+            return result;
+        }
+
+        // finally open a new node with the branching decision added and
+        // remember that we have one open subtree left
+        let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
+        let decision = self.nodestack[top].branchingdecision;
+        let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
+        self.localdom.change_bound(decision, Reason::branching());
+        let cn = &mut self.nodestack[top];
+        cn.opensubtrees = 1;
+        let mut child = NodeData::new(
+            smax(child_lb, cn.lower_bound),
+            cn.estimate,
+            cn.node_basis.clone(),
+            if pass_stabilizer { cn.stabilizer_orbits.clone() } else { None },
+        );
+        child.domgchg_stack_pos = domchg_pos;
+        self.nodestack.push(child);
+
+        NodeResult::kBranched
     }
 
     /// `backtrack(recoverBasis = true)`.
@@ -704,10 +1159,6 @@ impl HighsSearch {
         true
     }
 
-    /// `printDisplayLine(first, header = false)`.
-    pub fn print_display_line(&mut self, first: u8, header: bool) {
-        todo!("HighsSearch::printDisplayLine")
-    }
 
     pub fn dive(&mut self, node_lim: i64) -> NodeResult {
         self.reliableatnode.clear();
@@ -1380,6 +1831,49 @@ impl HighsSearch {
             }
         }
     }
+
+    fn parent_info(&self) -> Option<ParentInfo> {
+        self.get_parent_node_data().map(|p| ParentInfo {
+            branchingdecision: p.branchingdecision,
+            lp_objective: p.lp_objective,
+            branching_point: p.branching_point,
+            has_orbits: p.stabilizer_orbits.is_some(),
+            orbit_cols_empty: p.stabilizer_orbits.as_ref().map_or(true, |o| o.orbit_cols.is_empty()),
+        })
+    }
+
+    /// The cutoff observation `evaluateNode` records for the parent's branching.
+    fn parent_cutoff_observation(&self, parent: &Option<ParentInfo>) {
+        if let Some(p) = parent {
+            if p.lp_objective != -kHighsInf && p.branching_point != p.branchingdecision.boundval {
+                let upbranch = p.branchingdecision.boundtype == HighsBoundType::kLower;
+                self.pc().add_cutoff_observation(p.branchingdecision.column, upbranch);
+            }
+        }
+    }
+
+    /// The block `evaluateNode` repeats when the local domain is infeasible.
+    fn node_domain_infeasible(&mut self, parent: &Option<ParentInfo>) {
+        self.localdom.clear_changed_cols();
+        self.parent_cutoff_observation(parent);
+        let globaldom = self.worker().get_global_domain();
+        let pool = self.get_conflict_pool();
+        let pc = self.pc();
+        self.localdom.conflict_analysis(pool, globaldom, pc);
+    }
+
+    /// The lambda `lpUnbounded` of `branch` (fix 3bdad90): with all integer
+    /// columns fixed, an LP unbounded at a primal feasible point proves the MIP
+    /// unbounded. Reads the current `lp`, which `branch` may have swapped.
+    fn lp_unbounded(&mut self) -> bool {
+        let lp = self.lpr();
+        if lp.get_status() != Status::kUnbounded || lp.get_lp_solver().get_info().primal_solution_status != kSolutionStatusFeasible {
+            return false;
+        }
+        self.md().unbounded_node_found.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.nodestack.last_mut().unwrap().opensubtrees = 0;
+        true
+    }
 }
 
 /// The scores `selectBranchingCandidate` keeps per fractional column; the
@@ -1403,4 +1897,14 @@ fn smin(a: f64, b: f64) -> f64 {
 #[inline]
 fn smax(a: f64, b: f64) -> f64 {
     if a < b { b } else { a }
+}
+
+/// What `evaluateNode` reads of the parent node, which it never changes.
+#[derive(Clone)]
+struct ParentInfo {
+    branchingdecision: HighsDomainChange,
+    lp_objective: f64,
+    branching_point: f64,
+    has_orbits: bool,
+    orbit_cols_empty: bool,
 }
