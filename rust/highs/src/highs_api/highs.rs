@@ -3155,7 +3155,147 @@ impl Highs {
         if !unsafe { (*self.profiling_).sub_solver_ } {
             return;
         }
-        todo!()
+        // SAFETY: as above
+        let profiling = unsafe { &mut *self.profiling_ };
+        let num_thread = profiling.num_thread();
+        let profiling: &HighsProfiling = profiling;
+        let log_options = &self.options_.log_options;
+        let info = |s: &str| highs_log_user(log_options, HighsLogType::kInfo, s);
+        let k_mip = kSubSolverMip as usize;
+        let k_sub_mip = kSubSolverSubMip as usize;
+        let from = kFromSubSolver as usize;
+        let to = kToSubSolver as usize;
+        let record = &profiling.record;
+        let submip_record = &profiling.submip_record;
+        let mut mip_time = 0.0f64;
+        let mut max_sumip_time = 0.0f64;
+        for thread_num in 0..num_thread as usize {
+            let t = record[thread_num].run_time[k_mip];
+            if mip_time < t {
+                mip_time = t;
+            }
+            let t = record[thread_num].run_time[k_sub_mip];
+            if max_sumip_time < t {
+                max_sumip_time = t;
+            }
+        }
+        let mut used_thread: Vec<usize> = Vec::new();
+        for thread_num in 0..num_thread as usize {
+            let used = (from..to).any(|ix| record[thread_num].num_call[ix] != 0)
+                || (from..to).any(|ix| submip_record[thread_num].num_call[ix] != 0);
+            if used {
+                used_thread.push(thread_num);
+            }
+        }
+        let num_threads_used = used_thread.len();
+        let mut mip_used_sub_solver = vec![false; to];
+        let mut submip_used_sub_solver = vec![false; to];
+        let to_k = if max_sumip_time > 0.0 { 2 } else { 1 };
+        let name = &profiling.name;
+        let e = |v: f64| crate::lp_data::highs_solution::fe(v, 11, 4);
+        let mut sum_sum_mip_sub_solve_time = 0.0;
+        for k in 0..to_k {
+            if k == 0 {
+                info(&format!("\nMIP sub-solver profiling: number of threads used = {}\n", num_threads_used));
+            } else {
+                info("\nSub-MIP sub-solver profiling\n");
+            }
+            for &thread_num in &used_thread {
+                let ideal_time = if k == 0 { mip_time } else { record[thread_num].run_time[k_sub_mip] };
+                if ideal_time <= 0.0 {
+                    continue;
+                }
+                let rec = if k == 0 { record } else { submip_record };
+                let used_sub_solver = if k == 0 { &mut mip_used_sub_solver } else { &mut submip_used_sub_solver };
+                let num_call = &rec[thread_num].num_call;
+                let run_time = &rec[thread_num].run_time;
+                let mut ss = format!(
+                    "\nThread {}\nSolver                    Calls    Time       Time/call",
+                    thread_num
+                );
+                ss += if k == 0 { "      MIP%" } else { "  Sub-MIP%" };
+                info(&format!("{}\n", ss));
+                let mut sum_mip_sub_solve_time = 0.0;
+                for ix in from..to {
+                    if num_call[ix] == 0 {
+                        continue;
+                    }
+                    used_sub_solver[ix] = true;
+                    let mut ss = format!(
+                        "{:<21} {:>9} {} {}",
+                        name[ix],
+                        num_call[ix],
+                        e(run_time[ix]),
+                        e(run_time[ix] / (1.0 * num_call[ix] as f64))
+                    );
+                    if ix != k_mip {
+                        sum_mip_sub_solve_time += run_time[ix];
+                        ss += &format!("     {:5.1}", 1e2 * run_time[ix] / ideal_time);
+                    }
+                    info(&format!("{}\n", ss));
+                }
+                sum_sum_mip_sub_solve_time += sum_mip_sub_solve_time;
+                if sum_mip_sub_solve_time > 0.0 {
+                    info(&format!(
+                        "TOTAL                           {}                 {:5.1}\n",
+                        e(sum_mip_sub_solve_time),
+                        1e2 * sum_mip_sub_solve_time / ideal_time
+                    ));
+                }
+            }
+        }
+        if mip_time <= 0.0 || sum_sum_mip_sub_solve_time <= 0.0 {
+            return;
+        }
+        let hrule = || info(&format!("====================={}\n", "======".repeat(num_threads_used)));
+        info("\nPercent (sub-)MIP time by thread\n");
+        for k in 0..to_k {
+            let mut ss = if k == 0 {
+                "\nMIP sub-solver       ".to_string()
+            } else {
+                if max_sumip_time <= 0.0 {
+                    continue;
+                }
+                "\nSub-MIP sub-solver   ".to_string()
+            };
+            for &thread_num in &used_thread {
+                ss += &format!("{:6}", thread_num);
+            }
+            info(&format!("{}\n", ss));
+            let used_sub_solver = if k == 0 { &mip_used_sub_solver } else { &submip_used_sub_solver };
+            let rec = if k == 0 { record } else { submip_record };
+            let mut total_pct = vec![0.0f64; num_threads_used];
+            for ix in from + 1..to {
+                if !used_sub_solver[ix] {
+                    continue;
+                }
+                let mut ss = format!("{:<21}", name[ix]);
+                for (thread_ix, &thread_num) in used_thread.iter().enumerate() {
+                    let ideal_time = if k == 0 { mip_time } else { record[thread_num].run_time[k_sub_mip] };
+                    let num_call = rec[thread_num].num_call[ix];
+                    let run_time = rec[thread_num].run_time[ix];
+                    if num_call != 0 && ideal_time > 0.0 {
+                        let pct = 1e2 * run_time / ideal_time;
+                        total_pct[thread_ix] += pct;
+                        ss += &format!(" {:5.1}", pct);
+                    } else {
+                        ss += "      ";
+                    }
+                }
+                info(&format!("{}\n", ss));
+            }
+            hrule();
+            let mut ss = "Total                ".to_string();
+            for &pct in &total_pct {
+                if pct != 0.0 {
+                    ss += &format!(" {:5.1}", pct);
+                } else {
+                    ss += "      ";
+                }
+            }
+            info(&format!("{}\n", ss));
+            hrule();
+        }
     }
 
     pub fn crossover(&mut self, user_solution: &HighsSolution) -> HighsStatus {
@@ -3266,11 +3406,15 @@ impl Highs {
     }
 
     pub fn reset_thread_scheduler(blocking: bool) {
-        todo!()
+        crate::parallel::highs_task_executor::HighsTaskExecutor::shutdown(blocking);
     }
 
     pub fn get_thread_scheduler_num_threads() -> HighsInt {
-        todo!()
+        use crate::parallel::highs_task_executor::HighsTaskExecutor;
+        if !HighsTaskExecutor::is_running() {
+            return 0;
+        }
+        HighsTaskExecutor::get_num_worker_threads()
     }
 
     pub fn initialize_extras(directory: &str, search_if_empty: bool) -> HighsStatus {
@@ -3821,7 +3965,8 @@ impl Highs {
     }
 
     pub fn reset_global_scheduler(blocking: bool) {
-        todo!()
+        // Deprecated in favour of resetThreadScheduler()
+        Self::reset_thread_scheduler(blocking);
     }
 }
 
