@@ -153,6 +153,9 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
       if (ekk_instance_.logicalBasis()) {
         // Unit weights already set up for B=I
         status.has_dual_steepest_edge_weights = true;
+      } else if (!near_optimal && ekk_instance_.useCarriedDualEdgeWeights()) {
+        // The weights of the last basis, updated to this one
+        status.has_dual_steepest_edge_weights = true;
       } else {
         // Non-logical basis
         if (near_optimal) {

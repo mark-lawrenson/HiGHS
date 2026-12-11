@@ -201,6 +201,17 @@ class HEkk {
   std::vector<DualEdgeWeightRecord> dual_edge_weight_record_;
   std::vector<char> dual_edge_weight_inputs_;
 
+  // The DSE weights of the last basis by variable, kept when rows are
+  // added or deleted, a basis is set or an iterate restored without
+  // weights. The weight of a basic variable depends only on the set of
+  // basic variables and the matrix, and it holds again for the same set
+  // less the slacks of deleted rows and with the slacks of new rows. A
+  // basis that differs in a few more variables gets its weights from
+  // these by a low-rank update
+  std::vector<double> carried_dual_edge_weight_;
+  void carryDualEdgeWeights();
+  bool useCarriedDualEdgeWeights();
+
   bool simplex_in_scaled_space_;
   HighsSparseMatrix ar_matrix_;
   HighsSparseMatrix scaled_a_matrix_;

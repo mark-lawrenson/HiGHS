@@ -28,6 +28,11 @@ using std::min;
 // using std::cout;
 // using std::endl;
 
+// Marks in the carried weights of a variable that was nonbasic, and of
+// the slack of a row added since
+const double kNoCarriedWeight = -1;
+const double kNewRowSlack = -2;
+
 void HEkk::clear() {
   // Clears Ekk entirely. Clears all associated pointers, data scalars
   // and vectors, and the status values.
@@ -38,6 +43,7 @@ void HEkk::clear() {
   this->clearEkkPointers();
   this->basis_.clear();
   this->simplex_nla_.clear();
+  this->carried_dual_edge_weight_.clear();
   this->clearEkkAllStatus();
   this->clearRayRecords();
 }
@@ -289,6 +295,7 @@ void HEkk::invalidateBasisMatrix() {
   // values, the simplex NLA becomes invalid, the simplex basis is
   // no longer valid, and
   this->status_.has_nla = false;
+  this->carried_dual_edge_weight_.clear();
   invalidateBasis();
 }
 
@@ -329,6 +336,7 @@ void HEkk::updateStatus(LpAction action) {
       this->status_.has_primal_objective_value = false;
       break;
     case LpAction::kNewBasis:
+      this->carryDualEdgeWeights();
       this->invalidateBasis();
       break;
     case LpAction::kNewCols:
@@ -1305,17 +1313,57 @@ void HEkk::addRows(const HighsLp& lp,
     this->debugNlaCheckInvert("HEkk::addRows - on entry",
                               kHighsDebugLevelExpensive + 1);
   }
+  // The slacks of the new rows follow the variables carried so far
+  this->carryDualEdgeWeights();
+  std::vector<double> carry;
+  std::swap(carry, this->carried_dual_edge_weight_);
+  const HighsInt num_tot = lp.num_col_ + lp.num_row_;
+  if ((HighsInt)carry.size() >= lp.num_col_ &&
+      (HighsInt)carry.size() <= num_tot)
+    carry.resize(num_tot, kNewRowSlack);
+  else
+    carry.clear();
   // Update the number of rows in the simplex LP so that it's
   // consistent with simplex basis information
   this->lp_.num_row_ = lp.num_row_;
   this->updateStatus(LpAction::kNewRows);
+  std::swap(carry, this->carried_dual_edge_weight_);
 }
 
 void HEkk::deleteCols(const HighsIndexCollection& index_collection) {
   this->updateStatus(LpAction::kDelCols);
 }
 void HEkk::deleteRows(const HighsIndexCollection& index_collection) {
+  // Drop the slacks of the deleted rows from the carried weights
+  this->carryDualEdgeWeights();
+  std::vector<double> carry;
+  std::swap(carry, this->carried_dual_edge_weight_);
+  const HighsInt num_row = index_collection.dimension_;
+  const HighsInt num_col = (HighsInt)carry.size() - num_row;
+  if (num_col >= 0 && !carry.empty()) {
+    std::vector<char> deleted(num_row, 0);
+    if (index_collection.is_interval_) {
+      for (HighsInt iRow = 0; iRow < num_row; iRow++)
+        deleted[iRow] = iRow >= index_collection.from_ &&
+                        iRow <= index_collection.to_;
+    } else if (index_collection.is_set_) {
+      for (HighsInt k = 0; k < index_collection.set_num_entries_; k++)
+        deleted[index_collection.set_[k]] = 1;
+    } else {
+      for (HighsInt iRow = 0; iRow < num_row; iRow++)
+        deleted[iRow] = index_collection.mask_[iRow] != 0;
+    }
+    HighsInt num_kept = num_col;
+    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+      const double weight = carry[num_col + iRow];
+      if (!deleted[iRow]) carry[num_kept++] = weight;
+      }
+    carry.resize(num_kept);
+  } else {
+    carry.clear();
+  }
   this->updateStatus(LpAction::kDelRows);
+  std::swap(carry, this->carried_dual_edge_weight_);
 }
 
 void HEkk::unscaleSimplex(const HighsLp& incumbent_lp) {
@@ -2073,6 +2121,197 @@ HighsInt HEkk::computeFactor() {
 
   simplex_stats_.num_invert++;
   return rank_deficiency;
+}
+
+void HEkk::carryDualEdgeWeights() {
+  // Keep the weights of the current basis by variable, or else any
+  // carried already
+  const HighsInt num_row = (HighsInt)this->basis_.basicIndex_.size();
+  if (!this->status_.has_basis ||
+      !this->status_.has_dual_steepest_edge_weights ||
+      (HighsInt)this->dual_edge_weight_.size() < num_row)
+    return;
+  this->carried_dual_edge_weight_.assign(this->basis_.nonbasicFlag_.size(),
+                                         kNoCarriedWeight);
+  for (HighsInt iRow = 0; iRow < num_row; iRow++)
+    this->carried_dual_edge_weight_[this->basis_.basicIndex_[iRow]] =
+        this->dual_edge_weight_[iRow];
+}
+
+bool HEkk::useCarriedDualEdgeWeights() {
+  // The carried basis, with the slacks of any new rows, differs from
+  // this one in the d variables that entered at positions p_j and the d
+  // that left. For a variable basic in both, at position i, the
+  // Woodbury identity gives its row of the old inverse as
+  //   r_old = r_new - y P Z
+  // with Z_j = e_{p_j}^T B^{-1}, Y_j = B^{-1} a_{left j} - e_{p_j},
+  // y = row i of Y and P = (I + [Y_j[p_k]])^{-1}, so its weight is
+  //   w_new = w_old + 2 (y P) t_i - (y P) G (y P)^T
+  // with G = Z Z^T and t_i the entries i of T_j = B^{-1} Z_j^T. A row
+  // that no Y_j touches keeps its weight. The entering variables and the
+  // slacks of new rows get theirs from a btran. That is 3d solves and
+  // the new rows in place of a btran for every row. The carry is used
+  // once
+  std::vector<double> carry;
+  std::swap(carry, this->carried_dual_edge_weight_);
+  const HighsInt num_row = this->lp_.num_row_;
+  const HighsInt num_tot = this->lp_.num_col_ + num_row;
+  if ((HighsInt)carry.size() != num_tot || simplex_nla_.scale_ != nullptr)
+    return false;
+  std::vector<HighsInt> in_row;
+  std::vector<HighsInt> new_row;
+  std::vector<HighsInt> left;
+  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+    const double weight = carry[this->basis_.basicIndex_[iRow]];
+    if (weight >= 0)
+      this->dual_edge_weight_[iRow] = weight;
+    else if (weight == kNewRowSlack)
+      new_row.push_back(iRow);
+    else
+      in_row.push_back(iRow);
+  }
+  for (HighsInt iVar = 0; iVar < num_tot; iVar++)
+    if (carry[iVar] != kNoCarriedWeight && this->basis_.nonbasicFlag_[iVar])
+      left.push_back(iVar);
+  const HighsInt d = (HighsInt)in_row.size();
+  const HighsInt kMaxSwap = 100;
+  if ((HighsInt)left.size() != d || d > kMaxSwap ||
+      3 * d + (HighsInt)new_row.size() > num_row / 2)
+    return false;
+  HVector work;
+  work.setup(num_row);
+  for (const HighsInt iRow : new_row)
+    this->dual_edge_weight_[iRow] = computeDualSteepestEdgeWeight(iRow, work);
+  if (d) {
+    const HighsSparseMatrix* a_matrix = getScaledAMatrixPointer();
+    const HighsInt m = num_row;
+    // Z as lists of nonzeros, T and Y dense
+    std::vector<std::vector<HighsInt>> z_index(d);
+    std::vector<std::vector<double>> z_value(d);
+    std::vector<double> t(d * m), y(d * m);
+    for (HighsInt j = 0; j < d; j++) {
+      work.clear();
+      work.count = 1;
+      work.index[0] = in_row[j];
+      work.array[in_row[j]] = 1;
+      work.packFlag = false;
+      simplex_nla_.factor_.btranCall(work, info_.row_ep_density);
+      double norm = 0;
+      for (HighsInt k = 0; k < work.count; k++) {
+        const HighsInt i = work.index[k];
+        const double value = work.array[i];
+        if (value == 0) continue;
+        z_index[j].push_back(i);
+        z_value[j].push_back(value);
+        norm += value * value;
+      }
+      this->dual_edge_weight_[in_row[j]] = norm;
+      // T_j = B^{-1} Z_j^T, from the same vector
+      work.packFlag = false;
+      simplex_nla_.factor_.ftranCall(work, info_.row_ep_density);
+      for (HighsInt k = 0; k < work.count; k++)
+        t[j * m + work.index[k]] = work.array[work.index[k]];
+      work.clear();
+      a_matrix->collectAj(work, left[j], 1);
+      work.packFlag = false;
+      simplex_nla_.factor_.ftranCall(work, info_.col_aq_density);
+      for (HighsInt k = 0; k < work.count; k++)
+        y[j * m + work.index[k]] = work.array[work.index[k]];
+      y[j * m + in_row[j]] -= 1;
+      work.clear();
+    }
+    // G = Z Z^T
+    std::vector<double> g(d * d);
+    std::vector<double> dense(m, 0);
+    for (HighsInt j = 0; j < d; j++) {
+      for (HighsInt k = 0; k < (HighsInt)z_index[j].size(); k++)
+        dense[z_index[j][k]] = z_value[j][k];
+      for (HighsInt l = j; l < d; l++) {
+        double dot = 0;
+        for (HighsInt k = 0; k < (HighsInt)z_index[l].size(); k++)
+          dot += dense[z_index[l][k]] * z_value[l][k];
+        g[j * d + l] = dot;
+        g[l * d + j] = dot;
+      }
+      for (const HighsInt i : z_index[j]) dense[i] = 0;
+    }
+    // P = K^{-1}, K_kj = delta_kj + Y_j[p_k], by Gauss-Jordan with
+    // partial pivoting
+    std::vector<double> k_matrix(d * d), p(d * d, 0);
+    for (HighsInt k = 0; k < d; k++) {
+      for (HighsInt j = 0; j < d; j++)
+        k_matrix[k * d + j] = (k == j) + y[j * m + in_row[k]];
+      p[k * d + k] = 1;
+    }
+    double max_pivot = 0;
+    for (HighsInt c = 0; c < d; c++) {
+      HighsInt best = c;
+      for (HighsInt r = c + 1; r < d; r++)
+        if (std::fabs(k_matrix[r * d + c]) > std::fabs(k_matrix[best * d + c]))
+          best = r;
+      const double pivot = k_matrix[best * d + c];
+      max_pivot = std::max(max_pivot, std::fabs(pivot));
+      if (std::fabs(pivot) <= 1e-7 * max_pivot || pivot == 0) return false;
+      if (best != c)
+        for (HighsInt j = 0; j < d; j++) {
+          std::swap(k_matrix[best * d + j], k_matrix[c * d + j]);
+          std::swap(p[best * d + j], p[c * d + j]);
+        }
+      for (HighsInt j = 0; j < d; j++) {
+        k_matrix[c * d + j] /= pivot;
+        p[c * d + j] /= pivot;
+      }
+      for (HighsInt r = 0; r < d; r++) {
+        if (r == c) continue;
+        const double factor = k_matrix[r * d + c];
+        if (factor == 0) continue;
+        for (HighsInt j = 0; j < d; j++) {
+          k_matrix[r * d + j] -= factor * k_matrix[c * d + j];
+          p[r * d + j] -= factor * p[c * d + j];
+        }
+      }
+    }
+    // Rows of Y as lists, for the rows they touch
+    std::vector<HighsInt> row_start(m + 1, 0);
+    for (HighsInt j = 0; j < d; j++)
+      for (HighsInt i = 0; i < m; i++)
+        if (y[j * m + i] != 0) row_start[i + 1]++;
+    for (HighsInt i = 0; i < m; i++) row_start[i + 1] += row_start[i];
+    std::vector<HighsInt> row_col(row_start[m]);
+    std::vector<HighsInt> fill(row_start.begin(), row_start.end() - 1);
+    for (HighsInt j = 0; j < d; j++)
+      for (HighsInt i = 0; i < m; i++)
+        if (y[j * m + i] != 0) row_col[fill[i]++] = j;
+    std::vector<double> a(d);
+    for (HighsInt i = 0; i < m; i++) {
+      if (row_start[i] == row_start[i + 1]) continue;
+      if (carry[this->basis_.basicIndex_[i]] < 0) continue;
+      // a = y P
+      std::fill(a.begin(), a.end(), 0);
+      for (HighsInt k = row_start[i]; k < row_start[i + 1]; k++) {
+        const HighsInt j = row_col[k];
+        const double value = y[j * m + i];
+        for (HighsInt l = 0; l < d; l++) a[l] += value * p[j * d + l];
+      }
+      double at = 0, aga = 0;
+      for (HighsInt l = 0; l < d; l++) {
+        at += a[l] * t[l * m + i];
+        double ga = 0;
+        for (HighsInt k = 0; k < d; k++) ga += g[l * d + k] * a[k];
+        aga += a[l] * ga;
+      }
+      const double weight = this->dual_edge_weight_[i] + 2 * at - aga;
+      // Cancellation leaves too little to trust: take a btran instead
+      const double scale =
+          this->dual_edge_weight_[i] + 2 * std::fabs(at) + aga;
+      if (std::isfinite(weight) && weight >= 1e-8 * scale &&
+          weight >= kMinDualSteepestEdgeWeight)
+        this->dual_edge_weight_[i] = weight;
+      else
+        this->dual_edge_weight_[i] = computeDualSteepestEdgeWeight(i, work);
+    }
+  }
+  return true;
 }
 
 void HEkk::computeDualSteepestEdgeWeights(const bool initial) {
@@ -3907,6 +4146,8 @@ void HEkk::putIterate() {
 HighsStatus HEkk::getIterate() {
   SimplexIterate& iterate = this->simplex_nla_.simplex_iterate_;
   if (!iterate.valid_) return HighsStatus::kError;
+  // Weights of the current basis may still serve the restored one
+  if (!iterate.dual_edge_weight_.size()) this->carryDualEdgeWeights();
   this->simplex_nla_.getInvert();
   this->basis_ = iterate.basis_;
   if (iterate.dual_edge_weight_.size()) {
