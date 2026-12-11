@@ -1,1 +1,88 @@
-//! Port of `highs/lp_data/HighsSolution.cpp`, `highs/lp_data/HighsSolution.h`.
+//! Port of `highs/lp_data/HighsSolution.h`, `highs/lp_data/HighsSolution.cpp`.
+//!
+//! HighsSolution.cpp also defines the methods of `HighsSolution`,
+//! `HighsObjectiveSolution` and `HighsBasis` (declared in HStruct.h); they are here.
+
+use crate::io::highs_io::c_format_g;
+use crate::lp_data::h_const::*;
+use crate::lp_data::h_struct::*;
+use crate::util::highs_int::HighsInt;
+
+impl HighsSolution {
+    pub fn has_undefined(&self) -> bool {
+        self.col_value.iter().any(|&v| v == kHighsUndefined)
+    }
+    pub fn invalidate(&mut self) {
+        self.value_valid = false;
+        self.dual_valid = false;
+    }
+    pub fn clear(&mut self) {
+        self.invalidate();
+        self.col_value.clear();
+        self.row_value.clear();
+        self.col_dual.clear();
+        self.row_dual.clear();
+    }
+    pub fn print(&self, prefix: &str, message: &str) {
+        let g = |v: f64| format!("{:>11}", c_format_g(v, 4));
+        println!("{prefix} HighsSolution(num_col = {}, num_row = {}): {message}", self.col_value.len(), self.row_value.len());
+        for (i, v) in self.col_value.iter().enumerate() {
+            println!("{prefix} col_value[{i:3}] = {}", g(*v));
+        }
+        for (i, v) in self.row_value.iter().enumerate() {
+            println!("{prefix} row_value[{i:3}] = {}", g(*v));
+        }
+        println!("{prefix} HighsSolution(num_col = {}, num_row = {}): {message}", self.col_dual.len(), self.row_dual.len());
+        for (i, v) in self.col_dual.iter().enumerate() {
+            println!("{prefix} col_dual[{i:3}] = {}", g(*v));
+        }
+        for (i, v) in self.row_dual.iter().enumerate() {
+            println!("{prefix} row_dual[{i:3}] = {}", g(*v));
+        }
+    }
+}
+
+impl HighsObjectiveSolution {
+    pub fn clear(&mut self) {
+        self.col_value.clear();
+    }
+}
+
+impl HighsBasis {
+    pub fn print(&self, prefix: &str, message: &str) {
+        self.print_scalars(prefix, message);
+        if !self.useful {
+            return;
+        }
+        for (i, s) in self.col_status.iter().enumerate() {
+            println!("{prefix} HighsBasis: col_status[{i:2}] = {}", *s as i32);
+        }
+        for (i, s) in self.row_status.iter().enumerate() {
+            println!("{prefix} HighsBasis: row_status[{i:2}] = {}", *s as i32);
+        }
+    }
+    pub fn print_scalars(&self, prefix: &str, message: &str) {
+        println!("\n{prefix} HighsBasis(num_col = {}, num_row = {}): {message}", self.col_status.len(), self.row_status.len());
+        println!("{prefix} valid = {}", self.valid as i32);
+        println!("{prefix} alien = {}", self.alien as i32);
+        println!("{prefix} useful = {}", self.useful as i32);
+        println!("{prefix} was_alien = {}", self.was_alien as i32);
+        println!("{prefix} debug_id = {}", self.debug_id);
+        println!("{prefix} debug_update_count = {}", self.debug_update_count);
+        println!("{prefix} debug_origin_name = {}", self.debug_origin_name);
+    }
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.alien = true;
+        self.useful = false;
+        self.was_alien = true;
+        self.debug_id = -1;
+        self.debug_update_count = -1;
+        self.debug_origin_name = "None".to_string();
+    }
+    pub fn clear(&mut self) {
+        self.invalidate();
+        self.row_status.clear();
+        self.col_status.clear();
+    }
+}
