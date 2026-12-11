@@ -24,6 +24,7 @@ use crate::mip::highs_primal_heuristics::HighsPrimalHeuristics;
 use crate::mip::highs_pseudocost::{HighsPseudocost, HighsPseudocostInitialization};
 use crate::lp_data::h_const::{kCallbackMipImprovingSolution, kCallbackMipLogging, kCallbackMipUserSolution, HighsBasisStatus};
 use crate::lp_data::h_struct::HighsObjectiveSolution;
+use crate::lp_data::h_const::kCallbackMipInterrupt;
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
 use crate::mip::highs_separation::HighsSeparation;
 use crate::parallel::highs_parallel::TaskGroup;
@@ -962,7 +963,15 @@ impl HighsMipSolverData {
         }
     }
     pub fn check_obj_integrality(&mut self) {
-        todo!("HighsMipSolverData::checkObjIntegrality")
+        self.objective_function.check_integrality(self.epsilon);
+        if self.objective_function.is_integral() && self.num_restarts == 0 {
+            let ms = self.mipsolver();
+            highs_log_user(
+                &ms.options().log_options,
+                HighsLogType::kInfo,
+                &format!("Objective function is integral with scale {}\n", fmt_g(self.objective_function.integral_scale(), 0, 6)),
+            );
+        }
     }
     pub fn run_mip_presolve(&mut self, presolve_reduction_limit: HighsInt) {
         todo!("HighsMipSolverData::runMipPresolve")
@@ -2085,7 +2094,7 @@ impl HighsMipSolverData {
     }
 
     pub fn get_solution(&self) -> &Vec<f64> {
-        todo!("HighsMipSolverData::getSolution")
+        &self.incumbent
     }
 
     pub fn solution_source_to_string(&self, solution_source: i32, code: bool) -> String {
@@ -2264,9 +2273,80 @@ impl HighsMipSolverData {
         (&self.ar_index_[start..end], &self.ar_value_[start..end])
     }
 
-    /// `checkLimits(nodeOffset = 0)`.
     pub fn check_limits(&self, node_offset: i64) -> bool {
-        todo!("HighsMipSolverData::checkLimits")
+        // SAFETY: the C++ writes the model status through the const solver.
+        let ms = unsafe { &mut *self.mipsolver };
+        let options = ms.options();
+        let log = &options.log_options;
+
+        // This MIP instance may have been terminated
+        if self.terminator_active() && self.terminator_terminated() {
+            return true;
+        }
+
+        // The search has shown that the MIP is unbounded (fix 3bdad90)
+        if self.unbounded_node_found.load(Ordering::Relaxed) {
+            return true;
+        }
+
+        // Possible user interrupt
+        if !ms.submip && !self.parallel_lock_active() && ms.callback().user_callback.is_some() {
+            ms.callback().clear_highs_callback_output();
+            if self.interrupt_from_callback_with_data(kCallbackMipInterrupt, ms.solution_objective_, "MIP check limits") {
+                if ms.modelstatus_ == HighsModelStatus::kNotset {
+                    highs_log_dev(log, HighsLogType::kInfo, "User interrupt\n");
+                    ms.modelstatus_ = HighsModelStatus::kInterrupt;
+                }
+                return true;
+            }
+        }
+        // Possible termination due to objective being at least as good as
+        // the target value
+        if !ms.submip && ms.solution_objective_ < kHighsInf && options.objective_target > -kHighsInf {
+            let int_sense = ms.orig_model().sense_ as i32 as f64;
+            let reached_objective_target = int_sense * ms.solution_objective_ < int_sense * options.objective_target;
+            if reached_objective_target {
+                if ms.modelstatus_ == HighsModelStatus::kNotset {
+                    highs_log_dev(log, HighsLogType::kInfo, "Reached objective target\n");
+                    ms.modelstatus_ = HighsModelStatus::kObjectiveTarget;
+                }
+                return true;
+            }
+        }
+
+        if options.mip_max_nodes != kHighsIInf && self.num_nodes + node_offset >= options.mip_max_nodes as i64 {
+            if ms.modelstatus_ == HighsModelStatus::kNotset {
+                highs_log_dev(log, HighsLogType::kInfo, "Reached node limit\n");
+                ms.modelstatus_ = HighsModelStatus::kSolutionLimit;
+            }
+            return true;
+        }
+
+        if options.mip_max_leaves != kHighsIInf && self.num_leaves >= options.mip_max_leaves as i64 {
+            if ms.modelstatus_ == HighsModelStatus::kNotset {
+                highs_log_dev(log, HighsLogType::kInfo, "Reached leaf node limit\n");
+                ms.modelstatus_ = HighsModelStatus::kSolutionLimit;
+            }
+            return true;
+        }
+
+        if options.mip_max_improving_sols != kHighsIInf && self.num_improving_sols >= options.mip_max_improving_sols {
+            if ms.modelstatus_ == HighsModelStatus::kNotset {
+                highs_log_dev(log, HighsLogType::kInfo, "Reached improving solution limit\n");
+                ms.modelstatus_ = HighsModelStatus::kSolutionLimit;
+            }
+            return true;
+        }
+
+        if options.time_limit < kHighsInf && ms.timer_.read(0) >= options.time_limit {
+            if ms.modelstatus_ == HighsModelStatus::kNotset {
+                highs_log_dev(log, HighsLogType::kInfo, "Reached time limit\n");
+                ms.modelstatus_ = HighsModelStatus::kTimeLimit;
+            }
+            return true;
+        }
+
+        false
     }
     pub fn limits_to_bounds(&self, dual_bound: &mut f64, primal_bound: &mut f64, mip_rel_gap: &mut f64) {
         let ms = self.mipsolver();
