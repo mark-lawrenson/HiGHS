@@ -27,6 +27,7 @@ pub const TRAN_STAGE_BTRAN_UPPER: HighsInt = 3;
 pub const TRAN_STAGE_BTRAN_UPPER_FT: HighsInt = 4;
 pub const TRAN_STAGE_BTRAN_LOWER: HighsInt = 5;
 pub const NUM_TRAN_STAGE_TYPE: HighsInt = 6;
+pub const kIterationReportLogType: HighsLogType = HighsLogType::kVerbose;
 
 pub const kAnIterTraceMaxNumRec: HighsInt = 20;
 
