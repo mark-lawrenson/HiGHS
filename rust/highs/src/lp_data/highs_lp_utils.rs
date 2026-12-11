@@ -1729,7 +1729,114 @@ pub fn change_lp_matrix_coeff(
     new_value: f64,
     small_matrix_value: f64,
 ) -> HighsStatus {
-    todo!()
+    debug_assert!(0 <= row && row < lp.num_row_);
+    debug_assert!(0 <= col && col < lp.num_col_);
+    let c = col as usize;
+    let abs_new_value = new_value.abs();
+    let zero_new_value = abs_new_value <= small_matrix_value;
+    // Determine whether the coefficient corresponds to an existing nonzero
+    let mut change_el: HighsInt = -1;
+    for el in lp.a_matrix_.start_[c]..lp.a_matrix_.start_[c + 1] {
+        if lp.a_matrix_.index_[el as usize] == row {
+            change_el = el;
+            break;
+        }
+    }
+    let mut new_num_nz = lp.num_nz();
+    let m = &mut lp.a_matrix_;
+    if change_el < 0 {
+        // Coefficient doesn't correspond to an existing nonzero: if it is
+        // small, then just ignore it
+        if zero_new_value {
+            highs_log_user(
+                log_options,
+                HighsLogType::kWarning,
+                &format!(
+                    "|Value| of {} supplied to Highs::changeCoeff is less than {} and does not correspond to an existing nonzero: ignored\n",
+                    g(abs_new_value),
+                    g(small_matrix_value)
+                ),
+            );
+            return HighsStatus::kWarning;
+        }
+        // New nonzero goes at the end of column "col", so increment all
+        // subsequent start values by 1, and shift all subsequent index and
+        // value entries forward by 1 to accommodate it
+        change_el = m.start_[c + 1];
+        new_num_nz += 1;
+        m.index_.resize(new_num_nz as usize, 0);
+        m.value_.resize(new_num_nz as usize, 0.0);
+        for i in col + 1..=lp.num_col_ {
+            m.start_[i as usize] += 1;
+        }
+        let mut el = new_num_nz - 1;
+        while el > change_el {
+            m.index_[el as usize] = m.index_[(el - 1) as usize];
+            m.value_[el as usize] = m.value_[(el - 1) as usize];
+            el -= 1;
+        }
+    } else if zero_new_value {
+        // Coefficient zeroes an existing nonzero
+        let mut return_status = HighsStatus::kOk;
+        if abs_new_value > 0.0 {
+            // Warn if the new value was small but nonzero, so treated as zero
+            highs_log_user(
+                log_options,
+                HighsLogType::kWarning,
+                &format!(
+                    "|Value| of {} supplied to Highs::changeCoeff is less than {} and zeroes ({}, {}) entry of {}\n",
+                    g(abs_new_value),
+                    g(small_matrix_value),
+                    row,
+                    col,
+                    g(m.value_[change_el as usize])
+                ),
+            );
+            return_status = HighsStatus::kWarning;
+        }
+        // Decrement all subsequent start values by 1, and shift all
+        // subsequent index and value entries backward by 1 to eliminate it
+        new_num_nz -= 1;
+        for i in col + 1..=lp.num_col_ {
+            m.start_[i as usize] -= 1;
+        }
+        for el in change_el..new_num_nz {
+            m.index_[el as usize] = m.index_[(el + 1) as usize];
+            m.value_[el as usize] = m.value_[(el + 1) as usize];
+        }
+        m.index_.resize(new_num_nz as usize, 0);
+        m.value_.resize(new_num_nz as usize, 0.0);
+        return return_status;
+    }
+    debug_assert!(change_el >= 0 && !zero_new_value);
+    m.index_[change_el as usize] = row;
+    m.value_[change_el as usize] = new_value;
+    HighsStatus::kOk
+}
+
+/// The loop the change functions share: each (model index, user data
+/// index) of the interval, set or mask, skipping masked-out entries
+fn for_each_index(index_collection: &HighsIndexCollection, mut f: impl FnMut(usize, usize) -> bool) {
+    let mut from_k: HighsInt = 0;
+    let mut to_k: HighsInt = 0;
+    limits(index_collection, &mut from_k, &mut to_k);
+    let interval = index_collection.is_interval_;
+    let mask = index_collection.is_mask_;
+    let mut usr_ix: HighsInt = -1;
+    for k in from_k..to_k + 1 {
+        let ix = if interval || mask { k } else { index_collection.set_[k as usize] };
+        if interval {
+            usr_ix += 1;
+        } else {
+            usr_ix = k;
+        }
+        if mask && index_collection.mask_[ix as usize] == 0 {
+            continue;
+        }
+        if !f(ix as usize, usr_ix as usize) {
+            return;
+        }
+    }
 }
 
 pub fn change_lp_integrality(
@@ -1738,11 +1845,59 @@ pub fn change_lp_integrality(
     new_integrality: &[HighsVarType],
     options: &HighsOptions,
 ) -> HighsStatus {
-    todo!()
+    let return_status = HighsStatus::kOk;
+    debug_assert!(ok(index_collection));
+    let mut from_k: HighsInt = 0;
+    let mut to_k: HighsInt = 0;
+    limits(index_collection, &mut from_k, &mut to_k);
+    if from_k > to_k {
+        return return_status;
+    }
+    // If changing integrality for a problem without an integrality vector
+    // (ie an LP), check whether it is needed before creating it for the
+    // incumbent columns - which are naturally continuous - otherwise
+    // (#3476) n repeated calls setting single columns to kContinuous costs
+    // O(n^2)
+    if lp.integrality_.is_empty() {
+        let mut has_non_continuous = false;
+        for_each_index(index_collection, |_, usr| {
+            if new_integrality[usr] != HighsVarType::kContinuous {
+                has_non_continuous = true;
+                return false;
+            }
+            true
+        });
+        if !has_non_continuous {
+            return return_status;
+        }
+        lp.integrality_ = vec![HighsVarType::kContinuous; lp.num_col_ as usize];
+    }
+    debug_assert!(lp.integrality_.len() as HighsInt == lp.num_col_);
+    // Change the integrality to the user-supplied integrality
+    let integrality = &mut lp.integrality_;
+    for_each_index(index_collection, |col, usr| {
+        integrality[col] = new_integrality[usr];
+        true
+    });
+    // If integrality_ now contains only kContinuous then clear it
+    if !lp.is_mip() {
+        lp.integrality_.clear();
+    }
+    let _ = options;
+    return_status
 }
 
 pub fn change_lp_costs(lp: &mut HighsLp, index_collection: &HighsIndexCollection, new_col_cost: &[f64], infinite_cost: f64) {
-    todo!()
+    debug_assert!(ok(index_collection));
+    let cost = &mut lp.col_cost_;
+    for_each_index(index_collection, |col, usr| {
+        cost[col] = new_col_cost[usr];
+        true
+    });
+    // Check whether the LP still has an infinite cost
+    if lp.has_infinite_cost_ {
+        lp.has_infinite_cost_ = lp.has_infinite_cost(infinite_cost);
+    }
 }
 
 pub fn change_lp_col_bounds(
@@ -1751,7 +1906,7 @@ pub fn change_lp_col_bounds(
     new_col_lower: &[f64],
     new_col_upper: &[f64],
 ) {
-    todo!()
+    change_bounds(&mut lp.col_lower_, &mut lp.col_upper_, index_collection, new_col_lower, new_col_upper);
 }
 
 pub fn change_lp_row_bounds(
@@ -1760,7 +1915,7 @@ pub fn change_lp_row_bounds(
     new_row_lower: &[f64],
     new_row_upper: &[f64],
 ) {
-    todo!()
+    change_bounds(&mut lp.row_lower_, &mut lp.row_upper_, index_collection, new_row_lower, new_row_upper);
 }
 
 pub fn change_bounds(
@@ -1770,57 +1925,236 @@ pub fn change_bounds(
     new_lower: &[f64],
     new_upper: &[f64],
 ) {
-    todo!()
+    debug_assert!(ok(index_collection));
+    for_each_index(index_collection, |ix, usr| {
+        lower[ix] = new_lower[usr];
+        upper[ix] = new_upper[usr];
+        true
+    });
 }
 
 pub fn get_num_int(lp: &HighsLp) -> HighsInt {
-    todo!()
+    let mut num_int: HighsInt = 0;
+    if !lp.integrality_.is_empty() {
+        for i_col in 0..lp.num_col_ as usize {
+            if lp.integrality_[i_col] == HighsVarType::kInteger {
+                num_int += 1;
+            }
+        }
+    }
+    num_int
 }
 
 pub fn get_lp_costs(lp: &HighsLp, from_col: HighsInt, to_col: HighsInt, xcol_cost: &mut [f64]) {
-    todo!()
+    debug_assert!(0 <= from_col && from_col < lp.num_col_);
+    debug_assert!(0 <= to_col && to_col < lp.num_col_);
+    if from_col > to_col {
+        return;
+    }
+    for col in from_col..to_col + 1 {
+        xcol_cost[(col - from_col) as usize] = lp.col_cost_[col as usize];
+    }
 }
 
+/// An empty output slice is the C++ nullptr: that bound is not got
 pub fn get_lp_col_bounds(lp: &HighsLp, from_col: HighsInt, to_col: HighsInt, xcol_lower: &mut [f64], xcol_upper: &mut [f64]) {
-    todo!()
+    debug_assert!(0 <= from_col && from_col < lp.num_col_);
+    debug_assert!(0 <= to_col && to_col < lp.num_col_);
+    if from_col > to_col {
+        return;
+    }
+    for col in from_col..to_col + 1 {
+        let k = (col - from_col) as usize;
+        if !xcol_lower.is_empty() {
+            xcol_lower[k] = lp.col_lower_[col as usize];
+        }
+        if !xcol_upper.is_empty() {
+            xcol_upper[k] = lp.col_upper_[col as usize];
+        }
+    }
 }
 
+/// An empty output slice is the C++ nullptr: that bound is not got
 pub fn get_lp_row_bounds(lp: &HighsLp, from_row: HighsInt, to_row: HighsInt, xrow_lower: &mut [f64], xrow_upper: &mut [f64]) {
-    todo!()
+    debug_assert!(0 <= from_row && from_row < lp.num_row_);
+    debug_assert!(0 <= to_row && to_row < lp.num_row_);
+    if from_row > to_row {
+        return;
+    }
+    for row in from_row..to_row + 1 {
+        let k = (row - from_row) as usize;
+        if !xrow_lower.is_empty() {
+            xrow_lower[k] = lp.row_lower_[row as usize];
+        }
+        if !xrow_upper.is_empty() {
+            xrow_upper[k] = lp.row_upper_[row as usize];
+        }
+    }
 }
 
+/// Get a single coefficient from the matrix
 pub fn get_lp_matrix_coefficient(lp: &HighsLp, row: HighsInt, col: HighsInt, val: &mut f64) {
-    todo!()
+    debug_assert!(0 <= row && row < lp.num_row_);
+    debug_assert!(0 <= col && col < lp.num_col_);
+    let m = &lp.a_matrix_;
+    let mut get_el: HighsInt = -1;
+    for el in m.start_[col as usize]..m.start_[col as usize + 1] {
+        if m.index_[el as usize] == row {
+            get_el = el;
+            break;
+        }
+    }
+    *val = if get_el < 0 { 0.0 } else { m.value_[get_el as usize] };
 }
 
 /// Report the data of an LP: kInfo => scalars, kDetailed => vectors,
 /// kVerbose => vectors and matrix
 pub fn report_lp(log_options: &HighsLogOptions, lp: &HighsLp, report_level: HighsLogType) {
-    todo!()
+    report_lp_brief(log_options, lp);
+    if report_level as HighsInt >= HighsLogType::kDetailed as HighsInt {
+        report_lp_col_vectors(log_options, lp);
+        report_lp_row_vectors(log_options, lp);
+        if report_level as HighsInt >= HighsLogType::kVerbose as HighsInt {
+            debug_assert!(lp.a_matrix_.is_colwise());
+            report_lp_col_matrix(log_options, lp);
+        }
+    }
 }
 
 pub fn report_lp_brief(log_options: &HighsLogOptions, lp: &HighsLp) {
-    todo!()
+    report_lp_dimensions(log_options, lp);
+    report_lp_obj_sense(log_options, lp);
 }
 
 pub fn report_lp_dimensions(log_options: &HighsLogOptions, lp: &HighsLp) {
-    todo!()
+    let lp_num_nz = if lp.num_col_ == 0 { 0 } else { lp.a_matrix_.start_[lp.num_col_ as usize] };
+    let pl = |n: HighsInt| if n == 1 { "" } else { "s" };
+    highs_log_user(
+        log_options,
+        HighsLogType::kInfo,
+        &format!("LP has {} row{}, {} column{}", lp.num_row_, pl(lp.num_row_), lp.num_col_, pl(lp.num_col_)),
+    );
+    let num_int = get_num_int(lp);
+    if num_int != 0 {
+        highs_log_user(
+            log_options,
+            HighsLogType::kInfo,
+            &format!(", {} nonzero{} and {} integer column{}\n", lp_num_nz, pl(lp_num_nz), num_int, pl(num_int)),
+        );
+    } else {
+        highs_log_user(log_options, HighsLogType::kInfo, &format!(" and {} nonzero{}\n", lp_num_nz, pl(lp_num_nz)));
+    }
 }
 
 pub fn report_lp_obj_sense(log_options: &HighsLogOptions, lp: &HighsLp) {
-    todo!()
+    // ObjSense is a Rust enum, so the C++ "ill-defined" branch can't arise
+    if lp.sense_ == ObjSense::kMinimize {
+        highs_log_user(log_options, HighsLogType::kInfo, "Objective sense is minimize\n");
+    } else {
+        highs_log_user(log_options, HighsLogType::kInfo, "Objective sense is maximize\n");
+    }
+}
+
+fn get_bound_type(lower: f64, upper: f64) -> &'static str {
+    if highs_is_infinity(-lower) {
+        if highs_is_infinity(upper) { "FR" } else { "UB" }
+    } else if highs_is_infinity(upper) {
+        "LB"
+    } else if lower < upper {
+        "BX"
+    } else {
+        "FX"
+    }
 }
 
 pub fn report_lp_col_vectors(log_options: &HighsLogOptions, lp: &HighsLp) {
-    todo!()
+    if lp.num_col_ <= 0 {
+        return;
+    }
+    let have_integer_columns = get_num_int(lp) != 0;
+    let have_col_names = lp.col_names_.len() == lp.num_col_ as usize;
+    let info = |m: &str| highs_log_user(log_options, HighsLogType::kInfo, m);
+    info("  Column        Lower        Upper         Cost       Type        Count");
+    if have_integer_columns {
+        info("  Discrete");
+    }
+    if have_col_names {
+        info("  Name");
+    }
+    info("\n");
+    for i_col in 0..lp.num_col_ as usize {
+        let type_ = get_bound_type(lp.col_lower_[i_col], lp.col_upper_[i_col]);
+        let count = lp.a_matrix_.start_[i_col + 1] - lp.a_matrix_.start_[i_col];
+        info(&format!(
+            "{:>8} {} {} {}         {:>2} {:>12}",
+            i_col,
+            gw(lp.col_lower_[i_col], 12),
+            gw(lp.col_upper_[i_col], 12),
+            gw(lp.col_cost_[i_col], 12),
+            type_,
+            count
+        ));
+        if have_integer_columns {
+            let mut integer_column = "";
+            if lp.integrality_[i_col] == HighsVarType::kInteger {
+                integer_column =
+                    if lp.col_lower_[i_col] == 0.0 && lp.col_upper_[i_col] == 1.0 { "Binary" } else { "Integer" };
+            }
+            info(&format!("  {:<8}", integer_column));
+        }
+        if have_col_names {
+            info(&format!("  {}", lp.col_names_[i_col]));
+        }
+        info("\n");
+    }
 }
 
 pub fn report_lp_row_vectors(log_options: &HighsLogOptions, lp: &HighsLp) {
-    todo!()
+    if lp.num_row_ <= 0 {
+        return;
+    }
+    let have_row_names = !lp.row_names_.is_empty();
+    let mut count: Vec<HighsInt> = vec![0; lp.num_row_ as usize];
+    if lp.num_col_ > 0 {
+        for el in 0..lp.a_matrix_.start_[lp.num_col_ as usize] as usize {
+            count[lp.a_matrix_.index_[el] as usize] += 1;
+        }
+    }
+    let info = |m: &str| highs_log_user(log_options, HighsLogType::kInfo, m);
+    info("     Row        Lower        Upper       Type        Count");
+    if have_row_names {
+        info("  Name");
+    }
+    info("\n");
+    for i_row in 0..lp.num_row_ as usize {
+        let type_ = get_bound_type(lp.row_lower_[i_row], lp.row_upper_[i_row]);
+        info(&format!(
+            "{:>8} {} {}         {:>2} {:>12}",
+            i_row,
+            gw(lp.row_lower_[i_row], 12),
+            gw(lp.row_upper_[i_row], 12),
+            type_,
+            count[i_row]
+        ));
+        if have_row_names {
+            info(&format!("  {}", lp.row_names_[i_row]));
+        }
+        info("\n");
+    }
 }
 
 pub fn report_lp_col_matrix(log_options: &HighsLogOptions, lp: &HighsLp) {
-    todo!()
+    if lp.num_col_ <= 0 {
+        return;
+    }
+    let m = &lp.a_matrix_;
+    let num_nz = m.start_[lp.num_col_ as usize];
+    if lp.num_row_ != 0 {
+        report_matrix(log_options, "Column", lp.num_col_, num_nz, &m.start_, &m.index_, &m.value_);
+    } else {
+        // With no rows, can't assume that there are index and value vectors
+        report_matrix(log_options, "Column", lp.num_col_, num_nz, &m.start_, &[], &[]);
+    }
 }
 
 pub fn report_matrix(
@@ -1832,12 +2166,41 @@ pub fn report_matrix(
     index: &[HighsInt],
     value: &[f64],
 ) {
-    todo!()
+    if num_col <= 0 {
+        return;
+    }
+    let info = |m: &str| highs_log_user(log_options, HighsLogType::kInfo, m);
+    info(&format!("{:<7} Index              Value\n", message));
+    for col in 0..num_col {
+        info(&format!("    {:>8} Start   {:>10}\n", col, start[col as usize]));
+        let to_el = if col < num_col - 1 { start[col as usize + 1] } else { num_nz };
+        for el in start[col as usize]..to_el {
+            info(&format!("          {:>8} {}\n", index[el as usize], gw(value[el as usize], 12)));
+        }
+    }
+    info(&format!("             Start   {:>10}\n", num_nz));
 }
 
 /// Analyse the data in an LP problem
+/// Analyse the data in an LP problem. This only reports. The C++ also calls
+/// analyseMatrixSparsity (util) and analyseModelBounds (api), which only
+/// print and are not ported yet; they are left out until they are.
 pub fn analyse_lp(log_options: &HighsLogOptions, lp: &HighsLp) {
-    todo!()
+    let message = if lp.is_scaled_ { "Scaled" } else { "Unscaled" };
+    highs_log_dev(log_options, HighsLogType::kInfo, &format!("\n{} model data: Analysis\n", message));
+    let lo = Some(log_options);
+    let name = &lp.model_name_;
+    if lp.is_scaled_ {
+        analyse_vector_values(lo, "Column scaling factors", lp.num_col_, &lp.scale_.col, true, name);
+        analyse_vector_values(lo, "Row    scaling factors", lp.num_row_, &lp.scale_.row, true, name);
+    }
+    analyse_vector_values(lo, "Column costs", lp.num_col_, &lp.col_cost_, true, name);
+    analyse_vector_values(lo, "Column lower bounds", lp.num_col_, &lp.col_lower_, true, name);
+    analyse_vector_values(lo, "Column upper bounds", lp.num_col_, &lp.col_upper_, true, name);
+    analyse_vector_values(lo, "Row lower bounds", lp.num_row_, &lp.row_lower_, true, name);
+    analyse_vector_values(lo, "Row upper bounds", lp.num_row_, &lp.row_upper_, true, name);
+    let num_nz = lp.a_matrix_.start_[lp.num_col_ as usize];
+    analyse_vector_values(lo, "Matrix sparsity", num_nz, &lp.a_matrix_.value_[..num_nz as usize], true, name);
 }
 
 pub fn read_solution_file(
