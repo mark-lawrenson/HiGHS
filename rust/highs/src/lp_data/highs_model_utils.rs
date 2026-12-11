@@ -287,3 +287,9 @@ pub fn normalise_names_for(
     }
     HighsStatus::kWarning
 }
+
+/// `utilPresolveRuleTypeToString`. Signature added by presolve
+/// (HPresolveAnalysis); api ports the body.
+pub fn util_presolve_rule_type_to_string(rule_type: crate::util::highs_int::HighsInt) -> String {
+    todo!("utilPresolveRuleTypeToString")
+}
