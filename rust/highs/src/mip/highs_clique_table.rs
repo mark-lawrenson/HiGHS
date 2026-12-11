@@ -12,6 +12,10 @@ use crate::util::highs_random::HighsRandom;
 use std::collections::BTreeSet;
 use crate::ext::pdqsort::pdqsort::{pdqsort, pdqsort_branchless_by, pdqsort_by};
 use crate::mip::highs_domain::Reason;
+use crate::lp_data::h_const::kHighsInf;
+use crate::mip::highs_domain_change::HighsBoundType;
+use crate::util::highs_c_double::HighsCDouble;
+use crate::util::std_algo::partition;
 use crate::mip::highs_redcost_fixing::OrdF64;
 
 /// `HighsCliqueTable::CliqueVar`: the C++ bit field `col : 31, val : 1`,
@@ -290,12 +294,135 @@ impl HighsCliqueTable {
         r
     }
 
-    pub fn process_infeasible_vertices(&mut self, domain: &mut HighsDomain) {
-        todo!("HighsCliqueTable::processInfeasibleVertices")
+    pub fn process_infeasible_vertices(&mut self, globaldom: &mut HighsDomain) {
+        while !self.infeasvertexstack.is_empty() && !globaldom.infeasible() {
+            let mut v = self.infeasvertexstack.pop().unwrap().complement();
+
+            self.resolve_substitution(&mut v);
+            let wasfixed = globaldom.is_fixed(v.col());
+            globaldom.fix_col(v.col(), v.val() as f64, Reason::unspecified());
+            if globaldom.infeasible() {
+                return;
+            }
+            if !wasfixed {
+                self.nfixings += 1;
+            }
+            if self.col_deleted[v.col() as usize] != 0 {
+                continue;
+            }
+            self.col_deleted[v.col() as usize] = 1;
+
+            let v_hash_lists = std::mem::take(&mut self.inverted_hash_list[v.index() as usize]);
+            let v_hash_lists_size_two = std::mem::take(&mut self.inverted_hash_list_size_two[v.index() as usize]);
+
+            let mut fix_others_and_remove = |t: &mut HighsCliqueTable, cliqueid: HighsInt| -> bool {
+                let start = t.cliques[cliqueid as usize].start;
+                let end = t.cliques[cliqueid as usize].end;
+
+                for i in start..end {
+                    let e = t.cliqueentries[i as usize];
+                    if e.col() == v.col() || t.col_deleted[e.col() as usize] != 0 {
+                        continue;
+                    }
+                    if !t.fix_col(globaldom, e, false) {
+                        return true;
+                    }
+                }
+
+                t.remove_clique(cliqueid, true);
+                false
+            };
+
+            let infeas = v_hash_lists.for_each_until(|&cliqueid, _| fix_others_and_remove(self, cliqueid));
+            if infeas {
+                return;
+            }
+
+            let infeas = v_hash_lists_size_two.for_each_until(|&cliqueid, _| fix_others_and_remove(self, cliqueid));
+            if infeas {
+                return;
+            }
+
+            let v_hash_lists = std::mem::take(&mut self.inverted_hash_list[v.complement().index() as usize]);
+            let v_hash_lists_size_two = std::mem::take(&mut self.inverted_hash_list_size_two[v.complement().index() as usize]);
+
+            v_hash_lists_size_two.for_each(|&cliqueid, _| {
+                self.cliques[cliqueid as usize].num_zero_fixed += 1;
+                self.fix_last_active_and_remove(globaldom, cliqueid);
+            });
+
+            debug_assert!(self.cliquehitinds.is_empty());
+            let mut clq: Vec<CliqueVar> = Vec::new();
+            let in_presolve_probing = self.in_presolve_probing;
+            v_hash_lists.for_each(|&cliqueid, _| {
+                let cid = cliqueid as usize;
+                self.cliques[cid].num_zero_fixed += 1;
+                if self.cliques[cid].num_active() <= 1 {
+                    self.fix_last_active_and_remove(globaldom, cliqueid);
+                } else if !in_presolve_probing
+                    && self.cliques[cid].num_zero_fixed >= HighsInt::max(10, (self.cliques[cid].end - self.cliques[cid].start) >> 1)
+                {
+                    let equality = self.cliques[cid].equality;
+                    let origin = self.cliques[cid].origin;
+                    clq.clear();
+                    clq.extend_from_slice(&self.cliqueentries[self.cliques[cid].start as usize..self.cliques[cid].end as usize]);
+
+                    debug_assert!(
+                        clq.iter().map(|x| self.col_deleted[x.col() as usize] as HighsInt).sum::<HighsInt>()
+                            == self.cliques[cid].num_zero_fixed
+                    );
+
+                    self.remove_clique(cliqueid, false);
+                    let n = {
+                        let cd = &self.col_deleted;
+                        remove_if_clq(&mut clq, |x| globaldom.is_fixed_to_val(x.col(), 1 - x.val()) || cd[x.col() as usize] != 0)
+                    };
+                    clq.truncate(n);
+                    if clq.len() > 1 {
+                        self.do_add_clique(&clq, equality, origin);
+                    } else if equality {
+                        if clq.is_empty() || globaldom.is_fixed_to_val(clq[0].col(), 1 - clq[0].val()) {
+                            globaldom.mark_infeasible(Reason::unspecified());
+                        } else if !globaldom.is_fixed(clq[0].col()) {
+                            self.fix_col(globaldom, clq[0].complement(), false);
+                        }
+                    }
+                }
+            });
+        }
+
+        self.propagate_and_cleanup(globaldom);
     }
 
     pub fn propagate_and_cleanup(&mut self, globaldom: &mut HighsDomain) {
-        todo!("HighsCliqueTable::propagateAndCleanup")
+        let mut start = globaldom.get_domain_change_stack().len();
+        globaldom.propagate();
+        let mut end = globaldom.get_domain_change_stack().len();
+
+        while !globaldom.infeasible() && start != end {
+            for k in start..end {
+                let col = globaldom.get_domain_change_stack()[k].column;
+                if !globaldom.is_fixed(col) {
+                    continue;
+                }
+                let lb = globaldom.col_lower_[col as usize];
+                if lb != 1.0 && lb != 0.0 {
+                    continue;
+                }
+
+                let fixval = lb as HighsInt;
+                let v = CliqueVar::new(col, 1 - fixval);
+                if self.num_cliques_var(v) != 0 {
+                    self.vertex_infeasible(globaldom, col, 1 - fixval);
+                    if globaldom.infeasible() {
+                        return;
+                    }
+                }
+            }
+            start = globaldom.get_domain_change_stack().len();
+            globaldom.propagate();
+            end = globaldom.get_domain_change_stack().len();
+        }
     }
 
     pub fn add_size_two_clique(&mut self, cliqueid: HighsInt) {
@@ -966,19 +1093,463 @@ impl HighsCliqueTable {
 
     /// `extractCliques(mipsolver, transformRows = true)`.
     pub fn extract_cliques(&mut self, mipsolver: &mut HighsMipSolver, transform_rows: bool) {
-        todo!("HighsCliqueTable::extractCliques")
+        let mut inds: Vec<HighsInt> = Vec::new();
+        let mut vals: Vec<f64> = Vec::new();
+        let mut perm: Vec<HighsInt> = Vec::new();
+        let mut complementation: Vec<i8> = Vec::new();
+        let mut clique: Vec<CliqueVar> = Vec::new();
+        let mut entries: HighsHashTable<HighsInt, f64> = HighsHashTable::new();
+        let mut offset: f64;
+
+        let mipsolver: &HighsMipSolver = mipsolver;
+        // SAFETY: see extract_cliques_row.
+        let md = unsafe { &*mipsolver.mipdata_ptr() };
+        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
+
+        for i in md.post_solve_stack.get_non_cut_rows() {
+            let start = md.ar_start_[i as usize];
+            let end = md.ar_start_[i as usize + 1];
+
+            // catch set packing and partitioning constraints that already have the
+            // form of a clique without transformations and add those cliques with
+            // the rows being recorded. only <= and = rows are checked because
+            // normaliseCliqueRows has already flipped >= rows to <= form.
+            if mipsolver.row_upper(i) < kHighsInf {
+                let mut issetppc = true;
+                let mut fixed_term = HighsCDouble::from(0.0);
+                let mut num_comp: HighsInt = 0;
+                for j in start..end {
+                    let col = md.ar_index_[j as usize];
+                    let val = md.ar_value_[j as usize];
+
+                    // handle fixed non-binary variables
+                    if !globaldom.is_binary(col) && globaldom.is_fixed(col) {
+                        fixed_term += HighsCDouble::from(globaldom.col_upper_[col as usize]) * val;
+                        continue;
+                    }
+
+                    // check if we have a set partitioning / packing row
+                    issetppc = globaldom.is_binary(col) && val.abs() == 1.0;
+                    if !issetppc {
+                        break;
+                    }
+
+                    // count number of complemented binaries (with coefficient -1)
+                    if val < 0.0 {
+                        num_comp += 1;
+                    }
+                }
+
+                if issetppc {
+                    // subtract fixed term and round right-hand side
+                    let rhs = f64::from(((-fixed_term + mipsolver.row_upper(i)) + md.feastol).floor());
+
+                    if rhs == 1.0 - num_comp as f64 {
+                        // subtract fixed term and round left-hand side if finite
+                        let mut lhs = mipsolver.row_lower(i);
+                        if lhs > -kHighsInf {
+                            lhs = f64::from(((-fixed_term + lhs) - md.feastol).ceil());
+                        }
+
+                        clique.clear();
+
+                        for j in start..end {
+                            let col = md.ar_index_[j as usize];
+                            let val = md.ar_value_[j as usize];
+                            let dir: HighsInt = if val > 0.0 { 1 } else { 0 };
+
+                            // skip non-binary variables (fixed, see previous loop)
+                            // and binaries that are fixed to "inactive" values
+                            if !globaldom.is_binary(col) || globaldom.is_fixed_to_val(col, 1 - dir) {
+                                continue;
+                            }
+
+                            // add to clique
+                            clique.push(CliqueVar::new(col, dir));
+                        }
+
+                        // add clique to clique table
+                        if clique.len() >= 2 {
+                            self.add_clique(mipsolver, clique.as_mut_slice(), rhs == lhs, i);
+                            if globaldom.infeasible() {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if !transform_rows || self.is_full() {
+                continue;
+            }
+
+            offset = 0.0;
+            for j in start..end {
+                let mut col = md.ar_index_[j as usize];
+                let mut val = md.ar_value_[j as usize];
+
+                self.resolve_substitution_col(&mut col, &mut val, &mut offset);
+                if let Some(e) = entries.find_mut(&col) {
+                    *e += val;
+                } else {
+                    entries.insert(col, val);
+                }
+            }
+
+            let mut check_row = |t: &mut HighsCliqueTable, mut rhs: f64, direction: HighsInt| {
+                if direction as f64 * rhs == kHighsInf {
+                    return;
+                }
+                rhs = direction as f64 * (rhs - offset);
+                inds.clear();
+                vals.clear();
+                complementation.clear();
+                let mut freevar = false;
+                let mut nbin: HighsInt = 0;
+
+                for entry in entries.iter() {
+                    let col = *entry.key();
+                    let val = direction as f64 * *entry.value();
+
+                    if val.abs() < md.epsilon {
+                        continue;
+                    }
+
+                    if globaldom.is_binary(col) {
+                        nbin += 1;
+                    }
+
+                    if val < 0.0 {
+                        freevar = globaldom.col_upper_[col as usize] == kHighsInf;
+                        if freevar {
+                            break;
+                        }
+
+                        vals.push(-val);
+                        inds.push(col);
+                        complementation.push(-1);
+                        rhs -= val * globaldom.col_upper_[col as usize];
+                    } else {
+                        freevar = globaldom.col_lower_[col as usize] == -kHighsInf;
+                        if freevar {
+                            break;
+                        }
+
+                        vals.push(val);
+                        inds.push(col);
+                        complementation.push(1);
+                        rhs -= val * globaldom.col_lower_[col as usize];
+                    }
+                }
+
+                if !freevar && nbin != 0 {
+                    t.extract_cliques_row(mipsolver, &mut inds, &mut vals, &mut complementation, rhs, nbin, &mut perm, &mut clique, md.feastol);
+                }
+            };
+
+            check_row(self, mipsolver.row_upper(i), 1);
+            check_row(self, mipsolver.row_lower(i), -1);
+
+            entries.clear();
+        }
     }
 
     pub fn extract_cliques_from_cut(&mut self, mipsolver: &HighsMipSolver, inds: &[HighsInt], vals: &[f64], rhs: f64) {
-        todo!("HighsCliqueTable::extractCliquesFromCut")
+        if self.is_full() {
+            return;
+        }
+        let len = inds.len();
+
+        // SAFETY: see extract_cliques_row.
+        let md = unsafe { &mut *mipsolver.mipdata_ptr() };
+        let implics = &mut md.implications;
+        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
+
+        let feastol = md.feastol;
+
+        let mut minact = HighsCDouble::from(0.0);
+        let mut nbin: HighsInt = 0;
+        for i in 0..len {
+            let c = inds[i] as usize;
+            if globaldom.is_binary(inds[i]) {
+                nbin += 1;
+            }
+
+            if vals[i] > 0.0 {
+                if globaldom.col_lower_[c] == -kHighsInf {
+                    return;
+                }
+                minact += HighsCDouble::from(globaldom.col_lower_[c]) * vals[i];
+            } else {
+                if globaldom.col_upper_[c] == kHighsInf {
+                    return;
+                }
+                minact += HighsCDouble::from(globaldom.col_upper_[c]) * vals[i];
+            }
+        }
+
+        if -minact + rhs < 0.0 {
+            minact = HighsCDouble::from(rhs);
+        }
+
+        for i in 0..len {
+            if mipsolver.is_col_continuous(inds[i]) {
+                continue;
+            }
+            let c = inds[i] as usize;
+
+            let implied_bound = (-minact + rhs) / vals[i];
+            let bound_tol = dmax(globaldom.feastol(), globaldom.epsilon() / vals[i].abs());
+            if vals[i] > 0.0 {
+                let bound_val = f64::from(implied_bound + globaldom.col_lower_[c] + bound_tol).floor();
+                globaldom.change_bound_col(HighsBoundType::kUpper, inds[i], bound_val, Reason::unspecified());
+                if globaldom.infeasible() {
+                    return;
+                }
+            } else {
+                let bound_val = f64::from(implied_bound + globaldom.col_upper_[c] - bound_tol).ceil();
+                globaldom.change_bound_col(HighsBoundType::kLower, inds[i], bound_val, Reason::unspecified());
+                if globaldom.infeasible() {
+                    return;
+                }
+            }
+        }
+
+        if nbin <= 1 {
+            return;
+        }
+
+        let mut perm: Vec<HighsInt> = (0..len as HighsInt).collect();
+
+        let binaryend = partition(perm.as_mut_slice(), |&pos| globaldom.is_binary(inds[pos as usize]));
+
+        nbin = binaryend as HighsInt;
+
+        // if not all variables are binary, we extract variable upper and lower
+        // bounds constraints on the non-binary variable for each binary variable
+        // in the constraint:
+        if (nbin as usize) < len {
+            for i in 0..nbin as usize {
+                let bincol = inds[perm[i] as usize];
+                let implied_activity = (-minact + rhs) - vals[perm[i] as usize].abs();
+                for j in nbin as usize..len {
+                    let col = inds[perm[j] as usize];
+                    let cu = col as usize;
+                    if globaldom.is_fixed(col) {
+                        continue;
+                    }
+                    let vj = vals[perm[j] as usize];
+
+                    if vj > 0.0 {
+                        let mut implcolub = f64::from((implied_activity + HighsCDouble::from(globaldom.col_lower_[cu]) * vj) / vj);
+                        if mipsolver.is_col_integral(col) {
+                            implcolub = (implcolub + md.feastol).floor();
+                        }
+
+                        if implcolub < globaldom.col_upper_[cu] - feastol {
+                            let coef: f64;
+                            let constant: f64;
+                            if vals[perm[i] as usize] < 0.0 {
+                                coef = globaldom.col_upper_[cu] - implcolub;
+                                constant = implcolub;
+                            } else {
+                                // make sure that upper bound is not infinite to
+                                // avoid adding VUB with coefficient '-kHighsInf'
+                                // and constant 'kHighsInf'
+                                if globaldom.col_upper_[cu] == kHighsInf {
+                                    continue;
+                                }
+                                coef = implcolub - globaldom.col_upper_[cu];
+                                constant = globaldom.col_upper_[cu];
+                            }
+                            implics.add_vub(col, bincol, coef, constant, -1);
+                        }
+                    } else {
+                        let mut implcollb = f64::from((implied_activity + HighsCDouble::from(globaldom.col_upper_[cu]) * vj) / vj);
+                        if mipsolver.is_col_integral(col) {
+                            implcollb = (implcollb - md.feastol).ceil();
+                        }
+
+                        if implcollb > globaldom.col_lower_[cu] + feastol {
+                            let coef: f64;
+                            let constant: f64;
+                            if vals[perm[i] as usize] < 0.0 {
+                                coef = globaldom.col_lower_[cu] - implcollb;
+                                constant = implcollb;
+                            } else {
+                                // make sure that lower bound is not infinite to
+                                // avoid adding VLB with coefficient 'kHighsInf'
+                                // and constant '-kHighsInf'
+                                if globaldom.col_lower_[cu] == -kHighsInf {
+                                    continue;
+                                }
+                                coef = implcollb - globaldom.col_lower_[cu];
+                                constant = globaldom.col_lower_[cu];
+                            }
+                            implics.add_vlb(col, bincol, coef, constant, -1);
+                        }
+                    }
+                }
+            }
+        }
+
+        // only one binary means we do have no cliques
+        if nbin <= 1 {
+            return;
+        }
+
+        let mut clique: Vec<CliqueVar> = Vec::with_capacity(nbin as usize);
+
+        pdqsort_by(&mut perm[..binaryend], |&p1, &p2| (vals[p1 as usize].abs(), p1) > (vals[p2 as usize].abs(), p2));
+        // check if any cliques exists
+        if vals[perm[0] as usize].abs() + vals[perm[1] as usize].abs() <= f64::from((-minact + rhs) + feastol) {
+            return;
+        }
+
+        let max_new_entries = (md.num_clique_entries_after_presolve + 100000 + 4 * globaldom.num_model_nonzeros())
+            .min(self.num_entries + 10 * nbin);
+
+        let mut k = nbin as usize - 1;
+        while k != 0 && self.num_entries < max_new_entries {
+            let mincliqueval = f64::from((-minact + rhs) - vals[perm[k] as usize].abs() + feastol);
+            let cliqueend = perm[..k].partition_point(|&p| vals[p as usize].abs() > mincliqueval);
+
+            // no clique for this variable
+            if cliqueend == 0 {
+                k -= 1;
+                continue;
+            }
+
+            clique.clear();
+
+            for j in 0..cliqueend {
+                let pos = perm[j] as usize;
+                if vals[pos] < 0.0 {
+                    clique.push(CliqueVar::new(inds[pos], 0));
+                } else {
+                    clique.push(CliqueVar::new(inds[pos], 1));
+                }
+            }
+
+            if vals[perm[k] as usize] < 0.0 {
+                clique.push(CliqueVar::new(inds[perm[k] as usize], 0));
+            } else {
+                clique.push(CliqueVar::new(inds[perm[k] as usize], 1));
+            }
+
+            if clique.len() >= 2 {
+                self.add_clique(mipsolver, clique.as_mut_slice(), false, kHighsIInf);
+                if globaldom.infeasible() || self.num_entries >= max_new_entries {
+                    return;
+                }
+            }
+
+            // further cliques are just subsets of this clique
+            if cliqueend == k {
+                return;
+            }
+            k -= 1;
+        }
     }
 
     pub fn extract_obj_cliques(&mut self, mipsolver: &mut HighsMipSolver) {
-        todo!("HighsCliqueTable::extractObjCliques")
+        let mipsolver: &HighsMipSolver = mipsolver;
+        // SAFETY: see extract_cliques_row.
+        let md = unsafe { &*mipsolver.mipdata_ptr() };
+        let mut nbin = md.objective_function.get_num_binaries_in_objective();
+        if nbin <= 1 {
+            return;
+        }
+        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
+        if globaldom.get_objective_lower_bound() == -kHighsInf {
+            return;
+        }
+
+        let (vals, inds, rhs) = {
+            let (v, i, r) = globaldom.get_cutoff_constraint();
+            (v.to_vec(), i.to_vec(), r)
+        };
+        let len = inds.len() as HighsInt;
+
+        let mut perm: Vec<HighsInt> = (0..nbin).collect();
+
+        let binaryend = partition(perm.as_mut_slice(), |&pos| vals[pos as usize] != 0.0 && !globaldom.is_fixed(inds[pos as usize]));
+
+        nbin = binaryend as HighsInt;
+
+        // only one binary means we do have no cliques
+        if nbin <= 1 {
+            return;
+        }
+
+        let mut clique: Vec<CliqueVar> = Vec::with_capacity(nbin as usize);
+
+        pdqsort_by(&mut perm[..binaryend], |&p1, &p2| (vals[p1 as usize].abs(), p1) > (vals[p2 as usize].abs(), p2));
+
+        // check if any cliques exists
+        let mut minact = HighsCDouble::from(0.0);
+        let mut ninf: HighsInt = 0;
+        globaldom.compute_min_activity(0, len, &inds, &vals, &mut ninf, &mut minact);
+        let feastol = md.feastol;
+        if vals[perm[0] as usize].abs() + vals[perm[1] as usize].abs() <= f64::from((-minact + rhs) + feastol) {
+            return;
+        }
+
+        let mut k = nbin as usize - 1;
+        while k != 0 {
+            let mincliqueval = f64::from((-minact + rhs) - vals[perm[k] as usize].abs() + feastol);
+            let cliqueend = perm[..k].partition_point(|&p| vals[p as usize].abs() > mincliqueval);
+
+            // no clique for this variable
+            if cliqueend == 0 {
+                k -= 1;
+                continue;
+            }
+
+            clique.clear();
+
+            for j in 0..cliqueend {
+                let pos = perm[j] as usize;
+                if vals[pos] < 0.0 {
+                    clique.push(CliqueVar::new(inds[pos], 0));
+                } else {
+                    clique.push(CliqueVar::new(inds[pos], 1));
+                }
+            }
+
+            if vals[perm[k] as usize] < 0.0 {
+                clique.push(CliqueVar::new(inds[perm[k] as usize], 0));
+            } else {
+                clique.push(CliqueVar::new(inds[perm[k] as usize], 1));
+            }
+
+            if clique.len() >= 2 {
+                self.add_clique(mipsolver, clique.as_mut_slice(), false, kHighsIInf);
+                if globaldom.infeasible() {
+                    return;
+                }
+            }
+
+            // further cliques are just subsets of this clique
+            if cliqueend == k {
+                return;
+            }
+            k -= 1;
+        }
     }
 
     pub fn vertex_infeasible(&mut self, globaldom: &mut HighsDomain, col: HighsInt, val: HighsInt) {
-        todo!("HighsCliqueTable::vertexInfeasible")
+        let wasfixed = globaldom.is_fixed(col);
+        globaldom.fix_col(col, (1 - val) as f64, Reason::unspecified());
+        if globaldom.infeasible() {
+            return;
+        }
+        if !wasfixed {
+            self.nfixings += 1;
+        }
+        self.infeasvertexstack.push(CliqueVar::new(col, val));
+        self.process_infeasible_vertices(globaldom);
     }
 
     pub fn have_common_clique(&mut self, v1: CliqueVar, v2: CliqueVar) -> bool {
@@ -1020,56 +1591,668 @@ impl HighsCliqueTable {
         // parallel lock is off; that is `None` here, as two `&mut` would alias
         randgen_and_queries: Option<(&mut HighsRandom, &mut i64)>,
     ) {
-        todo!("HighsCliqueTable::separateCliques")
+        let md = mipsolver.mipdata();
+        let mut data = BronKerboschData::new(sol);
+        data.feastol = feastol;
+        data.max_neighbourhood_queries = 1000000 + 100i64 * mipsolver.num_nonzero() as i64 + md.total_lp_iterations * 1000;
+        if self.num_neighbourhood_queries > data.max_neighbourhood_queries {
+            return;
+        }
+        data.max_neighbourhood_queries -= self.num_neighbourhood_queries;
+        // SAFETY: the global domain is a different member of mipdata_ than the
+        // clique table.
+        let globaldom: &HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain() };
+
+        for &i in md.integral_cols.iter() {
+            if self.colsubstituted[i as usize] != 0 || self.col_deleted[i as usize] != 0 {
+                continue;
+            }
+            // ADD_ZERO_WEIGHT_VARS is defined
+            if self.num_cliques_col(i, false) != 0 {
+                if CliqueVar::new(i, 0).weight(sol) > feastol {
+                    data.p.push(CliqueVar::new(i, 0));
+                } else {
+                    data.z.push(CliqueVar::new(i, 0));
+                }
+            }
+            if self.num_cliques_col(i, true) != 0 {
+                if CliqueVar::new(i, 1).weight(sol) > feastol {
+                    data.p.push(CliqueVar::new(i, 1));
+                } else {
+                    data.z.push(CliqueVar::new(i, 1));
+                }
+            }
+        }
+
+        let plen = data.p.len() as HighsInt;
+        self.bron_kerbosch_recurse(&mut data, plen, &[]);
+
+        let own_randgen = randgen_and_queries.is_none();
+        let (randgen, local_queries): (&mut HighsRandom, Option<&mut i64>) = match randgen_and_queries {
+            Some((r, q)) => (r, Some(q)),
+            None => (unsafe { &mut *(&mut self.randgen as *mut HighsRandom) }, None),
+        };
+
+        let mut runcliquesubsumption = false;
+        let mut inds: Vec<HighsInt> = Vec::new();
+        let mut vals: Vec<f64> = Vec::new();
+        let mut cliques = std::mem::take(&mut data.cliques);
+        for clique in cliques.iter_mut() {
+            // ADD_ZERO_WEIGHT_VARS
+            let mut extensionend = data.z.len() as HighsInt;
+            for &v in clique.iter() {
+                extensionend = self.partition_neighbourhood(
+                    &mut data.neighbourhood_inds,
+                    &mut data.num_neighbourhood_queries,
+                    v,
+                    &mut data.z[..extensionend as usize],
+                );
+                if extensionend == 0 {
+                    break;
+                }
+            }
+
+            if extensionend != 0 {
+                randgen.shuffle(&mut data.z[..], extensionend);
+
+                let mut i: HighsInt = 0;
+                while i < extensionend {
+                    let k = i + 1;
+                    let zi = data.z[i as usize];
+                    extensionend = k + self.partition_neighbourhood(
+                        &mut data.neighbourhood_inds,
+                        &mut data.num_neighbourhood_queries,
+                        zi,
+                        &mut data.z[k as usize..extensionend as usize],
+                    );
+                    i += 1;
+                }
+
+                clique.extend_from_slice(&data.z[..extensionend as usize]);
+            }
+
+            let mut rhs = 1.0;
+            runcliquesubsumption = self.cliques.len() > 2;
+            inds.clear();
+            vals.clear();
+
+            for v in clique.iter() {
+                inds.push(v.col());
+                if v.val() == 0 {
+                    vals.push(-1.0);
+                    rhs -= 1.0;
+                } else {
+                    vals.push(1.0);
+                }
+            }
+
+            rhs = (rhs + 0.5f64).floor();
+
+            cutpool.add_cut(mipsolver, &mut inds, &mut vals, rhs, true, false, false, false);
+        }
+
+        match local_queries {
+            Some(q) => *q += data.num_neighbourhood_queries,
+            None => self.num_neighbourhood_queries += data.num_neighbourhood_queries,
+        }
+
+        if runcliquesubsumption && own_randgen {
+            for clique in cliques.iter_mut() {
+                let nremoved = self.run_clique_subsumption(globaldom, clique);
+
+                if clique.is_empty() {
+                    continue;
+                }
+                if nremoved != 0 {
+                    self.do_add_clique(clique, false, -1);
+                }
+            }
+        }
     }
 
-    /// `separateCliques(sol, globaldom, feastol)`.
-    pub fn separate_cliques_dom(&mut self, sol: &[f64], globaldom: &HighsDomain, feastol: f64) -> Vec<Vec<CliqueVar>> {
-        todo!("HighsCliqueTable::separateCliques")
+    /// `separateCliques(sol, globaldom, feastol)`: the C++ body is `exit(0)`.
+    pub fn separate_cliques_dom(&mut self, _sol: &[f64], _globaldom: &HighsDomain, _feastol: f64) -> Vec<Vec<CliqueVar>> {
+        std::process::exit(0);
     }
 
     pub fn compute_maximal_cliques(&mut self, vars: &[CliqueVar], feastol: f64) -> Vec<Vec<CliqueVar>> {
-        todo!("HighsCliqueTable::computeMaximalCliques")
+        // return if there are no variables
+        if vars.is_empty() {
+            return Vec::new();
+        }
+
+        // find max column index in clique variables
+        let mut maxcolindex = 0usize;
+        for var in vars {
+            maxcolindex = (var.col() as usize).max(maxcolindex);
+        }
+
+        // set up data
+        let mut sol = vec![0.0; maxcolindex + 1];
+        for var in vars {
+            sol[var.col() as usize] = var.val() as f64;
+        }
+        let mut data = BronKerboschData::new(&sol);
+        data.feastol = feastol;
+
+        for &var in vars {
+            if self.colsubstituted[var.col() as usize] != 0 || self.col_deleted[var.col() as usize] != 0 {
+                continue;
+            }
+            if self.num_cliques_var(var) != 0 {
+                data.p.push(var);
+            }
+        }
+
+        let plen = data.p.len() as HighsInt;
+        self.bron_kerbosch_recurse(&mut data, plen, &[]);
+
+        std::mem::take(&mut data.cliques)
     }
 
     pub fn cleanup_fixed(&mut self, globaldom: &mut HighsDomain) {
-        todo!("HighsCliqueTable::cleanupFixed")
+        let numcol = globaldom.col_upper_.len() as HighsInt;
+        let oldnfixings = self.nfixings;
+        for i in 0..numcol {
+            if self.col_deleted[i as usize] != 0 || !globaldom.is_fixed(i) {
+                continue;
+            }
+            let lb = globaldom.col_lower_[i as usize];
+            if lb != 1.0 && lb != 0.0 {
+                continue;
+            }
+
+            let fixval = lb as HighsInt;
+            let v = CliqueVar::new(i, 1 - fixval);
+
+            self.vertex_infeasible(globaldom, v.col(), v.val());
+            if globaldom.infeasible() {
+                return;
+            }
+        }
+
+        if self.nfixings != oldnfixings {
+            self.propagate_and_cleanup(globaldom);
+        }
     }
 
     // fixes the other column of each substitution with one fixed column. the
     // domain must be feasible and set up for propagation
     pub fn fix_substituted_cols(&mut self, globaldom: &mut HighsDomain) {
-        todo!("HighsCliqueTable::fixSubstitutedCols")
+        // a substituted column no longer occurs in any clique (see
+        // recordSubstitution), so a fixing of one column of a substitution is not
+        // propagated to the other one by the cliques. hence, fix the other column
+        // of each substitution with one fixed column, and repeat for chains of
+        // substitutions
+        let mut new_fixing = true;
+        while new_fixing {
+            new_fixing = false;
+            for subst in self.substitutions.iter() {
+                let subst_fixed = globaldom.is_fixed(subst.substcol);
+                if !subst_fixed && !globaldom.is_fixed(subst.replace.col()) {
+                    continue;
+                }
+                let fixed_col = if subst_fixed { subst.substcol } else { subst.replace.col() };
+                let other_col = if subst_fixed { subst.replace.col() } else { subst.substcol };
+                // the columns take the same value if the replacement literal is
+                // uncomplemented, and complementary values otherwise
+                let fixed_val: HighsInt = if globaldom.is_fixed_to_val(fixed_col, 1) { 1 } else { 0 };
+                let other_val = if subst.replace.val() == 1 { fixed_val } else { 1 - fixed_val };
+                if globaldom.is_fixed_to_val(other_col, other_val) {
+                    continue;
+                }
+                // fixes the other column, or detects the infeasibility if it is
+                // fixed to the other value
+                globaldom.fix_col(other_col, other_val as f64, Reason::unspecified());
+                if globaldom.infeasible() {
+                    return;
+                }
+                new_fixing = true;
+            }
+        }
     }
 
     pub fn add_implications(&mut self, domain: &mut HighsDomain, col: HighsInt, val: HighsInt) {
-        todo!("HighsCliqueTable::addImplications")
+        let mut v = CliqueVar::new(col, val);
+
+        while self.colsubstituted[v.col() as usize] != 0 {
+            let subst = self.substitutions[self.colsubstituted[v.col() as usize] as usize - 1];
+            v = if v.val() == 1 { subst.replace } else { subst.replace.complement() };
+            if v.val() == 1 {
+                if domain.col_lower_[v.col() as usize] == 1.0 {
+                    continue;
+                }
+                domain.change_bound_col(HighsBoundType::kLower, v.col(), 1.0, Reason::clique_table(col, val));
+                if domain.infeasible() {
+                    return;
+                }
+            } else {
+                if domain.col_upper_[v.col() as usize] == 0.0 {
+                    continue;
+                }
+                domain.change_bound_col(HighsBoundType::kUpper, v.col(), 0.0, Reason::clique_table(col, val));
+                if domain.infeasible() {
+                    return;
+                }
+            }
+        }
+
+        let mut do_fixings = |cliqueid: HighsInt| -> bool {
+            let start = self.cliques[cliqueid as usize].start;
+            let end = self.cliques[cliqueid as usize].end;
+
+            for i in start..end {
+                let e = self.cliqueentries[i as usize];
+                if e.col() == v.col() || self.col_deleted[e.col() as usize] != 0 {
+                    continue;
+                }
+
+                if e.val() == 1 {
+                    if domain.col_upper_[e.col() as usize] == 0.0 {
+                        continue;
+                    }
+                    domain.change_bound_col(HighsBoundType::kUpper, e.col(), 0.0, Reason::clique_table(col, val));
+                    if domain.infeasible() {
+                        return true;
+                    }
+                } else {
+                    if domain.col_lower_[e.col() as usize] == 1.0 {
+                        continue;
+                    }
+                    domain.change_bound_col(HighsBoundType::kLower, e.col(), 1.0, Reason::clique_table(col, val));
+                    if domain.infeasible() {
+                        return true;
+                    }
+                }
+            }
+
+            false
+        };
+
+        let infeas = self.inverted_hash_list[v.index() as usize].for_each_until(|&c, _| do_fixings(c));
+
+        if infeas {
+            return;
+        }
+
+        self.inverted_hash_list_size_two[v.index() as usize].for_each_until(|&c, _| do_fixings(c));
     }
 
     pub fn get_num_implications(&self, col: HighsInt) -> HighsInt {
-        todo!("HighsCliqueTable::getNumImplications")
+        // first count all cliques as one implication, so that cliques of size two
+        // are accounted for already
+        let i0 = CliqueVar::new(col, 0).index() as usize;
+        let i1 = CliqueVar::new(col, 1).index() as usize;
+        let mut numimplics = self.numcliquesvar[i0] + self.numcliquesvar[i1];
+
+        // now loop over cliques larger than size two and add the cliquelength - 1
+        // as additional implications
+        let mut count_implics = |cliqueid: HighsInt| {
+            let c = &self.cliques[cliqueid as usize];
+            let mut nimplics = c.num_active() - 1;
+            nimplics *= 1 + c.equality as HighsInt;
+            numimplics += nimplics - 1;
+        };
+        self.inverted_hash_list[i0].for_each(|&c, _| count_implics(c));
+        self.inverted_hash_list[i1].for_each(|&c, _| count_implics(c));
+        numimplics
     }
 
     /// `getNumImplications(col, val)`.
     pub fn get_num_implications_val(&self, col: HighsInt, val: bool) -> HighsInt {
-        todo!("HighsCliqueTable::getNumImplications")
+        let i_val = CliqueVar::new(col, val as HighsInt).index() as usize;
+
+        // each size two clique is one implication
+        let mut numimplics = self.numcliquesvar[i_val];
+
+        // now loop over cliques larger than size two and add the cliquelength - 1
+        // as additional implications
+        self.inverted_hash_list[i_val].for_each(|&cliqueid, _| {
+            let c = &self.cliques[cliqueid as usize];
+            let mut nimplics = c.num_active() - 1;
+            nimplics *= 1 + c.equality as HighsInt;
+            numimplics += nimplics - 1;
+        });
+
+        numimplics
     }
 
     pub fn run_clique_merging(&mut self, globaldomain: &mut HighsDomain) {
-        todo!("HighsCliqueTable::runCliqueMerging")
+        let mut extensionvars: Vec<CliqueVar> = Vec::new();
+        self.iscandidate.resize(self.inverted_hash_list.len(), 0);
+        let mut neighbourhood_inds: Vec<HighsInt> = Vec::with_capacity(self.inverted_hash_list.len());
+
+        let numcliqueslots = self.cliques.len() as HighsInt;
+        let max_new_entries = self.num_entries + globaldomain.num_model_nonzeros();
+        let mut have_non_model_cliques_to_merge = false;
+        for k in 0..numcliqueslots {
+            let ku = k as usize;
+            if self.cliques[ku].start == -1 {
+                continue;
+            }
+            if !self.cliques[ku].equality && self.cliques[ku].origin == kHighsIInf {
+                continue;
+            }
+            if self.cliques[ku].origin == -1 {
+                have_non_model_cliques_to_merge = true;
+                continue;
+            }
+            let numclqvars = self.cliques[ku].end - self.cliques[ku].start;
+            debug_assert!(numclqvars != 0);
+            if numclqvars == 0 {
+                continue;
+            }
+
+            let clqvars: Vec<CliqueVar> =
+                self.cliqueentries[self.cliques[ku].start as usize..self.cliques[ku].end as usize].to_vec();
+
+            let mut extensionstart = clqvars[0];
+            let mut numcliques = self.num_cliques_var(clqvars[0]);
+            for i in 1..numclqvars as usize {
+                let this_num_clqs = self.num_cliques_var(clqvars[i]);
+                if this_num_clqs < numcliques {
+                    numcliques = this_num_clqs;
+                    extensionstart = clqvars[i];
+                }
+            }
+
+            for v in clqvars.iter() {
+                self.iscandidate[v.index() as usize] = 1;
+            }
+
+            self.add_cands(globaldomain, extensionstart, &mut extensionvars);
+
+            for v in clqvars.iter() {
+                self.iscandidate[v.index() as usize] = 0;
+            }
+            for v in extensionvars.iter() {
+                self.iscandidate[v.index() as usize] = 0;
+            }
+
+            let mut i = 0usize;
+            while i != numclqvars as usize && !extensionvars.is_empty() {
+                if clqvars[i] == extensionstart {
+                    i += 1;
+                    continue;
+                }
+
+                let mut nq = self.num_neighbourhood_queries;
+                let new_size = self.shrink_to_neighbourhood(&mut neighbourhood_inds, &mut nq, clqvars[i], &mut extensionvars);
+                self.num_neighbourhood_queries = nq;
+                extensionvars.truncate(new_size as usize);
+                i += 1;
+            }
+
+            if !extensionvars.is_empty() {
+                // todo, shuffle extension vars?
+                let n = extensionvars.len() as HighsInt;
+                self.randgen.shuffle(extensionvars.as_mut_slice(), n);
+                let mut i = 0usize;
+                while i < extensionvars.len() {
+                    let extvar = extensionvars[i];
+                    i += 1;
+
+                    let mut nq = self.num_neighbourhood_queries;
+                    let new_size =
+                        i + self.shrink_to_neighbourhood(&mut neighbourhood_inds, &mut nq, extvar, &mut extensionvars[i..]) as usize;
+                    self.num_neighbourhood_queries = nq;
+                    extensionvars.truncate(new_size);
+                }
+            }
+
+            if self.cliques[ku].equality {
+                for idx in 0..extensionvars.len() {
+                    let v = extensionvars[idx];
+                    self.vertex_infeasible(globaldomain, v.col(), v.val());
+                }
+            } else {
+                let originrow = self.cliques[ku].origin;
+                self.cliques[ku].origin = kHighsIInf;
+
+                let num_extensions = extensionvars.len();
+                let (s, e) = (self.cliques[ku].start as usize, self.cliques[ku].end as usize);
+                extensionvars.extend_from_slice(&self.cliqueentries[s..e]);
+                let n = {
+                    let cd = &self.col_deleted;
+                    remove_if_clq(&mut extensionvars[num_extensions..], |c| cd[c.col() as usize] != 0)
+                };
+                extensionvars.truncate(num_extensions + n);
+                self.remove_clique(k, true);
+
+                // check extension
+                let mut redundant = false;
+                let mut dominating_origin = kHighsIInf;
+                self.clique_subsumption(&extensionvars, &mut redundant, &mut dominating_origin, &mut |t: &mut HighsCliqueTable, cliqueid| {
+                    t.remove_clique(cliqueid, true)
+                });
+
+                if !redundant {
+                    for i in 0..num_extensions {
+                        self.cliqueextensions.push((originrow, extensionvars[i]));
+                    }
+
+                    let n = remove_if_clq(&mut extensionvars, |v| globaldomain.is_fixed_to_val(v.col(), 1 - v.val()));
+                    extensionvars.truncate(n);
+
+                    if extensionvars.len() > 1 {
+                        self.do_add_clique(&extensionvars, false, originrow);
+                    }
+                } else {
+                    // the extended clique is redundant, check if the row can be
+                    // removed
+                    if dominating_origin != kHighsIInf {
+                        self.deletedrows.push(originrow);
+                    } else {
+                        // this clique is redundant in the cliquetable but its row is
+                        // not necessarily. Also there might be rows that have been
+                        // deleted due to being dominated by this row after adding
+                        // the lifted entries so they must be added to the
+                        // cliqueextension vector
+                        for i in 0..num_extensions {
+                            self.cliqueextensions.push((originrow, extensionvars[i]));
+                        }
+                    }
+                }
+            }
+
+            extensionvars.clear();
+            self.process_infeasible_vertices(globaldomain);
+
+            if self.num_entries >= max_new_entries {
+                break;
+            }
+        }
+
+        if have_non_model_cliques_to_merge {
+            for k in 0..numcliqueslots {
+                let ku = k as usize;
+                if self.cliques[ku].start == -1 {
+                    continue;
+                }
+                if self.cliques[ku].origin != -1 {
+                    continue;
+                }
+
+                extensionvars.clear();
+                let (s, e) = (self.cliques[ku].start as usize, self.cliques[ku].end as usize);
+                extensionvars.extend_from_slice(&self.cliqueentries[s..e]);
+                self.remove_clique(k, true);
+                self.run_clique_merging_clique(globaldomain, &mut extensionvars, false);
+
+                if extensionvars.len() > 1 {
+                    self.do_add_clique(&extensionvars, false, kHighsIInf);
+                }
+            }
+        }
     }
 
     /// `runCliqueMerging(globaldomain, clique, equation = false)`.
     pub fn run_clique_merging_clique(&mut self, globaldomain: &mut HighsDomain, clique: &mut Vec<CliqueVar>, equation: bool) {
-        todo!("HighsCliqueTable::runCliqueMerging")
+        let mut extensionstart = CliqueVar::default();
+        let mut numcliques = kHighsIInf;
+        self.iscandidate.resize(self.inverted_hash_list.len(), 0);
+        let mut neighbourhood_inds: Vec<HighsInt> = Vec::with_capacity(self.inverted_hash_list.len());
+
+        let initial_clique_size = clique.len();
+        for i in 0..initial_clique_size {
+            if globaldomain.is_fixed(clique[i].col()) {
+                continue;
+            }
+
+            let this_num_clqs = self.num_cliques_var(clique[i]);
+            if this_num_clqs < numcliques {
+                numcliques = this_num_clqs;
+                extensionstart = clique[i];
+            }
+        }
+
+        if numcliques == kHighsIInf {
+            clique.clear();
+            return;
+        }
+
+        for i in 0..initial_clique_size {
+            self.iscandidate[clique[i].index() as usize] = 1;
+        }
+
+        self.add_cands(globaldomain, extensionstart, clique);
+
+        let size_with_candidates = clique.len();
+        for i in 0..size_with_candidates {
+            self.iscandidate[clique[i].index() as usize] = 0;
+        }
+
+        let mut i = 0;
+        while i != initial_clique_size && initial_clique_size < clique.len() {
+            if clique[i] == extensionstart {
+                i += 1;
+                continue;
+            }
+
+            let ci = clique[i];
+            let mut nq = self.num_neighbourhood_queries;
+            let new_size =
+                initial_clique_size + self.shrink_to_neighbourhood(&mut neighbourhood_inds, &mut nq, ci, &mut clique[initial_clique_size..]) as usize;
+            self.num_neighbourhood_queries = nq;
+            clique.truncate(new_size);
+            i += 1;
+        }
+
+        if initial_clique_size < clique.len() {
+            // todo, shuffle extension vars?
+            let n = (clique.len() - initial_clique_size) as HighsInt;
+            self.randgen.shuffle(&mut clique[initial_clique_size..], n);
+            let mut i = initial_clique_size;
+            while i < clique.len() {
+                let extvar = clique[i];
+                i += 1;
+
+                let mut nq = self.num_neighbourhood_queries;
+                let new_size = i + self.shrink_to_neighbourhood(&mut neighbourhood_inds, &mut nq, extvar, &mut clique[i..]) as usize;
+                self.num_neighbourhood_queries = nq;
+                clique.truncate(new_size);
+            }
+        }
+
+        if equation {
+            let mut i = initial_clique_size;
+            while i < clique.len() {
+                self.vertex_infeasible(globaldomain, clique[i].col(), clique[i].val());
+                i += 1;
+            }
+        } else {
+            self.run_clique_subsumption(globaldomain, clique);
+
+            if !clique.is_empty() {
+                let n = remove_if_clq(clique, |v| globaldomain.is_fixed_to_val(v.col(), 1 - v.val()));
+                clique.truncate(n);
+            }
+        }
+
+        self.process_infeasible_vertices(globaldomain);
     }
 
-    pub fn rebuild(&mut self, ncols: HighsInt, post_solve_stack: &HighsPostsolveStack, globaldomain: &HighsDomain, c_index: &[HighsInt], r_index: &[HighsInt]) {
-        todo!("HighsCliqueTable::rebuild")
+    pub fn rebuild(&mut self, ncols: HighsInt, post_solve_stack: &HighsPostsolveStack, globaldomain: &HighsDomain, c_index: &[HighsInt], _r_index: &[HighsInt]) {
+        let mut new_clique_table = HighsCliqueTable::new(ncols);
+        new_clique_table.set_in_presolve_probing_flag(self.in_presolve_probing);
+        new_clique_table.set_min_entries_for_parallelism(self.min_entries_for_parallelism);
+        for i in 0..self.cliques.len() {
+            if self.cliques[i].start == -1 {
+                continue;
+            }
+            let num_active = self.cliques[i].num_active();
+
+            for k in self.cliques[i].start..self.cliques[i].end {
+                let e = self.cliqueentries[k as usize];
+                let col = c_index[e.col() as usize];
+
+                if self.col_deleted[e.col() as usize] != 0
+                    || col == -1
+                    || !globaldomain.is_binary(col)
+                    || !post_solve_stack.is_col_linearly_transformable(col)
+                {
+                    self.cliqueentries[k as usize].set_col(kHighsIInf);
+                } else {
+                    self.cliqueentries[k as usize].set_col(col);
+                }
+            }
+
+            let (s, e) = (self.cliques[i].start as usize, self.cliques[i].end as usize);
+            let numvars = remove_if_clq(&mut self.cliqueentries[s..e], |v| v.col() == kHighsIInf) as HighsInt;
+            // Preserve equality if all active entries survive, else relax to <=.
+            if numvars <= 1 {
+                continue;
+            }
+
+            let origin = if self.cliques[i].origin != kHighsIInf { -1 } else { kHighsIInf };
+            new_clique_table.do_add_clique(
+                &self.cliqueentries[s..s + numvars as usize],
+                numvars == num_active && self.cliques[i].equality,
+                origin,
+            );
+        }
+
+        new_clique_table.set_allow_parallel(self.allow_parallel);
+        *self = new_clique_table;
     }
 
     pub fn build_from(&mut self, orig_model: &HighsLp, init: &HighsCliqueTable) {
-        todo!("HighsCliqueTable::buildFrom")
+        debug_assert!(init.colsubstituted.len() == self.colsubstituted.len());
+        let ncols = init.colsubstituted.len() as HighsInt;
+        let mut new_clique_table = HighsCliqueTable::new(ncols);
+        new_clique_table.set_in_presolve_probing_flag(self.in_presolve_probing);
+        new_clique_table.set_min_entries_for_parallelism(self.min_entries_for_parallelism);
+        let ncliques = init.cliques.len();
+        let mut clq_buffer: Vec<CliqueVar> = Vec::with_capacity(2 * orig_model.num_col_ as usize);
+        for i in 0..ncliques {
+            if init.cliques[i].start == -1 {
+                continue;
+            }
+            if init.cliques[i].num_active() <= 1 {
+                continue;
+            }
+
+            clq_buffer.clear();
+            clq_buffer.extend_from_slice(&init.cliqueentries[init.cliques[i].start as usize..init.cliques[i].end as usize]);
+            let n = remove_if_clq(&mut clq_buffer, |v| {
+                orig_model.col_lower_[v.col() as usize] != 0.0
+                    || orig_model.col_upper_[v.col() as usize] != 1.0
+                    || init.col_deleted[v.col() as usize] != 0
+            });
+            clq_buffer.truncate(n);
+            if clq_buffer.len() <= 1 {
+                continue;
+            }
+
+            let origin = if init.cliques[i].origin != kHighsIInf { -1 } else { kHighsIInf };
+            new_clique_table.do_add_clique(&clq_buffer, false, origin);
+        }
+
+        new_clique_table.colsubstituted = init.colsubstituted.clone();
+        new_clique_table.substitutions = init.substitutions.clone();
+        // Currently assume buildFrom is always used for sub-mips
+        new_clique_table.set_allow_parallel(false);
+        *self = new_clique_table;
     }
 
     pub fn num_cliques(&self) -> HighsInt {
@@ -1595,6 +2778,183 @@ impl HighsCliqueTable {
         }
         extension_end
     }
+
+    /// The private `extractCliques(mipsolver, inds, vals, complementation, rhs,
+    /// nbin, perm, clique, feastol)`.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_cliques_row(
+        &mut self,
+        mipsolver: &HighsMipSolver,
+        inds: &mut Vec<HighsInt>,
+        vals: &mut Vec<f64>,
+        complementation: &mut Vec<i8>,
+        rhs: f64,
+        _nbin: HighsInt,
+        perm: &mut Vec<HighsInt>,
+        clique: &mut Vec<CliqueVar>,
+        feastol: f64,
+    ) {
+        // SAFETY: the C++ writes through the const solver's mipdata_; the clique
+        // table is a different member of it.
+        let md = unsafe { &mut *mipsolver.mipdata_ptr() };
+        let implics = &mut md.implications;
+        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
+
+        perm.clear();
+        perm.extend(0..inds.len() as HighsInt);
+
+        let binaryend = partition(perm.as_mut_slice(), |&pos| globaldom.is_binary(inds[pos as usize]));
+        let nbin = binaryend as HighsInt;
+        let ntotal = perm.len() as HighsInt;
+
+        // if not all variables are binary, we extract variable upper and lower
+        // bounds constraints on the non-binary variable for each binary variable
+        // in the constraint
+        if nbin < ntotal {
+            for i in 0..nbin as usize {
+                let bincol = inds[perm[i] as usize];
+                let impliedub = HighsCDouble::from(rhs) - vals[perm[i] as usize];
+                if implics.too_many_var_bounds() {
+                    break;
+                }
+                for j in nbin as usize..ntotal as usize {
+                    let col = inds[perm[j] as usize];
+                    if globaldom.is_fixed(col) {
+                        continue;
+                    }
+
+                    let colub = HighsCDouble::from(globaldom.col_upper_[col as usize]) - globaldom.col_lower_[col as usize];
+                    let mut implcolub = impliedub / vals[perm[j] as usize];
+                    if mipsolver.is_col_integral(col) {
+                        implcolub = HighsCDouble::from((f64::from(implcolub) + md.feastol).floor());
+                    }
+
+                    if implcolub < colub - feastol {
+                        let coef: HighsCDouble;
+                        let mut constant: HighsCDouble;
+
+                        if complementation[perm[i] as usize] == -1 {
+                            coef = colub - implcolub;
+                            constant = implcolub;
+                        } else {
+                            coef = implcolub - colub;
+                            constant = colub;
+                        }
+
+                        if complementation[perm[j] as usize] == -1 {
+                            constant -= globaldom.col_upper_[col as usize];
+                            implics.add_vlb(col, bincol, -f64::from(coef), -f64::from(constant), -1);
+                        } else {
+                            constant += globaldom.col_lower_[col as usize];
+                            implics.add_vub(col, bincol, f64::from(coef), f64::from(constant), -1);
+                        }
+                    }
+                }
+            }
+        }
+
+        // only one binary means we do have no cliques
+        if nbin <= 1 {
+            return;
+        }
+
+        pdqsort_by(&mut perm[..binaryend], |&p1, &p2| (vals[p1 as usize], p1) > (vals[p2 as usize], p2));
+        // check if any cliques exists
+        if vals[perm[0] as usize] + vals[perm[1] as usize] <= rhs + feastol {
+            return;
+        }
+
+        // check if this is a set packing constraint (or easily transformable
+        // into one)
+        if (vals[perm[0] as usize] - vals[perm[nbin as usize - 1] as usize]).abs() <= feastol
+            && rhs < 2.0 * vals[perm[nbin as usize - 1] as usize] - feastol
+        {
+            // the coefficients on the binary variables are all equal and the
+            // right hand side is strictly below two times the coefficient value.
+            // Therefore the constraint can be transformed into a set packing
+            // constraint by relaxing out all non-binary variables (if any),
+            // dividing by the coefficient value of the binary variables, and then
+            // possibly rounding down the right hand side
+            clique.clear();
+
+            for j in 0..nbin as usize {
+                let pos = perm[j] as usize;
+                if complementation[pos] == -1 {
+                    clique.push(CliqueVar::new(inds[pos], 0));
+                } else {
+                    clique.push(CliqueVar::new(inds[pos], 1));
+                }
+            }
+
+            self.add_clique(mipsolver, &mut clique[..nbin as usize], false, kHighsIInf);
+            return;
+        }
+
+        let mut k = nbin as usize - 1;
+        while k != 0 {
+            let mincliqueval = rhs - vals[perm[k] as usize] + feastol;
+            let cliqueend = perm[..k].partition_point(|&p| vals[p as usize] > mincliqueval);
+
+            // no clique for this variable
+            if cliqueend == 0 {
+                k -= 1;
+                continue;
+            }
+
+            clique.clear();
+
+            for j in 0..cliqueend {
+                let pos = perm[j] as usize;
+                if complementation[pos] == -1 {
+                    clique.push(CliqueVar::new(inds[pos], 0));
+                } else {
+                    clique.push(CliqueVar::new(inds[pos], 1));
+                }
+            }
+
+            if complementation[perm[k] as usize] == -1 {
+                clique.push(CliqueVar::new(inds[perm[k] as usize], 0));
+            } else {
+                clique.push(CliqueVar::new(inds[perm[k] as usize], 1));
+            }
+
+            if clique.len() >= 2 {
+                self.add_clique(mipsolver, clique.as_mut_slice(), false, kHighsIInf);
+                if globaldom.infeasible() {
+                    return;
+                }
+            }
+
+            // further cliques are just subsets of this clique
+            if cliqueend == k {
+                return;
+            }
+            k -= 1;
+        }
+    }
+
+    /// The lambda `addCands` of both `runCliqueMerging`.
+    fn add_cands(&mut self, globaldomain: &HighsDomain, extensionstart: CliqueVar, out: &mut Vec<CliqueVar>) {
+        let iscandidate = &mut self.iscandidate;
+        let cliques = &self.cliques;
+        let cliqueentries = &self.cliqueentries;
+        let mut add = |cliqueid: HighsInt| {
+            let start = cliques[cliqueid as usize].start;
+            let end = cliques[cliqueid as usize].end;
+
+            for i in start..end {
+                let e = cliqueentries[i as usize];
+                if iscandidate[e.index() as usize] != 0 || globaldomain.is_fixed(e.col()) {
+                    continue;
+                }
+
+                iscandidate[e.index() as usize] = 1;
+                out.push(e);
+            }
+        };
+        self.inverted_hash_list[extensionstart.index() as usize].for_each(|&c, _| add(c));
+        self.inverted_hash_list_size_two[extensionstart.index() as usize].for_each(|&c, _| add(c));
+    }
 }
 
 /// `sortedEdge(v1, v2)`.
@@ -1657,4 +3017,10 @@ impl IndexedCliqueVars {
             self.pos[self.entries[i as usize].index() as usize] = i;
         }
     }
+}
+
+/// `std::max(a, b)` for doubles: `b` only if `a < b`.
+#[inline]
+fn dmax(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
 }
