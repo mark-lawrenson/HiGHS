@@ -1,1 +1,45 @@
 //! Port of `highs/ipm/ipx/ipx_status.h`.
+
+use super::ipx_config::ipxint;
+
+pub const IPX_STATUS_not_run: ipxint = 0;
+pub const IPX_STATUS_solved: ipxint = 1000;
+pub const IPX_STATUS_stopped: ipxint = 1005;
+pub const IPX_STATUS_no_model: ipxint = 1006;
+pub const IPX_STATUS_out_of_memory: ipxint = 1003;
+pub const IPX_STATUS_internal_error: ipxint = 1004;
+pub const IPX_STATUS_optimal: ipxint = 1;
+pub const IPX_STATUS_imprecise: ipxint = 2;
+pub const IPX_STATUS_primal_infeas: ipxint = 3;
+pub const IPX_STATUS_dual_infeas: ipxint = 4;
+pub const IPX_STATUS_user_interrupt: ipxint = 5;
+pub const IPX_STATUS_time_limit: ipxint = 6;
+pub const IPX_STATUS_iter_limit: ipxint = 7;
+pub const IPX_STATUS_no_progress: ipxint = 8;
+pub const IPX_STATUS_failed: ipxint = 9;
+pub const IPX_STATUS_debug: ipxint = 10;
+pub const IPX_ERROR_argument_null: ipxint = 102;
+pub const IPX_ERROR_invalid_dimension: ipxint = 103;
+pub const IPX_ERROR_invalid_matrix: ipxint = 104;
+pub const IPX_ERROR_invalid_vector: ipxint = 105;
+pub const IPX_ERROR_invalid_basis: ipxint = 107;
+pub const IPX_ERROR_cr_iter_limit: ipxint = 201;
+pub const IPX_ERROR_cr_matrix_not_posdef: ipxint = 202;
+pub const IPX_ERROR_cr_precond_not_posdef: ipxint = 203;
+pub const IPX_ERROR_cr_no_progress: ipxint = 204;
+pub const IPX_ERROR_cr_inf_or_nan: ipxint = 205;
+pub const IPX_ERROR_basis_singular: ipxint = 301;
+pub const IPX_ERROR_basis_almost_singular: ipxint = 302;
+pub const IPX_ERROR_basis_update_singular: ipxint = 303;
+pub const IPX_ERROR_basis_repair_overflow: ipxint = 304;
+pub const IPX_ERROR_basis_repair_search: ipxint = 305;
+pub const IPX_ERROR_basis_too_ill_conditioned: ipxint = 306;
+pub const IPX_ERROR_lapack_chol: ipxint = 401;
+pub const IPX_ERROR_not_implemented: ipxint = 901;
+pub const IPX_ERROR_user_interrupt: ipxint = 998;
+pub const IPX_ERROR_time_interrupt: ipxint = 999;
+pub const IPX_basic: ipxint = 0;
+pub const IPX_nonbasic: ipxint = -1;
+pub const IPX_nonbasic_lb: ipxint = -1;
+pub const IPX_nonbasic_ub: ipxint = -2;
+pub const IPX_superbasic: ipxint = -3;

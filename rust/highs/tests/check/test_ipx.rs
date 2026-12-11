@@ -5,7 +5,7 @@
 #![cfg(any())]
 
 use highs::highs_api::highs::Highs;
-use highs::ipm::ipx::ipx_info::Info;
+use highs::ipm::ipx::ipx_internal::Info;
 use highs::ipm::ipx::ipx_internal::Parameters;
 use highs::ipm::ipx::ipx_status::*;
 use highs::ipm::ipx::lp_solver::LpSolver;
