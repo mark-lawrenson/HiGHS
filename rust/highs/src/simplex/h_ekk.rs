@@ -12,6 +12,7 @@ use crate::simplex::h_simplex_nla::HSimplexNla;
 use crate::simplex::highs_simplex_analysis::HighsSimplexAnalysis;
 use crate::simplex::simplex_const::*;
 use crate::simplex::simplex_struct::*;
+use crate::simplex::simplex_timer::*;
 use crate::util::h_vector::HVector;
 use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_int::HighsInt;
@@ -240,6 +241,63 @@ impl HighsSimplexStats {
         self.row_ap_density = 0.0;
         self.row_DSE_density = 0.0;
     }
+}
+
+impl HEkk {
+    pub fn compute_simplex_primal_infeasible(&mut self) {
+        // Computes num/max/sum of primal infeasibilities according to the
+        // simplex bounds. This is used to determine optimality in dual
+        // phase 1 and dual phase 2, albeit using different bounds in
+        // workLower/Upper.
+        self.analysis_.simplex_timer_start(ComputePrIfsClock);
+        let scaled_primal_feasibility_tolerance = self.options().primal_feasibility_tolerance;
+        let mut num_primal_infeasibility: HighsInt = 0;
+        let mut max_primal_infeasibility: f64 = 0.0;
+        let mut sum_primal_infeasibility: f64 = 0.0;
+        let info = &self.info_;
+        let mut tally = |value: f64, lower: f64, upper: f64| {
+            // @primal_infeasibility calculation
+            let mut primal_infeasibility = 0.0;
+            if value < lower - scaled_primal_feasibility_tolerance {
+                primal_infeasibility = lower - value;
+            } else if value > upper + scaled_primal_feasibility_tolerance {
+                primal_infeasibility = value - upper;
+            }
+            if primal_infeasibility > 0.0 {
+                if primal_infeasibility > scaled_primal_feasibility_tolerance {
+                    num_primal_infeasibility += 1;
+                }
+                max_primal_infeasibility = f64_max(primal_infeasibility, max_primal_infeasibility);
+                sum_primal_infeasibility += primal_infeasibility;
+            }
+        };
+        for i in 0..(self.lp_.num_col_ + self.lp_.num_row_) as usize {
+            if self.basis_.nonbasicFlag_[i] != 0 {
+                // Nonbasic column
+                tally(info.workValue_[i], info.workLower_[i], info.workUpper_[i]);
+            }
+        }
+        for i in 0..self.lp_.num_row_ as usize {
+            // Basic variable
+            tally(info.baseValue_[i], info.baseLower_[i], info.baseUpper_[i]);
+        }
+        self.info_.num_primal_infeasibilities = num_primal_infeasibility;
+        self.info_.max_primal_infeasibility = max_primal_infeasibility;
+        self.info_.sum_primal_infeasibilities = sum_primal_infeasibility;
+        self.analysis_.simplex_timer_stop(ComputePrIfsClock);
+    }
+}
+
+/// std::max(a, b) for doubles: returns a unless a < b.
+#[inline]
+pub(crate) fn f64_max(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+/// std::min(a, b) for doubles: returns a unless b < a.
+#[inline]
+pub(crate) fn f64_min(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
 }
 
 use std::io::Write as _;
