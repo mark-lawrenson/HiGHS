@@ -42,6 +42,8 @@ use crate::presolve::highs_symmetry::StabilizerOrbitWorkspace;
 use crate::lp_data::h_const::{kCallbackMipSolution, kHighsIInf, ObjSense};
 use crate::io::highs_io::highs_int_to_plural;
 use crate::parallel::highs_parallel::num_threads;
+use crate::parallel::highs_task_executor::available_core_count;
+use crate::lp_data::h_const::HighsVarType;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1171,7 +1173,282 @@ impl HighsMipSolverData {
         }
     }
     pub fn run_setup(&mut self) {
-        todo!("HighsMipSolverData::runSetup")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &mut *self.mipsolver };
+        let model: &HighsLp = unsafe { &*ms.model_ };
+
+        // Indicate that the first LP has not been solved
+        self.lps[0].set_solved_first_lp(false);
+
+        self.last_disptime = -kHighsInf;
+        self.disptime = 0.0;
+
+        // Transform the reference of the objective limit and lower/upper
+        // bounds from the original model to the current model, undoing the
+        // transformation done before restart so that the offset change due
+        // to presolve is incorporated. Bound changes are transitory, so no
+        // real gap change, and no update to P-D integral is necessary
+        self.upper_limit -= model.offset_;
+        self.optimality_limit -= model.offset_;
+
+        self.lower_bound -= model.offset_;
+        self.upper_bound -= model.offset_;
+
+        // If there is a start solution, checkAddSolution() determines
+        // whether it yields an incumbent, requiring a check that it
+        // corresponds to a feasible solution in the reduced space. This
+        // requires a call to checkSolution, which generally uses the
+        // row-wise copy of the matrix (why?) so set it up here, rather than
+        // before (re-)initializing number of uplocks and downlocks
+        highs_sparse_transpose(
+            model.num_row_,
+            model.num_col_,
+            &model.a_matrix_.start_,
+            &model.a_matrix_.index_,
+            &model.a_matrix_.value_,
+            &mut self.ar_start_,
+            &mut self.ar_index_,
+            &mut self.ar_value_,
+        );
+        self.row_matrix_set = true;
+        self.check_add_solution(false);
+
+        if ms.num_col() == 0 {
+            self.add_incumbent(&[], 0.0, kSolutionSourceEmptyMip, true, false);
+        }
+
+        self.redcostfixing = HighsRedcostFixing::default();
+        *self.pseudocosts[0] = *crate::mip::highs_mip_solver::new_pseudocost(ms);
+        self.nodequeue.set_num_col(ms.num_col());
+        self.nodequeue.set_optimality_limit(self.optimality_limit);
+
+        self.continuous_cols.clear();
+        self.integer_cols.clear();
+        self.implint_cols.clear();
+        self.integral_cols.clear();
+
+        // (re-)initialize number of uplocks and downlocks
+        let ncol = model.num_col_ as usize;
+        self.uplocks = vec![0; ncol];
+        self.downlocks = vec![0; ncol];
+        for i in 0..ncol {
+            let start = model.a_matrix_.start_[i];
+            let end = model.a_matrix_.start_[i + 1];
+            for j in start..end {
+                let j = j as usize;
+                let row = model.a_matrix_.index_[j] as usize;
+                if model.row_lower_[row] != -kHighsInf {
+                    if model.a_matrix_.value_[j] < 0.0 {
+                        self.uplocks[i] += 1;
+                    } else {
+                        self.downlocks[i] += 1;
+                    }
+                }
+                if model.row_upper_[row] != kHighsInf {
+                    if model.a_matrix_.value_[j] < 0.0 {
+                        self.downlocks[i] += 1;
+                    } else {
+                        self.uplocks[i] += 1;
+                    }
+                }
+            }
+        }
+
+        self.rowintegral.resize(ms.num_row() as usize, 0);
+
+        // compute the maximal absolute coefficients to filter propagation
+        self.max_abs_row_coef.resize(ms.num_row() as usize, 0.0);
+        for i in 0..ms.num_row() as usize {
+            let mut maxabsval = 0.0f64;
+
+            let start = self.ar_start_[i];
+            let end = self.ar_start_[i + 1];
+            let mut integral = true;
+            for j in start..end {
+                let j = j as usize;
+                integral = integral
+                    && ms.is_col_integral(self.ar_index_[j])
+                    && fractionality(self.ar_value_[j], None) <= self.epsilon;
+
+                let a = self.ar_value_[j].abs();
+                if maxabsval < a {
+                    maxabsval = a;
+                }
+            }
+
+            if integral {
+                if self.presolved_model.row_lower_[i] != -kHighsInf {
+                    self.presolved_model.row_lower_[i] = (self.presolved_model.row_lower_[i] - self.feastol).ceil();
+                }
+
+                if self.presolved_model.row_upper_[i] != kHighsInf {
+                    self.presolved_model.row_upper_[i] = (self.presolved_model.row_upper_[i] + self.feastol).floor();
+                }
+            }
+
+            self.rowintegral[i] = integral as u8;
+            self.max_abs_row_coef[i] = maxabsval;
+        }
+
+        // compute row activities and propagate all rows once
+        self.objective_function.setup_clique_partition(&self.domains[0], &mut self.cliquetable);
+        self.domains[0].setup_objective_propagation();
+        self.domains[0].compute_row_activities();
+        self.domains[0].propagate();
+        if self.domains[0].infeasible() {
+            ms.modelstatus_ = HighsModelStatus::kInfeasible;
+
+            self.update_lower_bound(kHighsInf, true, true);
+
+            self.pruned_treeweight = HighsCDouble::from(1.0);
+            return;
+        }
+
+        if model.num_col_ == 0 {
+            ms.modelstatus_ = HighsModelStatus::kOptimal;
+            return;
+        }
+
+        if self.check_limits(0) {
+            return;
+        }
+        // extract cliques if they have not been extracted before
+
+        let changed = self.domains[0].get_changed_cols().clone();
+        for col in changed {
+            self.implications.cleanup_varbounds(col);
+        }
+        self.domains[0].clear_changed_cols();
+
+        self.lps[0].get_lp_solver_mut().set_option_value("presolve", kHighsOffString);
+
+        self.check_obj_integrality();
+        self.rootlpsol.clear();
+        self.firstlpsol.clear();
+        let mut num_binary: HighsInt = 0;
+        let mut num_domain_fixed: HighsInt = 0;
+        self.max_tree_size_log2 = 0;
+        for i in 0..ms.num_col() {
+            let iu = i as usize;
+            match ms.variable_type(i) {
+                HighsVarType::kContinuous => {
+                    if self.domains[0].is_fixed(i) {
+                        num_domain_fixed += 1;
+                        continue;
+                    }
+                    self.continuous_cols.push(i);
+                }
+                HighsVarType::kImplicitInteger => {
+                    if self.domains[0].is_fixed(i) {
+                        num_domain_fixed += 1;
+                        continue;
+                    }
+                    self.implint_cols.push(i);
+                    self.integral_cols.push(i);
+                }
+                HighsVarType::kInteger => {
+                    if self.domains[0].is_fixed(i) {
+                        num_domain_fixed += 1;
+                        if fractionality(self.domains[0].col_lower_[iu], None) > self.feastol {
+                            // integer variable is fixed to a fractional value ->
+                            // infeasible
+                            ms.modelstatus_ = HighsModelStatus::kInfeasible;
+
+                            self.update_lower_bound(kHighsInf, true, true);
+
+                            self.pruned_treeweight = HighsCDouble::from(1.0);
+                            return;
+                        }
+                        continue;
+                    }
+                    self.integer_cols.push(i);
+                    self.integral_cols.push(i);
+                    self.max_tree_size_log2 += dmin(1024.0, 1.0 + model.col_upper_[iu] - model.col_lower_[iu]).log2().ceil() as HighsInt;
+                    num_binary += ((model.col_lower_[iu] == 0.0) as HighsInt) & ((model.col_upper_[iu] == 1.0) as HighsInt);
+                }
+                HighsVarType::kSemiContinuous | HighsVarType::kSemiInteger => {
+                    highs_log_user(
+                        &ms.options().log_options,
+                        HighsLogType::kError,
+                        "Semicontinuous or semiinteger variables should have been reformulated away before HighsMipSolverData::runSetup() is called.",
+                    );
+                    panic!("Unexpected variable type");
+                }
+            }
+        }
+
+        self.basis_transfer();
+
+        self.numintegercols = self.integer_cols.len() as HighsInt;
+        self.detect_symmetries = self.detect_symmetries && num_binary > 0;
+        self.num_clique_entries_after_presolve = self.cliquetable.get_num_entries();
+        let num_col = ms.num_col();
+        let num_general_integer = self.numintegercols - num_binary;
+        let num_implied_integer = self.implint_cols.len() as HighsInt;
+        let num_continuous = self.continuous_cols.len() as HighsInt;
+        debug_assert!(num_col == num_continuous + num_binary + num_general_integer + num_implied_integer + num_domain_fixed);
+        let s = |n: HighsInt| if n == 1 { "" } else { "s" };
+        if self.num_restarts == 0 {
+            self.num_clique_entries_after_first_presolve = self.cliquetable.get_num_entries();
+            // available_core_count() is slow: skip it when nothing is logged
+            let available_cores: HighsInt = if ms.options().output_flag { available_core_count() as HighsInt } else { 0 };
+            let logical = std::thread::available_parallelism().map_or(0, |n| n.get()) as HighsInt;
+            highs_log_user(
+                &ms.options().log_options,
+                HighsLogType::kInfo,
+                &format!(
+                    "\nSolving MIP model with:\n   {} row{}\n   {} col{} ({} binary, {} integer, {} implied int., {} continuous, {} domain fixed)\n   {} nonzero{}\n   Thread count: {} available cores, {} logical processors, using up to {} workers across {} threads.\n",
+                    ms.num_row(),
+                    s(ms.num_row()),
+                    num_col,
+                    s(num_col),
+                    num_binary,
+                    num_general_integer,
+                    num_implied_integer,
+                    num_continuous,
+                    num_domain_fixed,
+                    ms.num_nonzero(),
+                    s(ms.num_nonzero()),
+                    available_cores,
+                    logical,
+                    ms.get_max_num_workers(),
+                    num_threads()
+                ),
+            );
+        } else {
+            highs_log_user(
+                &ms.options().log_options,
+                HighsLogType::kInfo,
+                &format!(
+                    "Model after restart has {} row{}, {} col{} ({} bin., {} int., {} impl., {} cont., {} dom.fix.), and {} nonzero{}\n",
+                    ms.num_row(),
+                    s(ms.num_row()),
+                    num_col,
+                    s(num_col),
+                    num_binary,
+                    num_general_integer,
+                    num_implied_integer,
+                    num_continuous,
+                    num_domain_fixed,
+                    ms.num_nonzero(),
+                    s(ms.num_nonzero())
+                ),
+            );
+        }
+
+        self.heuristics.setup_int_cols();
+
+        if self.upper_limit == kHighsInf {
+            self.analytic_center_computed = false;
+        }
+        self.analytic_center_status = HighsModelStatus::kNotset;
+        self.analytic_center.clear();
+
+        self.symmetries.clear();
+
+        if self.num_restarts != 0 {
+            highs_log_user(&ms.options().log_options, HighsLogType::kInfo, "\n");
+        }
     }
     pub fn feasible_in_original_space(
         &mut self,
