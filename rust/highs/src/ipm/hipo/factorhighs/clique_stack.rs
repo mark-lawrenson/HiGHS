@@ -5,7 +5,6 @@
 //! an offset into the stack, where the C++ keeps a pointer.
 use crate::ipm::hipo::auxiliary::int_config::{Int, Int64};
 
-#[derive(Default)]
 pub struct CliqueStack {
     pub stack_: Vec<f64>,
     workspace_: Option<usize>,
@@ -16,9 +15,15 @@ pub struct CliqueStack {
     top_: Int64,
 }
 
+impl Default for CliqueStack {
+    fn default() -> Self {
+        CliqueStack { stack_: Vec::new(), workspace_: None, worksize_: 0, empty_: true, sn_pushed_: Vec::new(), top_: 0 }
+    }
+}
+
 impl CliqueStack {
     pub fn new() -> Self {
-        CliqueStack { empty_: true, ..Default::default() }
+        Self::default()
     }
 
     pub fn init(&mut self, stack_size: Int64) {

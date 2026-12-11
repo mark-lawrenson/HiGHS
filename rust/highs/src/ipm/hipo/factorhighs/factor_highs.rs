@@ -1,5 +1,8 @@
 //! Port of `highs/ipm/hipo/factorhighs/FactorHighs.cpp`, `FactorHighs.h`.
 use super::analyse::Analyse;
+use super::clique_stack::CliqueStack;
+use super::factorise::Factorise;
+use super::numeric::Numeric;
 use super::data_collector::DataCollector;
 use super::factor_highs_options::FHoptions;
 use super::symbolic::Symbolic;
@@ -26,7 +29,12 @@ pub struct FHsolver {
     logger_: Option<*const Logger>,
     local_logger_: Option<Box<Logger>>,
     data_: DataCollector,
+    N_: Numeric,
+    serial_stack_: CliqueStack,
     options_: FHoptions,
+    // Columns of factorisation, stored by supernode, allocated the first time
+    // they are used and reused by later factorisations.
+    sn_columns_: Vec<Vec<f64>>,
 }
 
 /// Full copy of the matrix, without diagonal entries, as metis, amd and rcm
@@ -97,6 +105,55 @@ impl FHsolver {
         let logger = self.logger_.map(|p| unsafe { &*p });
         let mut an_obj = Analyse::new(n, nz, rows, ptr, signs, &self.options_, logger, &mut self.data_, perm);
         an_obj.run(S)
+    }
+
+    /// Perform factorise phase of matrix given by rows, ptr, vals, and store
+    /// numerical factorisation in this solver. See ReturnValues for errors
+    /// (the C++ returns the bool of Factorise::run as Int).
+    pub fn factorise(&mut self, S: &Symbolic, n: Int, nz: Int, rows: &[Int], ptr: &[Int], vals: &[f64]) -> Int {
+        // SAFETY: see the field logger_.
+        let logger = self.logger_.map(|p| unsafe { &*p });
+        let mut fact_obj = Factorise::new(
+            S,
+            n,
+            nz,
+            rows,
+            ptr,
+            vals,
+            &self.options_,
+            logger,
+            &self.data_,
+            &mut self.sn_columns_,
+            Some(&mut self.serial_stack_),
+        );
+        fact_obj.run(&mut self.N_) as Int
+    }
+
+    /// Perform solve phase with rhs given by x, which is overwritten with the
+    /// solution. Multiple rhs are supported, solved one after the other.
+    pub fn solve(&self, x: &mut [f64], k: Int) -> Int {
+        // SAFETY: x holds k right-hand sides of the factorised size.
+        unsafe { self.N_.solve(x.as_mut_ptr(), k, &self.sn_columns_, &self.options_) }
+    }
+    pub fn forward_solve(&self, x: &mut [f64], k: Int) -> Int {
+        unsafe { self.N_.forward_solve(x.as_mut_ptr(), k, &self.sn_columns_, &self.options_) }
+    }
+    pub fn diag_solve(&self, x: &mut [f64], k: Int) -> Int {
+        unsafe { self.N_.diag_solve(x.as_mut_ptr(), k, &self.sn_columns_, &self.options_) }
+    }
+    pub fn backward_solve(&self, x: &mut [f64], k: Int) -> Int {
+        unsafe { self.N_.backward_solve(x.as_mut_ptr(), k, &self.sn_columns_, &self.options_) }
+    }
+
+    /// Extract the regularisation values used, including static and dynamic.
+    pub fn get_regularisation(&self, reg: &mut [f64]) {
+        self.N_.get_reg(reg);
+    }
+
+    /// Number of positive, negative and zero pivots, with tol as tolerance
+    /// for zero.
+    pub fn inertia(&self, pos: &mut Int, neg: &mut Int, zero: &mut Int, tol: f64) {
+        self.N_.inertia(pos, neg, zero, tol, &self.sn_columns_, &self.options_);
     }
 
     pub fn iperm(&self, S: &Symbolic, ip: &mut [Int]) {
