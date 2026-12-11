@@ -102,3 +102,188 @@ pub fn has_names_with_spaces_in(
 pub fn util_model_status_to_string(model_status: crate::lp_data::h_const::HighsModelStatus) -> String {
     todo!()
 }
+
+// normaliseNames and its helpers, ported by factor (for Highs::writeBasis)
+use crate::util::highs_int::HighsInt;
+
+const kLegalLpFileColRowNameFirstChar: &str =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.!\"#$%&(),.;?@_\u{2018}\u{2019}{}~";
+const kLegalLpFileColRowNameChar: &str = kLegalLpFileColRowNameFirstChar;
+
+/// `replaceSpacesByUnderscores`
+pub fn replace_spaces_by_underscores(name: &mut String) -> bool {
+    let found_space = name.contains(' ');
+    if found_space {
+        *name = name.replace(' ', "_");
+    }
+    found_space
+}
+
+/// The C++ `find_first_not_of` on a `std::string` of bytes: the UTF-8 bytes
+/// of the legal characters form the set
+fn has_byte_not_in(s: &[u8], legal: &str) -> bool {
+    s.iter().any(|b| !legal.as_bytes().contains(b))
+}
+
+/// `hasIllegalNameForLpFile`
+pub fn has_illegal_name_for_lp_file(names: &[String]) -> bool {
+    for name in names {
+        let bytes = name.as_bytes();
+        if has_byte_not_in(bytes, kLegalLpFileColRowNameChar) {
+            return true;
+        }
+        // name.substr(0, 1): the first byte
+        if has_byte_not_in(&bytes[..bytes.len().min(1)], kLegalLpFileColRowNameFirstChar) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `maxNameLength(names)`
+pub fn max_name_length(names: &[String]) -> HighsInt {
+    let mut max_name_length: HighsInt = 0;
+    for name in names {
+        max_name_length = max_name_length.max(name.len() as HighsInt);
+    }
+    max_name_length
+}
+
+/// `normaliseNames(log_options, lp, type)`; the C++ default type is kMps
+pub fn normalise_names(
+    log_options: &crate::io::highs_io::HighsLogOptions,
+    lp: &mut crate::lp_data::highs_lp::HighsLp,
+    type_: crate::io::highs_io::HighsFileType,
+) -> crate::lp_data::highs_status::HighsStatus {
+    use crate::lp_data::highs_status::HighsStatus;
+    let call_status = normalise_names_for(
+        log_options,
+        true,
+        lp.num_col_,
+        &mut lp.col_name_prefix_,
+        &mut lp.col_name_suffix_,
+        &mut lp.col_names_,
+        &mut lp.col_hash_,
+        type_,
+    );
+    debug_assert!(call_status != HighsStatus::kError);
+    let return_status = call_status;
+    let call_status = normalise_names_for(
+        log_options,
+        false,
+        lp.num_row_,
+        &mut lp.row_name_prefix_,
+        &mut lp.row_name_suffix_,
+        &mut lp.row_names_,
+        &mut lp.row_hash_,
+        type_,
+    );
+    debug_assert!(call_status != HighsStatus::kError);
+    if call_status != HighsStatus::kOk {
+        return call_status;
+    }
+    return_status
+}
+
+/// `normaliseNames(log_options, column, num_name_required, ...)`
+#[allow(clippy::too_many_arguments)]
+pub fn normalise_names_for(
+    log_options: &crate::io::highs_io::HighsLogOptions,
+    column: bool,
+    num_name_required: HighsInt,
+    name_prefix: &mut String,
+    name_suffix: &mut HighsInt,
+    names: &mut Vec<String>,
+    name_hash: &mut crate::lp_data::h_struct::HighsNameHash,
+    type_: crate::io::highs_io::HighsFileType,
+) -> crate::lp_data::highs_status::HighsStatus {
+    use crate::io::highs_io::{highs_log_user, HighsFileType};
+    use crate::lp_data::h_const::*;
+    use crate::lp_data::highs_status::HighsStatus;
+    if num_name_required <= 0 {
+        return HighsStatus::kOk;
+    }
+    let max_name_length = max_name_length(names);
+    let mut invalid_names = max_name_length == 0;
+    names.resize(num_name_required as usize, String::new());
+    let mut num_blank: HighsInt = 0;
+    let mut num_names_with_spaces: HighsInt = 0;
+    let from_name_suffix = *name_suffix;
+    if !invalid_names {
+        invalid_names = type_ == HighsFileType::kLp && has_illegal_name_for_lp_file(names);
+        if !invalid_names {
+            for name in names.iter_mut() {
+                if name.is_empty() {
+                    // Name is blank, so create one
+                    num_blank += 1;
+                    *name_prefix =
+                        if column { kHighsUniqueColNamePrefix } else { kHighsUniquerowNamePrefix }.to_string();
+                    *name = format!("{}{}", name_prefix, *name_suffix);
+                    *name_suffix += 1;
+                } else if type_ == HighsFileType::kMps {
+                    // For MPS files, replace spaces in names by an underscore
+                    if replace_spaces_by_underscores(name) {
+                        num_names_with_spaces += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Possibly check for duplicates
+    invalid_names = invalid_names || name_hash.has_duplicate(names);
+    name_hash.name2index.clear();
+    if !invalid_names {
+        if num_blank != 0 || num_names_with_spaces != 0 {
+            if num_blank != 0 {
+                highs_log_user(
+                    log_options,
+                    HighsLogType::kWarning,
+                    &format!(
+                        "Replaced {} blank {:<6} name{} by one{} with prefix \"{}\", beginning with suffix {}\n",
+                        num_blank,
+                        if column { "column" } else { "row" },
+                        if num_blank == 1 { "" } else { "s" },
+                        if num_blank == 1 { "" } else { "s" },
+                        name_prefix,
+                        from_name_suffix
+                    ),
+                );
+            }
+            if num_names_with_spaces != 0 {
+                highs_log_user(
+                    log_options,
+                    HighsLogType::kWarning,
+                    &format!(
+                        "Replaced spaces in {} {:<6} name{} by underscores\n",
+                        num_names_with_spaces,
+                        if column { "column" } else { "row" },
+                        if num_names_with_spaces == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            return HighsStatus::kWarning;
+        }
+        return HighsStatus::kOk;
+    }
+    // Names are not valid, so create them using minimal prefix, and
+    // suffix starting from zero
+    *name_prefix = if column { kHighsMinimalColNamePrefix } else { kHighsMinimalrowNamePrefix }.to_string();
+    *name_suffix = 0;
+    debug_assert!(names.len() == num_name_required as usize);
+    highs_log_user(
+        log_options,
+        HighsLogType::kWarning,
+        &format!(
+            "{} names are not present, or contain {}duplicates: using names with prefix \"{}\", beginning with suffix {}\n",
+            if column { "Column" } else { "Row   " },
+            if type_ == HighsFileType::kLp { "invalid characters or " } else { "" },
+            name_prefix,
+            *name_suffix
+        ),
+    );
+    for name in names.iter_mut() {
+        *name = format!("{}{}", name_prefix, *name_suffix);
+        *name_suffix += 1;
+    }
+    HighsStatus::kWarning
+}

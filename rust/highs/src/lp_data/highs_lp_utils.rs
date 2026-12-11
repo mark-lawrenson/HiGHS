@@ -1894,8 +1894,38 @@ pub fn calculate_col_duals_quad(lp: &HighsLp, solution: &mut HighsSolution) -> H
     todo!()
 }
 
-pub fn write_basis_file(file: &mut dyn std::io::Write, options: &HighsOptions, lp: &HighsLp, basis: &HighsBasis) {
-    todo!()
+/// `writeBasisFile` (ported by factor). `file` is the C++ `FILE*`: stdout
+/// (logged through highsLogUser) or a file
+pub fn write_basis_file(
+    file: &mut crate::io::highs_io::HighsOutput,
+    options: &HighsOptions,
+    lp: &HighsLp,
+    basis: &HighsBasis,
+) {
+    use crate::io::highs_io::highs_fprintf_string;
+    let log_options = &options.log_options;
+    highs_fprintf_string(Some(&mut *file), log_options, &format!("HiGHS_basis_file {}\n", kHighsBasisFileV2));
+    if !basis.valid {
+        highs_fprintf_string(Some(&mut *file), log_options, "None\n");
+        return;
+    }
+    debug_assert!(basis.col_status.len() == lp.num_col_ as usize);
+    debug_assert!(basis.row_status.len() == lp.num_row_ as usize);
+    debug_assert!(lp.col_names_.len() == lp.num_col_ as usize);
+    debug_assert!(lp.row_names_.len() == lp.num_row_ as usize);
+    highs_fprintf_string(Some(&mut *file), log_options, "Valid\n");
+    highs_fprintf_string(Some(&mut *file), log_options, &format!("# Columns {}\n", lp.num_col_));
+    for i_col in 0..lp.num_col_ as usize {
+        let name = &lp.col_names_[i_col];
+        debug_assert!(!name.is_empty());
+        highs_fprintf_string(Some(&mut *file), log_options, &format!("{} {}\n", name, basis.col_status[i_col] as i32));
+    }
+    highs_fprintf_string(Some(&mut *file), log_options, &format!("# Rows {}\n", lp.num_row_));
+    for i_row in 0..lp.num_row_ as usize {
+        let name = &lp.row_names_[i_row];
+        debug_assert!(!name.is_empty());
+        highs_fprintf_string(Some(&mut *file), log_options, &format!("{} {}\n", name, basis.row_status[i_row] as i32));
+    }
 }
 
 pub fn get_index_from_name(
@@ -1907,11 +1937,213 @@ pub fn get_index_from_name(
     index: &mut HighsInt,
     names: &[String],
 ) -> HighsStatus {
-    todo!()
+    // Ported by factor (for readBasisStream)
+    debug_assert!(name_hash.name2index.len() != 0);
+    let name_is_unique = |name_hash: &HighsNameHash, index: &mut HighsInt| -> bool {
+        match name_hash.name2index.get(name) {
+            None => {
+                highs_log_user(
+                    log_options,
+                    HighsLogType::kError,
+                    &format!(
+                        "{}: {} name \"{}\" is not found\n",
+                        from_method,
+                        if is_column { "column" } else { "row" },
+                        name
+                    ),
+                );
+                false
+            }
+            Some(&v) if v < 0 => {
+                highs_log_user(
+                    log_options,
+                    HighsLogType::kError,
+                    &format!(
+                        "{}: {} name \"{}\" is duplicated\n",
+                        from_method,
+                        if is_column { "column" } else { "row" },
+                        name
+                    ),
+                );
+                false
+            }
+            Some(&v) => {
+                *index = v as HighsInt;
+                true
+            }
+        }
+    };
+    if !name_is_unique(name_hash, index) {
+        return HighsStatus::kError;
+    }
+    debug_assert!((*index as usize) < names.len());
+    if names[*index as usize] != name {
+        // name2index must be reformed
+        name_hash.form(names);
+        let unique = name_is_unique(name_hash, index);
+        debug_assert!(unique);
+        if !unique {
+            return HighsStatus::kError;
+        }
+        let index_ok = names[*index as usize] == name;
+        debug_assert!(index_ok);
+        if !index_ok {
+            return HighsStatus::kError;
+        }
+    }
+    HighsStatus::kOk
 }
 
+/// `readBasisFile` (ported by factor)
 pub fn read_basis_file(log_options: &HighsLogOptions, lp: &mut HighsLp, basis: &mut HighsBasis, filename: &str) -> HighsStatus {
-    todo!()
+    match std::fs::read_to_string(filename) {
+        Ok(text) => read_basis_stream(log_options, lp, basis, &text),
+        Err(_) => {
+            highs_log_user(
+                log_options,
+                HighsLogType::kError,
+                &format!("readBasisFile: Cannot open readable file \"{filename}\"\n"),
+            );
+            HighsStatus::kError
+        }
+    }
+}
+
+/// `readBasisStream` (ported by factor). The C++ reads an ifstream with
+/// `>>`; here `in_file` is the whole text, read as whitespace-separated
+/// tokens. A failed `>>` into an integer gives 0, as in C++11.
+pub fn read_basis_stream(log_options: &HighsLogOptions, lp: &mut HighsLp, basis: &mut HighsBasis, in_file: &str) -> HighsStatus {
+    let mut tokens = in_file.split_whitespace();
+    let mut next_string = || tokens.next().unwrap_or("").to_string();
+    let int_of = |t: &str| t.parse::<HighsInt>().unwrap_or(0);
+    let mut return_status = HighsStatus::kOk;
+    let mut call_status;
+    let from_method = "readBasisStream";
+    let _string_highs = next_string();
+    let string_version = next_string();
+    let v1 = string_version == kHighsBasisFileV1;
+    let v2 = string_version == kHighsBasisFileV2;
+    let have_col_names = lp.col_names_.len() == lp.num_col_ as usize;
+    let have_row_names = lp.row_names_.len() == lp.num_row_ as usize;
+    if have_col_names && lp.col_hash_.size() == 0 {
+        lp.col_hash_.form(&lp.col_names_);
+    }
+    if have_row_names && lp.row_hash_.size() == 0 {
+        lp.row_hash_.form(&lp.row_names_);
+    }
+    let to_status = |int_status: HighsInt| {
+        let status = HighsBasisStatus::from_int(int_status);
+        debug_assert!(status.is_some());
+        status.unwrap_or_default()
+    };
+    if v1 || v2 {
+        if v1 {
+            highs_log_user(
+                log_options,
+                HighsLogType::kWarning,
+                &format!("readBasisFile: Basis file format {} is deprecated\n", kHighsBasisFileV1),
+            );
+            return_status = HighsStatus::kWarning;
+        }
+        let mut keyword = next_string();
+        if keyword == "None" {
+            basis.valid = false;
+            return return_status;
+        }
+        let basis_num_col = basis.col_status.len() as HighsInt;
+        let basis_num_row = basis.row_status.len() as HighsInt;
+        debug_assert!(keyword == "Valid");
+        // Read in the columns section
+        next_string();
+        keyword = next_string();
+        debug_assert!(keyword == "Columns");
+        let num_col = int_of(&next_string());
+        if num_col != basis_num_col {
+            highs_log_user(
+                log_options,
+                HighsLogType::kError,
+                &format!("readBasisFile: Basis file is for {num_col} columns, not {basis_num_col}\n"),
+            );
+            return HighsStatus::kError;
+        }
+        if v1 {
+            for i_col in 0..num_col as usize {
+                basis.col_status[i_col] = to_status(int_of(&next_string()));
+            }
+        } else {
+            let mut i_col: HighsInt = 0;
+            for i_x in 0..num_col {
+                let name = next_string();
+                let int_status = int_of(&next_string());
+                if have_col_names {
+                    call_status = get_index_from_name(
+                        log_options,
+                        from_method,
+                        true,
+                        &name,
+                        &mut lp.col_hash_,
+                        &mut i_col,
+                        &lp.col_names_,
+                    );
+                    if call_status != HighsStatus::kOk {
+                        return call_status;
+                    }
+                } else {
+                    i_col = i_x;
+                }
+                basis.col_status[i_col as usize] = to_status(int_status);
+            }
+        }
+        // Read in the rows section
+        next_string();
+        keyword = next_string();
+        debug_assert!(keyword == "Rows");
+        let num_row = int_of(&next_string());
+        if num_row != basis_num_row {
+            highs_log_user(
+                log_options,
+                HighsLogType::kError,
+                &format!("readBasisFile: Basis file is for {num_row} rows, not {basis_num_row}\n"),
+            );
+            return HighsStatus::kError;
+        }
+        if v1 {
+            for i_row in 0..num_row as usize {
+                basis.row_status[i_row] = to_status(int_of(&next_string()));
+            }
+        } else {
+            let mut i_row: HighsInt = 0;
+            for i_x in 0..num_row {
+                let name = next_string();
+                let int_status = int_of(&next_string());
+                if have_row_names {
+                    call_status = get_index_from_name(
+                        log_options,
+                        from_method,
+                        false,
+                        &name,
+                        &mut lp.row_hash_,
+                        &mut i_row,
+                        &lp.row_names_,
+                    );
+                    if call_status != HighsStatus::kOk {
+                        return call_status;
+                    }
+                } else {
+                    i_row = i_x;
+                }
+                basis.row_status[i_row as usize] = to_status(int_status);
+            }
+        }
+    } else {
+        highs_log_user(
+            log_options,
+            HighsLogType::kError,
+            &format!("readBasisFile: Cannot read basis file for HiGHS {string_version}\n"),
+        );
+        return_status = HighsStatus::kError;
+    }
+    return_status
 }
 
 pub fn report_presolve_reductions(

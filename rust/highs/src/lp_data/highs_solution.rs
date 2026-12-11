@@ -110,3 +110,27 @@ pub fn form_simplex_lp_basis_and_factor(
 ) -> crate::lp_data::highs_status::HighsStatus {
     todo!()
 }
+
+/// `isBasisConsistent` (ported by factor, for Highs::setBasis/readBasis)
+pub fn is_basis_consistent(lp: &crate::lp_data::highs_lp::HighsLp, basis: &HighsBasis) -> bool {
+    if !is_basis_right_size(lp, basis) {
+        return false;
+    }
+    let mut num_basic_variables: HighsInt = 0;
+    for i_col in 0..lp.num_col_ as usize {
+        if basis.col_status[i_col] == HighsBasisStatus::kBasic {
+            num_basic_variables += 1;
+        }
+    }
+    for i_row in 0..lp.num_row_ as usize {
+        if basis.row_status[i_row] == HighsBasisStatus::kBasic {
+            num_basic_variables += 1;
+        }
+    }
+    num_basic_variables == lp.num_row_
+}
+
+/// `isBasisRightSize` (ported by factor)
+pub fn is_basis_right_size(lp: &crate::lp_data::highs_lp::HighsLp, basis: &HighsBasis) -> bool {
+    basis.col_status.len() == lp.num_col_ as usize && basis.row_status.len() == lp.num_row_ as usize
+}
