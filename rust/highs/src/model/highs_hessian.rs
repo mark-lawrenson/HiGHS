@@ -68,7 +68,14 @@ impl HighsHessian {
         todo!()
     }
     pub fn exact_resize(&mut self) {
-        todo!()
+        if self.dim_ != 0 {
+            self.start_.resize(self.dim_ as usize + 1, 0);
+            let num_nz = self.start_[self.dim_ as usize] as usize;
+            self.index_.resize(num_nz, 0);
+            self.value_.resize(num_nz, 0.0);
+        } else if !self.is_oracle() {
+            self.clear();
+        }
     }
     pub fn delete_cols(&mut self, index_collection: &HighsIndexCollection) {
         todo!()
@@ -90,10 +97,15 @@ impl HighsHessian {
         todo!()
     }
     pub fn dim(&self) -> HighsInt {
-        todo!()
+        if self.is_oracle() { self.oracle_.dim_ } else { self.dim_ }
     }
     pub fn num_nz(&self) -> HighsInt {
-        todo!()
+        if self.is_oracle() {
+            return 0;
+        }
+        debug_assert!(self.format_ok());
+        debug_assert!(self.start_.len() as HighsInt >= self.dim_ + 1);
+        self.start_[self.dim_ as usize]
     }
     pub fn empty(&self) -> bool {
         self.is_empty()
@@ -150,7 +162,7 @@ impl HighsHessian {
         )
     }
     pub fn assess(&mut self, options: &HighsOptions, col_names: Option<&[String]>) -> HighsStatus {
-        todo!()
+        crate::model::highs_hessian_utils::assess_hessian(self, options, col_names)
     }
     pub fn negate(&mut self) {
         todo!()

@@ -108,22 +108,69 @@ impl HighsLp {
     }
 
     pub fn equal_but_for_names(&self, lp: &HighsLp) -> bool {
-        todo!()
+        let mut equal = self.equal_but_for_scaling_and_names(lp);
+        equal = self.equal_scaling(lp) && equal;
+        equal
     }
     pub fn equal_but_for_scaling_and_names(&self, lp: &HighsLp) -> bool {
-        todo!()
+        let equal_vectors = self.equal_vectors(lp);
+        let equal_matrix = self.a_matrix_ == lp.a_matrix_;
+        #[cfg(debug_assertions)]
+        if !equal_matrix {
+            print!("HighsLp::equalButForNames: Unequal matrix\n");
+        }
+        equal_vectors && equal_matrix
     }
     pub fn equal_vectors(&self, lp: &HighsLp) -> bool {
-        todo!()
+        let mut equal_vectors = true;
+        equal_vectors = self.num_col_ == lp.num_col_ && equal_vectors;
+        equal_vectors = self.num_row_ == lp.num_row_ && equal_vectors;
+        equal_vectors = self.sense_ == lp.sense_ && equal_vectors;
+        equal_vectors = self.offset_ == lp.offset_ && equal_vectors;
+        equal_vectors = self.model_name_ == lp.model_name_ && equal_vectors;
+        equal_vectors = self.col_cost_ == lp.col_cost_ && equal_vectors;
+        equal_vectors = self.col_upper_ == lp.col_upper_ && equal_vectors;
+        equal_vectors = self.col_lower_ == lp.col_lower_ && equal_vectors;
+        equal_vectors = self.row_upper_ == lp.row_upper_ && equal_vectors;
+        equal_vectors = self.row_lower_ == lp.row_lower_ && equal_vectors;
+        #[cfg(debug_assertions)]
+        if !equal_vectors {
+            print!("HighsLp::equalButForNames: Unequal vectors\n");
+        }
+        equal_vectors
     }
     pub fn equal_names(&self, lp: &HighsLp) -> bool {
-        todo!()
+        let mut equal = true;
+        equal = self.objective_name_ == lp.objective_name_ && equal;
+        equal = self.row_names_ == lp.row_names_ && equal;
+        equal = self.col_names_ == lp.col_names_ && equal;
+        equal
     }
     pub fn equal_scaling(&self, lp: &HighsLp) -> bool {
-        todo!()
+        let mut equal = true;
+        equal = self.scale_.strategy == lp.scale_.strategy && equal;
+        equal = self.scale_.has_scaling == lp.scale_.has_scaling && equal;
+        equal = self.scale_.num_col == lp.scale_.num_col && equal;
+        equal = self.scale_.num_row == lp.scale_.num_row && equal;
+        equal = self.scale_.cost == lp.scale_.cost && equal;
+        equal = self.scale_.col == lp.scale_.col && equal;
+        equal = self.scale_.row == lp.scale_.row && equal;
+        #[cfg(debug_assertions)]
+        if !equal {
+            print!("HighsLp::equalScaling: Unequal scaling\n");
+        }
+        equal
     }
     pub fn is_mip(&self) -> bool {
-        todo!()
+        if !self.integrality_.is_empty() {
+            debug_assert!(self.integrality_.len() as HighsInt == self.num_col_);
+            for i_col in 0..self.num_col_ as usize {
+                if self.integrality_[i_col] != HighsVarType::kContinuous {
+                    return true;
+                }
+            }
+        }
+        false
     }
     pub fn num_nz(&self) -> HighsInt {
         self.a_matrix_.num_nz()
@@ -132,22 +179,51 @@ impl HighsLp {
         self.num_col_ <= 0 && self.num_row_ <= 0
     }
     pub fn has_semi_variables(&self) -> bool {
-        todo!()
+        if !self.integrality_.is_empty() {
+            debug_assert!(self.integrality_.len() as HighsInt == self.num_col_);
+            for i_col in 0..self.num_col_ as usize {
+                if self.integrality_[i_col] == HighsVarType::kSemiContinuous
+                    || self.integrality_[i_col] == HighsVarType::kSemiInteger
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
     pub fn has_infinite_cost(&self, infinite_cost: f64) -> bool {
-        todo!()
+        for i_col in 0..self.num_col_ as usize {
+            if self.col_cost_[i_col] >= infinite_cost {
+                return true;
+            }
+            if self.col_cost_[i_col] <= -infinite_cost {
+                return true;
+            }
+        }
+        false
     }
     pub fn has_mods(&self) -> bool {
-        todo!()
+        !self.mods_.save_non_semi_variable_index.is_empty()
+            || !self.mods_.save_inconsistent_semi_variable_index.is_empty()
+            || !self.mods_.save_relaxed_semi_variable_lower_bound_index.is_empty()
+            || !self.mods_.save_tightened_semi_variable_upper_bound_index.is_empty()
+            || !self.mods_.save_inf_cost_variable_index.is_empty()
     }
     pub fn needs_mods(&self, infinite_cost: f64) -> bool {
-        todo!()
+        debug_assert!(self.has_infinite_cost_ == self.has_infinite_cost(infinite_cost));
+        self.has_infinite_cost_ || self.has_semi_variables()
     }
     pub fn objective_value(&self, solution: &[f64]) -> f64 {
-        todo!()
+        debug_assert!(solution.len() as HighsInt >= self.num_col_);
+        self.objective_c_double_value(solution).into()
     }
     pub fn objective_c_double_value(&self, solution: &[f64]) -> HighsCDouble {
-        todo!()
+        debug_assert!(solution.len() as HighsInt >= self.num_col_);
+        let mut objective_function_value = HighsCDouble::from(self.offset_);
+        for i_col in 0..self.num_col_ as usize {
+            objective_function_value += HighsCDouble::from(self.col_cost_[i_col]) * solution[i_col];
+        }
+        objective_function_value
     }
     pub fn set_matrix_dimensions(&mut self) {
         self.a_matrix_.num_col_ = self.num_col_;
@@ -200,7 +276,23 @@ impl HighsLp {
         todo!()
     }
     pub fn exact_resize(&mut self) {
-        todo!()
+        let num_col = self.num_col_ as usize;
+        let num_row = self.num_row_ as usize;
+        self.col_cost_.resize(num_col, 0.0);
+        self.col_lower_.resize(num_col, 0.0);
+        self.col_upper_.resize(num_col, 0.0);
+        self.row_lower_.resize(num_row, 0.0);
+        self.row_upper_.resize(num_row, 0.0);
+        self.a_matrix_.exact_resize();
+        if !self.col_names_.is_empty() {
+            self.col_names_.resize(num_col, String::new());
+        }
+        if !self.row_names_.is_empty() {
+            self.row_names_.resize(num_row, String::new());
+        }
+        if !self.integrality_.is_empty() {
+            self.integrality_.resize(num_col, HighsVarType::kContinuous);
+        }
     }
     pub fn ok_names(&self) -> bool {
         todo!()

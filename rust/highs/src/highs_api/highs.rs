@@ -194,7 +194,110 @@ impl Highs {
 
     /// `passModel(HighsModel)` and `passModel(HighsLp)`.
     pub fn pass_model(&mut self, model: impl Into<HighsModel>) -> HighsStatus {
-        todo!()
+        let model: HighsModel = model.into();
+        self.log_header();
+        // Possibly analyse the LP data
+        if (kHighsAnalysisLevelModelData & self.options_.highs_analysis_level) != 0 {
+            crate::lp_data::highs_lp_utils::analyse_lp(&self.options_.log_options, &model.lp_);
+        }
+        let mut return_status = HighsStatus::kOk;
+        // Clear the incumbent model and any associated data
+        self.clear_model();
+        let HighsModel { lp_, hessian_ } = model;
+        self.model_.lp_ = lp_;
+        self.model_.hessian_ = hessian_;
+        let log_options = self.options_.log_options.clone();
+
+        let lp = &mut self.model_.lp_;
+        if lp.num_col_ == 0 || lp.num_row_ == 0 {
+            // Model constraint matrix has either no columns or no
+            // rows. This isn't really a problem, so ignore any matrix data
+            // and initialise an empty matrix
+            highs_log_user(
+                &log_options,
+                HighsLogType::kInfo,
+                "Model has either no columns or no rows, so ignoring user constraint matrix data and initialising empty matrix\n",
+            );
+            lp.a_matrix_.set_empty_colwise(lp.num_col_);
+        } else if !lp.a_matrix_.format_ok() {
+            // Check that the matrix format is OK
+            self.clear_model();
+            return HighsStatus::kError;
+        }
+        lp.origin_name_ = "User".to_string();
+        lp.a_matrix_.name_ = "User matrix".to_string();
+        debug_assert!(lp.a_matrix_.format_ok());
+        // Dimensions in a_matrix_ may not be set, so take them from lp.
+        lp.set_matrix_dimensions();
+        // Residual scale factors may be present. ToDo Allow user-defined
+        // scale factors to be passed
+        debug_assert!(!lp.is_scaled_);
+        debug_assert!(!lp.is_moved_);
+        lp.reset_scale();
+        // Check that the LP array dimensions are valid
+        if !lp.legal_dimensions("passModel", &log_options) {
+            self.clear_model();
+            return HighsStatus::kError;
+        }
+        // Check that the Hessian format is valid
+        if !self.model_.hessian_.format_ok() {
+            self.clear_model();
+            return HighsStatus::kError;
+        }
+        // Check validity of the LP, normalising its values
+        let call_status = crate::lp_data::highs_lp_utils::assess_lp(&mut self.model_.lp_, &self.options_);
+        return_status = interpret_call_status(&log_options, call_status, return_status, "assessLp");
+        if return_status == HighsStatus::kError {
+            self.clear_model();
+            return HighsStatus::kError;
+        }
+        // Now legality of matrix is established, ensure that it is
+        // column-wise
+        self.model_.lp_.ensure_colwise();
+        // Check that the Hessian dimension is compatible with the LP
+        if self.model_.lp_hessian_dimensions_compatible(&log_options) == HighsStatus::kError {
+            self.clear_model();
+            return HighsStatus::kError;
+        }
+        // Check validity of any Hessian, normalising its entries
+        let call_status =
+            crate::model::highs_hessian_utils::assess_hessian(&mut self.model_.hessian_, &self.options_, None);
+        return_status = interpret_call_status(&log_options, call_status, return_status, "assessHessian");
+        if return_status == HighsStatus::kError {
+            self.clear_model();
+            return HighsStatus::kError;
+        }
+        let hessian = &mut self.model_.hessian_;
+        if hessian.dim_ != 0 {
+            // Clear any zero Hessian
+            if hessian.num_nz() == 0 {
+                highs_log_user(
+                    &log_options,
+                    HighsLogType::kInfo,
+                    &format!("Hessian has dimension {} but no nonzeros, so is ignored\n", hessian.dim_),
+                );
+                hessian.clear();
+            }
+        }
+        // Ensure that any non-zero Hessian of dimension less than the
+        // number of columns in the model is completed with explicit zero
+        // diagonal entries
+        if self.model_.hessian_.dim_ != 0 {
+            crate::model::highs_hessian_utils::complete_hessian(self.model_.lp_.num_col_, &mut self.model_.hessian_);
+        }
+
+        if self.options_.write_matrix_image {
+            crate::util::highs_matrix_pic::write_lp_matrix_pic_to_file(&self.options_, "LpMatrix", &self.model_.lp_);
+        }
+        if self.options_.write_hessian_image {
+            crate::util::highs_matrix_pic::write_hessian_pic_to_file(&self.options_, "Hessian", &self.model_.hessian_);
+        }
+        // Clear solver status, solution, basis and info associated with
+        // any previous model; clear any HiGHS model object; create a HiGHS
+        // model object for this LP
+        let call_status = self.clear_solver();
+        return_status = interpret_call_status(&log_options, call_status, return_status, "clearSolver");
+        self.return_from_highs(return_status)
     }
 
     /// `passModel` with arrays and a Hessian (the C API's `Highs_passModel`).
@@ -319,19 +422,143 @@ impl Highs {
     }
 
     pub fn clear(&mut self) -> HighsStatus {
-        todo!()
+        self.reset_options();
+        self.clear_model()
     }
 
     pub fn clear_model(&mut self) -> HighsStatus {
-        todo!()
+        self.model_.clear();
+        self.multi_linear_objective_.clear();
+        self.saved_objective_and_solution_.clear();
+        self.clear_solver()
     }
 
     pub fn clear_solver(&mut self) -> HighsStatus {
-        todo!()
+        self.clear_derived_model_properties();
+        self.invalidate_solver_data();
+        self.ekk_instance_.clear();
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn clear_solver_dual_data(&mut self) -> HighsStatus {
-        todo!()
+        self.clear_derived_model_properties();
+        self.invalidate_solver_dual_data();
+        self.return_from_highs(HighsStatus::kOk)
+    }
+
+    pub fn clear_derived_model_properties(&mut self) {
+        self.clear_presolve();
+        self.clear_standard_form_lp();
+        self.clear_ray_records();
+    }
+
+    pub fn clear_presolve(&mut self) {
+        self.model_presolve_status_ = HighsPresolveStatus::kNotPresolved;
+        self.presolved_model_.clear();
+        self.presolve_.clear();
+    }
+
+    pub fn clear_standard_form_lp(&mut self) {
+        self.standard_form_valid_ = false;
+        self.standard_form_offset_ = 0.0;
+        self.standard_form_cost_.clear();
+        self.standard_form_rhs_.clear();
+        self.standard_form_matrix_.clear();
+    }
+
+    pub fn clear_ray_records(&mut self) {
+        self.ekk_instance_.clear_ray_records();
+    }
+
+    pub fn invalidate_solver_data(&mut self) {
+        self.invalidate_solver_dual_data();
+        self.invalidate_solution();
+        self.invalidate_basis();
+        self.invalidate_ekk();
+        self.clear_iis();
+    }
+
+    pub fn invalidate_solver_dual_data(&mut self) {
+        self.invalidate_model_status();
+        self.invalidate_ranging();
+        self.invalidate_info();
+        self.invalidate_run_data();
+    }
+
+    pub fn invalidate_model_status_and_info(&mut self) {
+        self.invalidate_model_status();
+        self.invalidate_ranging();
+        self.invalidate_info();
+        self.invalidate_run_data();
+        self.clear_iis();
+    }
+
+    pub fn invalidate_model_status(&mut self) {
+        self.model_status_ = HighsModelStatus::kNotset;
+    }
+
+    pub fn invalidate_solution(&mut self) {
+        self.info_.primal_solution_status = kSolutionStatusNone;
+        self.info_.dual_solution_status = kSolutionStatusNone;
+        self.info_.num_primal_infeasibilities = kHighsIllegalInfeasibilityCount;
+        self.info_.max_primal_infeasibility = kHighsIllegalInfeasibilityMeasure;
+        self.info_.sum_primal_infeasibilities = kHighsIllegalInfeasibilityMeasure;
+        self.info_.num_dual_infeasibilities = kHighsIllegalInfeasibilityCount;
+        self.info_.max_dual_infeasibility = kHighsIllegalInfeasibilityMeasure;
+        self.info_.sum_dual_infeasibilities = kHighsIllegalInfeasibilityMeasure;
+        self.solution_.invalidate();
+    }
+
+    pub fn invalidate_basis(&mut self) {
+        self.info_.basis_validity = kBasisValidityInvalid;
+        self.basis_.invalidate();
+    }
+
+    pub fn invalidate_info(&mut self) {
+        self.info_.invalidate();
+    }
+
+    pub fn invalidate_run_data(&mut self) {
+        self.run_data_.invalidate();
+    }
+
+    pub fn invalidate_ranging(&mut self) {
+        self.ranging_.invalidate();
+    }
+
+    pub fn invalidate_ekk(&mut self) {
+        self.ekk_instance_.invalidate();
+    }
+
+    pub fn clear_iis(&mut self) {
+        self.iis_.clear();
+    }
+
+    pub fn force_highs_solution_basis_size(&mut self) {
+        let num_col = self.model_.lp_.num_col_ as usize;
+        let num_row = self.model_.lp_.num_row_ as usize;
+        // Ensure that the HiGHS solution vectors are the right size
+        if self.solution_.col_value.len() < num_col || self.solution_.row_value.len() < num_row {
+            self.solution_.value_valid = false;
+            self.info_.primal_solution_status = kSolutionStatusNone;
+        }
+        self.solution_.col_value.resize(num_col, 0.0);
+        self.solution_.row_value.resize(num_row, 0.0);
+        if self.solution_.col_dual.len() < num_col || self.solution_.row_dual.len() < num_row {
+            self.solution_.dual_valid = false;
+            self.info_.dual_solution_status = kSolutionStatusNone;
+        }
+        self.solution_.col_dual.resize(num_col, 0.0);
+        self.solution_.row_dual.resize(num_row, 0.0);
+        // Ensure that the HiGHS basis vectors are the right size,
+        // invalidating the basis if they aren't
+        if self.basis_.col_status.len() != num_col || self.basis_.row_status.len() != num_row {
+            self.basis_.valid = false;
+            self.basis_.useful = false;
+            self.info_.basis_validity = kBasisValidityInvalid;
+        }
+        self.basis_.col_status.resize(num_col, HighsBasisStatus::kNonbasic);
+        self.basis_.row_status.resize(num_row, HighsBasisStatus::kBasic);
     }
 
     pub fn release_memory(&mut self) -> HighsStatus {
@@ -375,7 +602,36 @@ impl Highs {
     }
 
     pub fn read_model(&mut self, filename: &str) -> HighsStatus {
-        todo!()
+        use crate::io::filereader::{extract_model_name, get_filereader, interpret_filereader_retcode, FilereaderRetcode};
+        self.log_header();
+        let mut return_status = HighsStatus::kOk;
+        let Some(mut reader) = get_filereader(&self.options_.log_options, filename) else {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Model file {} not supported\n", filename),
+            );
+            return HighsStatus::kError;
+        };
+
+        let mut model = HighsModel::default();
+        let call_code = reader.read_model_from_file(&self.options_, filename, &mut model);
+        drop(reader);
+        if call_code != FilereaderRetcode::kOk {
+            interpret_filereader_retcode(&self.options_.log_options, filename, call_code);
+            let call_status =
+                if call_code == FilereaderRetcode::kWarning { HighsStatus::kWarning } else { HighsStatus::kError };
+            return_status =
+                interpret_call_status(&self.options_.log_options, call_status, return_status, "readModelFromFile");
+            if return_status == HighsStatus::kError {
+                return return_status;
+            }
+        }
+        model.lp_.model_name_ = extract_model_name(filename);
+        // remove_rows_of_count_1 is false in the C++
+        let call_status = self.pass_model(model);
+        return_status = interpret_call_status(&self.options_.log_options, call_status, return_status, "passModel");
+        self.return_from_highs(return_status)
     }
 
     pub fn read_basis(&mut self, filename: &str) -> HighsStatus {
@@ -1388,23 +1644,59 @@ impl Highs {
     }
 
     pub fn initialize_profiling(&mut self, profiling: *mut HighsProfiling) {
-        todo!()
+        if profiling.is_null() {
+            return;
+        }
+        debug_assert!(self.profiling_.is_null());
+        if !self.profiling_.is_null() {
+            return;
+        }
+        // Only initialize profiling if this->profiling_ is nullptr
+        let sub_solver = self.options_.log_dev_level > 0;
+        // Cannot perform MIP profiling without sub-solver profiling
+        let mip = sub_solver && (kHighsAnalysisLevelMipTime & self.options_.highs_analysis_level) != 0;
+        // SAFETY: the caller owns *profiling and keeps it alive while set
+        unsafe {
+            (*profiling).initialize(&mut self.timer_, sub_solver, mip);
+            (*profiling).model_name_ = self.model_.lp_.model_name_.clone();
+        }
+        self.set_profiling(profiling);
     }
 
     pub fn initialize_single_threaded_profiling(&mut self, profiling: *mut HighsProfiling) {
-        todo!()
+        if profiling.is_null() {
+            return;
+        }
+        // SAFETY: as in initialize_profiling
+        unsafe {
+            (*profiling).multi_threaded = false;
+        }
+        self.initialize_profiling(profiling);
     }
 
     pub fn reset_profiling(&mut self) {
-        todo!()
+        if self.profiling_.is_null() {
+            return;
+        }
+        let profiling = self.profiling_;
+        self.clear_profiling();
+        self.initialize_profiling(profiling);
     }
 
     pub fn clear_profiling(&mut self) {
-        todo!()
+        if self.profiling_.is_null() {
+            return;
+        }
+        // SAFETY: profiling_ is non-null and points at the caller's profiling
+        unsafe {
+            (*self.profiling_).clear();
+        }
+        self.profiling_ = std::ptr::null_mut();
     }
 
     pub fn set_profiling(&mut self, profiling: *mut HighsProfiling) {
-        todo!()
+        debug_assert!(!profiling.is_null());
+        self.profiling_ = profiling;
     }
 
     pub fn negative_argument_error(&self, method: &str, argument: &str) -> HighsStatus {
@@ -1675,11 +1967,59 @@ impl Highs {
     // ---- Declared by factor for put_iterate/get_iterate; api's to port
 
     pub fn return_from_highs(&mut self, highs_return_status: HighsStatus) -> HighsStatus {
-        todo!()
+        // Method to call before returning from Highs
+        let mut return_status = highs_return_status;
+        self.force_highs_solution_basis_size();
+        let consistent = crate::lp_data::highs_solution_debug::debug_highs_basis_consistent(
+            &self.options_,
+            &self.model_.lp_,
+            &self.basis_,
+        ) != HighsDebugStatus::kLogicalError;
+        if !consistent {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                "returnFromHighs: Supposed to be a HiGHS basis, but not consistent\n",
+            );
+            debug_assert!(consistent);
+            return_status = HighsStatus::kError;
+        }
+        // Check that any retained Ekk data - basis and NLA - are OK
+        let retained_ekk_data_ok =
+            self.ekk_instance_.debug_retained_data_ok(&self.model_.lp_) != HighsDebugStatus::kLogicalError;
+        if !retained_ekk_data_ok {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "returnFromHighs: Retained Ekk data not OK\n");
+            debug_assert!(retained_ekk_data_ok);
+            return_status = HighsStatus::kError;
+        }
+        // Check that returnFromHighs doesn't leave the timer running
+        if self.timer_.running(0) {
+            self.timer_.stop(0);
+        }
+        let dimensions_ok = self.model_.lp_.legal_dimensions("returnFromHighs", &self.options_.log_options);
+        if !dimensions_ok {
+            highs_log_dev(&self.options_.log_options, HighsLogType::kError, "LP Dimension error in returnFromHighs()\n");
+            return_status = HighsStatus::kError;
+        }
+        debug_assert!(dimensions_ok);
+        if self.ekk_instance_.status_.has_nla {
+            let lp_factor_row_compatible = self.ekk_instance_.lp_factor_row_compatible_with(self.model_.lp_.num_row_);
+            if !lp_factor_row_compatible {
+                highs_log_dev(
+                    &self.options_.log_options,
+                    HighsLogType::kWarning,
+                    "Highs::returnFromHighs(): LP and HFactor have inconsistent numbers of rows\n",
+                );
+                debug_assert!(lp_factor_row_compatible);
+                self.ekk_instance_.clear();
+            }
+        }
+        return_status
     }
 
     pub fn invalidate_model_status_solution_and_info(&mut self) {
-        todo!()
+        self.invalidate_model_status_and_info();
+        self.invalidate_solution();
     }
 
     pub fn get_basis_inverse_row_sparse(&mut self, row: HighsInt, row_ep_buffer: &mut HVector) -> HighsStatus {

@@ -4,3 +4,10 @@
 // api-checks thread owns this file and replaces it with the real struct.
 #[derive(Clone, Debug, Default)]
 pub struct HighsIis {}
+
+impl HighsIis {
+    /// Resets the stand-in; api-checks replaces it with `HighsIis::clear`.
+    pub fn clear(&mut self) {
+        *self = HighsIis::default();
+    }
+}
