@@ -240,6 +240,11 @@ impl HighsProfiling {
         todo!()
     }
 
+    /// Signature added by mip-cuts (HighsLpRelaxation::run); api ports the body.
+    pub fn is_sub_mip(&mut self) -> bool {
+        todo!()
+    }
+
     /// Signature added by mip-cuts (solveSubMip); api ports the body.
     pub fn set_sub_mip(&mut self, submip: bool) {
         todo!()
