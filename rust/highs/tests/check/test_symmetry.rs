@@ -1,9 +1,4 @@
 //! Port of `check/TestSymmetry.cpp`.
-// Off until the types these tests call are pushed: Highs, HighsLp, HighsOptions
-// and the constants of HConst (api), HighsMipSolver, HighsMipSolverData,
-// HighsCliqueTable and HighsDomain (mip-core), HighsTimer and HighsTaskExecutor
-// (util). Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use highs::highs_api::highs::*;
 use highs::lp_data::h_const::*;
 use highs::lp_data::highs_callback::*;
@@ -13,6 +8,7 @@ use highs::lp_data::highs_status::*;
 use highs::lp_data::h_struct::*;
 use highs::mip::highs_clique_table::*;
 use highs::mip::highs_domain::*;
+use highs::mip::highs_domain_change::*;
 use highs::mip::highs_mip_solver::*;
 use highs::mip::highs_mip_solver_data::*;
 use highs::parallel::highs_task_executor::*;
@@ -89,7 +85,7 @@ fn symmetry_orbitope_detection() {
     // Register assignment cliques: for each task i, x[i][1..4] form a clique.
     let mut cliquetable = HighsCliqueTable::new(12);
     for clique in assignment_cliques().iter() {
-        cliquetable.do_add_clique(clique, 4, true, kHighsIInf);
+        cliquetable.do_add_clique(clique, true, kHighsIInf);
     }
 
     symmetries.orbitopes[0].determine_orbitope_type(&mut cliquetable);
@@ -118,7 +114,7 @@ fn symmetry_get_branching_column() {
 
     let mut cliquetable = HighsCliqueTable::new(12);
     for clique in assignment_cliques().iter() {
-        cliquetable.do_add_clique(clique, 4, true, kHighsIInf);
+        cliquetable.do_add_clique(clique, true, kHighsIInf);
     }
     symmetries.orbitopes[0].determine_orbitope_type(&mut cliquetable);
 
@@ -144,13 +140,13 @@ fn mip_solver_for(highs: &mut Highs, lp: &HighsLp, solution: &HighsSolution) -> 
     highs.set_option_value("output_flag", false);
     highs.pass_model(lp.clone());
 
-    let mut callback = HighsCallback::new(highs);
     let options = highs.get_options().clone();
+    let mut callback = HighsCallback::new(highs);
     let mut mipsolver = Box::new(HighsMipSolver::new(&mut callback, &options, lp, solution, false, 0));
-    let mipdata = HighsMipSolverData::new(&mut mipsolver);
-    mipsolver.mipdata_ = Some(Box::new(mipdata));
-    mipsolver.mipdata_.as_mut().unwrap().feastol = 1e-6;
-    mipsolver.mipdata_.as_mut().unwrap().setup_domain_propagation();
+    let mipdata = HighsMipSolverData::new(&mut *mipsolver as *mut HighsMipSolver);
+    mipsolver.set_mipdata(Some(mipdata));
+    mipsolver.mipdata_mut().feastol = 1e-6;
+    mipsolver.mipdata_mut().setup_domain_propagation();
     mipsolver
 }
 
@@ -177,9 +173,9 @@ fn symmetry_orbital_fixing() {
     assert_eq!(symmetries.orbitopes.len(), 1);
 
     // Set up orbitope as packing
-    let mipdata = mipsolver.mipdata_.as_mut().unwrap();
+    let mipdata = mipsolver.mipdata_mut();
     for clique in assignment_cliques().iter() {
-        mipdata.cliquetable.do_add_clique(clique, 4, true, kHighsIInf);
+        mipdata.cliquetable.do_add_clique(clique, true, kHighsIInf);
     }
     symmetries.orbitopes[0].determine_orbitope_type(&mut mipdata.cliquetable);
     assert_eq!(symmetries.orbitopes[0].num_set_packing_rows, 3);
@@ -189,9 +185,9 @@ fn symmetry_orbital_fixing() {
     // Branch on columns in two different rows of the orbitope.
     // Row 0 at column position 0, row 1 at column position 1.
     // This creates a scenario where orbital fixing can deduce cross-row fixings.
-    let domain = mipdata.get_domain();
-    domain.change_bound(HighsBoundType::kLower, orb.entry(0, 0), 1.0, Reason::branching());
-    domain.change_bound(HighsBoundType::kLower, orb.entry(1, 1), 1.0, Reason::branching());
+    let domain = mipdata.get_domain_mut();
+    domain.change_bound_col(HighsBoundType::kLower, orb.entry(0, 0), 1.0, Reason::branching());
+    domain.change_bound_col(HighsBoundType::kLower, orb.entry(1, 1), 1.0, Reason::branching());
 
     // Call the public orbitalFixing method
     let num_fixed = orb.orbital_fixing(domain);
@@ -238,9 +234,9 @@ fn symmetry_orbital_fixing_full_orbitope() {
 
     // Branch by fixing entries to zero — this leaves free entries for the
     // full orbitope algorithm to resolve via lexicographic reasoning.
-    let domain = mipsolver.mipdata_.as_mut().unwrap().get_domain();
-    domain.change_bound(HighsBoundType::kUpper, orb.entry(0, 0), 0.0, Reason::branching());
-    domain.change_bound(HighsBoundType::kUpper, orb.entry(1, 0), 0.0, Reason::branching());
+    let domain = mipsolver.mipdata_mut().get_domain_mut();
+    domain.change_bound_col(HighsBoundType::kUpper, orb.entry(0, 0), 0.0, Reason::branching());
+    domain.change_bound_col(HighsBoundType::kUpper, orb.entry(1, 0), 0.0, Reason::branching());
 
     // Call orbitalFixing — should dispatch to orbitalFixingForFullOrbitope
     let num_fixed = orb.orbital_fixing(domain);
@@ -276,9 +272,9 @@ fn symmetry_propagate_orbitopes() {
     assert_eq!(symmetries.orbitopes.len(), 1);
 
     // Set up as packing orbitope
-    let mipdata = mipsolver.mipdata_.as_mut().unwrap();
+    let mipdata = mipsolver.mipdata_mut();
     for clique in assignment_cliques().iter() {
-        mipdata.cliquetable.do_add_clique(clique, 4, true, kHighsIInf);
+        mipdata.cliquetable.do_add_clique(clique, true, kHighsIInf);
     }
     symmetries.orbitopes[0].determine_orbitope_type(&mut mipdata.cliquetable);
     assert_eq!(symmetries.orbitopes[0].num_set_packing_rows, 3);
@@ -289,9 +285,9 @@ fn symmetry_propagate_orbitopes() {
     };
 
     // Branch on two rows
-    let domain = mipdata.get_domain();
-    domain.change_bound(HighsBoundType::kLower, c00, 1.0, Reason::branching());
-    domain.change_bound(HighsBoundType::kLower, c11, 1.0, Reason::branching());
+    let domain = mipdata.get_domain_mut();
+    domain.change_bound(HighsDomainChange::new(1.0, c00, HighsBoundType::kLower), Reason::branching());
+    domain.change_bound(HighsDomainChange::new(1.0, c11, HighsBoundType::kLower), Reason::branching());
 
     // Call propagateOrbitopes on HighsSymmetries
     let num_fixed = symmetries.propagate_orbitopes(domain);

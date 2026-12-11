@@ -15,6 +15,7 @@ use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
 use crate::mip::highs_domain::{HighsDomain, Reason};
 use crate::mip::highs_domain_change::HighsBoundType;
+use crate::parallel::highs_task_executor::HighsTaskExecutor;
 use crate::util::highs_disjoint_sets::HighsDisjointSets;
 use crate::util::highs_hash::{HighsHashHelpers, HighsHashTable};
 use crate::util::highs_int::{HighsInt, HighsUInt};
@@ -2138,10 +2139,12 @@ impl HighsSymmetryDetection {
         self.cell_creation_stack.clear();
         self.create_node();
         let max_perms = 64000000 / self.num_active_cols;
+        let worker_deque = HighsTaskExecutor::get_this_worker_deque();
         while !self.node_stack.is_empty() {
-            // The C++ calls HighsTaskExecutor::getThisWorkerDeque()->
-            // checkInterrupt() here, which ends the task when the MIP solver
-            // cancelled it. Added once the parallel layer is ported.
+            // stop if the task was cancelled, e.g. if the MIP solver returned
+            // before finishing symmetry detection, or if the time limit is
+            // reached
+            worker_deque.check_interrupt();
             if let Some(t) = timer {
                 if t.read(0) >= time_limit {
                     break;
