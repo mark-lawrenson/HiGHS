@@ -62,6 +62,17 @@ impl Ord for SolutionEntry {
     }
 }
 
+/// The C++ struct is hashed by its bytes: `index` then `weight`, 8 bytes.
+impl crate::util::highs_hash::HighsHashable for SolutionEntry {
+    const SIZE: usize = 8;
+    const ALIGN: usize = 4;
+    #[inline(always)]
+    fn write_bytes(&self, out: &mut [u8]) {
+        out[..4].copy_from_slice(&self.index.to_le_bytes());
+        out[4..8].copy_from_slice(&self.weight.to_le_bytes());
+    }
+}
+
 /// A value of the matrix handed to `from_csc`: the C++ template takes `HighsInt`
 /// and `int64_t`.
 pub trait GFkValue: Copy {
