@@ -225,6 +225,16 @@ impl Default for HighsProfiling {
 }
 
 impl HighsProfiling {
+    /// Signature added by mip-cuts (HighsSeparator::run); api ports the body.
+    pub fn start(&mut self, profiling_clock: HighsInt, restart: bool) {
+        todo!()
+    }
+
+    /// Signature added by mip-cuts (HighsSeparator::run); api ports the body.
+    pub fn stop(&mut self, profiling_clock: HighsInt) {
+        todo!()
+    }
+
     /// Whether profiling_clock is one of the clocks being profiled
     pub fn valid_clock(&self, profiling_clock: HighsInt) -> bool {
         profiling_clock >= 0 && profiling_clock < self.num_profiling_clock_
