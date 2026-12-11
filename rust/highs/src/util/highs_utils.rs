@@ -30,3 +30,354 @@ impl Default for HighsIndexCollection {
         }
     }
 }
+
+use crate::io::highs_io::HighsLogOptions;
+use crate::lp_data::h_const::kHighsInf;
+use crate::util::highs_c_double::{std_frexp, std_ldexp};
+use crate::util::highs_sort::increasing_set_ok;
+
+/// `enum DoubleStatus`
+pub type DoubleStatus = HighsInt;
+pub const kDoubleStatusFinite: DoubleStatus = 0;
+pub const kDoubleStatusInfinite: DoubleStatus = 1;
+pub const kDoubleStatusNan: DoubleStatus = 2;
+pub const kDoubleStatusIllegal: DoubleStatus = 3;
+
+pub const kIndexCollectionCreateOk: HighsInt = 0;
+pub const kIndexCollectionCreateIllegalInterval: HighsInt = 1;
+pub const kIndexCollectionCreateIllegalSetSize: HighsInt = 1;
+pub const kIndexCollectionCreateIllegalSetDimension: HighsInt = 2;
+pub const kIndexCollectionCreateIllegalSetOrder: HighsInt = 3;
+pub const kIndexCollectionCreateIllegalMaskSize: HighsInt = 1;
+
+/// `create(index_collection, from_col, to_col, dimension)`
+pub fn create_by_range(index_collection: &mut HighsIndexCollection, from_col: HighsInt, to_col: HighsInt, dimension: HighsInt) -> HighsInt {
+    if from_col < 0 {
+        return kIndexCollectionCreateIllegalInterval;
+    }
+    if to_col >= dimension {
+        return kIndexCollectionCreateIllegalInterval;
+    }
+    index_collection.dimension_ = dimension;
+    index_collection.is_interval_ = true;
+    index_collection.from_ = from_col;
+    index_collection.to_ = to_col;
+    kIndexCollectionCreateOk
+}
+
+/// `create(index_collection, num_set_entries, set, dimension)`: the set must be
+/// strictly increasing
+pub fn create_by_set(index_collection: &mut HighsIndexCollection, num_set_entries: HighsInt, set: &[HighsInt], dimension: HighsInt) -> HighsInt {
+    if num_set_entries < 0 {
+        return kIndexCollectionCreateIllegalSetSize;
+    }
+    if dimension < 0 {
+        return kIndexCollectionCreateIllegalSetDimension;
+    }
+    index_collection.dimension_ = dimension;
+    index_collection.is_set_ = true;
+    index_collection.set_ = set[..num_set_entries as usize].to_vec();
+    index_collection.set_num_entries_ = num_set_entries;
+    if !increasing_set_ok(&index_collection.set_, 1, 0, true) {
+        return kIndexCollectionCreateIllegalSetOrder;
+    }
+    for ix in 0..num_set_entries {
+        let s = set[ix as usize];
+        if s < 0 || s >= dimension {
+            return -(ix + 1);
+        }
+    }
+    kIndexCollectionCreateOk
+}
+
+/// `create(index_collection, mask, dimension)`
+pub fn create_by_mask(index_collection: &mut HighsIndexCollection, mask: &[HighsInt], dimension: HighsInt) -> HighsInt {
+    if dimension < 0 {
+        return kIndexCollectionCreateIllegalMaskSize;
+    }
+    index_collection.dimension_ = dimension;
+    index_collection.is_mask_ = true;
+    index_collection.mask_ = mask[..dimension as usize].to_vec();
+    kIndexCollectionCreateOk
+}
+
+pub fn highs_sparse_transpose(
+    num_row: HighsInt,
+    num_col: HighsInt,
+    a_start: &[HighsInt],
+    a_index: &[HighsInt],
+    a_value: &[f64],
+    ar_start: &mut Vec<HighsInt>,
+    ar_index: &mut Vec<HighsInt>,
+    ar_value: &mut Vec<f64>,
+) {
+    let mut iwork = vec![0 as HighsInt; num_row as usize];
+    ar_start.resize((num_row + 1) as usize, 0);
+    let a_count_x = a_start[num_col as usize] as usize;
+    ar_index.resize(a_count_x, 0);
+    ar_value.resize(a_count_x, 0.0);
+    for k in 0..a_count_x {
+        debug_assert!(a_index[k] < num_row);
+        iwork[a_index[k] as usize] += 1;
+    }
+    for i in 1..=num_row as usize {
+        ar_start[i] = ar_start[i - 1] + iwork[i - 1];
+    }
+    for i in 0..num_row as usize {
+        iwork[i] = ar_start[i];
+    }
+    for i_col in 0..num_col as usize {
+        for k in a_start[i_col] as usize..a_start[i_col + 1] as usize {
+            let i_row = a_index[k] as usize;
+            let i_put = iwork[i_row] as usize;
+            iwork[i_row] += 1;
+            ar_index[i_put] = i_col as HighsInt;
+            ar_value[i_put] = a_value[k];
+        }
+    }
+}
+
+pub fn ok(index_collection: &HighsIndexCollection) -> bool {
+    let ic = index_collection;
+    if ic.is_interval_ {
+        if ic.is_set_ {
+            println!("Index collection is both interval and set");
+            return false;
+        }
+        if ic.is_mask_ {
+            println!("Index collection is both interval and mask");
+            return false;
+        }
+        if ic.from_ < 0 {
+            println!("Index interval lower limit is {} < 0", ic.from_);
+            return false;
+        }
+        if ic.to_ > ic.dimension_ - 1 {
+            println!("Index interval upper limit is {} > {}", ic.to_, ic.dimension_ - 1);
+            return false;
+        }
+    } else if ic.is_set_ {
+        if ic.is_mask_ {
+            println!("Index collection is both set and mask");
+            return false;
+        }
+        if ic.set_.is_empty() {
+            println!("Index set is NULL");
+            return false;
+        }
+        let set = &ic.set_;
+        let entry_upper = ic.dimension_ - 1;
+        let mut prev_set_entry: HighsInt = -1;
+        for k in 0..ic.set_num_entries_ as usize {
+            if set[k] < 0 || set[k] > entry_upper {
+                println!("Index set entry set[{}] = {} is out of bounds [0, {}]", k, set[k], entry_upper);
+                return false;
+            }
+            if set[k] <= prev_set_entry {
+                println!(
+                    "Index set entry set[{}] = {} is not greater than previous entry {}",
+                    k, set[k], prev_set_entry
+                );
+                return false;
+            }
+            prev_set_entry = set[k];
+        }
+        debug_assert!(increasing_set_ok(set, 0, entry_upper, true));
+    } else if ic.is_mask_ {
+        if ic.mask_.is_empty() {
+            println!("Index mask is NULL");
+            return false;
+        }
+    } else {
+        println!("Undefined index collection");
+        return false;
+    }
+    true
+}
+
+pub fn limits(index_collection: &HighsIndexCollection, from_k: &mut HighsInt, to_k: &mut HighsInt) {
+    let ic = index_collection;
+    if ic.is_interval_ {
+        *from_k = ic.from_;
+        *to_k = ic.to_;
+    } else if ic.is_set_ {
+        *from_k = 0;
+        *to_k = ic.set_num_entries_ - 1;
+    } else if ic.is_mask_ {
+        *from_k = 0;
+        *to_k = ic.dimension_ - 1;
+    } else {
+        debug_assert!(false);
+    }
+}
+
+pub fn update_out_in_index(
+    index_collection: &HighsIndexCollection,
+    out_from_ix: &mut HighsInt,
+    out_to_ix: &mut HighsInt,
+    in_from_ix: &mut HighsInt,
+    in_to_ix: &mut HighsInt,
+    current_set_entry: &mut HighsInt,
+) {
+    let ic = index_collection;
+    if ic.is_interval_ {
+        *out_from_ix = ic.from_;
+        *out_to_ix = ic.to_;
+        *in_from_ix = ic.to_ + 1;
+        *in_to_ix = ic.dimension_ - 1;
+    } else if ic.is_set_ {
+        *out_from_ix = ic.set_[*current_set_entry as usize];
+        *out_to_ix = *out_from_ix;
+        *current_set_entry += 1;
+        let current_set_entry0 = *current_set_entry;
+        for set_entry in current_set_entry0..ic.set_num_entries_ {
+            let ix = ic.set_[set_entry as usize];
+            if ix > *out_to_ix + 1 {
+                break;
+            }
+            *out_to_ix = ic.set_[*current_set_entry as usize];
+            *current_set_entry += 1;
+        }
+        *in_from_ix = *out_to_ix + 1;
+        if *current_set_entry < ic.set_num_entries_ {
+            *in_to_ix = ic.set_[*current_set_entry as usize] - 1;
+        } else {
+            *in_to_ix = ic.dimension_ - 1;
+        }
+    } else {
+        *out_from_ix = *in_to_ix + 1;
+        *out_to_ix = ic.dimension_ - 1;
+        for ix in (*in_to_ix + 1)..ic.dimension_ {
+            if ic.mask_[ix as usize] == 0 {
+                *out_to_ix = ix - 1;
+                break;
+            }
+        }
+        *in_from_ix = *out_to_ix + 1;
+        *in_to_ix = ic.dimension_ - 1;
+        for ix in (*out_to_ix + 1)..ic.dimension_ {
+            if ic.mask_[ix as usize] != 0 {
+                *in_to_ix = ix - 1;
+                break;
+            }
+        }
+    }
+}
+
+pub fn data_size(index_collection: &HighsIndexCollection) -> HighsInt {
+    let ic = index_collection;
+    if ic.is_set_ {
+        ic.set_num_entries_
+    } else if ic.is_interval_ {
+        ic.to_ - ic.from_ + 1
+    } else {
+        ic.dimension_
+    }
+}
+
+pub fn get_norm2(values: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &v in values {
+        sum += v * v;
+    }
+    sum
+}
+
+pub fn highs_is_infinity(val: f64) -> bool {
+    val >= kHighsInf
+}
+
+pub fn highs_relative_difference(v0: f64, v1: f64) -> f64 {
+    (v0 - v1).abs() / v0.max(v1.max(1.0))
+}
+
+/// `analyseVectorValues` for doubles. It only reports, so it is a no-op until
+/// a test reads its output (see PORTING.md on analysis code).
+pub fn analyse_vector_values(
+    log_options: Option<&HighsLogOptions>,
+    message: &str,
+    vec_dim: HighsInt,
+    vec: &[f64],
+    analyse_value_list: bool,
+    model_name: &str,
+) {
+    debug_assert!(vec_dim as usize == vec.len());
+}
+
+/// `analyseVectorValues` for integers: a no-op, as above.
+pub fn analyse_vector_values_int(
+    log_options: Option<&HighsLogOptions>,
+    message: &str,
+    vec_dim: HighsInt,
+    vec: &[HighsInt],
+    model_name: &str,
+) {
+}
+
+pub fn double_percentage(of: HighsInt, in_: HighsInt) -> f64 {
+    ((100.0 * of as f64) / in_ as f64)
+}
+
+pub fn integer_percentage(of: HighsInt, in_: HighsInt) -> HighsInt {
+    let double_percentage = ((100.0 * of as f64) / in_ as f64) + 0.4999;
+    double_percentage as HighsInt
+}
+
+pub fn nearest_power_of_two_scale(value: f64) -> f64 {
+    let mut exp_scale: i32 = 0;
+    let mut check_x = std_frexp(value, &mut exp_scale);
+    if check_x.abs() == 0.5 {
+        check_x *= 2.0;
+        exp_scale -= 1;
+    }
+    debug_assert!(check_x * 2f64.powi(exp_scale) == value);
+    exp_scale = -exp_scale;
+    std_ldexp(1.0, exp_scale)
+}
+
+/// true if the term val * x with x in [lb, ub] is negligible
+pub fn term_is_zero(val: f64, lb: f64, ub: f64, epsilon: f64) -> bool {
+    let abs_val = val.abs();
+    if abs_val <= f64::MIN_POSITIVE {
+        return true;
+    }
+    abs_val <= epsilon && abs_val * lb.abs().max(ub.abs()) <= epsilon
+}
+
+/// `fractionality(input, intval)`: |input - round(input)|; round is C's,
+/// halfway cases away from zero, as f64::round.
+#[inline]
+pub fn fractionality(input: f64, intval: Option<&mut f64>) -> f64 {
+    let val = input.round();
+    if let Some(iv) = intval {
+        *iv = val;
+    }
+    (input - val).abs()
+}
+
+/// `infeasibility(lower, value, upper, tolerance)`: (infeasibility, residual)
+#[inline]
+pub fn infeasibility(lower: f64, value: f64, upper: f64, tolerance: f64) -> (f64, f64) {
+    let mut residual = 0.0;
+    let mut infeasibility = 0.0;
+    if value < lower - tolerance {
+        infeasibility = lower - value;
+    }
+    if value > upper + tolerance {
+        infeasibility = value - upper;
+    }
+    if tolerance > 0.0 {
+        if value < lower {
+            residual = lower - value;
+        }
+        if value > upper {
+            residual = value - upper;
+        }
+    } else {
+        residual = infeasibility;
+    }
+    if infeasibility == 0.0 {
+        residual = f64::min(residual, tolerance);
+    }
+    (infeasibility, residual)
+}
