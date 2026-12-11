@@ -291,7 +291,58 @@ pub fn normalise_names_for(
 /// `utilPresolveRuleTypeToString`. Signature added by presolve
 /// (HPresolveAnalysis); api ports the body.
 pub fn util_presolve_rule_type_to_string(rule_type: crate::util::highs_int::HighsInt) -> String {
-    todo!("utilPresolveRuleTypeToString")
+    use crate::lp_data::h_const::*;
+    if rule_type == kPresolveRuleEmptyRow {
+        return "Empty row".to_string();
+    } else if rule_type == kPresolveRuleSingletonRow {
+        return "Singleton row".to_string();
+    } else if rule_type == kPresolveRuleRedundantRow {
+        return "Redundant row".to_string();
+    } else if rule_type == kPresolveRuleEmptyCol {
+        return "Empty column".to_string();
+    } else if rule_type == kPresolveRuleFixedCol {
+        return "Fixed column".to_string();
+    } else if rule_type == kPresolveRuleDominatedCol {
+        return "Dominated column".to_string();
+    } else if rule_type == kPresolveRuleForcingRow {
+        return "Forcing row".to_string();
+    } else if rule_type == kPresolveRuleForcingCol {
+        return "Forcing column".to_string();
+    } else if rule_type == kPresolveRuleFreeColSubstitution {
+        return "Free column substitution".to_string();
+    } else if rule_type == kPresolveRuleDoubletonEquation {
+        return "Doubleton equation".to_string();
+    } else if rule_type == kPresolveRuleDependentEquations {
+        return "Dependent equations".to_string();
+    } else if rule_type == kPresolveRuleDependentFreeCols {
+        return "Dependent free columns".to_string();
+    } else if rule_type == kPresolveRuleAggregator {
+        return "Aggregator".to_string();
+    } else if rule_type == kPresolveRuleParallelRowsAndCols {
+        return "Parallel rows and columns".to_string();
+    } else if rule_type == kPresolveRuleSparsify {
+        return "Sparsify".to_string();
+    } else if rule_type == kPresolveRuleProbing {
+        return "Probing".to_string();
+    } else if rule_type == kPresolveRuleEnumeration {
+        return "Enumeration".to_string();
+    } else if rule_type == kPresolveRuleDualFixing {
+        return "Dual fixing".to_string();
+    } else if rule_type == kPresolveRuleZeroCostSingleton {
+        return "Zero cost singleton".to_string();
+    } else if rule_type == kPresolveRuleColStuffing {
+        return "Column stuffing".to_string();
+    } else if rule_type == kPresolveRuleDualFixProbing {
+        return "Dual-fixing probing".to_string();
+    } else if rule_type == kPresolveRuleInitialSweep {
+        return "Initial sweep".to_string();
+    } else if rule_type == kPresolveRuleFourierMotzkin {
+        return "Fourier-Motzkin".to_string();
+    } else if rule_type == kPresolveRuleWeaklyDominatedCol {
+        return "Weakly dominated column".to_string();
+    }
+    debug_assert!(1 == 0);
+    "????".to_string()
 }
 
 /// Signature added by simplex (solveLpSimplex); api ports the body.
