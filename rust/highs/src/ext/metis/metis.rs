@@ -65,4 +65,4 @@ pub const METIS_DBG_MOVEINFO: idx_t = 16;
 pub const METIS_DBG_SEPINFO: idx_t = 32;
 
 pub use super::libmetis::auxapi::Highs_METIS_SetDefaultOptions;
-// Highs_METIS_NodeND is re-exported once ometis.rs is ported.
+pub use super::libmetis::ometis::Highs_METIS_NodeND;
