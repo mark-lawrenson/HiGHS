@@ -43,8 +43,9 @@ static HighsCDouble activityContributionMax(double coef, const double& lb,
   }
 }
 
-static HighsCDouble computeDelta(double val, double oldbound, double newbound,
-                                 double inf, HighsInt& numinfs) {
+static inline HighsCDouble computeDelta(double val, double oldbound,
+                                        double newbound, double inf,
+                                        HighsInt& numinfs) {
   if (oldbound == inf) {
     --numinfs;
     return static_cast<HighsCDouble>(newbound) * val;
@@ -94,35 +95,46 @@ void HighsDomain::addConflictPool(HighsConflictPool& conflictPool) {
 
 void HighsDomain::ConflictPoolPropagation::linkWatchedLiteral(
     HighsInt linkPos) {
-  assert(watchedLiterals_[linkPos].domchg.column != -1);
-  HighsInt& head =
-      watchedLiterals_[linkPos].domchg.boundtype == HighsBoundType::kLower
-          ? colLowerWatched_[watchedLiterals_[linkPos].domchg.column]
-          : colUpperWatched_[watchedLiterals_[linkPos].domchg.column];
+  WatchedLiteral& lit = watchedLiterals_[linkPos];
+  assert(lit.domchg.column != -1);
+  WatchList& list = lit.domchg.boundtype == HighsBoundType::kLower
+                        ? colLowerWatched_[lit.domchg.column]
+                        : colUpperWatched_[lit.domchg.column];
 
-  watchedLiterals_[linkPos].prev = -1;
-  watchedLiterals_[linkPos].next = head;
-  if (head != -1) watchedLiterals_[head].prev = linkPos;
-  head = linkPos;
+  lit.slot = static_cast<HighsInt>(list.entries.size());
+  list.entries.push_back({lit.domchg.boundval, linkPos});
 }
 
 void HighsDomain::ConflictPoolPropagation::unlinkWatchedLiteral(
     HighsInt linkPos) {
-  if (watchedLiterals_[linkPos].domchg.column == -1) return;
+  WatchedLiteral& lit = watchedLiterals_[linkPos];
+  if (lit.domchg.column == -1) return;
 
-  HighsInt& head =
-      watchedLiterals_[linkPos].domchg.boundtype == HighsBoundType::kLower
-          ? colLowerWatched_[watchedLiterals_[linkPos].domchg.column]
-          : colUpperWatched_[watchedLiterals_[linkPos].domchg.column];
-  watchedLiterals_[linkPos].domchg.column = -1;
-  HighsInt prev = watchedLiterals_[linkPos].prev;
-  HighsInt next = watchedLiterals_[linkPos].next;
-  if (prev != -1)
-    watchedLiterals_[prev].next = next;
-  else
-    head = next;
+  WatchList& list = lit.domchg.boundtype == HighsBoundType::kLower
+                        ? colLowerWatched_[lit.domchg.column]
+                        : colUpperWatched_[lit.domchg.column];
+  lit.domchg.column = -1;
+  std::vector<WatchEntry>& entries = list.entries;
+  entries[lit.slot].pos = -1;
+  ++list.numUnlinked;
 
-  if (next != -1) watchedLiterals_[next].prev = prev;
+  while (!entries.empty() && entries.back().pos == -1) {
+    entries.pop_back();
+    --list.numUnlinked;
+  }
+
+  // compact when most entries are unlinked, keeping the order of the rest
+  if (list.numUnlinked >= 8 &&
+      2 * list.numUnlinked > static_cast<HighsInt>(entries.size())) {
+    HighsInt numLinked = 0;
+    for (const WatchEntry& entry : entries) {
+      if (entry.pos == -1) continue;
+      watchedLiterals_[entry.pos].slot = numLinked;
+      entries[numLinked++] = entry;
+    }
+    entries.resize(numLinked);
+    list.numUnlinked = 0;
+  }
 }
 
 HighsDomain::ConflictPoolPropagation::ConflictPoolPropagation(
@@ -131,8 +143,8 @@ HighsDomain::ConflictPoolPropagation::ConflictPoolPropagation(
     : conflictpoolindex(conflictpoolindex),
       domain(domain),
       conflictpool_(&conflictpool_) {
-  colLowerWatched_.resize(domain->mipsolver->numCol(), -1);
-  colUpperWatched_.resize(domain->mipsolver->numCol(), -1);
+  colLowerWatched_.resize(domain->mipsolver->numCol());
+  colUpperWatched_.resize(domain->mipsolver->numCol());
   conflictpool_.addPropagationDomain(this);
 }
 
@@ -277,13 +289,14 @@ void HighsDomain::ConflictPoolPropagation::updateActivityLbChange(
     HighsInt col, double oldbound, double newbound) {
   assert(!domain->infeasible_);
 
-  for (HighsInt i = colLowerWatched_[col]; i != -1;
-       i = watchedLiterals_[i].next) {
+  const std::vector<WatchEntry>& entries = colLowerWatched_[col].entries;
+  for (HighsInt k = static_cast<HighsInt>(entries.size()) - 1; k >= 0; --k) {
+    HighsInt i = entries[k].pos;
+    if (i == -1) continue;
     HighsInt conflict = i >> 1;
 
-    const HighsDomainChange& domchg = watchedLiterals_[i].domchg;
-    uint8_t numInactiveDelta =
-        (domchg.boundval > newbound) - (domchg.boundval > oldbound);
+    double boundval = entries[k].boundval;
+    uint8_t numInactiveDelta = (boundval > newbound) - (boundval > oldbound);
     if (numInactiveDelta != 0) {
       conflictFlag_[conflict] += numInactiveDelta;
       markPropagateConflict(conflict);
@@ -295,13 +308,14 @@ void HighsDomain::ConflictPoolPropagation::updateActivityUbChange(
     HighsInt col, double oldbound, double newbound) {
   assert(!domain->infeasible_);
 
-  for (HighsInt i = colUpperWatched_[col]; i != -1;
-       i = watchedLiterals_[i].next) {
+  const std::vector<WatchEntry>& entries = colUpperWatched_[col].entries;
+  for (HighsInt k = static_cast<HighsInt>(entries.size()) - 1; k >= 0; --k) {
+    HighsInt i = entries[k].pos;
+    if (i == -1) continue;
     HighsInt conflict = i >> 1;
 
-    const HighsDomainChange& domchg = watchedLiterals_[i].domchg;
-    uint8_t numInactiveDelta =
-        (domchg.boundval < newbound) - (domchg.boundval < oldbound);
+    double boundval = entries[k].boundval;
+    uint8_t numInactiveDelta = (boundval < newbound) - (boundval < oldbound);
     if (numInactiveDelta != 0) {
       conflictFlag_[conflict] += numInactiveDelta;
       markPropagateConflict(conflict);
@@ -1781,6 +1795,8 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
   auto mip = mipsolver->model_;
   HighsInt start = mip->a_matrix_.start_[col];
   HighsInt end = mip->a_matrix_.start_[col + 1];
+  const HighsInt* Aindex = mip->a_matrix_.index_.data();
+  const double* Avalue = mip->a_matrix_.value_.data();
 
   assert(!infeasible_);
 
@@ -1792,102 +1808,104 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
   const bool trackRedundancy = newbound > oldbound && getDualFixProbingActive();
 
   for (HighsInt i = start; i != end; ++i) {
-    if (mip->a_matrix_.value_[i] > 0) {
+    const HighsInt row = Aindex[i];
+    const double val = Avalue[i];
+    if (val > 0) {
       HighsCDouble deltamin =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, -kHighsInf,
-                       activitymininf_[mip->a_matrix_.index_[i]]);
-      activitymin_[mip->a_matrix_.index_[i]] += deltamin;
+          computeDelta(val, oldbound, newbound, -kHighsInf,
+                       activitymininf_[row]);
+      activitymin_[row] += deltamin;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpminact;
         computeMinActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(abs(activitymin_[mip->a_matrix_.index_[i]] - tmpminact) <=
+        assert(abs(activitymin_[row] - tmpminact) <=
                feastol());
-        assert(tmpinf == activitymininf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymininf_[row]);
       }
 #endif
       if (recordRedundantRows_ &&
           !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] == kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] != -kHighsInf &&
+          mip->row_upper_[row] == kHighsInf)
+        updateRedundantRows(row);
 
       if (trackRedundancy)
-        dualFixProbingPropagation.updateLhsRedundant(mip->a_matrix_.index_[i]);
+        dualFixProbingPropagation.updateLhsRedundant(row);
 
       if (deltamin <= 0) {
-        updateThresholdLbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateThresholdLbChange(col, newbound, val,
+                                capacityThreshold_[row]);
         continue;
       }
 
-      if (isRowUpperInfeasible(mip->a_matrix_.index_[i])) {
+      if (isRowUpperInfeasible(row)) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowUpper(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowUpper(row);
         end = i + 1;
         break;
       }
 
-      if (activitymininf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        markPropagate(mip->a_matrix_.index_[i]);
+      if (activitymininf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_upper_[row] != kHighsInf)
+        markPropagate(row);
     } else {
       HighsCDouble deltamax =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, -kHighsInf,
-                       activitymaxinf_[mip->a_matrix_.index_[i]]);
-      activitymax_[mip->a_matrix_.index_[i]] += deltamax;
+          computeDelta(val, oldbound, newbound, -kHighsInf,
+                       activitymaxinf_[row]);
+      activitymax_[row] += deltamax;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpmaxact;
         computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(abs(activitymax_[mip->a_matrix_.index_[i]] - tmpmaxact) <=
+        assert(abs(activitymax_[row] - tmpmaxact) <=
                feastol());
-        assert(tmpinf == activitymaxinf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymaxinf_[row]);
       }
 #endif
       if (recordRedundantRows_ &&
           !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] == -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] == -kHighsInf &&
+          mip->row_upper_[row] != kHighsInf)
+        updateRedundantRows(row);
 
       if (trackRedundancy)
-        dualFixProbingPropagation.updateRhsRedundant(mip->a_matrix_.index_[i]);
+        dualFixProbingPropagation.updateRhsRedundant(row);
 
       if (deltamax >= 0) {
-        updateThresholdLbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateThresholdLbChange(col, newbound, val,
+                                capacityThreshold_[row]);
         continue;
       }
 
-      if (isRowLowerInfeasible(mip->a_matrix_.index_[i])) {
+      if (isRowLowerInfeasible(row)) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowLower(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowLower(row);
         end = i + 1;
         break;
       }
 
-      if (activitymaxinf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf)
-        markPropagate(mip->a_matrix_.index_[i]);
+      if (activitymaxinf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_lower_[row] != -kHighsInf)
+        markPropagate(row);
     }
   }
 
@@ -1921,14 +1939,16 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
   if (infeasible_) {
     std::swap(oldbound, newbound);
     for (HighsInt i = start; i != end; ++i) {
-      if (mip->a_matrix_.value_[i] > 0) {
-        activitymin_[mip->a_matrix_.index_[i]] +=
-            computeDelta(mip->a_matrix_.value_[i], oldbound, newbound,
-                         -kHighsInf, activitymininf_[mip->a_matrix_.index_[i]]);
+      const HighsInt row = Aindex[i];
+      const double val = Avalue[i];
+      if (val > 0) {
+        activitymin_[row] +=
+            computeDelta(val, oldbound, newbound,
+                         -kHighsInf, activitymininf_[row]);
       } else {
-        activitymax_[mip->a_matrix_.index_[i]] +=
-            computeDelta(mip->a_matrix_.value_[i], oldbound, newbound,
-                         -kHighsInf, activitymaxinf_[mip->a_matrix_.index_[i]]);
+        activitymax_[row] +=
+            computeDelta(val, oldbound, newbound,
+                         -kHighsInf, activitymaxinf_[row]);
       }
     }
 
@@ -1948,6 +1968,8 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
   auto mip = mipsolver->model_;
   HighsInt start = mip->a_matrix_.start_[col];
   HighsInt end = mip->a_matrix_.start_[col + 1];
+  const HighsInt* Aindex = mip->a_matrix_.index_.data();
+  const double* Avalue = mip->a_matrix_.value_.data();
 
   assert(!infeasible_);
 
@@ -1959,107 +1981,109 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
   const bool trackRedundancy = newbound < oldbound && getDualFixProbingActive();
 
   for (HighsInt i = start; i != end; ++i) {
-    if (mip->a_matrix_.value_[i] > 0) {
+    const HighsInt row = Aindex[i];
+    const double val = Avalue[i];
+    if (val > 0) {
       HighsCDouble deltamax =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, kHighsInf,
-                       activitymaxinf_[mip->a_matrix_.index_[i]]);
-      activitymax_[mip->a_matrix_.index_[i]] += deltamax;
+          computeDelta(val, oldbound, newbound, kHighsInf,
+                       activitymaxinf_[row]);
+      activitymax_[row] += deltamax;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpmaxact;
         computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(abs(activitymax_[mip->a_matrix_.index_[i]] - tmpmaxact) <=
+        assert(abs(activitymax_[row] - tmpmaxact) <=
                feastol());
-        assert(tmpinf == activitymaxinf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymaxinf_[row]);
       }
 #endif
       if (recordRedundantRows_ &&
           !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] == -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] == -kHighsInf &&
+          mip->row_upper_[row] != kHighsInf)
+        updateRedundantRows(row);
 
       if (trackRedundancy)
-        dualFixProbingPropagation.updateRhsRedundant(mip->a_matrix_.index_[i]);
+        dualFixProbingPropagation.updateRhsRedundant(row);
 
       if (deltamax >= 0) {
-        updateThresholdUbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateThresholdUbChange(col, newbound, val,
+                                capacityThreshold_[row]);
         continue;
       }
 
-      if (isRowLowerInfeasible(mip->a_matrix_.index_[i])) {
+      if (isRowLowerInfeasible(row)) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowLower(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowLower(row);
         end = i + 1;
         break;
       }
 
-      if (activitymaxinf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf) {
-        markPropagate(mip->a_matrix_.index_[i]);
-        // propagateflags_[mip->a_matrix_.index_[i]] = 1;
-        // propagateinds_.push_back(mip->a_matrix_.index_[i]);
+      if (activitymaxinf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_lower_[row] != -kHighsInf) {
+        markPropagate(row);
+        // propagateflags_[row] = 1;
+        // propagateinds_.push_back(row);
       }
     } else {
       HighsCDouble deltamin =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, kHighsInf,
-                       activitymininf_[mip->a_matrix_.index_[i]]);
-      activitymin_[mip->a_matrix_.index_[i]] += deltamin;
+          computeDelta(val, oldbound, newbound, kHighsInf,
+                       activitymininf_[row]);
+      activitymin_[row] += deltamin;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpminact;
         computeMinActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(abs(activitymin_[mip->a_matrix_.index_[i]] - tmpminact) <=
+        assert(abs(activitymin_[row] - tmpminact) <=
                feastol());
-        assert(tmpinf == activitymininf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymininf_[row]);
       }
 #endif
       if (recordRedundantRows_ &&
           !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] == kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] != -kHighsInf &&
+          mip->row_upper_[row] == kHighsInf)
+        updateRedundantRows(row);
 
       if (trackRedundancy)
-        dualFixProbingPropagation.updateLhsRedundant(mip->a_matrix_.index_[i]);
+        dualFixProbingPropagation.updateLhsRedundant(row);
 
       if (deltamin <= 0) {
-        updateThresholdUbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateThresholdUbChange(col, newbound, val,
+                                capacityThreshold_[row]);
         continue;
       }
 
-      if (isRowUpperInfeasible(mip->a_matrix_.index_[i])) {
+      if (isRowUpperInfeasible(row)) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowUpper(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowUpper(row);
         end = i + 1;
         break;
       }
 
-      if (activitymininf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf) {
-        markPropagate(mip->a_matrix_.index_[i]);
-        // propagateflags_[mip->a_matrix_.index_[i]] = 1;
-        // propagateinds_.push_back(mip->a_matrix_.index_[i]);
+      if (activitymininf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_upper_[row] != kHighsInf) {
+        markPropagate(row);
+        // propagateflags_[row] = 1;
+        // propagateinds_.push_back(row);
       }
     }
   }
@@ -2094,14 +2118,16 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
   if (infeasible_) {
     std::swap(oldbound, newbound);
     for (HighsInt i = start; i != end; ++i) {
-      if (mip->a_matrix_.value_[i] > 0) {
-        activitymax_[mip->a_matrix_.index_[i]] +=
-            computeDelta(mip->a_matrix_.value_[i], oldbound, newbound,
-                         kHighsInf, activitymaxinf_[mip->a_matrix_.index_[i]]);
+      const HighsInt row = Aindex[i];
+      const double val = Avalue[i];
+      if (val > 0) {
+        activitymax_[row] +=
+            computeDelta(val, oldbound, newbound,
+                         kHighsInf, activitymaxinf_[row]);
       } else {
-        activitymin_[mip->a_matrix_.index_[i]] +=
-            computeDelta(mip->a_matrix_.value_[i], oldbound, newbound,
-                         kHighsInf, activitymininf_[mip->a_matrix_.index_[i]]);
+        activitymin_[row] +=
+            computeDelta(val, oldbound, newbound,
+                         kHighsInf, activitymininf_[row]);
       }
     }
 
@@ -2647,11 +2673,32 @@ bool HighsDomain::propagate() {
     for (HighsInt conflictPool = 0; conflictPool < numConflictPools;
          ++conflictPool) {
       auto& conflictprop = conflictPoolPropagation[conflictPool];
+      const std::vector<std::pair<HighsInt, HighsInt>>& conflictRanges =
+          conflictprop.conflictpool_->getConflictRanges();
       while (!conflictprop.propagateConflictInds_.empty()) {
         propagateinds.swap(conflictprop.propagateConflictInds_);
 
-        for (HighsInt conflict : propagateinds)
-          conflictprop.propagateConflict(conflict);
+        // the flag, range and first literals of a conflict are mostly not
+        // in cache: fetch them a few conflicts ahead
+        const HighsInt numConflicts =
+            static_cast<HighsInt>(propagateinds.size());
+        for (HighsInt k = 0; k != numConflicts; ++k) {
+#if defined(__GNUC__)
+          if (k + 16 < numConflicts) {
+            HighsInt ahead = propagateinds[k + 16];
+            __builtin_prefetch(conflictRanges.data() + ahead);
+            __builtin_prefetch(conflictprop.conflictFlag_.data() + ahead);
+          }
+          if (k + 8 < numConflicts) {
+            HighsInt start = conflictRanges[propagateinds[k + 8]].first;
+            if (start >= 0)
+              __builtin_prefetch(
+                  conflictprop.conflictpool_->getConflictEntryVector().data() +
+                  start);
+          }
+#endif
+          conflictprop.propagateConflict(propagateinds[k]);
+        }
 
         propagateinds.clear();
       }
