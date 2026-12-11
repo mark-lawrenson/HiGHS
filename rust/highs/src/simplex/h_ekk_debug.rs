@@ -189,7 +189,106 @@ impl HEkk {
     /// `debugBasisCorrect` (HEkkDebug.cpp): simplex's to port; reached only at
     /// highs_debug_level >= kHighsDebugLevelCheap with a basis.
     pub fn debug_basis_correct(&self, lp: Option<&HighsLp>) -> HighsDebugStatus {
-        todo!()
+        let options = self.options();
+        if options.highs_debug_level < kHighsDebugLevelCheap {
+            return HighsDebugStatus::kNotChecked;
+        }
+        let mut return_status = HighsDebugStatus::kOk;
+        let consistent = self.debug_basis_consistent() != HighsDebugStatus::kLogicalError;
+        if !consistent {
+            highs_log_dev(
+                &options.log_options,
+                HighsLogType::kError,
+                "Supposed to be a Simplex basis, but not consistent\n",
+            );
+            debug_assert!(consistent);
+            return_status = HighsDebugStatus::kLogicalError;
+        }
+        if options.highs_debug_level < kHighsDebugLevelCostly {
+            return return_status;
+        }
+        let correct_nonbasic_move = self.debug_nonbasic_move(lp) != HighsDebugStatus::kLogicalError;
+        if !correct_nonbasic_move {
+            highs_log_dev(
+                &options.log_options,
+                HighsLogType::kError,
+                "Supposed to be a Simplex basis, but nonbasicMove is incorrect\n",
+            );
+            debug_assert!(correct_nonbasic_move);
+            return_status = HighsDebugStatus::kLogicalError;
+        }
+        return_status
+    }
+
+    pub fn debug_nonbasic_move(&self, pass_lp: Option<&HighsLp>) -> HighsDebugStatus {
+        let options = self.options();
+        if options.highs_debug_level < kHighsDebugLevelCostly {
+            return HighsDebugStatus::kNotChecked;
+        }
+        let mut return_status = HighsDebugStatus::kOk;
+        let basis = &self.basis_;
+        let (mut n_free, mut n_lower, mut n_upper, mut n_boxed, mut n_fixed): (
+            HighsInt,
+            HighsInt,
+            HighsInt,
+            HighsInt,
+            HighsInt,
+        ) = (0, 0, 0, 0, 0);
+        debug_assert!(pass_lp.is_some());
+        let lp = pass_lp.unwrap_or(&self.lp_);
+        let num_col = lp.num_col_ as usize;
+        let num_tot = num_col + lp.num_row_ as usize;
+        let right_size = basis.nonbasicMove_.len() == num_tot;
+        if !right_size {
+            highs_log_dev(&options.log_options, HighsLogType::kError, "nonbasicMove size error\n");
+            debug_assert!(right_size);
+            return_status = HighsDebugStatus::kLogicalError;
+        }
+        for i_var in 0..num_tot {
+            if basis.nonbasicFlag_[i_var] == 0 {
+                continue;
+            }
+            let (lower, upper) = if i_var < num_col {
+                (lp.col_lower_[i_var], lp.col_upper_[i_var])
+            } else {
+                let i_row = i_var - num_col;
+                (-lp.row_upper_[i_row], -lp.row_lower_[i_row])
+            };
+            let mv = basis.nonbasicMove_[i_var];
+            if crate::util::highs_utils::highs_is_infinity(upper) {
+                if crate::util::highs_utils::highs_is_infinity(-lower) {
+                    if mv != 0 {
+                        n_free += 1;
+                    }
+                } else if mv != crate::simplex::simplex_const::kNonbasicMoveUp {
+                    n_lower += 1;
+                }
+            } else if crate::util::highs_utils::highs_is_infinity(-lower) {
+                if mv != crate::simplex::simplex_const::kNonbasicMoveDn {
+                    n_upper += 1;
+                }
+            } else if lower != upper {
+                if mv == 0 {
+                    n_boxed += 1;
+                }
+            } else if mv != 0 {
+                n_fixed += 1;
+            }
+        }
+        let num_errors = n_free + n_lower + n_upper + n_boxed + n_fixed;
+        if num_errors != 0 {
+            highs_log_dev(
+                &options.log_options,
+                HighsLogType::kError,
+                &format!(
+                    "There are {} nonbasicMove errors: {} free; {} lower; {} upper; {} boxed; {} fixed\n",
+                    num_errors, n_free, n_lower, n_upper, n_boxed, n_fixed
+                ),
+            );
+            debug_assert!(num_errors == 0);
+            return_status = HighsDebugStatus::kLogicalError;
+        }
+        return_status
     }
 }
 
