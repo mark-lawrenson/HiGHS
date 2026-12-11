@@ -3,7 +3,7 @@
 //! The clock indices of enum iClockSimplex and their definitions. The report
 //! methods only print, so they are not ported until something reads them.
 use crate::util::highs_int::HighsInt;
-use crate::util::highs_timer::HighsTimer;
+use crate::lp_data::highs_analysis::HighsTimerClock;
 
 // enum iClockSimplex
 pub const SimplexTotalClock: HighsInt = 0;
@@ -95,9 +95,10 @@ pub const SimplexNumClock: HighsInt = 83;
 pub struct SimplexTimer;
 
 impl SimplexTimer {
-    /// `initialiseSimplexClocks(HighsTimerClock&)`: the timer and clock vector of
-    /// the HighsTimerClock, which util has not pushed yet.
-    pub fn initialise_simplex_clocks(&self, timer_pointer: &mut HighsTimer, clock: &mut Vec<HighsInt>) {
+    pub fn initialise_simplex_clocks(&self, simplex_timer_clock: &mut HighsTimerClock) {
+        // SAFETY: timer_pointer_ points at the solver's HighsTimer, which outlives its clocks.
+        let timer_pointer = unsafe { &mut *simplex_timer_clock.timer_pointer_ };
+        let clock = &mut simplex_timer_clock.clock_;
         clock.resize(SimplexNumClock as usize, 0);
         clock[SimplexTotalClock as usize] = timer_pointer.clock_def("Simplex total");
         clock[SimplexIzDseWtClock as usize] = timer_pointer.clock_def("Iz DSE Wt");

@@ -48,6 +48,12 @@ pub const FactorNumClock: HighsInt = 39;
 pub struct FactorTimer;
 
 impl FactorTimer {
+    /// `initialiseFactorClocks`. Signature added by simplex
+    /// (HighsSimplexAnalysis::setupFactorTime); factor ports the body.
+    pub fn initialise_factor_clocks(&self, factor_timer_clock: &mut HighsTimerClock) {
+        todo!()
+    }
+
     pub fn start(&self, factor_clock: HighsInt, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
         if let Some(c) = factor_timer_clock_pointer {
             // SAFETY: timer_pointer_ points at the timer of the solver that owns c
