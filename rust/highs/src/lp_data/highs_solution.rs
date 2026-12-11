@@ -86,3 +86,18 @@ impl HighsBasis {
         self.col_status.clear();
     }
 }
+
+// Signature added by api-checks for HighsCallbackInput::setSolution; the api
+// thread owns this file and writes the body.
+/// `assessUserColValues(lp, options, num_entries, index, value,
+/// perform_feasibility_check = true)`: an empty `index` is the C++ nullptr
+pub fn assess_user_col_values(
+    lp: &crate::lp_data::highs_lp::HighsLp,
+    options: &crate::lp_data::highs_options::HighsOptions,
+    num_entries: HighsInt,
+    index: &[HighsInt],
+    value: &[f64],
+    perform_feasibility_check: bool,
+) -> crate::lp_data::highs_status::HighsStatus {
+    todo!("assessUserColValues")
+}
