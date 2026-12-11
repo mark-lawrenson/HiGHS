@@ -381,3 +381,101 @@ pub fn infeasibility(lower: f64, value: f64, upper: f64, tolerance: f64) -> (f64
     }
     (infeasibility, residual)
 }
+
+/// C `strtod`: parse the longest prefix of `s` that is a floating-point
+/// number and return it with the number of bytes consumed (0 when there is
+/// none, as when `endptr == nptr`). The decimal conversion is Rust's, which
+/// rounds correctly as glibc does. Hexadecimal floats are not recognised:
+/// "0x1p3" parses as 0 with one byte consumed.
+pub fn strtod(s: &str) -> (f64, usize) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    let num_start = i;
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let rest = &s[i..];
+    let lower: String = rest.chars().take(8).collect::<String>().to_ascii_lowercase();
+    if lower.starts_with("inf") {
+        let len = if lower.starts_with("infinity") { 8 } else { 3 };
+        let v = if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        return (v, i + len);
+    }
+    if lower.starts_with("nan") {
+        let mut end = i + 3;
+        // nan(n-char-sequence)
+        if end < b.len() && b[end] == b'(' {
+            let mut j = end + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b')' {
+                end = j + 1;
+            }
+        }
+        return (f64::NAN, end);
+    }
+    let mut j = i;
+    let mut num_digits = 0;
+    while j < b.len() && b[j].is_ascii_digit() {
+        j += 1;
+        num_digits += 1;
+    }
+    if j < b.len() && b[j] == b'.' {
+        j += 1;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+            num_digits += 1;
+        }
+    }
+    if num_digits == 0 {
+        return (0.0, 0);
+    }
+    if j < b.len() && (b[j] == b'e' || b[j] == b'E') {
+        let mut k = j + 1;
+        if k < b.len() && (b[k] == b'+' || b[k] == b'-') {
+            k += 1;
+        }
+        if k < b.len() && b[k].is_ascii_digit() {
+            while k < b.len() && b[k].is_ascii_digit() {
+                k += 1;
+            }
+            j = k;
+        }
+    }
+    let v: f64 = s[num_start..j].parse().unwrap_or(0.0);
+    (v, j)
+}
+
+/// C `atof`
+pub fn atof(s: &str) -> f64 {
+    strtod(s).0
+}
+
+/// `wordIsFiniteDouble(word, value)`: returns the status and the value
+pub fn word_is_finite_double(word: &str, value: &mut f64) -> HighsInt {
+    let whitespace: &[char] = &[' ', '\t'];
+    let mut local_word = word.trim_matches(whitespace).to_string();
+    if let Some(ix) = local_word.find('D') {
+        local_word.replace_range(ix..ix + 1, "E");
+    } else if let Some(ix) = local_word.find('d') {
+        local_word.replace_range(ix..ix + 1, "E");
+    }
+    let (v, end) = strtod(&local_word);
+    *value = v;
+    if end == local_word.len() {
+        if v.is_finite() {
+            return kDoubleStatusFinite;
+        }
+        if v.is_nan() {
+            return kDoubleStatusNan;
+        }
+        return kDoubleStatusInfinite;
+    }
+    kDoubleStatusIllegal
+}

@@ -144,16 +144,46 @@ impl HighsSparseMatrix {
     }
 
     pub fn set_format(&mut self, desired_format: MatrixFormat) {
-        todo!()
+        debug_assert!(self.format_ok());
+        if desired_format == MatrixFormat::kColwise {
+            self.ensure_colwise();
+        } else {
+            self.ensure_rowwise();
+        }
+        debug_assert!(self.format_ == desired_format);
     }
     pub fn ensure_colwise(&mut self) {
-        todo!()
+        debug_assert!(self.format_ok());
+        if self.is_colwise() {
+            return;
+        }
+        let num_nz = self.num_nz();
+        *self = self.opposite_format();
+        debug_assert!(self.is_colwise());
+        debug_assert!(self.num_nz() == num_nz);
+        debug_assert!(self.start_.len() as HighsInt == self.num_col_ + 1);
+        debug_assert!(self.index_.len() as HighsInt == self.num_nz());
+        debug_assert!(self.value_.len() as HighsInt == self.num_nz());
     }
     pub fn ensure_rowwise(&mut self) {
-        todo!()
+        debug_assert!(self.format_ok());
+        if self.is_rowwise() {
+            return;
+        }
+        let num_nz = self.num_nz();
+        *self = self.opposite_format();
+        debug_assert!(self.is_rowwise());
+        debug_assert!(self.num_nz() == num_nz);
+        debug_assert!(self.start_.len() as HighsInt == self.num_row_ + 1);
+        debug_assert!(self.index_.len() as HighsInt == self.num_nz());
+        debug_assert!(self.value_.len() as HighsInt == self.num_nz());
     }
     pub fn set_empty_colwise(&mut self, num_col: HighsInt) {
-        todo!()
+        self.clear();
+        debug_assert!(self.is_colwise());
+        self.start_ = vec![0; num_col as usize + 1];
+        self.num_col_ = num_col;
+        self.num_row_ = 0;
     }
     pub fn get_rowwise(&self) -> HighsSparseMatrix {
         if self.is_rowwise() {
