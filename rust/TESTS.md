@@ -11,3 +11,10 @@ Each line: the C++ test, and why it is not a Rust test that runs.
 | `check/cublas_example.cpp`, `check/cublas_gpu_start.cpp` | CUDA. |
 | `TestPdlp.cpp` `pdlp-distillation-lp`, `CUPDLP_GPU` variant | CUDA; the `CUPDLP_CPU` variant is ported. |
 | `TestQpSolver.cpp`, `TestQpOracle.cpp`: the `kHipoString` solver | HiPO is not in the default build; behind the `hipo` feature, as in the C++ `#ifdef HIPO`. |
+| `TestBasisSolves.cpp`: 9 `REQUIRE`s that pass null pointers | The Rust methods take slices, which cannot be null; a comment in `test_basis_solves.rs` marks the place. |
+| `TestHighsExternalDeps.cpp` `HighsExternalDeps-reload` | It `dlopen`s a shared extras library; the Rust build has the extras built in. |
+| `TestHipo.cpp` `test-hipo-serial-blas` | Ported, but returns early, as the C++ does in a build without OpenBLAS. |
+| `TestLpSolvers.cpp` `highs-debug-level` | Commented out in the C++. |
+| `TestPresolveRules.cpp` `test-weakly-dominated-col-upper` | Commented out in the C++. |
+| `TestPresolve.cpp` `hipo-ipx-pdlp-no-crossover` | HiPO is not in the default build; behind the `hipo` feature, as in the C++ `#ifdef HIPO`. |
+| `TestMipSolver.cpp` `MIP-rowless`, `MIP-2084`, `mip-sub-solver-time`, `unresolved-infeasible-or-unbounded`, `large-int-bounds` | Commented out in the C++. |
