@@ -1,5 +1,9 @@
 //! Port of `highs/ipm/hipo/factorhighs/FactorHighs.cpp`, `FactorHighs.h`.
+use super::analyse::Analyse;
+use super::data_collector::DataCollector;
 use super::factor_highs_options::FHoptions;
+use super::symbolic::Symbolic;
+use crate::ipm::hipo::auxiliary::logger::Logger;
 use crate::ext::amd::amd::{AMD_CONTROL, AMD_INFO, AMD_OK};
 use crate::ext::amd::amd_defaults::Highs_amd_defaults;
 use crate::ext::amd::amd_order::Highs_amd_order;
@@ -17,6 +21,11 @@ pub use super::factor_highs_options::StopCallback;
 
 #[derive(Default)]
 pub struct FHsolver {
+    // SAFETY: an external logger is owned by the caller (the IPM solver),
+    // which outlives this solver; a local one is owned by local_logger_.
+    logger_: Option<*const Logger>,
+    local_logger_: Option<Box<Logger>>,
+    data_: DataCollector,
     options_: FHoptions,
 }
 
@@ -49,6 +58,54 @@ fn get_full(
 }
 
 impl FHsolver {
+    pub fn get_logger(&self) -> Option<&Logger> {
+        // SAFETY: see the field.
+        self.logger_.map(|p| unsafe { &*p })
+    }
+
+    /// Pass the Logger object to be used for logging. Alternatively, printf
+    /// can be used for logging, by passing None and setting use_printf.
+    pub fn set_logger(&mut self, logger: Option<&Logger>, use_printf: bool) {
+        self.local_logger_ = None;
+        match logger {
+            Some(l) => self.logger_ = Some(l as *const Logger),
+            None => {
+                let b = Box::new(Logger::new(use_printf));
+                self.logger_ = Some(&*b as *const Logger);
+                self.local_logger_ = Some(b);
+            }
+        }
+    }
+
+    pub fn new_iter(&mut self) {
+        self.data_.append();
+    }
+
+    /// Perform analyse phase of matrix with sparsity pattern given by rows
+    /// and ptr, and store symbolic factorisation in object S.
+    pub fn analyse(
+        &mut self,
+        S: &mut Symbolic,
+        n: Int,
+        nz: Int,
+        rows: &[Int],
+        ptr: &[Int],
+        signs: &[Int],
+        perm: &[Int],
+    ) -> Int {
+        // SAFETY: see the field logger_.
+        let logger = self.logger_.map(|p| unsafe { &*p });
+        let mut an_obj = Analyse::new(n, nz, rows, ptr, signs, &self.options_, logger, &mut self.data_, perm);
+        an_obj.run(S)
+    }
+
+    pub fn iperm(&self, S: &Symbolic, ip: &mut [Int]) {
+        let offset = if self.options_.one_indexing { 1 } else { 0 };
+        for (i, &v) in S.iperm().iter().enumerate() {
+            ip[i] = v + offset;
+        }
+    }
+
     /// Pass a callback that is checked periodically during reorderMetis,
     /// reorderAmd and the factorisation; if it returns nonzero, the
     /// computation stops and returns an error. data is passed to the
