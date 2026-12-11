@@ -23,7 +23,7 @@ use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_int::HighsInt;
-use crate::util::highs_rb_tree::RbTreeLinks;
+use crate::util::highs_rb_tree::{RbTree, RbTreeLinks};
 use std::collections::BTreeMap;
 
 /// `HighsDomain::Reason`.
@@ -406,43 +406,511 @@ impl Default for ObjectivePropagation {
 impl ObjectivePropagation {
     /// `ObjectivePropagation(HighsDomain* domain)`.
     pub fn new(domain: *mut HighsDomain) -> Self {
-        todo!("HighsDomain::ObjectivePropagation::ObjectivePropagation")
+        // SAFETY: the domain and the MIP solver's data outlive this object.
+        let dom = unsafe { &*domain };
+        let obj_func: *const HighsObjectiveFunction = &dom.md().objective_function;
+        let cost: *const f64 = unsafe { (*(*dom.mipsolver).model_).col_cost_.as_ptr() };
+        let mut s = ObjectivePropagation { domain, obj_func, cost, ..Default::default() };
+        let of = s.of();
+        let obj_nonzeros = of.get_objective_nonzeros();
+        let partition_starts = of.get_clique_partition_starts();
+        let num_partitions = of.get_num_clique_partitions();
+
+        if num_partitions != 0 {
+            s.propagation_cons_buffer = of.get_objective_values_packed().clone();
+            s.partition_clique_data.resize(num_partitions as usize, PartitionCliqueData::default());
+        }
+
+        s.is_propagated = false;
+        s.capacity_threshold = kHighsInf;
+        s.objective_lower = HighsCDouble::from(0.0);
+        s.num_inf_obj_lower = 0;
+        s.objective_lower_contributions
+            .resize(partition_starts[num_partitions as usize] as usize, ObjectiveContribution::default());
+        s.contribution_partition_sets.resize(num_partitions as usize, (-1, -1));
+
+        let sp: *mut ObjectivePropagation = &mut s;
+        for i in 0..num_partitions {
+            let mut tree = ObjectiveContributionTree::new(sp, i);
+            let iu = i as usize;
+            s.partition_clique_data[iu].rhs = 1;
+            for j in partition_starts[iu]..partition_starts[iu + 1] {
+                let ju = j as usize;
+                let col = obj_nonzeros[ju];
+                let cst = s.c(col);
+                s.objective_lower_contributions[ju].col = col;
+                s.objective_lower_contributions[ju].partition = i;
+                if cst > 0.0 {
+                    s.objective_lower += cst;
+                    s.objective_lower_contributions[ju].contribution = cst;
+                    s.partition_clique_data[iu].rhs -= 1;
+                    if dom.col_lower_[col as usize] == 0.0 {
+                        tree.link_by_key(j);
+                    }
+                } else {
+                    s.objective_lower_contributions[ju].contribution = -cst;
+                    if dom.col_upper_[col as usize] == 1.0 {
+                        tree.link_by_key(j);
+                    }
+                }
+            }
+            let worst_pos = tree.first();
+            if worst_pos != -1 {
+                s.objective_lower -= s.objective_lower_contributions[worst_pos as usize].contribution;
+            }
+        }
+
+        // add contribution of remaining objective nonzeros
+        for i in partition_starts[num_partitions as usize] as usize..obj_nonzeros.len() {
+            let col = obj_nonzeros[i];
+            let cu = col as usize;
+            let cst = s.c(col);
+            if cst > 0.0 {
+                if dom.col_lower_[cu] == -kHighsInf {
+                    s.num_inf_obj_lower += 1;
+                } else {
+                    s.objective_lower += HighsCDouble::from(dom.col_lower_[cu]) * cst;
+                }
+            } else if dom.col_upper_[cu] == kHighsInf {
+                s.num_inf_obj_lower += 1;
+            } else {
+                s.objective_lower += HighsCDouble::from(dom.col_upper_[cu]) * cst;
+            }
+        }
+
+        s.recompute_capacity_threshold();
+        s
     }
 
     pub fn is_active(&self) -> bool {
         !self.domain.is_null()
     }
 
+    #[inline(never)]
     pub fn update_activity_lb_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        todo!("HighsDomain::ObjectivePropagation::updateActivityLbChange")
+        let this: *mut ObjectivePropagation = self;
+        // SAFETY: `this` is the object borrowed here.
+        unsafe { Self::update_activity_raw(this, col, oldbound, newbound, true) }
     }
 
+    #[inline(never)]
     pub fn update_activity_ub_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        todo!("HighsDomain::ObjectivePropagation::updateActivityUbChange")
+        let this: *mut ObjectivePropagation = self;
+        // SAFETY: `this` is the object borrowed here.
+        unsafe { Self::update_activity_raw(this, col, oldbound, newbound, false) }
     }
 
     pub fn should_be_propagated(&self) -> bool {
-        todo!("HighsDomain::ObjectivePropagation::shouldBePropagated")
+        if self.is_propagated {
+            return false;
+        }
+        if self.num_inf_obj_lower > 1 {
+            return false;
+        }
+        let dom = self.dom();
+        if dom.infeasible_ {
+            return false;
+        }
+        let upper_limit = dom.md().upper_limit;
+        if upper_limit == kHighsInf {
+            return false;
+        }
+        if upper_limit - self.objective_lower > self.capacity_threshold {
+            return false;
+        }
+        true
     }
 
+    #[inline(never)]
     pub fn propagate(&mut self) {
-        todo!("HighsDomain::ObjectivePropagation::propagate")
+        let this: *mut ObjectivePropagation = self;
+        // SAFETY: `this` is the object borrowed here.
+        unsafe { Self::propagate_raw(this) }
     }
 
     pub fn debug_check_objective_lower(&self) {}
 
     /// construct the proof constraint at the time when the domain change stack
     /// had the given size. Returns (vals, inds, rhs); `len` is their length.
-    pub fn get_propagation_constraint(
-        &mut self,
-        domchgStackSize: HighsInt,
-        domchgCol: HighsInt,
-    ) -> (&[f64], &[HighsInt], f64) {
-        todo!("HighsDomain::ObjectivePropagation::getPropagationConstraint")
+    pub fn get_propagation_constraint(&mut self, domchgStackSize: HighsInt, domchgCol: HighsInt) -> (&[f64], &[HighsInt], f64) {
+        let of = self.of();
+        let num_partitions = of.get_num_clique_partitions();
+        let inds: &[HighsInt] = of.get_objective_nonzeros();
+        let dom = self.dom();
+        if num_partitions == 0 {
+            return (of.get_objective_values_packed(), inds, dom.md().upper_limit);
+        }
+        let partition_starts = of.get_clique_partition_starts();
+
+        let mut tmp_rhs = HighsCDouble::from(dom.md().upper_limit);
+        for i in 0..num_partitions as usize {
+            let start = partition_starts[i] as usize;
+            let end = partition_starts[i + 1] as usize;
+            let mut largest = 0.0;
+            for j in start..end {
+                let c = inds[j];
+                let mut pos: HighsInt = 0;
+                // skip the column we might want to explain a bound change for and
+                // take the second largest column instead.
+                if c == domchgCol {
+                    continue;
+                }
+                if self.c(c) > 0.0 {
+                    let lb = dom.get_col_lower_pos(c, domchgStackSize, &mut pos);
+                    if lb < 1.0 {
+                        largest = dmax(largest, self.c(c));
+                    }
+                } else {
+                    let ub = dom.get_col_upper_pos(c, domchgStackSize, &mut pos);
+                    if ub > 0.0 {
+                        largest = dmax(largest, -self.c(c));
+                    }
+                }
+            }
+
+            tmp_rhs += HighsCDouble::from(largest) * (self.partition_clique_data[i].rhs as f64);
+            if self.partition_clique_data[i].multiplier != largest {
+                self.partition_clique_data[i].multiplier = largest;
+                let packed = of.get_objective_values_packed();
+                for j in start..end {
+                    self.propagation_cons_buffer[j] = packed[j] - largest.copysign(packed[j]);
+                }
+            }
+        }
+
+        (&self.propagation_cons_buffer, inds, f64::from(tmp_rhs))
     }
 
     pub fn recompute_capacity_threshold(&mut self) {
-        todo!("HighsDomain::ObjectivePropagation::recomputeCapacityThreshold")
+        let of = self.of();
+        let partition_starts = of.get_clique_partition_starts();
+        let num_partitions = of.get_num_clique_partitions();
+        let dom = self.dom();
+        let sp: *mut ObjectivePropagation = self;
+
+        self.capacity_threshold = -dom.feastol();
+        for i in 0..num_partitions {
+            let tree = ObjectiveContributionTree::new(sp, i);
+            let worst_pos = tree.first();
+            if worst_pos == -1 {
+                continue;
+            }
+            let olc = &self.objective_lower_contributions;
+            if dom.is_fixed(olc[worst_pos as usize].col) {
+                continue;
+            }
+            let mut contribution = olc[worst_pos as usize].contribution;
+            let best_pos = tree.last();
+            if best_pos != worst_pos {
+                contribution -= olc[best_pos as usize].contribution;
+            }
+            self.capacity_threshold = dmax(self.capacity_threshold, contribution * (1.0 - dom.feastol()));
+        }
+
+        let obj_nonzeros = of.get_objective_nonzeros();
+        for i in partition_starts[num_partitions as usize] as usize..obj_nonzeros.len() {
+            let col = obj_nonzeros[i];
+            let cu = col as usize;
+            self.capacity_threshold = dmax(
+                self.capacity_threshold,
+                self.c(col).abs() * bound_range(dom.col_upper_[cu], dom.col_lower_[cu], dom.feastol(), dom.variable_type(col)),
+            );
+        }
+    }
+
+    #[inline]
+    fn of<'a>(&self) -> &'a HighsObjectiveFunction {
+        // SAFETY: see the field.
+        unsafe { &*self.obj_func }
+    }
+
+    /// `cost[col]`.
+    #[inline]
+    fn c(&self, col: HighsInt) -> f64 {
+        // SAFETY: see the field; `col` is a column of the model.
+        unsafe { *self.cost.add(col as usize) }
+    }
+
+    #[inline]
+    fn dom<'a>(&self) -> &'a mut HighsDomain {
+        // SAFETY: see the field; called only while active.
+        unsafe { &mut *self.domain }
+    }
+
+    /// Marks the domain infeasible by the objective.
+    fn set_domain_infeasible(&self) {
+        let dom = self.dom();
+        dom.infeasible_ = true;
+        dom.infeasible_pos = dom.domchgstack_.len() as HighsInt;
+        dom.infeasible_reason = Reason::objective();
+    }
+
+    /// `updateActivityLbChange` (`lower`) and `updateActivityUbChange`. Written
+    /// for a column of positive cost and its lower bound; for an upper bound the
+    /// signs mirror: the cost is negative, the infinite bound is +inf, and in a
+    /// clique partition the bound relaxes to 1 and tightens to 0.
+    unsafe fn update_activity_raw(this: *mut ObjectivePropagation, col: HighsInt, oldbound: f64, newbound: f64, lower: bool) {
+        let s = unsafe { &mut *this };
+        let dom = s.dom();
+        let cu = col as usize;
+        let cst = s.c(col);
+        // a lower bound counts for a positive cost, an upper bound for a negative
+        if if lower { cst <= 0.0 } else { cst >= 0.0 } {
+            if cst != 0.0 && (if lower { newbound < oldbound } else { newbound > oldbound }) {
+                let range = if lower {
+                    -cst * bound_range(dom.col_upper_[cu], newbound, dom.feastol(), dom.variable_type(col))
+                } else {
+                    cst * bound_range(newbound, dom.col_lower_[cu], dom.feastol(), dom.variable_type(col))
+                };
+                s.capacity_threshold = dmax(s.capacity_threshold, range);
+                s.is_propagated = false;
+            }
+            return;
+        }
+
+        s.is_propagated = false;
+        let inf = if lower { -kHighsInf } else { kHighsInf };
+
+        let partition_pos = s.of().get_col_clique_partition(col);
+        if partition_pos == -1 {
+            if oldbound == inf {
+                s.num_inf_obj_lower -= 1;
+            } else {
+                s.objective_lower -= HighsCDouble::from(oldbound) * cst;
+            }
+            if newbound == inf {
+                s.num_inf_obj_lower += 1;
+            } else {
+                s.objective_lower += HighsCDouble::from(newbound) * cst;
+            }
+
+            if if lower { newbound < oldbound } else { newbound > oldbound } {
+                let range = bound_range(dom.col_upper_[cu], dom.col_lower_[cu], dom.feastol(), dom.variable_type(col));
+                s.capacity_threshold = dmax(s.capacity_threshold, if lower { cst * range } else { -cst * range });
+            } else if s.num_inf_obj_lower == 0 && s.objective_lower > dom.md().upper_limit {
+                s.set_domain_infeasible();
+                unsafe { Self::update_activity_raw(this, col, newbound, oldbound, lower) };
+            }
+        } else {
+            let ppu = partition_pos as usize;
+            let relaxed = if lower { 0.0 } else { 1.0 };
+            if newbound == relaxed {
+                // binary bound of variable in clique partition is relaxed
+                let partition = s.objective_lower_contributions[ppu].partition;
+                let mut tree = ObjectiveContributionTree::new(this, partition);
+                let curr_first = tree.first();
+
+                tree.link_by_key(partition_pos);
+
+                let mut old_contribution = 0.0;
+                if curr_first != -1 {
+                    old_contribution = s.objective_lower_contributions[curr_first as usize].contribution;
+                }
+
+                let pos_contribution = s.objective_lower_contributions[ppu].contribution;
+                if partition_pos == tree.first() && pos_contribution != old_contribution {
+                    s.objective_lower += old_contribution;
+                    s.objective_lower -= pos_contribution;
+
+                    // update the capacity threshold with the difference of the new
+                    // highest contribution position to the lowest contribution as
+                    // the column with the lowest contribution can be fixed to its
+                    // bound that yields the highest objective value.
+                    let best_pos = tree.last();
+                    let mut delta = pos_contribution;
+                    if best_pos != partition_pos {
+                        delta -= s.objective_lower_contributions[best_pos as usize].contribution;
+                    }
+                    s.capacity_threshold = dmax(delta * (1.0 - dom.feastol()), s.capacity_threshold);
+                } else {
+                    // the new linked column could be the one with the new lowest
+                    // contribution so update the capacity threshold to ensure
+                    // propagation runs when it can be fixed to the bound that
+                    // yields the highest objective value
+                    s.capacity_threshold = dmax((old_contribution - pos_contribution) * (1.0 - dom.feastol()), s.capacity_threshold);
+                }
+            } else {
+                // binary bound of variable in clique partition is tightened
+                let partition = s.objective_lower_contributions[ppu].partition;
+                let mut tree = ObjectiveContributionTree::new(this, partition);
+                let was_first = tree.first() == partition_pos;
+                if was_first {
+                    s.objective_lower += s.objective_lower_contributions[ppu].contribution;
+                }
+
+                tree.unlink(partition_pos);
+
+                if was_first {
+                    let new_worst = tree.first();
+                    if new_worst != -1 {
+                        s.objective_lower -= s.objective_lower_contributions[new_worst as usize].contribution;
+                    }
+                }
+
+                if s.num_inf_obj_lower == 0 && s.objective_lower > dom.md().upper_limit {
+                    s.set_domain_infeasible();
+                    unsafe { Self::update_activity_raw(this, col, newbound, oldbound, lower) };
+                }
+            }
+        }
+    }
+
+    /// The body of `propagate`. The bound changes it makes come back into this
+    /// object through the domain, so it works through a pointer.
+    unsafe fn propagate_raw(this: *mut ObjectivePropagation) {
+        let s = unsafe { &mut *this };
+        if !s.should_be_propagated() {
+            return;
+        }
+        let dom = s.dom();
+        let of = s.of();
+
+        let upper_limit = dom.md().upper_limit;
+        if s.num_inf_obj_lower == 0 && s.objective_lower > upper_limit {
+            s.set_domain_infeasible();
+            return;
+        }
+
+        let obj_nonzeros = of.get_objective_nonzeros();
+
+        let mut capacity = upper_limit - s.objective_lower;
+        if s.num_inf_obj_lower == 1 {
+            // Scan non-binary columns for infinite bound contribution until the
+            // one column that contributes with an infinite bound is found which is
+            // the only column that can be propagated
+            for i in of.get_num_binaries_in_objective() as usize..obj_nonzeros.len() {
+                let col = obj_nonzeros[i];
+                let cu = col as usize;
+                let cst = s.c(col);
+                if (cst > 0.0 && dom.col_lower_[cu] != -kHighsInf) || (cst < 0.0 && dom.col_upper_[cu] != kHighsInf) {
+                    continue;
+                }
+                dom.check_change_bound(
+                    if cst > 0.0 { HighsBoundType::kUpper } else { HighsBoundType::kLower },
+                    col,
+                    capacity / cst,
+                    Reason::objective(),
+                );
+                break;
+            }
+        } else {
+            let num_partitions = of.get_num_clique_partitions();
+            loop {
+                let mut num_bound_changes: HighsInt = 0;
+                for i in 0..num_partitions {
+                    let tree = ObjectiveContributionTree::new(this, i);
+                    let worst = tree.first();
+                    if worst == -1 {
+                        continue;
+                    }
+
+                    let mut contribution = s.objective_lower_contributions[worst as usize].contribution;
+
+                    let second_worst = tree.successor(worst);
+                    if second_worst != -1 {
+                        contribution -= s.objective_lower_contributions[second_worst as usize].contribution;
+                    }
+
+                    // the upper limit already uses a tolerance, so we can do a hard
+                    // cutoff
+                    if contribution > f64::from(capacity) {
+                        let col = s.objective_lower_contributions[worst as usize].col;
+                        let cu = col as usize;
+                        if s.c(col) > 0.0 {
+                            if dom.col_upper_[cu] > 0.0 {
+                                num_bound_changes += 1;
+                                dom.change_bound_col(HighsBoundType::kUpper, col, 0.0, Reason::objective());
+                                if dom.infeasible_ {
+                                    break;
+                                }
+                            }
+                        } else if dom.col_lower_[cu] < 1.0 {
+                            num_bound_changes += 1;
+                            dom.change_bound_col(HighsBoundType::kLower, col, 1.0, Reason::objective());
+                            if dom.infeasible_ {
+                                break;
+                            }
+                        }
+                    } else if second_worst != -1 {
+                        // it might be that we can the column with the lowest
+                        // possible contribution to its bound value that yields the
+                        // highest objective contribution.
+                        let mut best = tree.last();
+                        while best != tree.first() {
+                            // difference to the column with the highest
+                            // contribution is the objective increase when fixing
+                            // the column to its bound with the lowest objective
+                            // contribution. Due to the clique information that
+                            // means the current column with the highest
+                            // contribution will contribute with its worst bound.
+                            let olc = &s.objective_lower_contributions;
+                            if olc[tree.first() as usize].contribution - olc[best as usize].contribution > f64::from(capacity) {
+                                let col = olc[best as usize].col;
+                                if s.c(col) > 0.0 {
+                                    debug_assert!(dom.col_lower_[col as usize] < 1.0);
+                                    num_bound_changes += 1;
+                                    dom.change_bound_col(HighsBoundType::kLower, col, 1.0, Reason::objective());
+                                    if dom.infeasible_ {
+                                        break;
+                                    }
+                                } else {
+                                    debug_assert!(dom.col_upper_[col as usize] > 0.0);
+                                    num_bound_changes += 1;
+                                    dom.change_bound_col(HighsBoundType::kUpper, col, 0.0, Reason::objective());
+                                    if dom.infeasible_ {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+
+                            best = tree.last();
+                        }
+
+                        if dom.infeasible_ {
+                            break;
+                        }
+                    }
+                }
+
+                if dom.infeasible_ {
+                    break;
+                }
+
+                let start = of.get_clique_partition_starts()[num_partitions as usize] as usize;
+                for i in start..obj_nonzeros.len() {
+                    let col = obj_nonzeros[i];
+                    let cu = col as usize;
+                    let cst = s.c(col);
+                    if cst > 0.0 {
+                        let bound = (capacity + HighsCDouble::from(dom.col_lower_[cu]) * cst) / cst;
+                        if dom.check_change_bound(HighsBoundType::kUpper, col, bound, Reason::objective()) {
+                            num_bound_changes += 1;
+                        }
+                    } else {
+                        let bound = (capacity + HighsCDouble::from(dom.col_upper_[cu]) * cst) / cst;
+                        if dom.check_change_bound(HighsBoundType::kLower, col, bound, Reason::objective()) {
+                            num_bound_changes += 1;
+                        }
+                    }
+                    if dom.infeasible_ {
+                        break;
+                    }
+                }
+                if dom.infeasible_ {
+                    break;
+                }
+
+                if num_bound_changes == 0 {
+                    break;
+                }
+                capacity = upper_limit - s.objective_lower;
+            }
+        }
+
+        s.recompute_capacity_threshold();
+        s.is_propagated = true;
     }
 }
 
@@ -2827,5 +3295,55 @@ fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut
         HighsCDouble::from(-oldbound) * val
     } else {
         (HighsCDouble::from(newbound) - HighsCDouble::from(oldbound)) * val
+    }
+}
+
+/// `ObjectivePropagation::ObjectiveContributionTree`: the tree of the columns
+/// of one clique partition, by largest contribution first. The C++ holds
+/// references into the propagation object; this holds a pointer to it, so
+/// that a tree lives across bound changes that update the same object.
+struct ObjectiveContributionTree {
+    // SAFETY: the propagation object outlives the tree, which is local.
+    op: *mut ObjectivePropagation,
+    partition: usize,
+}
+
+impl ObjectiveContributionTree {
+    fn new(op: *mut ObjectivePropagation, partition: HighsInt) -> Self {
+        ObjectiveContributionTree { op, partition: partition as usize }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn op<'a>(&self) -> &'a mut ObjectivePropagation {
+        // SAFETY: see the field.
+        unsafe { &mut *self.op }
+    }
+}
+
+impl RbTree for ObjectiveContributionTree {
+    type Key = (f64, HighsInt);
+    type Link = HighsInt;
+
+    fn root_node(&self) -> HighsInt {
+        self.op().contribution_partition_sets[self.partition].0
+    }
+    fn set_root_node(&mut self, root: HighsInt) {
+        self.op().contribution_partition_sets[self.partition].0 = root
+    }
+    fn get_rb_tree_links(&self, node: HighsInt) -> &RbTreeLinks<HighsInt> {
+        &self.op().objective_lower_contributions[node as usize].links
+    }
+    fn get_rb_tree_links_mut(&mut self, node: HighsInt) -> &mut RbTreeLinks<HighsInt> {
+        &mut self.op().objective_lower_contributions[node as usize].links
+    }
+    fn get_key(&self, node: HighsInt) -> (f64, HighsInt) {
+        let c = &self.op().objective_lower_contributions[node as usize];
+        (-c.contribution, c.col)
+    }
+    fn cached_first(&self) -> Option<HighsInt> {
+        Some(self.op().contribution_partition_sets[self.partition].1)
+    }
+    fn set_cached_first(&mut self, first: HighsInt) {
+        self.op().contribution_partition_sets[self.partition].1 = first
     }
 }
