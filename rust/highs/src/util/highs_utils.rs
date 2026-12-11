@@ -479,3 +479,19 @@ pub fn word_is_finite_double(word: &str, value: &mut f64) -> HighsInt {
     }
     kDoubleStatusIllegal
 }
+
+/// `doubleUserDataNotNull`: a NULL pointer is `None`. Added by mip-cuts in
+/// util's file by agreement.
+pub fn double_user_data_not_null(log_options: &HighsLogOptions, user_data: Option<&[f64]>, name: &str) -> bool {
+    let mut null_data = false;
+    if user_data.is_none() {
+        crate::io::highs_io::highs_log_user(
+            log_options,
+            crate::lp_data::h_const::HighsLogType::kError,
+            &format!("User-supplied {name} are NULL\n"),
+        );
+        null_data = true;
+    }
+    debug_assert!(!null_data);
+    null_data
+}

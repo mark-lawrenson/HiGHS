@@ -37,6 +37,135 @@ use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 use crate::util::highs_timer::HighsTimer;
 
 pub use crate::lp_data::highs::{HIGHS_GITHASH, HIGHS_VERSION_MAJOR, HIGHS_VERSION_MINOR, HIGHS_VERSION_PATCH};
+use crate::lp_data::highs_lp_utils::{
+    append_cols_to_lp_vectors, append_rows_to_lp_vectors, assess_bounds, assess_costs, change_lp_col_bounds, change_lp_costs,
+    change_lp_integrality, change_lp_matrix_coeff, change_lp_row_bounds, delete_scale,
+};
+use crate::model::highs_hessian_utils::complete_hessian;
+use crate::simplex::simplex_const::{
+    kIllegalMoveValue, kNonbasicFlagFalse, kNonbasicFlagTrue, kNonbasicMoveDn, kNonbasicMoveUp, kNonbasicMoveZe, LpAction,
+};
+use crate::util::highs_sort::{increasing_set_ok, sort_set_data};
+use crate::util::highs_utils::{
+    create_by_mask, create_by_range, create_by_set, data_size, double_user_data_not_null, highs_is_infinity, kIndexCollectionCreateIllegalSetDimension,
+    kIndexCollectionCreateIllegalSetOrder, kIndexCollectionCreateIllegalSetSize, limits, ok, update_out_in_index, HighsIndexCollection,
+};
+
+// deleteBasisEntries, deleteBasisCols and deleteBasisRows (static in
+// HighsInterface.cpp) and analyseSetCreateError (static in Highs.cpp): ported
+// by mip-cuts in api's file by agreement.
+
+fn delete_basis_entries(
+    status: &mut Vec<HighsBasisStatus>,
+    deleted_basic: &mut bool,
+    deleted_nonbasic: &mut bool,
+    index_collection: &HighsIndexCollection,
+    entry_dim: HighsInt,
+) {
+    debug_assert!(ok(index_collection));
+    debug_assert!(entry_dim as usize == status.len());
+    let mut from_k: HighsInt = 0;
+    let mut to_k: HighsInt = 0;
+    limits(index_collection, &mut from_k, &mut to_k);
+    if from_k > to_k {
+        return;
+    }
+
+    let mut delete_from_entry: HighsInt = 0;
+    let mut delete_to_entry: HighsInt = 0;
+    let mut keep_from_entry: HighsInt = 0;
+    let mut keep_to_entry: HighsInt = -1;
+    let mut current_set_entry: HighsInt = 0;
+    let mut new_num_entry: HighsInt = 0;
+    *deleted_basic = false;
+    *deleted_nonbasic = false;
+    for k in from_k..=to_k {
+        update_out_in_index(
+            index_collection,
+            &mut delete_from_entry,
+            &mut delete_to_entry,
+            &mut keep_from_entry,
+            &mut keep_to_entry,
+            &mut current_set_entry,
+        );
+        // Account for the initial entries being kept
+        if k == from_k {
+            new_num_entry = delete_from_entry;
+        }
+        // Identify whether a basic or a nonbasic entry has been deleted
+        for entry in delete_from_entry..=delete_to_entry {
+            if status[entry as usize] == HighsBasisStatus::kBasic {
+                *deleted_basic = true;
+            } else {
+                *deleted_nonbasic = true;
+            }
+        }
+        if delete_to_entry >= entry_dim - 1 {
+            break;
+        }
+        for entry in keep_from_entry..=keep_to_entry {
+            status[new_num_entry as usize] = status[entry as usize];
+            new_num_entry += 1;
+        }
+        if keep_to_entry >= entry_dim - 1 {
+            break;
+        }
+    }
+    status.truncate(new_num_entry as usize);
+}
+
+fn delete_basis_cols(basis: &mut HighsBasis, index_collection: &HighsIndexCollection, original_num_col: HighsInt) {
+    let mut deleted_basic = false;
+    let mut deleted_nonbasic = false;
+    delete_basis_entries(&mut basis.col_status, &mut deleted_basic, &mut deleted_nonbasic, index_collection, original_num_col);
+    if deleted_basic {
+        basis.valid = false;
+    }
+}
+
+fn delete_basis_rows(basis: &mut HighsBasis, index_collection: &HighsIndexCollection, original_num_row: HighsInt) {
+    let mut deleted_basic = false;
+    let mut deleted_nonbasic = false;
+    delete_basis_entries(&mut basis.row_status, &mut deleted_basic, &mut deleted_nonbasic, index_collection, original_num_row);
+    if deleted_nonbasic {
+        basis.valid = false;
+    }
+}
+
+fn analyse_set_create_error(
+    log_options: &HighsLogOptions,
+    method: &str,
+    create_error: HighsInt,
+    ordered: bool,
+    num_set_entries: HighsInt,
+    set: &[HighsInt],
+    dimension: HighsInt,
+) -> HighsStatus {
+    if create_error == kIndexCollectionCreateIllegalSetSize {
+        highs_log_user(log_options, HighsLogType::kError, &format!("Set supplied to Highs::{method} has illegal size of {num_set_entries}\n"));
+    } else if create_error == kIndexCollectionCreateIllegalSetOrder {
+        if ordered {
+            // Creating an index_collection data structure for the set
+            // includes a test that the indices increase strictly. If this
+            // is not the case then, since an increasing set was created
+            // locally, it must contain duplicate entries. return with an
+            // error
+            highs_log_user(log_options, HighsLogType::kError, &format!("Set supplied to Highs::{method} contains duplicate entries\n"));
+        } else {
+            highs_log_user(log_options, HighsLogType::kError, &format!("Set supplied to Highs::{method} not ordered\n"));
+        }
+    } else if create_error < 0 {
+        let illegal_set_index = -1 - create_error;
+        let illegal_set_entry = set[illegal_set_index as usize];
+        highs_log_user(
+            log_options,
+            HighsLogType::kError,
+            &format!("Set supplied to Highs::{method} has entry {illegal_set_index} of {illegal_set_entry} out of range [0, {dimension})\n"),
+        );
+    }
+    debug_assert!(create_error != kIndexCollectionCreateIllegalSetDimension);
+    HighsStatus::kError
+}
 
 /// The members of the C++ `Highs`. `callback_.highs`, `ekk_instance_.options_` and
 /// `.timer_` point into this struct. The C++ constructor sets `callback_(this)`;
@@ -1371,27 +1500,113 @@ impl Highs {
     }
 
     pub fn change_objective_sense(&mut self, sense: ObjSense) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if !(sense == ObjSense::kMinimize || sense == ObjSense::kMaximize) {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "changeObjectiveSense: sense is not minimize or maximize\n");
+            return HighsStatus::kError;
+        }
+        if (sense == ObjSense::kMinimize) != (self.model_.lp_.sense_ == ObjSense::kMinimize) {
+            self.model_.lp_.sense_ = sense;
+            // Nontrivial change
+            self.clear_derived_model_properties();
+            self.invalidate_model_status_solution_and_info();
+        }
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn change_objective_offset(&mut self, offset: f64) -> HighsStatus {
-        todo!()
+        self.log_header();
+        // Update the objective value
+        self.info_.objective_function_value += offset - self.model_.lp_.offset_;
+        self.model_.lp_.offset_ = offset;
+        self.presolved_model_.lp_.offset_ += offset;
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn change_col_integrality(&mut self, col: HighsInt, integrality: HighsVarType) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.change_cols_integrality_by_set(1, &[col], &[integrality])
     }
 
     pub fn change_cols_integrality_by_range(&mut self, from_col: HighsInt, to_col: HighsInt, integrality: &[HighsVarType]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if from_col <= to_col && integrality.is_empty() {
+            return self.null_argument_error("changeColsIntegrality", "integrality");
+        }
+        self.clear_presolve();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_range(&mut index_collection, from_col, to_col, self.model_.lp_.num_col_);
+        if create_error != 0 {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!(
+                    "Interval [{}, {}] supplied to Highs::changeColsIntegrality is out of range [0, {})\n",
+                    from_col, to_col, self.model_.lp_.num_col_
+                ),
+            );
+            return HighsStatus::kError;
+        }
+        let call_status = self.change_integrality_interface(&mut index_collection, integrality);
+        let mut return_status = HighsStatus::kOk;
+        return_status = interpret_call_status(&self.options_.log_options, call_status, return_status, "changeIntegrality");
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_cols_integrality_by_set(&mut self, num_set_entries: HighsInt, set: &[HighsInt], integrality: &[HighsVarType]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_set_entries < 0 {
+            return self.negative_argument_error("changeColsIntegrality", "num_set_entries");
+        }
+        if num_set_entries == 0 {
+            return HighsStatus::kOk;
+        }
+        if set.is_empty() {
+            return self.null_argument_error("changeColsIntegrality", "set");
+        }
+        if integrality.is_empty() {
+            return self.null_argument_error("changeColsIntegrality", "integrality");
+        }
+        self.clear_presolve();
+        // Ensure that the set and data are in ascending order
+        let n = num_set_entries as usize;
+        let mut local_integrality: Vec<HighsVarType> = integrality[..n].to_vec();
+        let mut local_set: Vec<HighsInt> = set[..n].to_vec();
+        sort_set_data(num_set_entries, &mut local_set, &[integrality], &mut [&mut local_integrality[..]]);
+        let mut index_collection = HighsIndexCollection::default();
+        let num_col = self.model_.lp_.num_col_;
+        let create_error = create_by_set(&mut index_collection, num_set_entries, &local_set, num_col);
+        if create_error != 0 {
+            return analyse_set_create_error(&self.options_.log_options, "changeColsIntegrality", create_error, true, num_set_entries, &local_set, num_col);
+        }
+        let return_status = self.change_integrality_interface(&mut index_collection, &local_integrality);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_cols_integrality_by_mask(&mut self, mask: &[HighsInt], integrality: &[HighsVarType]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let num_col = self.model_.lp_.num_col_;
+        if num_col != 0 && mask.is_empty() {
+            return self.null_argument_error("changeColsIntegrality", "mask");
+        }
+        if num_col != 0 && integrality.is_empty() {
+            return self.null_argument_error("changeColsIntegrality", "integrality");
+        }
+        self.clear_presolve();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_mask(&mut index_collection, mask, num_col);
+        debug_assert!(create_error == 0);
+        let return_status = self.change_integrality_interface(&mut index_collection, integrality);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn clear_integrality(&mut self) -> HighsStatus {
@@ -1399,55 +1614,305 @@ impl Highs {
     }
 
     pub fn change_col_cost(&mut self, col: HighsInt, cost: f64) -> HighsStatus {
-        todo!()
+        self.change_cols_cost_by_set(1, &[col], &[cost])
     }
 
     pub fn change_cols_cost_by_range(&mut self, from_col: HighsInt, to_col: HighsInt, cost: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if from_col <= to_col && cost.is_empty() {
+            return self.null_argument_error("changeColsCost", "cost");
+        }
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_range(&mut index_collection, from_col, to_col, self.model_.lp_.num_col_);
+        if create_error != 0 {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Interval [{}, {}] supplied to Highs::changeColsCost is out of range [0, {})\n", from_col, to_col, self.model_.lp_.num_col_),
+            );
+            return HighsStatus::kError;
+        }
+        let return_status = self.change_costs_interface(&mut index_collection, cost);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_cols_cost_by_set(&mut self, num_set_entries: HighsInt, set: &[HighsInt], cost: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_set_entries < 0 {
+            return self.negative_argument_error("changeColsCost", "num_set_entries");
+        }
+        if num_set_entries == 0 {
+            return HighsStatus::kOk;
+        }
+        if set.is_empty() {
+            return self.null_argument_error("changeColsCost", "set");
+        }
+        if cost.is_empty() {
+            return self.null_argument_error("changeColsCost", "cost");
+        }
+        // Check for NULL data in "set" version of changeColsCost since
+        // values are sorted with set
+        if double_user_data_not_null(&self.options_.log_options, Some(cost), "column costs") {
+            return HighsStatus::kError;
+        }
+        self.clear_derived_model_properties();
+        // Ensure that the set and data are in ascending order
+        let n = num_set_entries as usize;
+        let mut local_cost: Vec<f64> = cost[..n].to_vec();
+        let mut local_set: Vec<HighsInt> = set[..n].to_vec();
+        sort_set_data(num_set_entries, &mut local_set, &[cost], &mut [&mut local_cost[..]]);
+        let mut index_collection = HighsIndexCollection::default();
+        let num_col = self.model_.lp_.num_col_;
+        let create_error = create_by_set(&mut index_collection, num_set_entries, &local_set, num_col);
+        if create_error != 0 {
+            return analyse_set_create_error(&self.options_.log_options, "changeColsCost", create_error, true, num_set_entries, &local_set, num_col);
+        }
+        let return_status = self.change_costs_interface(&mut index_collection, &local_cost);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_cols_cost_by_mask(&mut self, mask: &[HighsInt], cost: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let num_col = self.model_.lp_.num_col_;
+        if num_col != 0 && mask.is_empty() {
+            return self.null_argument_error("changeColsCost", "mask");
+        }
+        if num_col != 0 && cost.is_empty() {
+            return self.null_argument_error("changeColsCost", "cost");
+        }
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_mask(&mut index_collection, mask, num_col);
+        debug_assert!(create_error == 0);
+        let return_status = self.change_costs_interface(&mut index_collection, cost);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_col_bounds(&mut self, col: HighsInt, lower: f64, upper: f64) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.change_cols_bounds_by_set(1, &[col], &[lower], &[upper])
     }
 
     pub fn change_cols_bounds_by_range(&mut self, from_col: HighsInt, to_col: HighsInt, lower: &[f64], upper: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if from_col <= to_col && lower.is_empty() {
+            return self.null_argument_error("changeColsBounds", "lower");
+        }
+        if from_col <= to_col && upper.is_empty() {
+            return self.null_argument_error("changeColsBounds", "upper");
+        }
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_range(&mut index_collection, from_col, to_col, self.model_.lp_.num_col_);
+        if create_error != 0 {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Interval [{}, {}] supplied to Highs::changeColsBounds is out of range [0, {})\n", from_col, to_col, self.model_.lp_.num_col_),
+            );
+            return HighsStatus::kError;
+        }
+        let return_status = self.change_col_bounds_interface(&mut index_collection, lower, upper);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_cols_bounds_by_set(&mut self, num_set_entries: HighsInt, set: &[HighsInt], lower: &[f64], upper: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_set_entries < 0 {
+            return self.negative_argument_error("changeColsBounds", "num_set_entries");
+        }
+        if num_set_entries == 0 {
+            return HighsStatus::kOk;
+        }
+        if set.is_empty() {
+            return self.null_argument_error("changeColsBounds", "set");
+        }
+        if lower.is_empty() {
+            return self.null_argument_error("changeColsBounds", "lower");
+        }
+        if upper.is_empty() {
+            return self.null_argument_error("changeColsBounds", "upper");
+        }
+        self.clear_derived_model_properties();
+        // Ensure that the set and data are in ascending order
+        let n = num_set_entries as usize;
+        let mut local_lower: Vec<f64> = lower[..n].to_vec();
+        let mut local_upper: Vec<f64> = upper[..n].to_vec();
+        let mut local_set: Vec<HighsInt> = set[..n].to_vec();
+        sort_set_data(num_set_entries, &mut local_set, &[lower, upper], &mut [&mut local_lower[..], &mut local_upper[..]]);
+        let mut index_collection = HighsIndexCollection::default();
+        let num_col = self.model_.lp_.num_col_;
+        let create_error = create_by_set(&mut index_collection, num_set_entries, &local_set, num_col);
+        if create_error != 0 {
+            return analyse_set_create_error(&self.options_.log_options, "changeColsBounds", create_error, true, num_set_entries, &local_set, num_col);
+        }
+        let return_status = self.change_col_bounds_interface(&mut index_collection, &local_lower, &local_upper);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_cols_bounds_by_mask(&mut self, mask: &[HighsInt], lower: &[f64], upper: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let num_col = self.model_.lp_.num_col_;
+        if num_col != 0 && mask.is_empty() {
+            return self.null_argument_error("changeColsBounds", "mask");
+        }
+        if num_col != 0 && lower.is_empty() {
+            return self.null_argument_error("changeColsBounds", "lower");
+        }
+        if num_col != 0 && upper.is_empty() {
+            return self.null_argument_error("changeColsBounds", "upper");
+        }
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_mask(&mut index_collection, mask, num_col);
+        debug_assert!(create_error == 0);
+        let return_status = self.change_col_bounds_interface(&mut index_collection, lower, upper);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_row_bounds(&mut self, row: HighsInt, lower: f64, upper: f64) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.change_rows_bounds_by_set(1, &[row], &[lower], &[upper])
     }
 
     pub fn change_rows_bounds_by_range(&mut self, from_row: HighsInt, to_row: HighsInt, lower: &[f64], upper: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if from_row <= to_row && lower.is_empty() {
+            return self.null_argument_error("changeRowsBounds", "lower");
+        }
+        if from_row <= to_row && upper.is_empty() {
+            return self.null_argument_error("changeRowsBounds", "upper");
+        }
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_range(&mut index_collection, from_row, to_row, self.model_.lp_.num_row_);
+        if create_error != 0 {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Interval [{}, {}] supplied to Highs::changeRowsBounds is out of range [0, {})\n", from_row, to_row, self.model_.lp_.num_row_),
+            );
+            return HighsStatus::kError;
+        }
+        let return_status = self.change_row_bounds_interface(&mut index_collection, lower, upper);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_rows_bounds_by_set(&mut self, num_set_entries: HighsInt, set: &[HighsInt], lower: &[f64], upper: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_set_entries < 0 {
+            return self.negative_argument_error("changeRowsBounds", "num_set_entries");
+        }
+        if num_set_entries == 0 {
+            return HighsStatus::kOk;
+        }
+        if set.is_empty() {
+            return self.null_argument_error("changeRowsBounds", "set");
+        }
+        if lower.is_empty() {
+            return self.null_argument_error("changeRowsBounds", "lower");
+        }
+        if upper.is_empty() {
+            return self.null_argument_error("changeRowsBounds", "upper");
+        }
+        self.clear_derived_model_properties();
+        // Ensure that the set and data are in ascending order
+        let n = num_set_entries as usize;
+        let mut local_lower: Vec<f64> = lower[..n].to_vec();
+        let mut local_upper: Vec<f64> = upper[..n].to_vec();
+        let mut local_set: Vec<HighsInt> = set[..n].to_vec();
+        sort_set_data(num_set_entries, &mut local_set, &[lower, upper], &mut [&mut local_lower[..], &mut local_upper[..]]);
+        let mut index_collection = HighsIndexCollection::default();
+        let num_row = self.model_.lp_.num_row_;
+        let create_error = create_by_set(&mut index_collection, num_set_entries, &local_set, num_row);
+        if create_error != 0 {
+            return analyse_set_create_error(&self.options_.log_options, "changeRowsBounds", create_error, true, num_set_entries, &local_set, num_row);
+        }
+        let return_status = self.change_row_bounds_interface(&mut index_collection, &local_lower, &local_upper);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_rows_bounds_by_mask(&mut self, mask: &[HighsInt], lower: &[f64], upper: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let num_row = self.model_.lp_.num_row_;
+        if num_row != 0 && mask.is_empty() {
+            return self.null_argument_error("changeRowsBounds", "mask");
+        }
+        if num_row != 0 && lower.is_empty() {
+            return self.null_argument_error("changeRowsBounds", "lower");
+        }
+        if num_row != 0 && upper.is_empty() {
+            return self.null_argument_error("changeRowsBounds", "upper");
+        }
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_mask(&mut index_collection, mask, num_row);
+        debug_assert!(create_error == 0);
+        let return_status = self.change_row_bounds_interface(&mut index_collection, lower, upper);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn change_coeff(&mut self, row: HighsInt, col: HighsInt, value: f64) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if row < 0 || row >= self.model_.lp_.num_row_ {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Row {} supplied to Highs::changeCoeff is not in the range [0, {}]\n", row, self.model_.lp_.num_row_),
+            );
+            return HighsStatus::kError;
+        }
+        if col < 0 || col >= self.model_.lp_.num_col_ {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Col {} supplied to Highs::changeCoeff is not in the range [0, {}]\n", col, self.model_.lp_.num_col_),
+            );
+            return HighsStatus::kError;
+        }
+        let abs_value = value.abs();
+        if abs_value >= self.options_.large_matrix_value {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!(
+                    "|Value| of {} supplied to Highs::changeCoeff is greater than {}\n",
+                    c_format_g(abs_value, 6),
+                    c_format_g(self.options_.large_matrix_value, 6)
+                ),
+            );
+            return HighsStatus::kError;
+        }
+        let call_status = self.change_coeff_interface(row, col, value);
+        self.return_from_highs(call_status)
     }
 
     pub fn set_matrix_format(&mut self, desired_format: MatrixFormat) -> HighsStatus {
@@ -1455,27 +1920,110 @@ impl Highs {
     }
 
     pub fn add_col(&mut self, cost: f64, lower: f64, upper: f64, num_new_nz: HighsInt, indices: &[HighsInt], values: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let starts: HighsInt = 0;
+        self.add_cols(1, &[cost], &[lower], &[upper], num_new_nz, &[starts], indices, values)
     }
 
     pub fn add_cols(&mut self, num_new_col: HighsInt, cost: &[f64], lower: &[f64], upper: &[f64], num_new_nz: HighsInt, starts: &[HighsInt], indices: &[HighsInt], values: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_new_col < 0 {
+            return self.negative_argument_error("addCols", "num_new_col");
+        }
+        if num_new_nz < 0 {
+            return self.negative_argument_error("addCols", "num_new_nz");
+        }
+        if num_new_col == 0 {
+            return HighsStatus::kOk;
+        }
+        if cost.is_empty() {
+            return self.null_argument_error("addCols", "costs");
+        }
+        if lower.is_empty() {
+            return self.null_argument_error("addCols", "lower_bounds");
+        }
+        if upper.is_empty() {
+            return self.null_argument_error("addCols", "upper_bounds");
+        }
+        if num_new_nz != 0 {
+            if starts.is_empty() {
+                return self.null_argument_error("addCols", "starts");
+            }
+            if indices.is_empty() {
+                return self.null_argument_error("addCols", "indices");
+            }
+            if values.is_empty() {
+                return self.null_argument_error("addCols", "values");
+            }
+        }
+        let mut return_status = HighsStatus::kOk;
+        self.clear_derived_model_properties();
+        let call_status = self.add_cols_interface(num_new_col, cost, lower, upper, num_new_nz, starts, indices, values);
+        return_status = interpret_call_status(&self.options_.log_options, call_status, return_status, "addCols");
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
+    /// `addVar(lower = 0, upper = kHighsInf)`, inline in Highs.h.
     pub fn add_var(&mut self, lower: f64, upper: f64) -> HighsStatus {
-        todo!()
+        self.add_vars(1, &[lower], &[upper])
     }
 
     pub fn add_vars(&mut self, num_new_var: HighsInt, lower: &[f64], upper: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let return_status = HighsStatus::kOk;
+        // Avoid touching entry [0] of a vector of size 0
+        if num_new_var <= 0 {
+            return self.return_from_highs(return_status);
+        }
+        let cost: Vec<f64> = vec![0.0; num_new_var as usize];
+        self.add_cols(num_new_var, &cost, lower, upper, 0, &[], &[], &[])
     }
 
     pub fn add_row(&mut self, lower: f64, upper: f64, num_new_nz: HighsInt, indices: &[HighsInt], values: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let starts: HighsInt = 0;
+        self.add_rows(1, &[lower], &[upper], num_new_nz, &[starts], indices, values)
     }
 
     pub fn add_rows(&mut self, num_new_row: HighsInt, lower: &[f64], upper: &[f64], num_new_nz: HighsInt, starts: &[HighsInt], indices: &[HighsInt], values: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_new_row < 0 {
+            return self.negative_argument_error("addRows", "num_new_row");
+        }
+        if num_new_nz < 0 {
+            return self.negative_argument_error("addRows", "num_new_nz");
+        }
+        if num_new_row == 0 {
+            return HighsStatus::kOk;
+        }
+        if lower.is_empty() {
+            return self.null_argument_error("addRows", "lower_bounds");
+        }
+        if upper.is_empty() {
+            return self.null_argument_error("addRows", "upper_bounds");
+        }
+        if num_new_nz != 0 {
+            if starts.is_empty() {
+                return self.null_argument_error("addRows", "starts");
+            }
+            if indices.is_empty() {
+                return self.null_argument_error("addRows", "indices");
+            }
+            if values.is_empty() {
+                return self.null_argument_error("addRows", "values");
+            }
+        }
+        let mut return_status = HighsStatus::kOk;
+        self.clear_derived_model_properties();
+        let call_status = self.add_rows_interface(num_new_row, lower, upper, num_new_nz, starts, indices, values);
+        return_status = interpret_call_status(&self.options_.log_options, call_status, return_status, "addRows");
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.return_from_highs(return_status)
     }
 
     pub fn ensure_colwise(&mut self) -> HighsStatus {
@@ -1487,39 +2035,980 @@ impl Highs {
     }
 
     pub fn delete_cols_by_range(&mut self, from_col: HighsInt, to_col: HighsInt) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_range(&mut index_collection, from_col, to_col, self.model_.lp_.num_col_);
+        if create_error != 0 {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Interval [{}, {}] supplied to Highs::deleteCols is out of range [0, {})\n", from_col, to_col, self.model_.lp_.num_col_),
+            );
+            return HighsStatus::kError;
+        }
+        self.delete_cols_interface(&mut index_collection);
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn delete_cols_by_set(&mut self, num_set_entries: HighsInt, set: &[HighsInt]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_set_entries < 0 {
+            return self.negative_argument_error("deleteCols", "num_set_entries");
+        }
+        if num_set_entries == 0 {
+            return HighsStatus::kOk;
+        }
+        if set.is_empty() {
+            return self.null_argument_error("deleteCols", "set");
+        }
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let num_col = self.model_.lp_.num_col_;
+        let create_error = create_by_set(&mut index_collection, num_set_entries, set, num_col);
+        if create_error != 0 {
+            return analyse_set_create_error(&self.options_.log_options, "deleteCols", create_error, false, num_set_entries, set, num_col);
+        }
+        self.delete_cols_interface(&mut index_collection);
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn delete_cols_by_mask(&mut self, mask: &mut [HighsInt]) -> HighsStatus {
-        todo!()
-    }
-
-    pub fn delete_vars_by_range(&mut self, from_var: HighsInt, to_var: HighsInt) -> HighsStatus {
-        todo!()
-    }
-
-    pub fn delete_vars_by_set(&mut self, num_set_entries: HighsInt, set: &[HighsInt]) -> HighsStatus {
-        todo!()
-    }
-
-    pub fn delete_vars_by_mask(&mut self, mask: &mut [HighsInt]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if self.model_.lp_.num_col_ != 0 && mask.is_empty() {
+            return self.null_argument_error("deleteCols", "mask");
+        }
+        self.clear_derived_model_properties();
+        let original_num_col = self.model_.lp_.num_col_;
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_mask(&mut index_collection, mask, original_num_col);
+        debug_assert!(create_error == 0);
+        self.delete_cols_interface(&mut index_collection);
+        for i_col in 0..original_num_col as usize {
+            mask[i_col] = index_collection.mask_[i_col];
+        }
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn delete_rows_by_range(&mut self, from_row: HighsInt, to_row: HighsInt) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_range(&mut index_collection, from_row, to_row, self.model_.lp_.num_row_);
+        if create_error != 0 {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Interval [{}, {}] supplied to Highs::deleteRows is out of range [0, {})\n", from_row, to_row, self.model_.lp_.num_row_),
+            );
+            return HighsStatus::kError;
+        }
+        self.delete_rows_interface(&mut index_collection);
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn delete_rows_by_set(&mut self, num_set_entries: HighsInt, set: &[HighsInt]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_set_entries < 0 {
+            return self.negative_argument_error("deleteRows", "num_set_entries");
+        }
+        if num_set_entries == 0 {
+            return HighsStatus::kOk;
+        }
+        if set.is_empty() {
+            return self.null_argument_error("deleteRows", "set");
+        }
+        self.clear_derived_model_properties();
+        let mut index_collection = HighsIndexCollection::default();
+        let num_row = self.model_.lp_.num_row_;
+        let create_error = create_by_set(&mut index_collection, num_set_entries, set, num_row);
+        if create_error != 0 {
+            return analyse_set_create_error(&self.options_.log_options, "deleteRows", create_error, false, num_set_entries, set, num_row);
+        }
+        self.delete_rows_interface(&mut index_collection);
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn delete_rows_by_mask(&mut self, mask: &mut [HighsInt]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if self.model_.lp_.num_row_ != 0 && mask.is_empty() {
+            return self.null_argument_error("deleteRows", "mask");
+        }
+        self.clear_derived_model_properties();
+        let original_num_row = self.model_.lp_.num_row_;
+        let mut index_collection = HighsIndexCollection::default();
+        let create_error = create_by_mask(&mut index_collection, mask, original_num_row);
+        debug_assert!(create_error == 0);
+        self.delete_rows_interface(&mut index_collection);
+        for i_row in 0..original_num_row as usize {
+            mask[i_row] = index_collection.mask_[i_row];
+        }
+        self.return_from_highs(HighsStatus::kOk)
+    }
+
+    pub fn delete_vars_by_range(&mut self, from_var: HighsInt, to_var: HighsInt) -> HighsStatus {
+        self.delete_cols_by_range(from_var, to_var)
+    }
+
+    pub fn delete_vars_by_set(&mut self, num_set_entries: HighsInt, set: &[HighsInt]) -> HighsStatus {
+        self.delete_cols_by_set(num_set_entries, set)
+    }
+
+    pub fn delete_vars_by_mask(&mut self, mask: &mut [HighsInt]) -> HighsStatus {
+        self.delete_cols_by_mask(mask)
+    }
+
+    // The model-change helpers of HighsInterface.cpp: addColsInterface,
+    // addRowsInterface, deleteColsInterface, deleteRowsInterface,
+    // changeIntegralityInterface, changeCostsInterface, feasibleWrtBounds,
+    // changeColBoundsInterface, changeRowBoundsInterface, changeCoeffInterface,
+    // setNonbasicStatusInterface, appendNonbasicColsToBasisInterface and
+    // appendBasicRowsToBasisInterface. Ported by mip-cuts in api's file by
+    // agreement. A NULL pointer of the C++ is an empty slice.
+
+    pub fn add_cols_interface(
+        &mut self,
+        ext_num_new_col: HighsInt,
+        ext_col_cost: &[f64],
+        ext_col_lower: &[f64],
+        ext_col_upper: &[f64],
+        ext_num_new_nz: HighsInt,
+        ext_a_start: &[HighsInt],
+        ext_a_index: &[HighsInt],
+        ext_a_value: &[f64],
+    ) -> HighsStatus {
+        let mut return_status = HighsStatus::kOk;
+        if ext_num_new_col < 0 {
+            return HighsStatus::kError;
+        }
+        if ext_num_new_nz < 0 {
+            return HighsStatus::kError;
+        }
+        if ext_num_new_col == 0 {
+            return HighsStatus::kOk;
+        }
+
+        // Check that if nonzeros are to be added then the model has a positive
+        // number of rows
+        if self.model_.lp_.num_row_ <= 0 && ext_num_new_nz > 0 {
+            return HighsStatus::kError;
+        }
+
+        // Record the new number of columns
+        let lp_num_col = self.model_.lp_.num_col_;
+        let new_num_col = lp_num_col + ext_num_new_col;
+
+        let mut index_collection = HighsIndexCollection::default();
+        index_collection.dimension_ = ext_num_new_col;
+        index_collection.is_interval_ = true;
+        index_collection.from_ = 0;
+        index_collection.to_ = ext_num_new_col - 1;
+
+        // Take a copy of the cost and bounds that can be normalised
+        let n = ext_num_new_col as usize;
+        let mut local_col_cost: Vec<f64> = ext_col_cost[..n].to_vec();
+        let mut local_col_lower: Vec<f64> = ext_col_lower[..n].to_vec();
+        let mut local_col_upper: Vec<f64> = ext_col_upper[..n].to_vec();
+
+        let mut local_has_infinite_cost = false;
+        let options = &self.options_;
+        return_status = interpret_call_status(
+            &options.log_options,
+            assess_costs(options, lp_num_col, &index_collection, &mut local_col_cost, &mut local_has_infinite_cost, options.infinite_cost),
+            return_status,
+            "assessCosts",
+        );
+        if return_status == HighsStatus::kError {
+            return return_status;
+        }
+        // Assess the column bounds
+        return_status = interpret_call_status(
+            &options.log_options,
+            assess_bounds(options, "Col", lp_num_col, &index_collection, &mut local_col_lower, &mut local_col_upper, options.infinite_bound, None, None),
+            return_status,
+            "assessBounds",
+        );
+        if return_status == HighsStatus::kError {
+            return return_status;
+        }
+        // Form a column-wise HighsSparseMatrix of the new matrix columns so
+        // that is easy to handle and, if there are nonzeros, it can be
+        // normalised
+        let mut local_a_matrix = HighsSparseMatrix::default();
+        local_a_matrix.name_ = "local_a_matrix".to_string();
+        local_a_matrix.num_col_ = ext_num_new_col;
+        local_a_matrix.num_row_ = self.model_.lp_.num_row_;
+        local_a_matrix.format_ = MatrixFormat::kColwise;
+        if ext_num_new_nz != 0 {
+            let nnz = ext_num_new_nz as usize;
+            local_a_matrix.start_ = ext_a_start[..n].to_vec();
+            local_a_matrix.start_.resize(n + 1, 0);
+            local_a_matrix.start_[n] = ext_num_new_nz;
+            local_a_matrix.index_ = ext_a_index[..nnz].to_vec();
+            local_a_matrix.value_ = ext_a_value[..nnz].to_vec();
+            let sum_duplicates = false;
+            // Assess the matrix rows
+            return_status = interpret_call_status(
+                &options.log_options,
+                local_a_matrix.assess_with_log_options(&options.log_options, options.small_matrix_value, options.large_matrix_value, sum_duplicates, None, None),
+                return_status,
+                "local_a_matrix.assess",
+            );
+            if return_status == HighsStatus::kError {
+                return return_status;
+            }
+        } else {
+            // No nonzeros so, whether the constraint matrix is column-wise or
+            // row-wise, adding the empty matrix is trivial. Complete the
+            // setup of an empty column-wise HighsSparseMatrix of the new
+            // matrix columns
+            local_a_matrix.start_ = vec![0; n + 1];
+        }
+        debug_assert!(return_status != HighsStatus::kError);
+        // Now that data for new columns has been assessed and no errors can
+        // occur, append the columns to the LP vectors and matrix
+        {
+            let lp = &mut self.model_.lp_;
+            append_cols_to_lp_vectors(lp, ext_num_new_col, &local_col_cost, &local_col_lower, &local_col_upper);
+            lp.a_matrix_.add_cols(&local_a_matrix, None);
+            if lp.scale_.has_scaling {
+                let scale = &mut lp.scale_;
+                // Extend the column scaling factors
+                scale.col.resize(new_num_col as usize, 0.0);
+                for i_col in 0..n {
+                    scale.col[lp_num_col as usize + i_col] = 1.0;
+                }
+                scale.num_col = new_num_col;
+                // Apply the existing row scaling to the new columns
+                local_a_matrix.apply_row_scale(scale);
+                // Consider applying column scaling to the new columns.
+                local_a_matrix.consider_col_scaling(self.options_.allowed_matrix_scale_factor, &mut scale.col[lp_num_col as usize..]);
+            }
+        }
+        // Update the basis corresponding to new nonbasic columns
+        if self.basis_.useful {
+            self.append_nonbasic_cols_to_basis_interface(ext_num_new_col);
+        }
+
+        let lp = &mut self.model_.lp_;
+        // Possibly add blank column names
+        lp.add_col_names("", ext_num_new_col);
+
+        // Increase the number of columns in the LP
+        lp.num_col_ += ext_num_new_col;
+        debug_assert!(lp.legal_dimensions("addCols", &self.options_.log_options));
+
+        // Interpret possible introduction of infinite costs
+        lp.has_infinite_cost_ = lp.has_infinite_cost_ || local_has_infinite_cost;
+        debug_assert!(lp.has_infinite_cost_ == lp.has_infinite_cost(self.options_.infinite_cost));
+
+        // Deduce the consequences of adding new columns
+        self.invalidate_model_status_solution_and_info();
+
+        // Determine any implications for simplex data
+        self.ekk_instance_.add_cols(&self.model_.lp_, &local_a_matrix);
+
+        // Extend any Hessian with zeros on the diagonal
+        if self.model_.hessian_.dim_ != 0 {
+            complete_hessian(self.model_.lp_.num_col_, &mut self.model_.hessian_);
+        }
+        return_status
+    }
+
+    pub fn add_rows_interface(
+        &mut self,
+        ext_num_new_row: HighsInt,
+        ext_row_lower: &[f64],
+        ext_row_upper: &[f64],
+        ext_num_new_nz: HighsInt,
+        ext_ar_start: &[HighsInt],
+        ext_ar_index: &[HighsInt],
+        ext_ar_value: &[f64],
+    ) -> HighsStatus {
+        // addRows is fundamentally different from addCols, since the new
+        // matrix data are held row-wise, so we have to insert data into the
+        // column-wise matrix of the LP.
+        if kExtendInvertWhenAddingRows && self.ekk_instance_.status_.has_nla {
+            self.ekk_instance_.debug_nla_check_invert("Start of Highs::addRowsInterface", kHighsDebugLevelExpensive + 1);
+        }
+        let mut return_status = HighsStatus::kOk;
+        if ext_num_new_row < 0 {
+            return HighsStatus::kError;
+        }
+        if ext_num_new_nz < 0 {
+            return HighsStatus::kError;
+        }
+        if ext_num_new_row == 0 {
+            return HighsStatus::kOk;
+        }
+
+        // Check that if nonzeros are to be added then the model has a positive
+        // number of columns
+        if self.model_.lp_.num_col_ <= 0 && ext_num_new_nz > 0 {
+            return HighsStatus::kError;
+        }
+
+        // Record the new number of rows
+        let lp_num_row = self.model_.lp_.num_row_;
+        let new_num_row = lp_num_row + ext_num_new_row;
+
+        let mut index_collection = HighsIndexCollection::default();
+        index_collection.dimension_ = ext_num_new_row;
+        index_collection.is_interval_ = true;
+        index_collection.from_ = 0;
+        index_collection.to_ = ext_num_new_row - 1;
+        // Take a copy of the bounds that can be normalised
+        let n = ext_num_new_row as usize;
+        let mut local_row_lower: Vec<f64> = ext_row_lower[..n].to_vec();
+        let mut local_row_upper: Vec<f64> = ext_row_upper[..n].to_vec();
+
+        let options = &self.options_;
+        return_status = interpret_call_status(
+            &options.log_options,
+            assess_bounds(options, "Row", lp_num_row, &index_collection, &mut local_row_lower, &mut local_row_upper, options.infinite_bound, None, None),
+            return_status,
+            "assessBounds",
+        );
+        if return_status == HighsStatus::kError {
+            return return_status;
+        }
+        // Form a row-wise HighsSparseMatrix of the new matrix rows so that
+        // is easy to handle and, if there are nonzeros, it can be
+        // normalised
+        let mut local_ar_matrix = HighsSparseMatrix::default();
+        local_ar_matrix.name_ = "local_ar_matrix".to_string();
+        local_ar_matrix.num_col_ = self.model_.lp_.num_col_;
+        local_ar_matrix.num_row_ = ext_num_new_row;
+        local_ar_matrix.format_ = MatrixFormat::kRowwise;
+        if ext_num_new_nz != 0 {
+            let nnz = ext_num_new_nz as usize;
+            local_ar_matrix.start_ = ext_ar_start[..n].to_vec();
+            local_ar_matrix.start_.resize(n + 1, 0);
+            local_ar_matrix.start_[n] = ext_num_new_nz;
+            local_ar_matrix.index_ = ext_ar_index[..nnz].to_vec();
+            local_ar_matrix.value_ = ext_ar_value[..nnz].to_vec();
+            // Assess the matrix columns
+            let sum_duplicates = false;
+            return_status = interpret_call_status(
+                &options.log_options,
+                local_ar_matrix.assess_with_log_options(&options.log_options, options.small_matrix_value, options.large_matrix_value, sum_duplicates, None, None),
+                return_status,
+                "local_ar_matrix.assess",
+            );
+            if return_status == HighsStatus::kError {
+                return return_status;
+            }
+        } else {
+            // No nonzeros so, whether the constraint matrix is row-wise or
+            // column-wise, adding the empty matrix is trivial. Complete the
+            // setup of an empty row-wise HighsSparseMatrix of the new matrix
+            // rows
+            local_ar_matrix.start_ = vec![0; n + 1];
+        }
+        debug_assert!(return_status != HighsStatus::kError);
+        // Now that data for new rows has been assessed and no errors can
+        // occur, append the rows to the LP vectors and matrix
+        {
+            let lp = &mut self.model_.lp_;
+            append_rows_to_lp_vectors(lp, ext_num_new_row, &local_row_lower, &local_row_upper);
+            lp.a_matrix_.add_rows(&local_ar_matrix, None);
+            if lp.scale_.has_scaling {
+                let scale = &mut lp.scale_;
+                // Extend the row scaling factors
+                scale.row.resize(new_num_row as usize, 0.0);
+                for i_row in 0..n {
+                    scale.row[lp_num_row as usize + i_row] = 1.0;
+                }
+                scale.num_row = new_num_row;
+                // Apply the existing column scaling to the new rows
+                local_ar_matrix.apply_col_scale(scale);
+                // Consider applying row scaling to the new rows.
+                local_ar_matrix.consider_row_scaling(self.options_.allowed_matrix_scale_factor, &mut scale.row[lp_num_row as usize..]);
+            }
+        }
+        // Update the basis corresponding to new basic rows
+        if self.basis_.useful {
+            self.append_basic_rows_to_basis_interface(ext_num_new_row);
+        }
+
+        let lp = &mut self.model_.lp_;
+        // Possibly add blank row names
+        lp.add_row_names("", ext_num_new_row);
+
+        // Increase the number of rows in the LP
+        lp.num_row_ += ext_num_new_row;
+        debug_assert!(lp.legal_dimensions("addRows", &self.options_.log_options));
+
+        // Deduce the consequences of adding new rows
+        self.invalidate_model_status_solution_and_info();
+        // Determine any implications for simplex data
+        self.ekk_instance_.add_rows(&self.model_.lp_, &local_ar_matrix);
+
+        return_status
+    }
+
+    pub fn delete_cols_interface(&mut self, index_collection: &mut HighsIndexCollection) {
+        let lp = &mut self.model_.lp_;
+        lp.ensure_colwise();
+
+        // Keep a copy of the original number of columns to check whether
+        // any columns have been removed, and if there is mask to be updated
+        let original_num_col = lp.num_col_;
+
+        lp.delete_cols(index_collection);
+        self.model_.hessian_.delete_cols(index_collection);
+        let lp = &mut self.model_.lp_;
+        // Bail out if no columns were actually deleted
+        if lp.num_col_ == original_num_col {
+            return;
+        }
+
+        debug_assert!(lp.num_col_ < original_num_col);
+
+        // Nontrivial deletion so reset the model_status and update any
+        // Highs basis
+        self.model_status_ = HighsModelStatus::kNotset;
+        if self.basis_.useful {
+            debug_assert!(self.basis_.col_status.len() == original_num_col as usize);
+            // Have a full set of column basis status values, so maintain
+            // them, and only invalidate the basis if a basic column has been
+            // deleted
+            delete_basis_cols(&mut self.basis_, index_collection, original_num_col);
+        } else {
+            debug_assert!(!self.basis_.valid);
+        }
+
+        if lp.scale_.has_scaling {
+            delete_scale(&mut lp.scale_.col, index_collection);
+            lp.scale_.col.resize(lp.num_col_ as usize, 0.0);
+            lp.scale_.num_col = lp.num_col_;
+        }
+        // Deduce the consequences of deleting columns
+        self.invalidate_model_status_solution_and_info();
+
+        // Determine any implications for simplex data
+        self.ekk_instance_.delete_cols(index_collection);
+
+        if index_collection.is_mask_ {
+            // Set the mask values to indicate the new index value of the
+            // remaining columns
+            let mut new_col: HighsInt = 0;
+            for col in 0..original_num_col as usize {
+                if index_collection.mask_[col] == 0 {
+                    index_collection.mask_[col] = new_col;
+                    new_col += 1;
+                } else {
+                    index_collection.mask_[col] = -1;
+                }
+            }
+            debug_assert!(new_col == self.model_.lp_.num_col_);
+        }
+        debug_assert!(self.model_.lp_.legal_dimensions("deleteCols", &self.options_.log_options));
+        self.model_.lp_.col_hash_.name2index.clear();
+    }
+
+    pub fn delete_rows_interface(&mut self, index_collection: &mut HighsIndexCollection) {
+        let lp = &mut self.model_.lp_;
+        lp.ensure_colwise();
+        // Keep a copy of the original number of rows to check whether
+        // any rows have been removed, and if there is mask to be updated
+        let original_num_row = lp.num_row_;
+
+        lp.delete_rows(index_collection);
+        // Bail out if no rows were actually deleted
+        if lp.num_row_ == original_num_row {
+            return;
+        }
+
+        debug_assert!(lp.num_row_ < original_num_row);
+
+        // Nontrivial deletion so reset the model_status and update any
+        // Highs basis
+        self.model_status_ = HighsModelStatus::kNotset;
+        if self.basis_.useful {
+            debug_assert!(self.basis_.row_status.len() == original_num_row as usize);
+            // Have a full set of row basis status values, so maintain them,
+            // and only invalidate the basis if a nonbasic row has been
+            // deleted
+            delete_basis_rows(&mut self.basis_, index_collection, original_num_row);
+        } else {
+            debug_assert!(!self.basis_.valid);
+        }
+
+        if lp.scale_.has_scaling {
+            delete_scale(&mut lp.scale_.row, index_collection);
+            lp.scale_.row.resize(lp.num_row_ as usize, 0.0);
+            lp.scale_.num_row = lp.num_row_;
+        }
+        // Deduce the consequences of deleting rows
+        self.invalidate_model_status_solution_and_info();
+
+        // Determine any implications for simplex data
+        self.ekk_instance_.delete_rows(index_collection);
+        if index_collection.is_mask_ {
+            let mut new_row: HighsInt = 0;
+            for row in 0..original_num_row as usize {
+                if index_collection.mask_[row] == 0 {
+                    index_collection.mask_[row] = new_row;
+                    new_row += 1;
+                } else {
+                    index_collection.mask_[row] = -1;
+                }
+            }
+            debug_assert!(new_row == self.model_.lp_.num_row_);
+        }
+        debug_assert!(self.model_.lp_.legal_dimensions("deleteRows", &self.options_.log_options));
+        self.model_.lp_.row_hash_.name2index.clear();
+    }
+
+    pub fn change_integrality_interface(&mut self, index_collection: &mut HighsIndexCollection, integrality: &[HighsVarType]) -> HighsStatus {
+        let num_integrality = data_size(index_collection);
+        // If a non-positive number of integrality (may) need changing nothing
+        // needs to be done
+        if num_integrality <= 0 {
+            return HighsStatus::kOk;
+        }
+        if integrality.is_empty() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "User-supplied column integrality are NULL\n");
+            debug_assert!(false);
+            return HighsStatus::kError;
+        }
+        // Take a copy of the integrality that can be normalised
+        let local_integrality: Vec<HighsVarType> = integrality[..num_integrality as usize].to_vec();
+        // If changing the integrality for a set of columns, verify that the
+        // set entries are in ascending order
+        if index_collection.is_set_ {
+            debug_assert!(increasing_set_ok(&index_collection.set_, 0, index_collection.dimension_, true));
+        }
+        let return_status = change_lp_integrality(&mut self.model_.lp_, index_collection, &local_integrality, &self.options_);
+        debug_assert!(return_status != HighsStatus::kError);
+        // Deduce the consequences of new integrality
+        self.invalidate_model_status();
+        return_status
+    }
+
+    pub fn change_costs_interface(&mut self, index_collection: &mut HighsIndexCollection, cost: &[f64]) -> HighsStatus {
+        let num_cost = data_size(index_collection);
+        // If a non-positive number of costs (may) need changing nothing needs to
+        // be done
+        if num_cost <= 0 {
+            return HighsStatus::kOk;
+        }
+        if double_user_data_not_null(&self.options_.log_options, if cost.is_empty() { None } else { Some(cost) }, "column costs") {
+            return HighsStatus::kError;
+        }
+        // Take a copy of the cost that can be normalised
+        let mut local_col_cost: Vec<f64> = cost[..num_cost as usize].to_vec();
+        let mut return_status = HighsStatus::kOk;
+        let mut local_has_infinite_cost = false;
+        return_status = interpret_call_status(
+            &self.options_.log_options,
+            assess_costs(&self.options_, 0, index_collection, &mut local_col_cost, &mut local_has_infinite_cost, self.options_.infinite_cost),
+            return_status,
+            "assessCosts",
+        );
+        if return_status == HighsStatus::kError {
+            return return_status;
+        }
+        let lp = &mut self.model_.lp_;
+        change_lp_costs(lp, index_collection, &local_col_cost, self.options_.infinite_cost);
+
+        // Interpret possible introduction of infinite costs
+        lp.has_infinite_cost_ = lp.has_infinite_cost_ || local_has_infinite_cost;
+        debug_assert!(lp.has_infinite_cost_ == lp.has_infinite_cost(self.options_.infinite_cost));
+
+        // Deduce the consequences of new costs
+        self.invalidate_model_status_solution_and_info();
+        // Determine any implications for simplex data
+        self.ekk_instance_.update_status(LpAction::kNewCosts);
+        HighsStatus::kOk
+    }
+
+    /// `feasibleWrtBounds(columns = true)`.
+    pub fn feasible_wrt_bounds(&self, columns: bool) -> bool {
+        if self.info_.primal_solution_status != kSolutionStatusFeasible {
+            return false;
+        }
+        let lp = &self.model_.lp_;
+        let primal_feasibility_tolerance = self.options_.primal_feasibility_tolerance;
+        let value = if columns { &self.solution_.col_value } else { &self.solution_.row_value };
+        let lower = if columns { &lp.col_lower_ } else { &lp.row_lower_ };
+        let upper = if columns { &lp.col_upper_ } else { &lp.row_upper_ };
+        let dim = if columns { lp.num_col_ } else { lp.num_row_ };
+        for i_x in 0..dim as usize {
+            if value[i_x] < lower[i_x] - primal_feasibility_tolerance {
+                return false;
+            }
+            if value[i_x] > upper[i_x] + primal_feasibility_tolerance {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn change_col_bounds_interface(&mut self, index_collection: &mut HighsIndexCollection, col_lower: &[f64], col_upper: &[f64]) -> HighsStatus {
+        let num_col_bounds = data_size(index_collection);
+        // If a non-positive number of costs (may) need changing nothing needs to
+        // be done
+        if num_col_bounds <= 0 {
+            return HighsStatus::kOk;
+        }
+        let mut null_data = false;
+        let lo = if col_lower.is_empty() { None } else { Some(col_lower) };
+        let up = if col_upper.is_empty() { None } else { Some(col_upper) };
+        null_data = double_user_data_not_null(&self.options_.log_options, lo, "column lower bounds") || null_data;
+        null_data = double_user_data_not_null(&self.options_.log_options, up, "column upper bounds") || null_data;
+        if null_data {
+            return HighsStatus::kError;
+        }
+        // Take a copy of the cost that can be normalised
+        let n = num_col_bounds as usize;
+        let mut local_col_lower: Vec<f64> = col_lower[..n].to_vec();
+        let mut local_col_upper: Vec<f64> = col_upper[..n].to_vec();
+        // If changing the bounds for a set of columns, ensure that the
+        // set and data are in ascending order
+        if index_collection.is_set_ {
+            let num = index_collection.set_num_entries_;
+            sort_set_data(num, &mut index_collection.set_, &[col_lower, col_upper], &mut [&mut local_col_lower[..], &mut local_col_upper[..]]);
+        }
+        let mut return_status = HighsStatus::kOk;
+        return_status = interpret_call_status(
+            &self.options_.log_options,
+            assess_bounds(&self.options_, "col", 0, index_collection, &mut local_col_lower, &mut local_col_upper, self.options_.infinite_bound, None, None),
+            return_status,
+            "assessBounds",
+        );
+        if return_status == HighsStatus::kError {
+            return return_status;
+        }
+
+        change_lp_col_bounds(&mut self.model_.lp_, index_collection, &local_col_lower, &local_col_upper);
+        // Update HiGHS basis status and (any) simplex move status of
+        // nonbasic variables whose bounds have changed
+        self.set_nonbasic_status_interface(index_collection, true);
+        // Deduce the consequences of new col bounds
+        if !self.basis_.useful && self.feasible_wrt_bounds(true) {
+            // Retain the solution if there's no basis, and the solution is
+            // feasible
+            self.invalidate_model_status_and_info();
+        } else {
+            // Invalidate the solution
+            self.invalidate_model_status_solution_and_info();
+        }
+        // Determine any implications for simplex data
+        self.ekk_instance_.update_status(LpAction::kNewBounds);
+        return_status
+    }
+
+    pub fn change_row_bounds_interface(&mut self, index_collection: &mut HighsIndexCollection, lower: &[f64], upper: &[f64]) -> HighsStatus {
+        let num_row_bounds = data_size(index_collection);
+        // If a non-positive number of costs (may) need changing nothing needs to
+        // be done
+        if num_row_bounds <= 0 {
+            return HighsStatus::kOk;
+        }
+        let mut null_data = false;
+        let lo = if lower.is_empty() { None } else { Some(lower) };
+        let up = if upper.is_empty() { None } else { Some(upper) };
+        null_data = double_user_data_not_null(&self.options_.log_options, lo, "row lower bounds") || null_data;
+        null_data = double_user_data_not_null(&self.options_.log_options, up, "row upper bounds") || null_data;
+        if null_data {
+            return HighsStatus::kError;
+        }
+        // Take a copy of the cost that can be normalised
+        let n = num_row_bounds as usize;
+        let mut local_row_lower: Vec<f64> = lower[..n].to_vec();
+        let mut local_row_upper: Vec<f64> = upper[..n].to_vec();
+        // If changing the bounds for a set of rows, ensure that the
+        // set and data are in ascending order
+        if index_collection.is_set_ {
+            let num = index_collection.set_num_entries_;
+            sort_set_data(num, &mut index_collection.set_, &[lower, upper], &mut [&mut local_row_lower[..], &mut local_row_upper[..]]);
+        }
+        let mut return_status = HighsStatus::kOk;
+        return_status = interpret_call_status(
+            &self.options_.log_options,
+            assess_bounds(&self.options_, "row", 0, index_collection, &mut local_row_lower, &mut local_row_upper, self.options_.infinite_bound, None, None),
+            return_status,
+            "assessBounds",
+        );
+        if return_status == HighsStatus::kError {
+            return return_status;
+        }
+
+        change_lp_row_bounds(&mut self.model_.lp_, index_collection, &local_row_lower, &local_row_upper);
+        // Update HiGHS basis status and (any) simplex move status of
+        // nonbasic variables whose bounds have changed
+        self.set_nonbasic_status_interface(index_collection, false);
+        // Deduce the consequences of new row bounds
+        if !self.basis_.useful && self.feasible_wrt_bounds(false) {
+            // Retain the solution if there's no basis, and the solution is
+            // feasible
+            self.invalidate_model_status_and_info();
+        } else {
+            // Invalidate the solution
+            self.invalidate_model_status_solution_and_info();
+        }
+        // Determine any implications for simplex data
+        self.ekk_instance_.update_status(LpAction::kNewBounds);
+        return_status
+    }
+
+    /// Change a single coefficient in the matrix.
+    pub fn change_coeff_interface(&mut self, ext_row: HighsInt, ext_col: HighsInt, ext_new_value: f64) -> HighsStatus {
+        let lp = &mut self.model_.lp_;
+        // Ensure that the LP is column-wise
+        lp.ensure_colwise();
+        // Should already have checked that the row and column indices are
+        // legal, and that the value is not large
+        debug_assert!(0 <= ext_row && ext_row < lp.num_row_);
+        debug_assert!(0 <= ext_col && ext_col < lp.num_col_);
+        debug_assert!(ext_new_value.abs() < self.options_.large_matrix_value);
+
+        let return_status =
+            change_lp_matrix_coeff(&self.options_.log_options, lp, ext_row, ext_col, ext_new_value, self.options_.small_matrix_value);
+        debug_assert!(return_status != HighsStatus::kError);
+        // Deduce the consequences of a changed element
+        //
+        // ToDo: Can do something more intelligent if element is in nonbasic
+        // column
+        //
+        // The C++ reads col_status[ext_col] even when the basis has no
+        // statuses; an absent status is not basic.
+        let basic_column = self.basis_.col_status.get(ext_col as usize) == Some(&HighsBasisStatus::kBasic);
+        //
+        // For now, treat it as if it's a new row
+        self.invalidate_model_status_solution_and_info();
+
+        if basic_column {
+            // Basis is retained, but is has to be viewed as alien, since the
+            // basis matrix has changed
+            self.basis_.was_alien = true;
+            self.basis_.alien = true;
+        }
+
+        // Determine any implications for simplex data
+        self.ekk_instance_.update_status(LpAction::kNewRows);
+        return_status
+    }
+
+    pub fn set_nonbasic_status_interface(&mut self, index_collection: &HighsIndexCollection, columns: bool) {
+        let highs_basis = &mut self.basis_;
+        if !highs_basis.valid {
+            return;
+        }
+        let has_simplex_basis = self.ekk_instance_.status_.has_basis;
+        let simplex_basis = &mut self.ekk_instance_.basis_;
+        let lp = &self.model_.lp_;
+
+        debug_assert!(ok(index_collection));
+        let mut from_k: HighsInt = 0;
+        let mut to_k: HighsInt = 0;
+        limits(index_collection, &mut from_k, &mut to_k);
+        let ix_dim = if columns { lp.num_col_ } else { lp.num_row_ };
+        // Surely this is checked elsewhere
+        debug_assert!(0 <= from_k && to_k < ix_dim);
+        debug_assert!(from_k <= to_k);
+        let mut set_from_ix: HighsInt = 0;
+        let mut set_to_ix: HighsInt = 0;
+        let mut ignore_from_ix: HighsInt = 0;
+        let mut ignore_to_ix: HighsInt = -1;
+        let mut current_set_entry: HighsInt = 0;
+        // Given a basic-nonbasic partition, all status settings are defined
+        // by the bounds unless boxed, in which case any definitive (ie not
+        // just kNonbasic) existing status is retained. Otherwise, set to
+        // bound nearer to zero
+        for _k in from_k..=to_k {
+            update_out_in_index(index_collection, &mut set_from_ix, &mut set_to_ix, &mut ignore_from_ix, &mut ignore_to_ix, &mut current_set_entry);
+            debug_assert!(set_to_ix < ix_dim);
+            debug_assert!(ignore_to_ix < ix_dim);
+            // For columns a move up is from the lower bound; for rows the
+            // move of the slack is the reverse.
+            let (up, dn) = if columns { (kNonbasicMoveUp, kNonbasicMoveDn) } else { (kNonbasicMoveDn, kNonbasicMoveUp) };
+            for i_x in set_from_ix..=set_to_ix {
+                let ix = i_x as usize;
+                let (cur_status, lower, upper) = if columns {
+                    (highs_basis.col_status[ix], lp.col_lower_[ix], lp.col_upper_[ix])
+                } else {
+                    (highs_basis.row_status[ix], lp.row_lower_[ix], lp.row_upper_[ix])
+                };
+                if cur_status == HighsBasisStatus::kBasic {
+                    continue;
+                }
+                // Nonbasic column
+                let mut status = cur_status;
+                let mut move_: i8 = kIllegalMoveValue;
+                if lower == upper {
+                    if status == HighsBasisStatus::kNonbasic {
+                        status = HighsBasisStatus::kLower;
+                    }
+                    move_ = kNonbasicMoveZe;
+                } else if !highs_is_infinity(-lower) {
+                    // Finite lower bound so boxed or lower
+                    if !highs_is_infinity(upper) {
+                        // Finite upper bound so boxed
+                        if status == HighsBasisStatus::kNonbasic {
+                            // No definitive status, so set to bound nearer to zero
+                            if lower.abs() < upper.abs() {
+                                status = HighsBasisStatus::kLower;
+                                move_ = up;
+                            } else {
+                                status = HighsBasisStatus::kUpper;
+                                move_ = dn;
+                            }
+                        } else if status == HighsBasisStatus::kLower {
+                            move_ = up;
+                        } else {
+                            move_ = dn;
+                        }
+                    } else {
+                        // Lower (since upper bound is infinite)
+                        status = HighsBasisStatus::kLower;
+                        move_ = up;
+                    }
+                } else if !highs_is_infinity(upper) {
+                    // Upper
+                    status = HighsBasisStatus::kUpper;
+                    move_ = dn;
+                } else {
+                    // FREE
+                    status = HighsBasisStatus::kZero;
+                    move_ = kNonbasicMoveZe;
+                }
+                let var = if columns {
+                    highs_basis.col_status[ix] = status;
+                    ix
+                } else {
+                    highs_basis.row_status[ix] = status;
+                    lp.num_col_ as usize + ix
+                };
+                if has_simplex_basis {
+                    debug_assert!(move_ != kIllegalMoveValue);
+                    simplex_basis.nonbasicFlag_[var] = kNonbasicFlagTrue;
+                    simplex_basis.nonbasicMove_[var] = move_;
+                }
+            }
+            if ignore_to_ix >= ix_dim - 1 {
+                break;
+            }
+        }
+    }
+
+    pub fn append_nonbasic_cols_to_basis_interface(&mut self, ext_num_new_col: HighsInt) {
+        if ext_num_new_col == 0 {
+            return;
+        }
+        let highs_basis = &mut self.basis_;
+        if !highs_basis.useful {
+            return;
+        }
+        let has_simplex_basis = self.ekk_instance_.status_.has_basis;
+        let simplex_basis = &mut self.ekk_instance_.basis_;
+        let lp = &self.model_.lp_;
+
+        debug_assert!(highs_basis.col_status.len() == lp.num_col_ as usize);
+        debug_assert!(highs_basis.row_status.len() == lp.num_row_ as usize);
+
+        // Add nonbasic structurals
+        let new_num_col = lp.num_col_ + ext_num_new_col;
+        let new_num_tot = new_num_col + lp.num_row_;
+        highs_basis.col_status.resize(new_num_col as usize, HighsBasisStatus::default());
+        if has_simplex_basis {
+            simplex_basis.nonbasicFlag_.resize(new_num_tot as usize, 0);
+            simplex_basis.nonbasicMove_.resize(new_num_tot as usize, 0);
+            // Shift the row data in basicIndex, nonbasicFlag and nonbasicMove
+            // if necessary
+            let mut i_row = lp.num_row_ - 1;
+            while i_row >= 0 {
+                let r = i_row as usize;
+                let i_col = simplex_basis.basicIndex_[r];
+                if i_col >= lp.num_col_ {
+                    // This basic variable is a row, so shift its index
+                    simplex_basis.basicIndex_[r] += ext_num_new_col;
+                }
+                simplex_basis.nonbasicFlag_[new_num_col as usize + r] = simplex_basis.nonbasicFlag_[lp.num_col_ as usize + r];
+                simplex_basis.nonbasicMove_[new_num_col as usize + r] = simplex_basis.nonbasicMove_[lp.num_col_ as usize + r];
+                i_row -= 1;
+            }
+        }
+        // Make any new columns nonbasic
+        for i_col in lp.num_col_ as usize..new_num_col as usize {
+            let lower = lp.col_lower_[i_col];
+            let upper = lp.col_upper_[i_col];
+            let status;
+            let move_: i8;
+            if lower == upper {
+                // Fixed
+                status = HighsBasisStatus::kLower;
+                move_ = kNonbasicMoveZe;
+            } else if !highs_is_infinity(-lower) {
+                // Finite lower bound so boxed or lower
+                if !highs_is_infinity(upper) {
+                    // Finite upper bound so boxed
+                    if lower.abs() < upper.abs() {
+                        status = HighsBasisStatus::kLower;
+                        move_ = kNonbasicMoveUp;
+                    } else {
+                        status = HighsBasisStatus::kUpper;
+                        move_ = kNonbasicMoveDn;
+                    }
+                } else {
+                    // Lower (since upper bound is infinite)
+                    status = HighsBasisStatus::kLower;
+                    move_ = kNonbasicMoveUp;
+                }
+            } else if !highs_is_infinity(upper) {
+                // Upper
+                status = HighsBasisStatus::kUpper;
+                move_ = kNonbasicMoveDn;
+            } else {
+                // FREE
+                status = HighsBasisStatus::kZero;
+                move_ = kNonbasicMoveZe;
+            }
+            highs_basis.col_status[i_col] = status;
+            if has_simplex_basis {
+                simplex_basis.nonbasicFlag_[i_col] = kNonbasicFlagTrue;
+                simplex_basis.nonbasicMove_[i_col] = move_;
+            }
+        }
+    }
+
+    pub fn append_basic_rows_to_basis_interface(&mut self, ext_num_new_row: HighsInt) {
+        if ext_num_new_row == 0 {
+            return;
+        }
+        let highs_basis = &mut self.basis_;
+        if !highs_basis.useful {
+            return;
+        }
+        let has_simplex_basis = self.ekk_instance_.status_.has_basis;
+        let simplex_basis = &mut self.ekk_instance_.basis_;
+        let lp = &self.model_.lp_;
+
+        debug_assert!(highs_basis.col_status.len() == lp.num_col_ as usize);
+        debug_assert!(highs_basis.row_status.len() == lp.num_row_ as usize);
+
+        // Add basic logicals
+        // Add the new rows to the Highs basis
+        let new_num_row = lp.num_row_ + ext_num_new_row;
+        highs_basis.row_status.resize(new_num_row as usize, HighsBasisStatus::default());
+        for i_row in lp.num_row_ as usize..new_num_row as usize {
+            highs_basis.row_status[i_row] = HighsBasisStatus::kBasic;
+        }
+        if has_simplex_basis {
+            // Add the new rows to the simplex basis
+            let new_num_tot = lp.num_col_ + new_num_row;
+            simplex_basis.nonbasicFlag_.resize(new_num_tot as usize, 0);
+            simplex_basis.nonbasicMove_.resize(new_num_tot as usize, 0);
+            simplex_basis.basicIndex_.resize(new_num_row as usize, 0);
+            for i_row in lp.num_row_..new_num_row {
+                let v = (lp.num_col_ + i_row) as usize;
+                simplex_basis.nonbasicFlag_[v] = kNonbasicFlagFalse;
+                simplex_basis.nonbasicMove_[v] = 0;
+                simplex_basis.basicIndex_[i_row as usize] = lp.num_col_ + i_row;
+            }
+        }
     }
 
     pub fn scale_col(&mut self, col: HighsInt, scale_value: f64) -> HighsStatus {
@@ -1645,8 +3134,18 @@ impl Highs {
         HighsStatus::kOk
     }
 
+    /// `setBasis()`.
     pub fn set_logical_basis(&mut self) -> HighsStatus {
-        todo!()
+        self.log_header();
+        // Invalidate the basis for HiGHS
+        //
+        // Don't set to logical basis since that causes presolve to be
+        // skipped
+        self.invalidate_basis();
+        // Follow implications of a new HiGHS basis
+        self.new_highs_basis();
+        // Can't use returnFromHighs since...
+        HighsStatus::kOk
     }
 
     /// Only the return without sub-solver profiling is ported; the
@@ -1835,7 +3334,8 @@ impl Highs {
     }
 
     pub fn negative_argument_error(&self, method: &str, argument: &str) -> HighsStatus {
-        todo!()
+        highs_log_user(&self.options_.log_options, HighsLogType::kError, &format!("Highs::{method}: Parameter \"{argument}\" cannot be negative\n"));
+        HighsStatus::kError
     }
 
     pub fn null_argument_error(&self, method: &str, argument: &str) -> HighsStatus {

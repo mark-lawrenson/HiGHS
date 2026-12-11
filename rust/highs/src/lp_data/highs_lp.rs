@@ -338,23 +338,172 @@ impl HighsLp {
     pub fn ok_names(&self) -> bool {
         todo!()
     }
+    // addColNames, addRowNames, deleteColsFromVectors, deleteRowsFromVectors,
+    // deleteCols and deleteRows: ported by mip-cuts in api's file by agreement.
     pub fn add_col_names(&mut self, name: &str, num_new_col: HighsInt) {
-        todo!()
+        // Don't add names if there are no columns being added
+        if self.num_col_ == 0 {
+            return;
+        }
+        let col_names_size = self.col_names_.len() as HighsInt;
+        if col_names_size <= 0 {
+            return;
+        }
+        debug_assert!(col_names_size == self.num_col_ + num_new_col);
+        // Handle the addition of user-defined names later
+        debug_assert!(name.is_empty());
+        // Blank names for the new columns were added in appendColsToLpVectors
     }
     pub fn add_row_names(&mut self, name: &str, num_new_row: HighsInt) {
-        todo!()
+        // Don't add names if there are no rows being added
+        if self.num_row_ == 0 {
+            return;
+        }
+        let row_names_size = self.row_names_.len() as HighsInt;
+        if row_names_size <= 0 {
+            return;
+        }
+        debug_assert!(row_names_size == self.num_row_ + num_new_row);
+        // Handle the addition of user-defined names later
+        debug_assert!(name.is_empty());
+        // Blank names for the new rows were added in appendRowsToLpVectors
     }
     pub fn delete_cols_from_vectors(&mut self, new_num_col: &mut HighsInt, index_collection: &HighsIndexCollection) {
-        todo!()
+        use crate::util::highs_utils::{limits, ok, update_out_in_index};
+        debug_assert!(ok(index_collection));
+        let mut from_k: HighsInt = 0;
+        let mut to_k: HighsInt = 0;
+        limits(index_collection, &mut from_k, &mut to_k);
+        // Initialise new_num_col in case none is removed due to from_k > to_k
+        *new_num_col = self.num_col_;
+        if from_k > to_k {
+            return;
+        }
+
+        let mut delete_from_col: HighsInt = 0;
+        let mut delete_to_col: HighsInt = 0;
+        let mut keep_from_col: HighsInt = 0;
+        let mut keep_to_col: HighsInt = -1;
+        let mut current_set_entry: HighsInt = 0;
+
+        let col_dim = self.num_col_;
+        *new_num_col = 0;
+        let have_names = !self.col_names_.is_empty();
+        let have_integrality = !self.integrality_.is_empty();
+        for k in from_k..=to_k {
+            update_out_in_index(
+                index_collection,
+                &mut delete_from_col,
+                &mut delete_to_col,
+                &mut keep_from_col,
+                &mut keep_to_col,
+                &mut current_set_entry,
+            );
+            // Account for the initial columns being kept
+            if k == from_k {
+                *new_num_col = delete_from_col;
+            }
+            if delete_to_col >= col_dim - 1 {
+                break;
+            }
+            debug_assert!(delete_to_col < col_dim);
+            for col in keep_from_col..=keep_to_col {
+                let (n, c) = (*new_num_col as usize, col as usize);
+                self.col_cost_[n] = self.col_cost_[c];
+                self.col_lower_[n] = self.col_lower_[c];
+                self.col_upper_[n] = self.col_upper_[c];
+                if have_names {
+                    self.col_names_[n] = self.col_names_[c].clone();
+                }
+                if have_integrality {
+                    self.integrality_[n] = self.integrality_[c];
+                }
+                *new_num_col += 1;
+            }
+            if keep_to_col >= col_dim - 1 {
+                break;
+            }
+        }
+        let n = *new_num_col as usize;
+        self.col_cost_.resize(n, 0.0);
+        self.col_lower_.resize(n, 0.0);
+        self.col_upper_.resize(n, 0.0);
+        if have_integrality {
+            self.integrality_.truncate(n);
+        }
+        if have_names {
+            self.col_names_.truncate(n);
+        }
     }
     pub fn delete_rows_from_vectors(&mut self, new_num_row: &mut HighsInt, index_collection: &HighsIndexCollection) {
-        todo!()
+        use crate::util::highs_utils::{limits, ok, update_out_in_index};
+        debug_assert!(ok(index_collection));
+        let mut from_k: HighsInt = 0;
+        let mut to_k: HighsInt = 0;
+        limits(index_collection, &mut from_k, &mut to_k);
+        // Initialise new_num_row in case none is removed due to from_k > to_k
+        *new_num_row = self.num_row_;
+        if from_k > to_k {
+            return;
+        }
+
+        let mut delete_from_row: HighsInt = 0;
+        let mut delete_to_row: HighsInt = 0;
+        let mut keep_from_row: HighsInt = 0;
+        let mut keep_to_row: HighsInt = -1;
+        let mut current_set_entry: HighsInt = 0;
+
+        let row_dim = self.num_row_;
+        *new_num_row = 0;
+        let have_names = !self.row_names_.is_empty();
+        for k in from_k..=to_k {
+            update_out_in_index(
+                index_collection,
+                &mut delete_from_row,
+                &mut delete_to_row,
+                &mut keep_from_row,
+                &mut keep_to_row,
+                &mut current_set_entry,
+            );
+            if k == from_k {
+                // Account for the initial rows being kept
+                *new_num_row = delete_from_row;
+            }
+            if delete_to_row >= row_dim - 1 {
+                break;
+            }
+            debug_assert!(delete_to_row < row_dim);
+            for row in keep_from_row..=keep_to_row {
+                let (n, r) = (*new_num_row as usize, row as usize);
+                self.row_lower_[n] = self.row_lower_[r];
+                self.row_upper_[n] = self.row_upper_[r];
+                if have_names {
+                    self.row_names_[n] = self.row_names_[r].clone();
+                }
+                *new_num_row += 1;
+            }
+            if keep_to_row >= row_dim - 1 {
+                break;
+            }
+        }
+        let n = *new_num_row as usize;
+        self.row_lower_.resize(n, 0.0);
+        self.row_upper_.resize(n, 0.0);
+        if have_names {
+            self.row_names_.truncate(n);
+        }
     }
     pub fn delete_cols(&mut self, index_collection: &HighsIndexCollection) {
-        todo!()
+        let mut new_num_col: HighsInt = 0;
+        self.delete_cols_from_vectors(&mut new_num_col, index_collection);
+        self.a_matrix_.delete_cols(index_collection);
+        self.num_col_ = new_num_col;
     }
     pub fn delete_rows(&mut self, index_collection: &HighsIndexCollection) {
-        todo!()
+        let mut new_num_row: HighsInt = 0;
+        self.delete_rows_from_vectors(&mut new_num_row, index_collection);
+        self.a_matrix_.delete_rows(index_collection);
+        self.num_row_ = new_num_row;
     }
     pub fn unapply_mods(&mut self) {
         // Restore any non-semi types

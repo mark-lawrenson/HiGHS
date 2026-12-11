@@ -167,8 +167,115 @@ impl HighsHessian {
             self.clear();
         }
     }
+    /// `deleteCols`: ported by mip-cuts in api's file by agreement.
     pub fn delete_cols(&mut self, index_collection: &HighsIndexCollection) {
-        todo!()
+        use crate::util::highs_utils::{limits, ok, update_out_in_index};
+        if self.dim_ == 0 || self.is_oracle() {
+            return;
+        }
+        // Can't handle non-triangular matrices yet
+        debug_assert!(self.format_ == HessianFormat::kTriangular);
+        debug_assert!(ok(index_collection));
+        let mut from_k: HighsInt = 0;
+        let mut to_k: HighsInt = 0;
+        limits(index_collection, &mut from_k, &mut to_k);
+        if from_k > to_k {
+            return;
+        }
+        let mut delete_from_col: HighsInt = 0;
+        let mut delete_to_col: HighsInt = 0;
+        let mut keep_from_col: HighsInt = 0;
+        let mut keep_to_col: HighsInt = -1;
+        let mut current_set_entry: HighsInt = 0;
+
+        // Initial pass creates a look-up to for the new index of columns
+        // being retained, and -1 for columns being deleted
+        let mut new_index: Vec<HighsInt> = vec![-1; self.dim_ as usize];
+        let mut new_dim: HighsInt = 0;
+        for k in from_k..=to_k {
+            update_out_in_index(
+                index_collection,
+                &mut delete_from_col,
+                &mut delete_to_col,
+                &mut keep_from_col,
+                &mut keep_to_col,
+                &mut current_set_entry,
+            );
+            if k == from_k {
+                // Account for the initial columns being kept
+                for i_col in 0..delete_from_col {
+                    new_index[i_col as usize] = new_dim;
+                    new_dim += 1;
+                }
+            }
+            for i_col in keep_from_col..=keep_to_col {
+                new_index[i_col as usize] = new_dim;
+                new_dim += 1;
+            }
+            // When using a mask, to_k = this->dim_, but consecutive
+            // keep/delete entries are accumulated, so may not need all passes
+            if keep_to_col >= self.dim_ - 1 {
+                break;
+            }
+        }
+        debug_assert!(new_dim < self.dim_);
+        // Now perform the pass that deletes rows/columns
+        keep_to_col = -1;
+        current_set_entry = 0;
+        let check_new_dim = new_dim;
+        new_dim = 0;
+        let mut new_num_nz: HighsInt = 0;
+        let mut new_num_entries: HighsInt = 0;
+        let save_start = self.start_.clone();
+        for k in from_k..=to_k {
+            update_out_in_index(
+                index_collection,
+                &mut delete_from_col,
+                &mut delete_to_col,
+                &mut keep_from_col,
+                &mut keep_to_col,
+                &mut current_set_entry,
+            );
+            let mut keep_col = |this: &mut HighsHessian, i_col: HighsInt, new_dim: &mut HighsInt| {
+                debug_assert!(new_index[i_col as usize] >= 0);
+                for i_el in save_start[i_col as usize]..save_start[i_col as usize + 1] {
+                    let i_row = new_index[this.index_[i_el as usize] as usize];
+                    if i_row < 0 {
+                        continue;
+                    }
+                    let n = new_num_entries as usize;
+                    this.index_[n] = i_row;
+                    this.value_[n] = this.value_[i_el as usize];
+                    if this.value_[n] != 0.0 {
+                        new_num_nz += 1;
+                    }
+                    new_num_entries += 1;
+                }
+                *new_dim += 1;
+                this.start_[*new_dim as usize] = new_num_entries;
+            };
+            if k == from_k {
+                // Account for the initial columns being kept
+                for i_col in 0..delete_from_col {
+                    keep_col(self, i_col, &mut new_dim);
+                }
+                debug_assert!(new_dim == delete_from_col);
+            }
+            for i_col in keep_from_col..=keep_to_col {
+                keep_col(self, i_col, &mut new_dim);
+            }
+            if keep_to_col >= self.dim_ - 1 {
+                break;
+            }
+        }
+        debug_assert!(new_dim == check_new_dim);
+        let _ = check_new_dim;
+        self.dim_ = new_dim;
+        if new_num_nz == 0 {
+            self.clear();
+        } else {
+            self.exact_resize();
+        }
     }
     pub fn clear(&mut self) {
         self.name_ = "Hessian".to_string();

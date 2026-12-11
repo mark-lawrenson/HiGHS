@@ -163,3 +163,79 @@ pub fn sort_decreasing_heap(n: HighsInt, heap_v: &mut [f64], heap_ix: &mut [High
         heap_ix[pa_p] = ix;
     }
 }
+
+// maxheapsort(HighsInt*, HighsInt*, n) and sortSetData: added by mip-cuts for
+// the set overloads of Highs::change*, in util's file by agreement.
+
+/// `maxHeapify(HighsInt* heap_v, HighsInt* heap_i, i, n)`: 1-based heap.
+fn max_heapify_int_with_index(heap_v: &mut [HighsInt], heap_i: &mut [HighsInt], i: HighsInt, n: HighsInt) {
+    let temp_v = heap_v[i as usize];
+    let temp_i = heap_i[i as usize];
+    let mut j = 2 * i;
+    while j <= n {
+        if j < n && heap_v[(j + 1) as usize] > heap_v[j as usize] {
+            j += 1;
+        }
+        if temp_v > heap_v[j as usize] {
+            break;
+        } else {
+            heap_v[(j / 2) as usize] = heap_v[j as usize];
+            heap_i[(j / 2) as usize] = heap_i[j as usize];
+            j *= 2;
+        }
+    }
+    heap_v[(j / 2) as usize] = temp_v;
+    heap_i[(j / 2) as usize] = temp_i;
+}
+
+/// `maxheapsort(HighsInt* heap_v, HighsInt* heap_i, n)`: sorts entries
+/// 1..=n of `heap_v` into increasing order, carrying `heap_i` along.
+pub fn maxheapsort_int_with_index(heap_v: &mut [HighsInt], heap_i: &mut [HighsInt], n: HighsInt) {
+    // buildMaxheap
+    let mut i = n / 2;
+    while i >= 1 {
+        max_heapify_int_with_index(heap_v, heap_i, i, n);
+        i -= 1;
+    }
+    // maxHeapsort
+    let mut i = n;
+    while i >= 2 {
+        heap_v.swap(i as usize, 1);
+        heap_i.swap(i as usize, 1);
+        max_heapify_int_with_index(heap_v, heap_i, 1, i - 1);
+        i -= 1;
+    }
+}
+
+/// `sortSetData`: sorts the first `num_entries` of `set` into increasing
+/// order and returns, for each sorted position, the original position, as
+/// the `perm` of the C++. Each overload of sortSetData is this followed by
+/// `sorted_data[ix] = data[perm[ix]]` for each data array given.
+pub fn sort_set_data_perm(num_entries: HighsInt, set: &mut [HighsInt]) -> Vec<usize> {
+    if num_entries <= 0 {
+        return Vec::new();
+    }
+    let n = num_entries as usize;
+    let mut sort_set: Vec<HighsInt> = vec![0; 1 + n];
+    let mut perm: Vec<HighsInt> = vec![0; 1 + n];
+    for ix in 0..n {
+        sort_set[1 + ix] = set[ix];
+        perm[1 + ix] = ix as HighsInt;
+    }
+    maxheapsort_int_with_index(&mut sort_set, &mut perm, num_entries);
+    for ix in 0..n {
+        set[ix] = sort_set[1 + ix];
+    }
+    perm[1..].iter().map(|&p| p as usize).collect()
+}
+
+/// `sortSetData(num_entries, set, data0, data1, data2, sorted_data0, sorted_data1, sorted_data2)`
+/// with the data arrays that are not NULL.
+pub fn sort_set_data<T: Copy>(num_entries: HighsInt, set: &mut [HighsInt], data: &[&[T]], sorted_data: &mut [&mut [T]]) {
+    let perm = sort_set_data_perm(num_entries, set);
+    for (d, s) in data.iter().zip(sorted_data.iter_mut()) {
+        for (ix, &p) in perm.iter().enumerate() {
+            s[ix] = d[p];
+        }
+    }
+}
