@@ -1,1 +1,7 @@
 target/
+# Files the ported tests write into their working directory, as the C++ tests do.
+/highs/*.lp
+/highs/*.mps
+/highs/*.sol
+/highs/*.bas
+/highs/*.set
