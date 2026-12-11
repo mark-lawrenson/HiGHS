@@ -5,7 +5,13 @@ use crate::lp_data::h_const::{kHighsOffString, kHighsOnString, HighsModelStatus}
 use crate::mip::highs_cut_generation::HighsCutGeneration;
 use crate::mip::highs_domain::{HighsDomain, Reason};
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Status};
-use crate::mip::highs_mip_solver_data::kSolutionSourceRandomizedRounding;
+use crate::lp_data::h_const::{kHighsInf, HighsVarType, ObjSense};
+use crate::lp_data::highs_lp_utils::{calculate_row_values_quad, get_lp_row_bounds};
+use crate::mip::highs_mip_solver_data::{
+    kSolutionSourceRandomizedRounding, kSolutionSourceShifting, kSolutionSourceZiRound,
+};
+use crate::util::highs_c_double::HighsCDouble;
+use std::collections::HashMap;
 use crate::util::highs_utils::fractionality;
 use crate::lp_data::h_struct::HighsBasis;
 use crate::lp_data::highs_lp::HighsLp;
@@ -450,11 +456,353 @@ impl HighsPrimalHeuristics {
     }
 
     pub fn shifting(&mut self, worker: &mut HighsMipWorker, relaxationsol: &[f64]) {
-        todo!("HighsPrimalHeuristics::shifting")
+        let mipsolver = self.mipsolver();
+        if relaxationsol.len() != mipsolver.num_col() as usize {
+            return;
+        }
+        let mipdata = mipsolver.mipdata();
+        let feastol = mipdata.feastol;
+
+        let mut current_relax_solution: Vec<f64> = relaxationsol.to_vec();
+        let mut t: HighsInt = 0;
+        let current_lp = mipsolver.model();
+        // The C++ copies the worker's LP relaxation here only to read its
+        // fractional integers, which the copy constructor copies unchanged.
+        let mut current_fractional_integers: Vec<(HighsInt, f64)> =
+            worker.get_lp_relaxation().get_fractional_integers().clone();
+        let use_worker_randgen = mipdata.parallel_lock_active();
+        let mut current_infeasible_rows = mipdata.get_infeasible_rows(&current_relax_solution);
+        let mut previous_infeasible_rows_size = current_infeasible_rows.len();
+        let mut has_infeasible_constraints = !current_infeasible_rows.is_empty();
+        let mut iterations_without_reductions: HighsInt = 0;
+        let max_iterations_without_reductions: HighsInt = 5;
+        let mut shift_iterations_set: HashMap<HighsInt, Vec<HighsInt>> = HashMap::new();
+
+        let find_pair_by_index =
+            |vec: &Vec<(HighsInt, f64)>, k: HighsInt| -> Option<usize> { vec.iter().position(|p| p.0 == k) };
+
+        let is_maximization = mipsolver.orig_model().sense_ == ObjSense::kMaximize;
+
+        while (!current_fractional_integers.is_empty() || has_infeasible_constraints)
+            && iterations_without_reductions <= max_iterations_without_reductions
+            && t <= mipdata.integer_cols.len() as HighsInt
+        {
+            t += 1;
+            let mut fractional_integers_reduced = false;
+            iterations_without_reductions += 1;
+            if has_infeasible_constraints {
+                // find an infeasible row that has a non-zero coefficient
+                // a(row,col) where col in currentFractInt
+                let mut fractional_integer_found = false;
+                let mut r_index: usize = 0;
+                while !fractional_integer_found && r_index != current_infeasible_rows.len() {
+                    let r = current_infeasible_rows[r_index].0 as usize;
+                    let start = mipdata.ar_start_[r] as usize;
+                    let end = mipdata.ar_start_[r + 1] as usize;
+                    for j_ind in start..end {
+                        fractional_integer_found =
+                            find_pair_by_index(&current_fractional_integers, mipdata.ar_index_[j_ind]).is_some();
+                        if fractional_integer_found {
+                            break;
+                        }
+                    }
+                    r_index += 1;
+                }
+                let mut row_index = r_index as HighsInt - 1;
+                if !fractional_integer_found {
+                    // otherwise select a random infeasible row
+                    let randgen = if use_worker_randgen { &mut worker.randgen } else { &mut self.randgen };
+                    row_index = randgen.integer_sup(current_infeasible_rows.len() as HighsInt);
+                }
+
+                let (row, row_sense, infeasibility) = current_infeasible_rows[row_index as usize];
+                let mut score_min = kHighsInf;
+                let mut j_min = HighsInt::MAX;
+                let mut x_j_min = kHighsInf;
+                let mut aij_min = 0.0;
+                let mut move_value_up = false;
+                let start = mipdata.ar_start_[row as usize] as usize;
+                let end = mipdata.ar_start_[row as usize + 1] as usize;
+                for j_ind in start..end {
+                    let j = mipdata.ar_index_[j_ind];
+                    let ju = j as usize;
+
+                    // skip fixed variables
+                    if current_lp.col_lower_[ju] == current_lp.col_upper_[ju] {
+                        continue;
+                    }
+
+                    let coef = mipdata.ar_value_[j_ind];
+                    let cost = current_lp.col_cost_[ju];
+                    let is_integer = current_lp.integrality_[ju] == HighsVarType::kInteger;
+                    // repair with up-rounding, then with down-rounding
+                    let candidates = [
+                        (
+                            1 as HighsInt,
+                            mipdata.downlocks[ju],
+                            (current_lp.col_upper_[ju] - current_relax_solution[ju]).abs() <= feastol,
+                        ),
+                        (
+                            -1 as HighsInt,
+                            mipdata.uplocks[ju],
+                            (current_relax_solution[ju] - current_lp.col_lower_[ju]).abs() <= feastol,
+                        ),
+                    ];
+                    for (direction, num_locks, is_at_bound) in candidates {
+                        let dir = direction as f64;
+                        if (row_sense < 0 || dir * coef > 0.0) && (row_sense > 0 || dir * coef < 0.0) {
+                            continue;
+                        }
+
+                        // skip variables at bounds
+                        if is_at_bound {
+                            continue;
+                        }
+
+                        // search for column
+                        let found = find_pair_by_index(&current_fractional_integers, j).is_some();
+
+                        let mut score;
+                        if found {
+                            score = -1.0 + 1.0 / (num_locks + 1) as f64;
+                        } else {
+                            match shift_iterations_set.get(&j) {
+                                Some(shifts) if !shifts.is_empty() => {
+                                    score = 0.0;
+                                    for &shift in shifts {
+                                        let shift = shift as f64;
+                                        if dir * shift > 0.0 {
+                                            score += 1.1f64.powf(dir * shift - t as f64);
+                                        }
+                                    }
+                                }
+                                _ => score = dir * (if is_maximization { -cost } else { cost }),
+                            }
+                            if is_integer {
+                                score += 1.0;
+                            }
+                        }
+
+                        if score < score_min {
+                            score_min = score;
+                            j_min = j;
+                            aij_min = coef;
+                            x_j_min = current_relax_solution[ju];
+                            move_value_up = direction > 0;
+                        }
+                    }
+                }
+
+                if j_min != HighsInt::MAX {
+                    let jm = j_min as usize;
+                    // Update current_fractional_integers
+                    if let Some(pos) = find_pair_by_index(&current_fractional_integers, j_min) {
+                        current_fractional_integers.remove(pos);
+                        fractional_integers_reduced = true;
+                    }
+                    // Update current_relax_solution and shift_iterations_set
+                    // (for not fractional integers)
+                    if move_value_up {
+                        if fractional_integers_reduced {
+                            current_relax_solution[jm] = (x_j_min - feastol).ceil();
+                        } else {
+                            if current_lp.integrality_[jm] == HighsVarType::kInteger {
+                                // variable is integer and not at the upper
+                                // bound, so increment by 1.
+                                current_relax_solution[jm] = x_j_min + 1.0;
+                            } else {
+                                current_relax_solution[jm] = min_f(
+                                    x_j_min + infeasibility / aij_min.abs(),
+                                    current_lp.col_upper_[jm] + feastol,
+                                );
+                            }
+                            shift_iterations_set.entry(j_min).or_default().push(t);
+                        }
+                    } else {
+                        if fractional_integers_reduced {
+                            current_relax_solution[jm] = (x_j_min + feastol).floor();
+                        } else {
+                            if current_lp.integrality_[jm] == HighsVarType::kInteger {
+                                // variable is integer and not at the lower
+                                // bound, so decrement by 1.
+                                current_relax_solution[jm] = x_j_min - 1.0;
+                            } else {
+                                current_relax_solution[jm] = max_f(
+                                    x_j_min - infeasibility / aij_min.abs(),
+                                    current_lp.col_lower_[jm] - feastol,
+                                );
+                            }
+
+                            shift_iterations_set.entry(j_min).or_default().push(-t);
+                        }
+                    }
+                }
+            } else {
+                let mut xi_max = -1.0;
+                let mut delta_c_min = kHighsInf;
+                let mut pind_j_min = HighsInt::MAX;
+                let mut j_min = HighsInt::MAX;
+                let mut x_j_min = kHighsInf;
+                let mut sigma: HighsInt = 0;
+                for i in 0..current_fractional_integers.len() {
+                    let it = current_fractional_integers[i];
+                    let col = it.0;
+                    debug_assert!(col >= 0);
+                    debug_assert!(col < mipsolver.num_col());
+                    let cu = col as usize;
+
+                    // (xi, roundedval, direction): down-rounding, then up
+                    let candidates = [
+                        (mipdata.uplocks[cu] as f64, (it.1 + feastol).floor(), -1 as HighsInt),
+                        (mipdata.downlocks[cu] as f64, (it.1 - feastol).ceil(), 1 as HighsInt),
+                    ];
+                    for (xi, roundedval, direction) in candidates {
+                        let c_min = current_lp.col_cost_[cu] * (roundedval - it.1);
+                        if xi > xi_max || (xi == xi_max && c_min < delta_c_min) {
+                            xi_max = xi;
+                            delta_c_min = c_min;
+                            pind_j_min = i as HighsInt;
+                            j_min = col;
+                            x_j_min = roundedval;
+                            sigma = direction;
+                        }
+                    }
+                }
+                if sigma != 0 {
+                    current_relax_solution[j_min as usize] = x_j_min;
+                }
+                if pind_j_min != HighsInt::MAX {
+                    current_fractional_integers.remove(pind_j_min as usize);
+                    fractional_integers_reduced = true;
+                }
+            }
+            current_infeasible_rows = mipdata.get_infeasible_rows(&current_relax_solution);
+            has_infeasible_constraints = !current_infeasible_rows.is_empty();
+            if current_infeasible_rows.len() < previous_infeasible_rows_size || fractional_integers_reduced {
+                iterations_without_reductions = 0;
+            }
+            previous_infeasible_rows_size = current_infeasible_rows.len();
+        }
+        // re-check for feasibility and add incumbent
+        if has_infeasible_constraints {
+            self.try_rounded_point(worker, &current_relax_solution, kSolutionSourceShifting);
+        } else {
+            if !current_fractional_integers.is_empty() {
+                self.zi_round(worker, &current_relax_solution);
+            } else {
+                self.try_solution(&current_relax_solution, kSolutionSourceShifting, worker);
+            }
+        }
     }
 
     pub fn zi_round(&mut self, worker: &mut HighsMipWorker, relaxationsol: &[f64]) {
-        todo!("HighsPrimalHeuristics::ziRound")
+        // if (mipsolver.submip) return;
+        let mipsolver = self.mipsolver();
+        if relaxationsol.len() != mipsolver.num_col() as usize {
+            return;
+        }
+        let feastol = mipsolver.mipdata().feastol;
+
+        let mut current_relax_solution: Vec<f64> = relaxationsol.to_vec();
+
+        let zi = |x: f64| -> f64 { min_f((x - feastol).ceil() - x, x - (x + feastol).floor()) };
+
+        let mut zi_total = HighsCDouble::from(0.0);
+        for &i in &self.intcols {
+            zi_total += zi(current_relax_solution[i as usize]);
+        }
+
+        if zi_total <= feastol {
+            return;
+        }
+
+        let current_lp = mipsolver.model();
+        let num_row = current_lp.num_row_ as usize;
+
+        let mut row_activities: Vec<f64> = vec![0.0; num_row];
+        let mut xrow_lower: Vec<f64> = vec![0.0; num_row];
+        let mut xrow_upper: Vec<f64> = vec![0.0; num_row];
+
+        let mut loop_count: HighsInt = 0;
+        let max_loop_count: HighsInt = 5;
+        let mut previous_zi_total;
+        let mut improvement_in_feasibility = HighsCDouble::from(kHighsInf);
+
+        while zi_total > feastol && improvement_in_feasibility > feastol && loop_count <= max_loop_count {
+            previous_zi_total = zi_total;
+            loop_count += 1;
+
+            if current_lp.num_row_ > 0 {
+                get_lp_row_bounds(current_lp, 0, current_lp.num_row_ - 1, &mut xrow_lower, &mut xrow_upper);
+            }
+
+            for &j in &self.intcols {
+                let ju = j as usize;
+                let relax_solution = current_relax_solution[ju];
+                if fractionality(relax_solution, None) <= feastol {
+                    continue;
+                }
+
+                row_activities.clear();
+                row_activities.resize(num_row, 0.0);
+                calculate_row_values_quad(current_lp, &current_relax_solution, &mut row_activities, -1);
+
+                let mut min_row_ratio_for_upper = kHighsInf;
+                let mut min_row_ratio_for_lower = kHighsInf;
+
+                let a = &current_lp.a_matrix_;
+                for el in a.start_[ju] as usize..a.start_[ju + 1] as usize {
+                    let i = a.index_[el] as usize;
+                    let aij = a.value_[el];
+
+                    let slack_upper = xrow_upper[i] - row_activities[i];
+                    let slack_lower = row_activities[i] - xrow_lower[i];
+                    min_row_ratio_for_upper = min_f(
+                        min_row_ratio_for_upper,
+                        (if aij > 0.0 { slack_upper } else { -slack_lower }) / aij,
+                    );
+                    min_row_ratio_for_lower = min_f(
+                        min_row_ratio_for_lower,
+                        (if aij > 0.0 { slack_lower } else { -slack_upper }) / aij,
+                    );
+                }
+
+                let upper_bound = min_f(current_lp.col_upper_[ju] - relax_solution, min_row_ratio_for_upper);
+                let lower_bound = min_f(relax_solution - current_lp.col_lower_[ju], min_row_ratio_for_lower);
+
+                let mut change = None;
+                if (zi(relax_solution + upper_bound) - zi(relax_solution - lower_bound)).abs() <= feastol
+                    && zi(relax_solution + upper_bound) < zi(relax_solution)
+                {
+                    let xcol_cost = current_lp.col_cost_[ju];
+                    let ub_obj_change_smaller =
+                        xcol_cost * (relax_solution + upper_bound) <= xcol_cost * (relax_solution - lower_bound);
+                    let is_minimization = current_lp.sense_ == ObjSense::kMinimize;
+                    if (is_minimization && ub_obj_change_smaller) || (!is_minimization && !ub_obj_change_smaller) {
+                        change = Some(upper_bound);
+                    } else {
+                        change = Some(-lower_bound);
+                    }
+                } else if zi(relax_solution + upper_bound) < zi(relax_solution - lower_bound)
+                    && zi(relax_solution + upper_bound) < zi(relax_solution)
+                {
+                    change = Some(upper_bound);
+                } else if zi(relax_solution + upper_bound) > zi(relax_solution - lower_bound)
+                    && zi(relax_solution - lower_bound) < zi(relax_solution)
+                {
+                    change = Some(-lower_bound);
+                }
+                if let Some(change) = change {
+                    // performUpdates
+                    let old_relax_solution = current_relax_solution[ju];
+                    current_relax_solution[ju] += change;
+                    zi_total = zi_total - zi(old_relax_solution) + zi(current_relax_solution[ju]);
+                }
+            }
+            improvement_in_feasibility = previous_zi_total - zi_total;
+        }
+        // re-check for feasibility and add incumbent
+        self.try_solution(&current_relax_solution, kSolutionSourceZiRound, worker);
     }
 
     pub fn add_incumbent(&mut self, sol: &[f64], solobj: f64, solution_source: i32, worker: &mut HighsMipWorker) -> bool {
