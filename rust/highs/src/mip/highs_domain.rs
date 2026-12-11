@@ -11,7 +11,8 @@
 //! (`mipdata_.domains`, `HighsSearch::localdom`). The C++ copy constructor is
 //! [`HighsDomain::clone_boxed`], which fixes the back-pointers of the copy in
 //! its final place, and `operator=` is [`HighsDomain::assign_from`].
-use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf};
+use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsTiny};
+use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
@@ -557,7 +558,6 @@ impl HighsDomain {
         self.mipsolver().mipdata()
     }
 
-    /// `computeMinActivity(start, end, ARindex, ARvalue, ninfmin, activitymin)`.
     pub fn compute_min_activity(
         &self,
         start: HighsInt,
@@ -567,7 +567,37 @@ impl HighsDomain {
         ninfmin: &mut HighsInt,
         activitymin: &mut HighsCDouble,
     ) {
-        todo!("HighsDomain::computeMinActivity")
+        *activitymin = HighsCDouble::from(0.0);
+        *ninfmin = 0;
+        if self.infeasible_ {
+            for j in start..end {
+                let col = ARindex[j as usize];
+                let val = ARvalue[j as usize];
+                debug_assert!((col as usize) < self.col_lower_.len());
+                let mut tmp: HighsInt = 0;
+                let lb = self.get_col_lower_pos(col, self.infeasible_pos - 1, &mut tmp);
+                let ub = self.get_col_upper_pos(col, self.infeasible_pos - 1, &mut tmp);
+                let contributionmin = activity_contribution_min(val, lb, ub);
+                if contributionmin == -kHighsInf {
+                    *ninfmin += 1;
+                } else {
+                    *activitymin += contributionmin;
+                }
+            }
+        } else {
+            for j in start..end {
+                let col = ARindex[j as usize] as usize;
+                let val = ARvalue[j as usize];
+                debug_assert!(col < self.col_lower_.len());
+                let contributionmin = activity_contribution_min(val, self.col_lower_[col], self.col_upper_[col]);
+                if contributionmin == -kHighsInf {
+                    *ninfmin += 1;
+                } else {
+                    *activitymin += contributionmin;
+                }
+            }
+        }
+        activitymin.renormalize();
     }
 
     pub fn compute_max_activity(
@@ -579,19 +609,97 @@ impl HighsDomain {
         ninfmax: &mut HighsInt,
         activitymax: &mut HighsCDouble,
     ) {
-        todo!("HighsDomain::computeMaxActivity")
+        *activitymax = HighsCDouble::from(0.0);
+        *ninfmax = 0;
+        if self.infeasible_ {
+            for j in start..end {
+                let col = ARindex[j as usize];
+                let val = ARvalue[j as usize];
+                debug_assert!((col as usize) < self.col_lower_.len());
+                let mut tmp: HighsInt = 0;
+                let lb = self.get_col_lower_pos(col, self.infeasible_pos - 1, &mut tmp);
+                let ub = self.get_col_upper_pos(col, self.infeasible_pos - 1, &mut tmp);
+                let contribution = activity_contribution_max(val, lb, ub);
+                if contribution == kHighsInf {
+                    *ninfmax += 1;
+                } else {
+                    *activitymax += contribution;
+                }
+            }
+        } else {
+            for j in start..end {
+                let col = ARindex[j as usize] as usize;
+                let val = ARvalue[j as usize];
+                debug_assert!(col < self.col_lower_.len());
+                let contribution = activity_contribution_max(val, self.col_lower_[col], self.col_upper_[col]);
+                if contribution == kHighsInf {
+                    *ninfmax += 1;
+                } else {
+                    *activitymax += contribution;
+                }
+            }
+        }
+        activitymax.renormalize();
     }
 
     pub fn adjusted_ub(&self, col: HighsInt, boundVal: HighsCDouble, accept: &mut bool) -> f64 {
-        todo!("HighsDomain::adjustedUb")
+        let c = col as usize;
+        let bound;
+        if self.mipsolver().is_col_integral(col) {
+            bound = f64::from((boundVal + self.feastol()).floor());
+            *accept = bound < self.col_upper_[c] && self.col_upper_[c] - bound > 1000.0 * self.feastol() * bound.abs();
+        } else {
+            if (boundVal - self.col_lower_[c]).abs() <= self.epsilon() {
+                bound = self.col_lower_[c];
+            } else {
+                bound = f64::from(boundVal);
+            }
+            if self.col_upper_[c] == kHighsInf {
+                *accept = true;
+            } else if bound + 1000.0 * self.feastol() < self.col_upper_[c] {
+                let mut relative_improve = self.col_upper_[c] - bound;
+                if self.col_lower_[c] != -kHighsInf {
+                    relative_improve /= self.col_upper_[c] - self.col_lower_[c];
+                } else {
+                    relative_improve /= dmax(self.col_upper_[c].abs(), bound.abs());
+                }
+                *accept = relative_improve >= 0.3;
+            } else {
+                *accept = false;
+            }
+        }
+        bound
     }
 
     pub fn adjusted_lb(&self, col: HighsInt, boundVal: HighsCDouble, accept: &mut bool) -> f64 {
-        todo!("HighsDomain::adjustedLb")
+        let c = col as usize;
+        let bound;
+        if self.mipsolver().is_col_integral(col) {
+            bound = f64::from((boundVal - self.feastol()).ceil());
+            *accept = bound > self.col_lower_[c] && bound - self.col_lower_[c] > 1000.0 * self.feastol() * bound.abs();
+        } else {
+            if (self.col_upper_[c] - boundVal).abs() <= self.epsilon() {
+                bound = self.col_upper_[c];
+            } else {
+                bound = f64::from(boundVal);
+            }
+            if self.col_lower_[c] == -kHighsInf {
+                *accept = true;
+            } else if bound - 1000.0 * self.feastol() > self.col_lower_[c] {
+                let mut relative_improve = bound - self.col_lower_[c];
+                if self.col_upper_[c] != kHighsInf {
+                    relative_improve /= self.col_upper_[c] - self.col_lower_[c];
+                } else {
+                    relative_improve /= dmax(self.col_lower_[c].abs(), bound.abs());
+                }
+                *accept = relative_improve >= 0.3;
+            } else {
+                *accept = false;
+            }
+        }
+        bound
     }
 
-    /// `propagateRowUpper(Rindex, Rvalue, Rlen, ...)`: `Rlen` is the length
-    /// of the slices; `boundchgs` has room for `Rlen` changes.
     pub fn propagate_row_upper(
         &self,
         Rindex: &[HighsInt],
@@ -601,7 +709,43 @@ impl HighsDomain {
         ninfmin: HighsInt,
         boundchgs: &mut [HighsDomainChange],
     ) -> HighsInt {
-        todo!("HighsDomain::propagateRowUpper")
+        debug_assert!(f64::from(*minactivity).is_finite());
+        if ninfmin > 1 {
+            return 0;
+        }
+        let mut numchgs: HighsInt = 0;
+        for i in 0..Rindex.len() {
+            let col = Rindex[i] as usize;
+            let minresact;
+            let actcontribution = activity_contribution_min(Rvalue[i], self.col_lower_[col], self.col_upper_[col]);
+            if ninfmin == 1 {
+                if actcontribution != -kHighsInf {
+                    continue;
+                }
+                minresact = *minactivity;
+            } else {
+                minresact = *minactivity - actcontribution;
+            }
+            let bound_val = (Rupper - minresact) / Rvalue[i];
+            if bound_val.abs() * kHighsTiny > self.feastol() {
+                continue;
+            }
+            let mut accept = false;
+            if Rvalue[i] > 0.0 {
+                let bound = self.adjusted_ub(Rindex[i], bound_val, &mut accept);
+                if accept {
+                    boundchgs[numchgs as usize] = HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kUpper);
+                    numchgs += 1;
+                }
+            } else {
+                let bound = self.adjusted_lb(Rindex[i], bound_val, &mut accept);
+                if accept {
+                    boundchgs[numchgs as usize] = HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kLower);
+                    numchgs += 1;
+                }
+            }
+        }
+        numchgs
     }
 
     pub fn propagate_row_lower(
@@ -613,7 +757,43 @@ impl HighsDomain {
         ninfmax: HighsInt,
         boundchgs: &mut [HighsDomainChange],
     ) -> HighsInt {
-        todo!("HighsDomain::propagateRowLower")
+        debug_assert!(f64::from(*maxactivity).is_finite());
+        if ninfmax > 1 {
+            return 0;
+        }
+        let mut numchgs: HighsInt = 0;
+        for i in 0..Rindex.len() {
+            let col = Rindex[i] as usize;
+            let maxresact;
+            let actcontribution = activity_contribution_max(Rvalue[i], self.col_lower_[col], self.col_upper_[col]);
+            if ninfmax == 1 {
+                if actcontribution != kHighsInf {
+                    continue;
+                }
+                maxresact = *maxactivity;
+            } else {
+                maxresact = *maxactivity - actcontribution;
+            }
+            let bound_val = (Rlower - maxresact) / Rvalue[i];
+            if bound_val.abs() * kHighsTiny > self.feastol() {
+                continue;
+            }
+            let mut accept = false;
+            if Rvalue[i] < 0.0 {
+                let bound = self.adjusted_ub(Rindex[i], bound_val, &mut accept);
+                if accept {
+                    boundchgs[numchgs as usize] = HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kUpper);
+                    numchgs += 1;
+                }
+            } else {
+                let bound = self.adjusted_lb(Rindex[i], bound_val, &mut accept);
+                if accept {
+                    boundchgs[numchgs as usize] = HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kLower);
+                    numchgs += 1;
+                }
+            }
+        }
+        numchgs
     }
 
     pub fn get_changed_cols(&self) -> &Vec<HighsInt> {
@@ -664,7 +844,18 @@ impl HighsDomain {
     }
 
     pub fn mark_propagate(&mut self, row: HighsInt) {
-        todo!("HighsDomain::markPropagate")
+        let r = row as usize;
+        if self.propagateflags_[r] == 0 {
+            let m = self.mipsolver();
+            let proplower = !self.is_row_lower_redundant(row)
+                && (self.activitymaxinf_[r] == 1 || self.activitymax_[r] - m.row_lower(row) <= self.capacity_threshold_[r]);
+            let propupper = !self.is_row_upper_redundant(row)
+                && (self.activitymininf_[r] == 1 || m.row_upper(row) - self.activitymin_[r] <= self.capacity_threshold_[r]);
+            if proplower || propupper {
+                self.propagateinds_.push(row);
+                self.propagateflags_[r] = 1;
+            }
+        }
     }
 
     pub fn is_active(&self, domchg: &HighsDomainChange) -> bool {
@@ -676,7 +867,24 @@ impl HighsDomain {
     }
 
     pub fn mark_propagate_cut(&mut self, reason: Reason) {
-        todo!("HighsDomain::markPropagateCut")
+        match reason.type_ {
+            Reason::kUnknown
+            | Reason::kCliqueTable
+            | Reason::kBranching
+            | Reason::kModelRowLower
+            | Reason::kModelRowUpper
+            | Reason::kConflictingBounds
+            | Reason::kObjective => {}
+            t => {
+                let ncut = self.cutpoolpropagation.len() as HighsInt;
+                debug_assert!(t >= 0 && t < ncut + self.conflict_pool_propagation.len() as HighsInt);
+                if t < ncut {
+                    self.cutpoolpropagation[t as usize].mark_propagate_cut(reason.index);
+                } else {
+                    self.conflict_pool_propagation[(t - ncut) as usize].mark_propagate_conflict(reason.index);
+                }
+            }
+        }
     }
 
     pub fn setup_objective_propagation(&mut self) {
@@ -685,7 +893,36 @@ impl HighsDomain {
     }
 
     pub fn compute_row_activities(&mut self) {
-        todo!("HighsDomain::computeRowActivities")
+        let nrow = self.mipsolver().num_row() as usize;
+        self.activitymin_.resize(nrow, HighsCDouble::default());
+        self.activitymininf_.resize(nrow, 0);
+        self.activitymax_.resize(nrow, HighsCDouble::default());
+        self.activitymaxinf_.resize(nrow, 0);
+        self.capacity_threshold_.resize(nrow, 0.0);
+        self.propagateflags_.resize(nrow, 0);
+        self.propagateinds_.reserve(nrow);
+
+        let md = self.md();
+        for i in 0..nrow {
+            let start = md.ar_start_[i];
+            let end = md.ar_start_[i + 1];
+            let (mut ninf, mut act) = (0, HighsCDouble::default());
+            self.compute_min_activity(start, end, &md.ar_index_, &md.ar_value_, &mut ninf, &mut act);
+            self.activitymininf_[i] = ninf;
+            self.activitymin_[i] = act;
+            self.compute_max_activity(start, end, &md.ar_index_, &md.ar_value_, &mut ninf, &mut act);
+            self.activitymaxinf_[i] = ninf;
+            self.activitymax_[i] = act;
+
+            self.recompute_capacity_threshold(i as HighsInt);
+
+            let row = i as HighsInt;
+            if (self.activitymininf_[i] <= 1 && self.mipsolver().row_upper(row) != kHighsInf)
+                || (self.activitymaxinf_[i] <= 1 && self.mipsolver().row_lower(row) != -kHighsInf)
+            {
+                self.mark_propagate(row);
+            }
+        }
     }
 
     /// `markInfeasible(Reason reason = Reason::unspecified())`.
@@ -699,9 +936,95 @@ impl HighsDomain {
         self.infeasible_
     }
 
-    /// `changeBound(HighsDomainChange boundchg, Reason reason = Reason::branching())`.
-    pub fn change_bound(&mut self, boundchg: HighsDomainChange, reason: Reason) {
-        todo!("HighsDomain::changeBound")
+    pub fn change_bound(&mut self, mut boundchg: HighsDomainChange, reason: Reason) {
+        debug_assert!(boundchg.column >= 0);
+        debug_assert!((boundchg.column as usize) < self.col_upper_.len());
+        let c = boundchg.column as usize;
+
+        let prev_pos;
+        if boundchg.boundtype == HighsBoundType::kLower {
+            if self.mipsolver().is_col_integral(boundchg.column) {
+                boundchg.boundval = (boundchg.boundval - self.feastol()).ceil();
+            }
+            if boundchg.boundval <= self.col_lower_[c] {
+                if reason.type_ != Reason::kBranching {
+                    return;
+                }
+                boundchg.boundval = self.col_lower_[c];
+            }
+            if boundchg.boundval > self.col_upper_[c] {
+                if boundchg.boundval - self.col_upper_[c] > self.feastol() {
+                    self.md().debug_solution.node_pruned(self, kHighsInf);
+                    if !self.infeasible_ {
+                        self.infeasible_pos = self.domchgstack_.len() as HighsInt;
+                        self.infeasible_ = true;
+                        self.infeasible_reason = Reason::conflicting_bounds(self.domchgstack_.len() as HighsInt);
+                    }
+                } else {
+                    boundchg.boundval = self.col_upper_[c];
+                    if boundchg.boundval == self.col_lower_[c] {
+                        return;
+                    }
+                }
+            }
+            prev_pos = self.col_lower_pos_[c];
+            self.col_lower_pos_[c] = self.domchgstack_.len() as HighsInt;
+        } else {
+            if self.mipsolver().is_col_integral(boundchg.column) {
+                boundchg.boundval = (boundchg.boundval + self.feastol()).floor();
+            }
+            if boundchg.boundval >= self.col_upper_[c] {
+                if reason.type_ != Reason::kBranching {
+                    return;
+                }
+                boundchg.boundval = self.col_upper_[c];
+            }
+            if boundchg.boundval < self.col_lower_[c] {
+                if self.col_lower_[c] - boundchg.boundval > self.feastol() {
+                    self.md().debug_solution.node_pruned(self, kHighsInf);
+                    if !self.infeasible_ {
+                        self.infeasible_pos = self.domchgstack_.len() as HighsInt;
+                        self.infeasible_ = true;
+                        self.infeasible_reason = Reason::conflicting_bounds(self.domchgstack_.len() as HighsInt);
+                    }
+                } else {
+                    boundchg.boundval = self.col_lower_[c];
+                    if boundchg.boundval == self.col_upper_[c] {
+                        return;
+                    }
+                }
+            }
+            prev_pos = self.col_upper_pos_[c];
+            self.col_upper_pos_[c] = self.domchgstack_.len() as HighsInt;
+        }
+
+        self.md().debug_solution.bound_change_added(self, &boundchg, reason.type_ == Reason::kBranching);
+
+        if reason.type_ == Reason::kBranching {
+            self.branch_pos_.push(self.domchgstack_.len() as HighsInt);
+        }
+
+        debug_assert!(prev_pos < self.domchgstack_.len() as HighsInt);
+
+        let binary = self.is_binary(boundchg.column);
+
+        let oldbound = self.do_change_bound(&boundchg);
+
+        self.prevboundval_.push((oldbound, prev_pos));
+        self.domchgstack_.push(boundchg);
+        self.domchgreason_.push(reason);
+
+        if binary && !self.infeasible_ && self.is_fixed(boundchg.column) {
+            let val = (self.col_lower_[c] > 0.5) as HighsInt;
+            // SAFETY: `mipdata_` outlives the domain; the clique table and the
+            // implications are fields of it, separate from this domain.
+            let md = unsafe { (*self.mipsolver).mipdata_ };
+            unsafe { (*md).cliquetable.add_implications(self, boundchg.column, val) };
+            if !self.infeasible_ {
+                let val = (self.col_lower_[c] > 0.5) as HighsInt;
+                unsafe { (*md).implications.apply_implications(self, boundchg.column, val) };
+            }
+        }
     }
 
     /// `changeBound(boundtype, col, boundval, reason)`.
@@ -710,7 +1033,20 @@ impl HighsDomain {
     }
 
     pub fn check_change_bound(&mut self, boundtype: HighsBoundType, col: HighsInt, boundval: HighsCDouble, reason: Reason) -> bool {
-        todo!("HighsDomain::checkChangeBound")
+        if boundval.abs() * kHighsTiny > self.feastol() {
+            return false;
+        }
+        let mut accept = false;
+        let bound = if boundtype == HighsBoundType::kLower {
+            self.adjusted_lb(col, boundval, &mut accept)
+        } else {
+            self.adjusted_ub(col, boundval, &mut accept)
+        };
+        if !accept {
+            return false;
+        }
+        self.change_bound_col(boundtype, col, bound, reason);
+        true
     }
 
     /// `fixCol(col, val, Reason reason = Reason::unspecified())`.
@@ -871,11 +1207,23 @@ impl HighsDomain {
     }
 
     pub fn get_col_lower_pos(&self, col: HighsInt, stackpos: HighsInt, pos: &mut HighsInt) -> f64 {
-        todo!("HighsDomain::getColLowerPos")
+        let mut lb = self.col_lower_[col as usize];
+        *pos = self.col_lower_pos_[col as usize];
+        while *pos > stackpos || (*pos != -1 && self.prevboundval_[*pos as usize].0 == lb) {
+            lb = self.prevboundval_[*pos as usize].0;
+            *pos = self.prevboundval_[*pos as usize].1;
+        }
+        lb
     }
 
     pub fn get_col_upper_pos(&self, col: HighsInt, stackpos: HighsInt, pos: &mut HighsInt) -> f64 {
-        todo!("HighsDomain::getColUpperPos")
+        let mut ub = self.col_upper_[col as usize];
+        *pos = self.col_upper_pos_[col as usize];
+        while *pos > stackpos || (*pos != -1 && self.prevboundval_[*pos as usize].0 == ub) {
+            ub = self.prevboundval_[*pos as usize].0;
+            *pos = self.prevboundval_[*pos as usize].1;
+        }
+        ub
     }
 
     /// `conflictAnalysis(conflictPool, globaldom, pseudocost)`.
@@ -1025,7 +1373,14 @@ impl HighsDomain {
     }
 
     pub fn get_redundant_row_value(&self, row: HighsInt) -> f64 {
-        todo!("HighsDomain::getRedundantRowValue")
+        let m = self.mipsolver();
+        if m.row_lower(row) != -kHighsInf {
+            debug_assert!(m.row_upper(row) == kHighsInf);
+            f64::from(self.activitymin_[row as usize] - m.row_lower(row))
+        } else {
+            debug_assert!(m.row_upper(row) != kHighsInf);
+            f64::from(self.activitymax_[row as usize] - m.row_upper(row))
+        }
     }
 
     pub fn set_record_redundant_rows(&mut self, val: bool) {
@@ -1033,7 +1388,7 @@ impl HighsDomain {
     }
 
     pub fn is_redundant_row(&self, row: HighsInt) -> bool {
-        todo!("HighsDomain::isRedundantRow")
+        self.is_row_lower_redundant(row) && self.is_row_upper_redundant(row)
     }
 
     pub fn get_dual_fix_probing_propagation(&mut self) -> &mut DualFixProbingPropagation {
@@ -1050,32 +1405,294 @@ impl HighsDomain {
 
     // private in the C++
 
+    /// The propagation objects write the domain through their own pointers, so
+    /// the body works through a raw pointer (see `update_activity_raw`).
     pub fn update_activity_lb_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        todo!("HighsDomain::updateActivityLbChange")
+        let this: *mut HighsDomain = self;
+        // SAFETY: `this` is the domain borrowed here.
+        unsafe { Self::update_activity_raw(this, col, oldbound, newbound, true) }
     }
 
     pub fn update_activity_ub_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        todo!("HighsDomain::updateActivityUbChange")
+        let this: *mut HighsDomain = self;
+        // SAFETY: `this` is the domain borrowed here.
+        unsafe { Self::update_activity_raw(this, col, oldbound, newbound, false) }
     }
 
     pub fn update_threshold_lb_change(&self, col: HighsInt, newbound: f64, val: f64, threshold: &mut f64) {
-        todo!("HighsDomain::updateThresholdLbChange")
+        let c = col as usize;
+        if newbound != self.col_upper_[c] {
+            let threshold_new = val.abs() * bound_range(self.col_upper_[c], newbound, self.feastol(), self.variable_type(col));
+            // the new threshold is now the maximum of the new threshold and the
+            // current one
+            *threshold = dmax3(*threshold, threshold_new, self.feastol());
+        }
     }
 
     pub fn update_threshold_ub_change(&self, col: HighsInt, newbound: f64, val: f64, threshold: &mut f64) {
-        todo!("HighsDomain::updateThresholdUbChange")
+        let c = col as usize;
+        if newbound != self.col_lower_[c] {
+            let threshold_new = val.abs() * bound_range(newbound, self.col_lower_[c], self.feastol(), self.variable_type(col));
+            *threshold = dmax3(*threshold, threshold_new, self.feastol());
+        }
     }
 
     pub fn recompute_capacity_threshold(&mut self, row: HighsInt) {
-        todo!("HighsDomain::recomputeCapacityThreshold")
+        let md = self.md();
+        let start = md.ar_start_[row as usize];
+        let end = md.ar_start_[row as usize + 1];
+        let r = row as usize;
+        self.capacity_threshold_[r] = -self.feastol();
+        for i in start..end {
+            let col = md.ar_index_[i as usize];
+            let c = col as usize;
+            if self.col_upper_[c] == self.col_lower_[c] {
+                continue;
+            }
+            let threshold = md.ar_value_[i as usize].abs() * bound_range(self.col_upper_[c], self.col_lower_[c], self.feastol(), self.variable_type(col));
+            self.capacity_threshold_[r] = dmax3(self.capacity_threshold_[r], threshold, self.feastol());
+        }
     }
 
     pub fn update_redundant_rows(&mut self, row: HighsInt) {
-        todo!("HighsDomain::updateRedundantRows")
+        if !self.is_redundant_row(row) {
+            // row that was found to be redundant should not be non-redundant
+            debug_assert!(self.redundant_rows_.find(&row).is_none());
+            return;
+        }
+        // row is redundant
+        self.redundant_rows_.insert_key(row);
     }
 
     pub fn do_change_bound(&mut self, boundchg: &HighsDomainChange) -> f64 {
-        todo!("HighsDomain::doChangeBound")
+        let c = boundchg.column as usize;
+        let oldbound;
+        if boundchg.boundtype == HighsBoundType::kLower {
+            oldbound = self.col_lower_[c];
+            self.col_lower_[c] = boundchg.boundval;
+            if oldbound != boundchg.boundval {
+                if !self.infeasible_ {
+                    self.update_activity_lb_change(boundchg.column, oldbound, boundchg.boundval);
+                }
+                if !self.is_changed_col(boundchg.column) {
+                    self.changedcolsflags_[c] = 1;
+                    self.changedcols_.push(boundchg.column);
+                }
+            }
+        } else {
+            oldbound = self.col_upper_[c];
+            self.col_upper_[c] = boundchg.boundval;
+            if oldbound != boundchg.boundval {
+                if !self.infeasible_ {
+                    self.update_activity_ub_change(boundchg.column, oldbound, boundchg.boundval);
+                }
+                if !self.is_changed_col(boundchg.column) {
+                    self.changedcolsflags_[c] = 1;
+                    self.changedcols_.push(boundchg.column);
+                }
+            }
+        }
+        oldbound
+    }
+
+    /// `mipsolver->mipdata_`, with a lifetime that is not tied to the domain:
+    /// the data is a separate object that outlives it.
+    #[inline]
+    fn md<'a>(&self) -> &'a HighsMipSolverData {
+        // SAFETY: see the field `mipsolver`; `mipdata_` is set while a domain lives.
+        unsafe { &*(*self.mipsolver).mipdata_ }
+    }
+
+    /// `updateActivityLbChange` (`lower`) and `updateActivityUbChange`. The
+    /// reference `d` is local, not an argument, so the compiler reloads the
+    /// domain's fields after the calls into the propagation objects, which change
+    /// `infeasible_` through their own pointer to the domain, as in the C++.
+    unsafe fn update_activity_raw(this: *mut HighsDomain, col: HighsInt, mut oldbound: f64, mut newbound: f64, lower: bool) {
+        let d = unsafe { &mut *this };
+        // SAFETY: the model outlives the domain.
+        let mip: &HighsLp = unsafe { &*(*d.mipsolver).model_ };
+        let start = mip.a_matrix_.start_[col as usize];
+        let mut end = mip.a_matrix_.start_[col as usize + 1];
+
+        debug_assert!(!d.infeasible_);
+
+        if d.obj_prop_.is_active() {
+            if lower {
+                d.obj_prop_.update_activity_lb_change(col, oldbound, newbound);
+            } else {
+                d.obj_prop_.update_activity_ub_change(col, oldbound, newbound);
+            }
+            if d.infeasible_ {
+                return;
+            }
+        }
+
+        let track_redundancy = (if lower { newbound > oldbound } else { newbound < oldbound }) && d.get_dual_fix_probing_active();
+        // the infinite bound of the moving side
+        let inf = if lower { -kHighsInf } else { kHighsInf };
+
+        let mut i = start;
+        while i != end {
+            let iu = i as usize;
+            let row = mip.a_matrix_.index_[iu];
+            let r = row as usize;
+            let val = mip.a_matrix_.value_[iu];
+            // a lower bound moves the min activity of a positive entry, an upper
+            // bound the max activity
+            let moves_min = (val > 0.0) == lower;
+            if moves_min {
+                let deltamin = compute_delta(val, oldbound, newbound, inf, &mut d.activitymininf_[r]);
+                d.activitymin_[r] += deltamin;
+
+                if d.record_redundant_rows_
+                    && !d.dual_fix_probing_propagation.is_zero_cost_fixing_active()
+                    && mip.row_lower_[r] != -kHighsInf
+                    && mip.row_upper_[r] == kHighsInf
+                {
+                    d.update_redundant_rows(row);
+                }
+                if track_redundancy {
+                    d.dual_fix_probing_propagation.update_lhs_redundant(row);
+                }
+
+                if deltamin <= 0.0 {
+                    let mut t = d.capacity_threshold_[r];
+                    if lower {
+                        d.update_threshold_lb_change(col, newbound, val, &mut t);
+                    } else {
+                        d.update_threshold_ub_change(col, newbound, val, &mut t);
+                    }
+                    d.capacity_threshold_[r] = t;
+                    i += 1;
+                    continue;
+                }
+
+                if d.is_row_upper_infeasible(row) {
+                    d.md().debug_solution.node_pruned(d, kHighsInf);
+                    d.infeasible_ = true;
+                    d.infeasible_pos = d.domchgstack_.len() as HighsInt;
+                    d.infeasible_reason = Reason::model_row_upper(row);
+                    end = i + 1;
+                    break;
+                }
+
+                if d.activitymininf_[r] <= 1 && d.propagateflags_[r] == 0 && mip.row_upper_[r] != kHighsInf {
+                    d.mark_propagate(row);
+                }
+            } else {
+                let deltamax = compute_delta(val, oldbound, newbound, inf, &mut d.activitymaxinf_[r]);
+                d.activitymax_[r] += deltamax;
+
+                if d.record_redundant_rows_
+                    && !d.dual_fix_probing_propagation.is_zero_cost_fixing_active()
+                    && mip.row_lower_[r] == -kHighsInf
+                    && mip.row_upper_[r] != kHighsInf
+                {
+                    d.update_redundant_rows(row);
+                }
+                if track_redundancy {
+                    d.dual_fix_probing_propagation.update_rhs_redundant(row);
+                }
+
+                if deltamax >= 0.0 {
+                    let mut t = d.capacity_threshold_[r];
+                    if lower {
+                        d.update_threshold_lb_change(col, newbound, val, &mut t);
+                    } else {
+                        d.update_threshold_ub_change(col, newbound, val, &mut t);
+                    }
+                    d.capacity_threshold_[r] = t;
+                    i += 1;
+                    continue;
+                }
+
+                if d.is_row_lower_infeasible(row) {
+                    d.md().debug_solution.node_pruned(d, kHighsInf);
+                    d.infeasible_ = true;
+                    d.infeasible_pos = d.domchgstack_.len() as HighsInt;
+                    d.infeasible_reason = Reason::model_row_lower(row);
+                    end = i + 1;
+                    break;
+                }
+
+                if d.activitymaxinf_[r] <= 1 && d.propagateflags_[r] == 0 && mip.row_lower_[r] != -kHighsInf {
+                    d.mark_propagate(row);
+                }
+            }
+            i += 1;
+        }
+
+        if d.infeasible_ {
+            debug_assert!(d.infeasible_reason.type_ == Reason::kModelRowLower || d.infeasible_reason.type_ == Reason::kModelRowUpper);
+            debug_assert!(d.infeasible_reason.index == mip.a_matrix_.index_[end as usize - 1]);
+        } else {
+            // If cutpoolpropagation[i] returns infeasible, we still need to update
+            // the domain threshold values using cutpoolpropagation[j], j > i, and
+            // reverse the activity changes made by cutpoolpropagation[j] j < i.
+            let mut infeascutpool: HighsInt = -1;
+            let ncutpoolprop = d.cutpoolpropagation.len() as HighsInt;
+            for k in 0..ncutpoolprop {
+                let p: *mut CutpoolPropagation = &mut *d.cutpoolpropagation[k as usize];
+                let infeasdomain = d.infeasible_;
+                // SAFETY: the box is owned by the domain and stays in place.
+                let p = unsafe { &mut *p };
+                if !infeasdomain {
+                    if lower {
+                        p.update_activity_lb_change(col, oldbound, newbound, true, true, infeasdomain);
+                    } else {
+                        p.update_activity_ub_change(col, oldbound, newbound, true, true, infeasdomain);
+                    }
+                    if d.infeasible_ {
+                        infeascutpool = k;
+                    }
+                } else if lower {
+                    p.update_activity_lb_change(col, oldbound, newbound, true, false, infeasdomain);
+                } else {
+                    p.update_activity_ub_change(col, oldbound, newbound, true, false, infeasdomain);
+                }
+            }
+            for k in 0..infeascutpool {
+                let p: *mut CutpoolPropagation = &mut *d.cutpoolpropagation[k as usize];
+                let infeasdomain = d.infeasible_;
+                let p = unsafe { &mut *p };
+                if lower {
+                    p.update_activity_lb_change(col, oldbound, newbound, false, true, infeasdomain);
+                } else {
+                    p.update_activity_ub_change(col, oldbound, newbound, false, true, infeasdomain);
+                }
+            }
+        }
+
+        if d.infeasible_ {
+            std::mem::swap(&mut oldbound, &mut newbound);
+            for i in start..end {
+                let iu = i as usize;
+                let r = mip.a_matrix_.index_[iu] as usize;
+                let val = mip.a_matrix_.value_[iu];
+                if (val > 0.0) == lower {
+                    d.activitymin_[r] += compute_delta(val, oldbound, newbound, inf, &mut d.activitymininf_[r]);
+                } else {
+                    d.activitymax_[r] += compute_delta(val, oldbound, newbound, inf, &mut d.activitymaxinf_[r]);
+                }
+            }
+            if d.obj_prop_.is_active() {
+                if lower {
+                    d.obj_prop_.update_activity_lb_change(col, oldbound, newbound);
+                } else {
+                    d.obj_prop_.update_activity_ub_change(col, oldbound, newbound);
+                }
+            }
+        } else {
+            for k in 0..d.conflict_pool_propagation.len() {
+                let p: *mut ConflictPoolPropagation = &mut *d.conflict_pool_propagation[k];
+                let p = unsafe { &mut *p };
+                if lower {
+                    p.update_activity_lb_change(col, oldbound, newbound);
+                } else {
+                    p.update_activity_ub_change(col, oldbound, newbound);
+                }
+            }
+        }
     }
 }
 
@@ -1083,29 +1700,224 @@ impl CutpoolPropagation {
     /// `CutpoolPropagation(cutpoolindex, domain, cutpool)`: boxed and
     /// registered with the cut pool.
     pub fn new(cutpoolindex: HighsInt, domain: *mut HighsDomain, cutpool: &mut HighsCutPool) -> Box<Self> {
-        todo!("HighsDomain::CutpoolPropagation::CutpoolPropagation")
+        let mut p = Box::new(CutpoolPropagation {
+            cutpoolindex,
+            domain,
+            cutpool,
+            activitycuts_: Vec::new(),
+            activitycutsinf_: Vec::new(),
+            propagatecutflags_: Vec::new(),
+            propagatecutinds_: Vec::new(),
+            capacity_threshold_: Vec::new(),
+        });
+        let ptr: *mut CutpoolPropagation = &mut *p;
+        cutpool.add_propagation_domain(ptr);
+        p
     }
-    /// The copy constructor: boxed, pointing at `domain`, registered.
+    /// The copy constructor: boxed, pointing at `domain`, registered unless the
+    /// parallel lock is active and the pool is the global one.
     pub fn clone_for(other: &CutpoolPropagation, domain: *mut HighsDomain) -> Box<Self> {
-        todo!("HighsDomain::CutpoolPropagation::CutpoolPropagation(const&)")
+        let mut p = Box::new(CutpoolPropagation {
+            cutpoolindex: other.cutpoolindex,
+            domain,
+            cutpool: other.cutpool,
+            activitycuts_: other.activitycuts_.clone(),
+            activitycutsinf_: other.activitycutsinf_.clone(),
+            propagatecutflags_: other.propagatecutflags_.clone(),
+            propagatecutinds_: other.propagatecutinds_.clone(),
+            capacity_threshold_: other.capacity_threshold_.clone(),
+        });
+        let mipdata = p.dom().md();
+        let global: *const HighsCutPool = mipdata.get_cut_pool();
+        if !mipdata.parallel_lock_active() || p.cutpool as *const HighsCutPool != global {
+            let ptr: *mut CutpoolPropagation = &mut *p;
+            p.cp().add_propagation_domain(ptr);
+        }
+        p
     }
     pub fn recompute_capacity_threshold(&mut self, cut: HighsInt) {
-        todo!("HighsDomain::CutpoolPropagation::recomputeCapacityThreshold")
+        let m = self.cp().get_matrix();
+        let start = m.get_row_start(cut);
+        let end = m.get_row_end(cut);
+        let arindex = m.get_ar_index();
+        let arvalue = m.get_ar_value();
+        let dom = self.dom();
+        let c = cut as usize;
+        self.capacity_threshold_[c] = -dom.feastol();
+        for i in start..end {
+            let col = arindex[i as usize];
+            let cu = col as usize;
+            if dom.col_upper_[cu] == dom.col_lower_[cu] {
+                continue;
+            }
+            let threshold = arvalue[i as usize].abs() * bound_range(dom.col_upper_[cu], dom.col_lower_[cu], dom.feastol(), dom.variable_type(col));
+            self.capacity_threshold_[c] = dmax3(self.capacity_threshold_[c], threshold, dom.feastol());
+        }
     }
     pub fn cut_added(&mut self, cut: HighsInt, propagate: bool) {
-        todo!("HighsDomain::CutpoolPropagation::cutAdded")
+        let dom = self.dom();
+        if !propagate && !std::ptr::eq(self.domain as *const HighsDomain, dom.md().get_domain()) {
+            return;
+        }
+        let m = self.cp().get_matrix();
+        let start = m.get_row_start(cut);
+        let end = m.get_row_end(cut);
+
+        if self.activitycuts_.len() as HighsInt <= cut {
+            let n = cut as usize + 1;
+            self.activitycuts_.resize(n, HighsCDouble::default());
+            self.activitycutsinf_.resize(n, 0);
+            self.propagatecutflags_.resize(n, 2);
+            self.capacity_threshold_.resize(n, 0.0);
+        }
+
+        let c = cut as usize;
+        self.propagatecutflags_[c] &= !2u8;
+        let (mut ninf, mut act) = (0, HighsCDouble::default());
+        dom.compute_min_activity(start, end, m.get_ar_index(), m.get_ar_value(), &mut ninf, &mut act);
+        self.activitycutsinf_[c] = ninf;
+        self.activitycuts_[c] = act;
+
+        if propagate {
+            self.recompute_capacity_threshold(cut);
+            self.mark_propagate_cut(cut);
+        }
     }
     pub fn cut_deleted(&mut self, cut: HighsInt, deletedOnlyForPropagation: bool) {
-        todo!("HighsDomain::CutpoolPropagation::cutDeleted")
+        let dom = self.dom();
+        if deletedOnlyForPropagation && std::ptr::eq(self.domain as *const HighsDomain, dom.md().get_domain()) {
+            debug_assert!(dom.branch_pos_.is_empty());
+            return;
+        }
+        if (cut as usize) < self.propagatecutflags_.len() {
+            self.propagatecutflags_[cut as usize] |= 2;
+        }
     }
     pub fn mark_propagate_cut(&mut self, cut: HighsInt) {
-        todo!("HighsDomain::CutpoolPropagation::markPropagateCut")
+        let c = cut as usize;
+        if self.propagatecutflags_[c] == 0
+            && (self.activitycutsinf_[c] == 1 || self.cp().get_rhs()[c] - self.activitycuts_[c] <= self.capacity_threshold_[c])
+        {
+            self.propagatecutinds_.push(cut);
+            self.propagatecutflags_[c] |= 1;
+        }
     }
     pub fn update_activity_lb_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64, threshold: bool, activity: bool, infeasdomain: bool) {
-        todo!("HighsDomain::CutpoolPropagation::updateActivityLbChange")
+        self.update_activity(col, oldbound, newbound, threshold, activity, infeasdomain, true)
     }
     pub fn update_activity_ub_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64, threshold: bool, activity: bool, infeasdomain: bool) {
-        todo!("HighsDomain::CutpoolPropagation::updateActivityUbChange")
+        self.update_activity(col, oldbound, newbound, threshold, activity, infeasdomain, false)
+    }
+
+    #[inline]
+    fn dom<'a>(&self) -> &'a HighsDomain {
+        // SAFETY: see the field; the domain is a separate object.
+        unsafe { &*self.domain }
+    }
+
+    #[inline]
+    fn cp<'a>(&self) -> &'a mut HighsCutPool {
+        // SAFETY: see the field; the pool is a separate object.
+        unsafe { &mut *self.cutpool }
+    }
+
+    /// The part of `updateActivity*Change` that marks the domain infeasible.
+    fn set_infeasible(&self, row: HighsInt) {
+        // SAFETY: see the field `domain`.
+        let d = unsafe { &mut *self.domain };
+        d.md().debug_solution.node_pruned(d, kHighsInf);
+        d.infeasible_ = true;
+        d.infeasible_pos = d.domchgstack_.len() as HighsInt;
+        d.infeasible_reason = Reason::cut(self.cutpoolindex, row);
+    }
+
+    /// `updateActivityLbChange` (`lower`) and `updateActivityUbChange`. A lower
+    /// bound moves the activity of the positive entries and the threshold of
+    /// the negative ones; an upper bound the other way round.
+    fn update_activity(&mut self, col: HighsInt, mut oldbound: f64, mut newbound: f64, threshold: bool, activity: bool, infeasdomain: bool, lower: bool) {
+        if !infeasdomain {
+            debug_assert!(!self.dom().infeasible_);
+        }
+        let m = self.cp().get_matrix();
+        let c = col as usize;
+        // (head, next) of the entries whose threshold moves and of those whose
+        // activity moves
+        let (thr_head, thr_next, act_head, act_next) = if lower {
+            (m.ahead_neg_[c], &m.anext_neg_, m.ahead_pos_[c], &m.anext_pos_)
+        } else {
+            (m.ahead_pos_[c], &m.anext_pos_, m.ahead_neg_[c], &m.anext_neg_)
+        };
+        let inf = if lower { -kHighsInf } else { kHighsInf };
+
+        if threshold && (if lower { newbound < oldbound } else { newbound > oldbound }) {
+            let dom = self.dom();
+            let mut iter = thr_head;
+            while iter != -1 {
+                let iu = iter as usize;
+                let row = m.ar_rowindex_[iu] as usize;
+                let val = m.ar_value_[iu];
+                if lower {
+                    dom.update_threshold_lb_change(col, newbound, val, &mut self.capacity_threshold_[row]);
+                } else {
+                    dom.update_threshold_ub_change(col, newbound, val, &mut self.capacity_threshold_[row]);
+                }
+                iter = thr_next[iu];
+            }
+        }
+
+        if !activity {
+            return;
+        }
+
+        if !infeasdomain {
+            let mut iter = act_head;
+            while iter != -1 {
+                let iu = iter as usize;
+                let row = m.ar_rowindex_[iu];
+                let r = row as usize;
+                let val = m.ar_value_[iu];
+                debug_assert!((val > 0.0) == lower);
+                let deltamin = compute_delta(val, oldbound, newbound, inf, &mut self.activitycutsinf_[r]);
+                self.activitycuts_[r] += deltamin;
+
+                if deltamin <= 0.0 {
+                    let dom = self.dom();
+                    if lower {
+                        dom.update_threshold_lb_change(col, newbound, val, &mut self.capacity_threshold_[r]);
+                    } else {
+                        dom.update_threshold_ub_change(col, newbound, val, &mut self.capacity_threshold_[r]);
+                    }
+                    iter = act_next[iu];
+                    continue;
+                }
+
+                if self.activitycutsinf_[r] == 0 && self.activitycuts_[r] - self.cp().get_rhs()[r] > self.dom().feastol() {
+                    self.set_infeasible(row);
+                    break;
+                }
+
+                self.mark_propagate_cut(row);
+                iter = act_next[iu];
+            }
+        }
+
+        if self.dom().infeasible_ {
+            debug_assert!(self.dom().infeasible_reason.index >= 0);
+            std::mem::swap(&mut oldbound, &mut newbound);
+            let mut iter = act_head;
+            while iter != -1 {
+                let iu = iter as usize;
+                let row = m.ar_rowindex_[iu];
+                let r = row as usize;
+                let val = m.ar_value_[iu];
+                self.activitycuts_[r] += compute_delta(val, oldbound, newbound, inf, &mut self.activitycutsinf_[r]);
+                let reason = self.dom().infeasible_reason;
+                if reason.index == row && reason.type_ == self.cutpoolindex {
+                    break;
+                }
+                iter = act_next[iu];
+            }
+        }
     }
 }
 
@@ -1482,5 +2294,73 @@ impl ConflictSet {
         pseudocost: &mut HighsPseudocost,
     ) {
         todo!("HighsDomain::ConflictSet::conflictAnalysis")
+    }
+}
+
+/// `std::max(a, b)` for doubles: `a` unless `a < b`.
+#[inline]
+fn dmax(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+/// `std::max({a, b, c})`: the first largest.
+#[inline]
+fn dmax3(a: f64, b: f64, c: f64) -> f64 {
+    let mut m = a;
+    if m < b {
+        m = b;
+    }
+    if m < c {
+        m = c;
+    }
+    m
+}
+
+fn bound_range(upper_bound: f64, lower_bound: f64, tolerance: f64, var_type: HighsVarType) -> f64 {
+    // the range is infinite if one of the bounds is infinite
+    if lower_bound <= -kHighsInf || upper_bound >= kHighsInf {
+        return kHighsInf;
+    }
+    let range = upper_bound - lower_bound;
+    range - if var_type == HighsVarType::kContinuous { dmax(0.3 * range, 1000.0 * tolerance) } else { tolerance }
+}
+
+fn activity_contribution_min(coef: f64, lb: f64, ub: f64) -> HighsCDouble {
+    if coef < 0.0 {
+        if ub == kHighsInf {
+            return HighsCDouble::from(-kHighsInf);
+        }
+        coef * HighsCDouble::from(ub)
+    } else {
+        if lb == -kHighsInf {
+            return HighsCDouble::from(-kHighsInf);
+        }
+        coef * HighsCDouble::from(lb)
+    }
+}
+
+fn activity_contribution_max(coef: f64, lb: f64, ub: f64) -> HighsCDouble {
+    if coef < 0.0 {
+        if lb == -kHighsInf {
+            return HighsCDouble::from(kHighsInf);
+        }
+        coef * HighsCDouble::from(lb)
+    } else {
+        if ub == kHighsInf {
+            return HighsCDouble::from(kHighsInf);
+        }
+        coef * HighsCDouble::from(ub)
+    }
+}
+
+fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut HighsInt) -> HighsCDouble {
+    if oldbound == inf {
+        *numinfs -= 1;
+        HighsCDouble::from(newbound) * val
+    } else if newbound == inf {
+        *numinfs += 1;
+        HighsCDouble::from(-oldbound) * val
+    } else {
+        (HighsCDouble::from(newbound) - HighsCDouble::from(oldbound)) * val
     }
 }
