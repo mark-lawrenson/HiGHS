@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -1870,25 +1872,42 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
     HighsInt rhs_count = 0;
     // Transform
     HighsInt u_pivot_count = u_pivot_index.size();
+    //
+    // Whether a pivot value is zero is hard to predict, so it only selects
+    // what is stored and counted: the code branches only where there are
+    // entries to subtract
+    const HighsInt* u_pivot_index = this->u_pivot_index.data();
+    const double* u_pivot_value = this->u_pivot_value.data();
+    const HighsInt num_row = this->num_row;
     for (HighsInt i_logic = u_pivot_count - 1; i_logic >= 0; i_logic--) {
-      // Skip void
-      if (u_pivot_index[i_logic] == -1) continue;
-      // Normal part
       const HighsInt pivotRow = u_pivot_index[i_logic];
-      double pivot_multiplier = rhs_array[pivotRow];
-      if (fabs(pivot_multiplier) > kHighsTiny) {
-        pivot_multiplier /= u_pivot_value[i_logic];
-        rhs_index[rhs_count++] = pivotRow;
-        rhs_array[pivotRow] = pivot_multiplier;
-        const HighsInt start = u_start[i_logic];
-        const HighsInt end = u_end[i_logic];
-        if (i_logic >= num_row) {
-          rhs_synthetic_tick += (end - start);
-        }
-        for (HighsInt k = start; k < end; k++)
-          rhs_array[u_index[k]] -= pivot_multiplier * u_value[k];
-      } else
-        rhs_array[pivotRow] = 0;
+      // Skip void
+      if (pivotRow == -1) continue;
+      // Normal part
+      const double value = rhs_array[pivotRow];
+      const HighsInt start = u_start[i_logic];
+      const HighsInt end = u_end[i_logic];
+      if (start < end) {
+        if (fabs(value) > kHighsTiny) {
+          const double pivot_multiplier = value / u_pivot_value[i_logic];
+          rhs_index[rhs_count++] = pivotRow;
+          rhs_array[pivotRow] = pivot_multiplier;
+          if (i_logic >= num_row) rhs_synthetic_tick += (end - start);
+          for (HighsInt k = start; k < end; k++)
+            rhs_array[u_index[k]] -= pivot_multiplier * u_value[k];
+        } else
+          rhs_array[pivotRow] = 0;
+      } else {
+        // The quotient, or +0 when the value is zero
+        const HighsInt nonzero = fabs(value) > kHighsTiny;
+        const double quotient = value / u_pivot_value[i_logic];
+        uint64_t bits;
+        std::memcpy(&bits, &quotient, sizeof(bits));
+        bits &= -static_cast<uint64_t>(nonzero);
+        std::memcpy(&rhs_array[pivotRow], &bits, sizeof(bits));
+        rhs_index[rhs_count] = pivotRow;
+        rhs_count += nonzero;
+      }
     }
     // Save the count
     rhs.count = rhs_count;
