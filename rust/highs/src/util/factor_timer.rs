@@ -51,7 +51,58 @@ impl FactorTimer {
     /// `initialiseFactorClocks`. Signature added by simplex
     /// (HighsSimplexAnalysis::setupFactorTime); factor ports the body.
     pub fn initialise_factor_clocks(&self, factor_timer_clock: &mut HighsTimerClock) {
-        todo!()
+        // SAFETY: timer_pointer_ points at the timer of the solver that owns
+        // factor_timer_clock
+        let timer_pointer = unsafe { &mut *factor_timer_clock.timer_pointer_ };
+        let clock = &mut factor_timer_clock.clock_;
+        clock.resize(FactorNumClock as usize, 0);
+        let names: [(HighsInt, &str); FactorNumClock as usize] = [
+            (FactorInvert, "INVERT"),
+            (FactorInvertSimple, "INVERT Simple"),
+            (FactorInvertKernel, "INVERT Kernel"),
+            (FactorInvertDeficient, "INVERT Deficient"),
+            (FactorInvertFinish, "INVERT Finish"),
+            (FactorFtran, "FTRAN"),
+            (FactorFtranLower, "FTRAN Lower"),
+            (FactorFtranLowerAPF, "FTRAN Lower APF"),
+            (FactorFtranLowerDse, "FTRAN Lower Dse"),
+            (FactorFtranLowerSps, "FTRAN Lower Sps"),
+            (FactorFtranLowerHyper, "FTRAN Lower Hyper"),
+            (FactorFtranUpper, "FTRAN Upper"),
+            (FactorFtranUpperFT, "FTRAN Upper FT"),
+            (FactorFtranUpperMPF, "FTRAN Upper MPF"),
+            (FactorFtranUpperDse, "FTRAN Upper Dse"),
+            (FactorFtranUpperSps0, "FTRAN Upper Sps0"),
+            (FactorFtranUpperSps1, "FTRAN Upper Sps1"),
+            (FactorFtranUpperSps2, "FTRAN Upper Sps2"),
+            (FactorFtranUpperHyper0, "FTRAN Upper Hyper0"),
+            (FactorFtranUpperHyper1, "FTRAN Upper Hyper1"),
+            (FactorFtranUpperHyper2, "FTRAN Upper Hyper2"),
+            (FactorFtranUpperHyper3, "FTRAN Upper Hyper3"),
+            (FactorFtranUpperHyper4, "FTRAN Upper Hyper4"),
+            (FactorFtranUpperHyper5, "FTRAN Upper Hyper5"),
+            (FactorFtranUpperPF, "FTRAN Upper PF"),
+            (FactorBtran, "BTRAN"),
+            (FactorBtranLower, "BTRAN Lower"),
+            (FactorBtranLowerDse, "BTRAN Lower Dse"),
+            (FactorBtranLowerSps, "BTRAN Lower Sps"),
+            (FactorBtranLowerHyper, "BTRAN Lower Hyper"),
+            (FactorBtranLowerAPF, "BTRAN Lower APF"),
+            (FactorBtranUpper, "BTRAN Upper"),
+            (FactorBtranUpperPF, "BTRAN Upper PF"),
+            (FactorBtranUpperDse, "BTRAN Upper Dse"),
+            (FactorBtranUpperSps, "BTRAN Upper Sps"),
+            (FactorBtranUpperHyper, "BTRAN Upper Hyper"),
+            (FactorBtranUpperFT, "BTRAN Upper FT"),
+            // Sic: the C++ names this clock "BTRAN Upper MPS"
+            (FactorBtranUpperMPF, "BTRAN Upper MPS"),
+            (FactorReinvert, "ReINVERT"),
+        ];
+        // The clocks are defined in this order in the C++, which fixes the
+        // index each gets
+        for (i_clock, name) in names {
+            clock[i_clock as usize] = timer_pointer.clock_def(name);
+        }
     }
 
     pub fn start(&self, factor_clock: HighsInt, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
