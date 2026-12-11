@@ -201,15 +201,26 @@ class HighsDomain {
     HighsInt conflictpoolindex;
     HighsDomain* domain;
     HighsConflictPool* conflictpool_;
-    std::vector<HighsInt> colLowerWatched_;
-    std::vector<HighsInt> colUpperWatched_;
+    // The literals watched on a bound of a column, in the order they were
+    // linked; visited from the back, so that the latest linked comes first.
+    // An unlinked literal leaves an entry with pos -1 until the list is
+    // compacted.
+    struct WatchEntry {
+      double boundval;
+      HighsInt pos;
+    };
+    struct WatchList {
+      std::vector<WatchEntry> entries;
+      HighsInt numUnlinked = 0;
+    };
+    std::vector<WatchList> colLowerWatched_;
+    std::vector<WatchList> colUpperWatched_;
     std::vector<uint8_t> conflictFlag_;
     std::vector<HighsInt> propagateConflictInds_;
 
     struct WatchedLiteral {
       HighsDomainChange domchg = {0.0, -1, HighsBoundType::kLower};
-      HighsInt prev = -1;
-      HighsInt next = -1;
+      HighsInt slot = -1;
     };
 
     std::vector<WatchedLiteral> watchedLiterals_;
