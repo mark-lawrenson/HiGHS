@@ -3440,9 +3440,40 @@ impl Highs {
         return_status
     }
 
+    /// `callSolveMip(model_.lp_, message)`
     pub fn call_solve_mip(&mut self, message: &str) -> HighsStatus {
-        let _ = message;
-        todo!()
+        // Need to call invalidateSolverData(), so save any valid
+        // previous solution
+        let mut previous_solution = HighsSolution::default();
+        if self.solution_.value_valid {
+            previous_solution.value_valid = true;
+            previous_solution.col_value = std::mem::take(&mut self.solution_.col_value);
+            previous_solution.row_value = std::mem::take(&mut self.solution_.row_value);
+        }
+        self.invalidate_solver_data();
+        if previous_solution.value_valid {
+            self.solution_.value_valid = true;
+            self.solution_.col_value = std::mem::take(&mut previous_solution.col_value);
+            self.solution_.row_value = std::mem::take(&mut previous_solution.row_value);
+        }
+        debug_assert!(self.model_.lp_.a_matrix_.is_colwise());
+        let this: *mut Highs = self;
+        self.callback_.highs = this;
+        self.callback_.data_out.highs = this;
+        self.callback_.data_in.highs = this;
+        let mut solver_object = crate::lp_data::highs_mip_solver_object::HighsMipSolverObject::new(
+            &mut self.model_.lp_,
+            &mut self.solution_,
+            &mut self.saved_objective_and_solution_,
+            &mut self.info_,
+            &mut self.callback_,
+            &mut self.options_,
+            &mut self.timer_,
+        );
+        solver_object.set_profiling(self.profiling_);
+        let return_status = crate::lp_data::highs_solve::solve_mip(&mut solver_object, message);
+        self.model_status_ = solver_object.model_status_;
+        return_status
     }
 
     pub fn call_solve_qp(&mut self, message: &str) -> HighsStatus {

@@ -854,3 +854,206 @@ pub fn assess_excessive_objective_bound_scaling(
         ));
     }
 }
+
+pub fn check_optimality(
+    solver_type: &str,
+    options: &HighsOptions,
+    info: &HighsInfo,
+    model_status: &mut HighsModelStatus,
+) -> HighsStatus {
+    debug_assert!(*model_status == HighsModelStatus::kOptimal);
+    let g = |v: f64| c_format_g(v, 6);
+    if info.num_primal_infeasibilities == 0 && info.num_dual_infeasibilities <= 0 {
+        if info.num_semi_infeasibilities > 0 {
+            highs_log_user(
+                &options.log_options,
+                HighsLogType::kError,
+                &format!(
+                    "{} solver claims optimality, but with num/max/sum {}/{}/{} semi-variable infeasibilities: consider solving with smaller mip_feasibility_tolerance\n",
+                    solver_type,
+                    info.num_semi_infeasibilities,
+                    g(info.max_semi_infeasibility),
+                    g(info.sum_semi_infeasibilities)
+                ),
+            );
+            *model_status = HighsModelStatus::kSolveError;
+            highs_log_user(
+                &options.log_options,
+                HighsLogType::kError,
+                &format!("Setting model status to {}\n", util_model_status_to_string(*model_status)),
+            );
+            return HighsStatus::kError;
+        }
+        return HighsStatus::kOk;
+    }
+    *model_status = HighsModelStatus::kSolveError;
+    let mut ss = format!(
+        "{} solver claims optimality, but with num/max/sum primal({}/{}/{})",
+        solver_type,
+        info.num_primal_infeasibilities,
+        g(info.max_primal_infeasibility),
+        g(info.sum_primal_infeasibilities)
+    );
+    if info.num_dual_infeasibilities > 0 {
+        ss += &format!(
+            "and dual({}/{}/{})",
+            info.num_dual_infeasibilities,
+            g(info.max_dual_infeasibility),
+            g(info.sum_dual_infeasibilities)
+        );
+    }
+    ss += " infeasibilities\n";
+    highs_log_user(&options.log_options, HighsLogType::kError, &ss);
+    highs_log_user(
+        &options.log_options,
+        HighsLogType::kError,
+        &format!("Setting model status to {}\n", util_model_status_to_string(*model_status)),
+    );
+    HighsStatus::kError
+}
+
+pub fn solve_mip(
+    solver_object: &mut crate::lp_data::highs_mip_solver_object::HighsMipSolverObject,
+    _message: &str,
+) -> HighsStatus {
+    use crate::mip::highs_mip_solver::HighsMipSolver;
+    // SAFETY: see HighsMipSolverObject
+    let lp = unsafe { &mut *solver_object.lp_ };
+    let solution = unsafe { &mut *solver_object.solution_ };
+    let saved_objective_and_solution = unsafe { &mut *solver_object.saved_objective_and_solution_ };
+    let info = unsafe { &mut *solver_object.highs_info_ };
+    let callback = unsafe { &mut *solver_object.callback_ };
+    let options = unsafe { &mut *solver_object.options_ };
+    let profiling = solver_object.profiling_;
+
+    debug_assert!(lp.a_matrix_.format_ != crate::lp_data::h_const::MatrixFormat::kRowwise);
+    let has_semi_variables = lp.has_semi_variables();
+    let use_lp = if has_semi_variables {
+        // Replace any semi-variables by a continuous/integer variable and
+        // a (temporary) binary
+        Some(crate::lp_data::highs_lp_utils::without_semi_variables(
+            lp,
+            solution,
+            options.primal_feasibility_tolerance,
+        ))
+    } else {
+        None
+    };
+    // The C++ resets objective_bound in a HighsUndoStack for the MIP solve
+    let saved_objective_bound = options.objective_bound;
+    let mut objective_bound_changed = false;
+    if options.objective_bound < kHighsInf {
+        highs_log_user(
+            &options.log_options,
+            HighsLogType::kWarning,
+            "The objective_bound option is for the dual simplex solver, and is currently interpreted incorrectly in the MIP solver\n",
+        );
+        highs_log_user(
+            &options.log_options,
+            HighsLogType::kWarning,
+            &format!(
+                "Resetting the objective_bound value of {} to the default of {} for the duration of the MIP solve\n",
+                c_format_g(options.objective_bound, 6),
+                c_format_g(kHighsInf, 6)
+            ),
+        );
+        options.objective_bound = kHighsInf;
+        objective_bound_changed = true;
+    }
+    let (solver_modelstatus, solver_solution_objective, solver_solution, solver_saved, node_count, dual_bound, gap,
+        primal_dual_integral, total_lp_iterations, row_violation, bound_violation, integrality_violation) = {
+        let mip: &HighsLp = match &use_lp {
+            Some(l) => l,
+            None => lp,
+        };
+        let mut solver = HighsMipSolver::new(callback, options, mip, solution, false, 0);
+        if !profiling.is_null() {
+            solver.set_profiling(profiling);
+            // SAFETY: profiling is the caller's, alive for the solve
+            unsafe { (*profiling).start(crate::lp_data::h_const::kSubSolverMip, false) };
+        }
+        let mut modelstatus = solver.modelstatus_;
+        solve_catch_call(&options.log_options, "MIP solver", &mut modelstatus, || {
+            solver.run();
+            HighsStatus::kOk
+        });
+        if !profiling.is_null() {
+            unsafe { (*profiling).stop(crate::lp_data::h_const::kSubSolverMip) };
+        }
+        (
+            solver.modelstatus_,
+            solver.solution_objective_,
+            std::mem::take(&mut solver.solution_),
+            std::mem::take(&mut solver.saved_objective_and_solution_),
+            solver.node_count_,
+            solver.dual_bound_,
+            solver.gap_,
+            solver.primal_dual_integral_,
+            solver.total_lp_iterations_,
+            solver.row_violation_,
+            solver.bound_violation_,
+            solver.integrality_violation_,
+        )
+    };
+    if objective_bound_changed {
+        options.objective_bound = saved_objective_bound;
+    }
+    let mut return_status = crate::lp_data::highs_model_utils::highs_status_from_highs_model_status(solver_modelstatus);
+    let mut model_status = solver_modelstatus;
+    if solver_solution_objective != kHighsInf {
+        solution.col_value = solver_solution;
+        *saved_objective_and_solution = solver_saved;
+        lp.a_matrix_.product_quad(&mut solution.row_value, &solution.col_value, 0);
+        solution.value_valid = true;
+    } else {
+        solution.clear();
+    }
+    // Check that no modified upper bounds for semi-variables are active
+    if solution.value_valid
+        && crate::lp_data::highs_lp_utils::active_modified_upper_bounds(options, lp, &solution.col_value)
+    {
+        solution.value_valid = false;
+        model_status = HighsModelStatus::kSolveError;
+        return_status = HighsStatus::kError;
+    }
+    debug_assert!(!solution.dual_valid);
+    let basis = HighsBasis::default();
+    info.objective_function_value = solver_solution_objective;
+    // Judge primal feasibility according to mip_feasibility_tolerance
+    let saved_primal_feasibility_tolerance = options.primal_feasibility_tolerance;
+    options.primal_feasibility_tolerance = options.get_mip_primal_feasibility_tolerance();
+    crate::lp_data::highs_solution::get_lp_kkt_failures(options, lp, solution, &basis, info, None, false);
+    options.primal_feasibility_tolerance = saved_primal_feasibility_tolerance;
+    info.mip_node_count = node_count;
+    info.mip_dual_bound = dual_bound;
+    info.mip_gap = gap;
+    info.primal_dual_integral = primal_dual_integral;
+    info.simplex_iteration_count =
+        if total_lp_iterations > kHighsIInf as i64 { -1 } else { total_lp_iterations as HighsInt };
+    info.valid = true;
+    if model_status == HighsModelStatus::kOptimal {
+        return_status = check_optimality("MIP", options, info, &mut model_status);
+    }
+    if solver_solution_objective != kHighsInf {
+        let mip_max_bound_violation = if row_violation < bound_violation { bound_violation } else { row_violation };
+        let delta_max_bound_violation = (mip_max_bound_violation - info.max_primal_infeasibility).abs();
+        if delta_max_bound_violation > 1e-12 {
+            crate::io::highs_io::highs_log_dev(
+                &options.log_options,
+                HighsLogType::kWarning,
+                &format!(
+                    "Inconsistent max bound violation: MIP solver ({:>10}); LP ({:>10}); Difference of {:>10}\n",
+                    c_format_g(mip_max_bound_violation, 4),
+                    c_format_g(info.max_primal_infeasibility, 4),
+                    c_format_g(delta_max_bound_violation, 4)
+                ),
+            );
+        }
+        info.max_integrality_violation = integrality_violation;
+        if info.max_integrality_violation > options.mip_feasibility_tolerance {
+            info.primal_solution_status = kSolutionStatusInfeasible;
+        }
+    }
+    solver_object.model_status_ = model_status;
+    return_status
+}
