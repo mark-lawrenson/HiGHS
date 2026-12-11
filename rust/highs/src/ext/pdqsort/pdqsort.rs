@@ -605,15 +605,3 @@ mod tests {
         }
     }
 }
-
-/// `pdqsort(begin, end, comp)`, with `comp` the C++ less-than. Signature added
-/// by presolve (HighsPostsolveStack, HighsSymmetry); util ports the body.
-pub fn pdqsort_by<T>(v: &mut [T], comp: impl FnMut(&T, &T) -> bool) {
-    todo!()
-}
-
-/// `pdqsort_branchless(begin, end, comp)`, with `comp` the C++ less-than.
-/// Signature added by mip-cuts (HighsCutGeneration); util ports the body.
-pub fn pdqsort_branchless_by<T>(v: &mut [T], comp: impl FnMut(&T, &T) -> bool) {
-    todo!()
-}
