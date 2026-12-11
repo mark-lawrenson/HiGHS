@@ -2314,9 +2314,52 @@ impl HighsDomain {
         todo!("HighsDomain::conflictAnalyzeReconvergence")
     }
 
-    /// `tightenCoefficients(inds, vals, len, rhs)`.
     pub fn tighten_coefficients(&self, inds: &mut [HighsInt], vals: &mut [f64], rhs: &mut f64) {
-        todo!("HighsDomain::tightenCoefficients")
+        let len = inds.len();
+        let mut maxactivity = HighsCDouble::from(0.0);
+
+        for i in 0..len {
+            let c = inds[i] as usize;
+            if vals[i] > 0.0 {
+                if self.col_upper_[c] == kHighsInf {
+                    return;
+                }
+                maxactivity += HighsCDouble::from(self.col_upper_[c]) * vals[i];
+            } else {
+                if self.col_lower_[c] == -kHighsInf {
+                    return;
+                }
+                maxactivity += HighsCDouble::from(self.col_lower_[c]) * vals[i];
+            }
+        }
+
+        let maxabscoef = maxactivity - *rhs;
+        if maxabscoef > self.feastol() {
+            let mut upper = HighsCDouble::from(*rhs);
+            let mut tightened: HighsInt = 0;
+            let mac = f64::from(maxabscoef);
+            for i in 0..len {
+                if self.mipsolver().is_col_continuous(inds[i]) {
+                    continue;
+                }
+                let c = inds[i] as usize;
+                if vals[i] > mac {
+                    let delta = vals[i] - maxabscoef;
+                    upper -= delta * self.col_upper_[c];
+                    vals[i] = mac;
+                    tightened += 1;
+                } else if vals[i] < -mac {
+                    let delta = -vals[i] - maxabscoef;
+                    upper += delta * self.col_lower_[c];
+                    vals[i] = -mac;
+                    tightened += 1;
+                }
+            }
+
+            if tightened != 0 {
+                *rhs = f64::from(upper);
+            }
+        }
     }
 
     pub fn get_min_activity(&self, row: HighsInt) -> f64 {
@@ -2356,7 +2399,20 @@ impl HighsDomain {
     }
 
     pub fn get_min_cut_activity(&self, cutpool: &HighsCutPool, cut: HighsInt) -> f64 {
-        todo!("HighsDomain::getMinCutActivity")
+        for cutpoolprop in &self.cutpoolpropagation {
+            if std::ptr::eq(cutpoolprop.cutpool as *const HighsCutPool, cutpool) {
+                let c = cut as usize;
+                return if c < cutpoolprop.propagatecutflags_.len()
+                    && (cutpoolprop.propagatecutflags_[c] & 2) == 0
+                    && cutpoolprop.activitycutsinf_[c] == 0
+                {
+                    f64::from(cutpoolprop.activitycuts_[c])
+                } else {
+                    -kHighsInf
+                };
+            }
+        }
+        -kHighsInf
     }
 
     pub fn is_binary(&self, col: HighsInt) -> bool {
