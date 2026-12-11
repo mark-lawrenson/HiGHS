@@ -5,7 +5,8 @@
 //! so does this port (raw pointers: see the SAFETY notes on the fields).
 use std::time::Instant;
 
-use crate::io::highs_io::HighsLogOptions;
+use crate::io::highs_io::{highs_log_dev, HighsLogOptions};
+use crate::lp_data::h_const::HighsLogType;
 use crate::lp_data::h_const::*;
 use crate::lp_data::h_struct::RefactorInfo;
 use crate::lp_data::highs_analysis::HighsTimerClock;
@@ -85,21 +86,6 @@ impl InvertibleRepresentation {
     }
 }
 
-/// The logging settings HFactor copies from the options it is given
-/// (`HFactor::LogData` in the C++, which also builds a HighsLogOptions
-/// pointing at them). Logging from HFactor is development output only.
-#[derive(Debug, Clone, Copy)]
-pub struct LogData {
-    pub output_flag: bool,
-    pub log_to_console: bool,
-    pub log_dev_level: HighsInt,
-}
-
-impl Default for LogData {
-    fn default() -> Self {
-        LogData { output_flag: false, log_to_console: true, log_dev_level: 0 }
-    }
-}
 
 /// Basis matrix factorization, update and solves for HiGHS
 #[derive(Debug)]
@@ -153,7 +139,7 @@ pub struct HFactor {
     pub highs_debug_level: HighsInt,
     pub time_limit_: f64,
 
-    pub log_data: LogData,
+    pub log_options: HighsLogOptions,
 
     pub use_original_h_factor_logic: bool,
     pub debug_report_: bool,
@@ -282,7 +268,7 @@ impl Default for HFactor {
             pivot_tolerance: 0.0,
             highs_debug_level: 0,
             time_limit_: 0.0,
-            log_data: LogData::default(),
+            log_options: HighsLogOptions::default(),
             use_original_h_factor_logic: false,
             debug_report_: false,
             basis_matrix_limit_size: 0,
@@ -632,9 +618,10 @@ impl HFactor {
         self.debug_report_ = debug_report;
     }
 
-    /// Development logging (highsLogDev with HighsLogType::kWarning). Only
-    /// printed when log_dev_level is set; wired to HighsIO when it lands.
-    pub(crate) fn log_dev_warning(&self, _args: std::fmt::Arguments) {}
+    /// highsLogDev(log_options, HighsLogType::kWarning, ...)
+    pub(crate) fn log_dev_warning(&self, args: std::fmt::Arguments) {
+        highs_log_dev(&self.log_options, HighsLogType::kWarning, &args.to_string());
+    }
 
     /// Copy problem size and pointers of constraint matrix, and set up
     /// space for INVERT
@@ -758,10 +745,22 @@ impl HFactor {
         self.pivot_tolerance = kMinPivotTolerance.max(pivot_tolerance_.min(kMaxPivotTolerance));
         self.highs_debug_level = highs_debug_level_;
         self.time_limit_ = kHighsInf;
-        self.log_data = LogData::default();
-        if log_options_.is_some() {
-            // TODO(api): copy output_flag, log_to_console and log_dev_level
-            // from the HighsLogOptions once it is ported
+        // The C++ copies the three flags into its own LogData and points a
+        // local HighsLogOptions at them; this copy holds them by value
+        self.log_options = HighsLogOptions::default();
+        match log_options_ {
+            None => {
+                self.log_options.output_flag = false;
+                self.log_options.log_to_console = true;
+                self.log_options.log_dev_level = 0;
+                self.log_options.log_stream = None;
+            }
+            Some(lo) => {
+                self.log_options.output_flag = lo.output_flag;
+                self.log_options.log_to_console = lo.log_to_console;
+                self.log_options.log_dev_level = lo.log_dev_level;
+                self.log_options.log_stream = lo.log_stream.clone();
+            }
         }
 
         self.use_original_h_factor_logic = use_original_h_factor_logic_;
@@ -1133,7 +1132,7 @@ impl HFactor {
         self.kernel_dim -= self.rank_deficiency;
         debug_log_rank_deficiency(
             self.highs_debug_level,
-            &self.log_data,
+            &self.log_options,
             self.rank_deficiency,
             self.basis_matrix_num_el,
             self.invert_num_el,
@@ -2046,7 +2045,7 @@ impl HFactor {
         debug_report_rank_deficiency(
             0,
             self.highs_debug_level,
-            &self.log_data,
+            &self.log_options,
             self.num_row,
             &self.permute,
             &self.iwork,
@@ -2124,7 +2123,7 @@ impl HFactor {
         debug_report_rank_deficiency(
             1,
             self.highs_debug_level,
-            &self.log_data,
+            &self.log_options,
             num_row,
             &self.permute,
             &self.iwork,
@@ -2152,7 +2151,7 @@ impl HFactor {
         debug_report_rank_deficiency(
             2,
             self.highs_debug_level,
-            &self.log_data,
+            &self.log_options,
             num_row,
             &self.permute,
             &self.iwork,
@@ -2163,7 +2162,7 @@ impl HFactor {
         );
         debug_report_rank_deficient_asm(
             self.highs_debug_level,
-            &self.log_data,
+            &self.log_options,
             num_row,
             &self.mc_start,
             &self.mc_count_a,
@@ -2180,7 +2179,7 @@ impl HFactor {
         // Singular matrix B: reorder the basic variables so that the
         // singular columns are in the position corresponding to the
         // logical which replaces them
-        debug_report_mark_sing_c(0, self.highs_debug_level, &self.log_data, self.num_row, &self.iwork, self.basic_index);
+        debug_report_mark_sing_c(0, self.highs_debug_level, &self.log_options, self.num_row, &self.iwork, self.basic_index);
 
         let num_row = self.num_row;
         let num_basic = self.num_basic;
@@ -2211,7 +2210,7 @@ impl HFactor {
                 self.var_with_no_pivot[k as usize] = -1;
             }
         }
-        debug_report_mark_sing_c(1, self.highs_debug_level, &self.log_data, self.num_row, &self.iwork, self.basic_index);
+        debug_report_mark_sing_c(1, self.highs_debug_level, &self.log_options, self.num_row, &self.iwork, self.basic_index);
     }
 
     pub(crate) fn build_finish(&mut self) {

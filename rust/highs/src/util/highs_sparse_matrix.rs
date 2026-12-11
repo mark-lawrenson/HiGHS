@@ -156,13 +156,37 @@ impl HighsSparseMatrix {
         todo!()
     }
     pub fn get_rowwise(&self) -> HighsSparseMatrix {
-        todo!()
+        if self.is_rowwise() {
+            return self.clone();
+        }
+        self.opposite_format()
     }
     pub fn get_colwise(&self) -> HighsSparseMatrix {
-        todo!()
+        if self.is_colwise() {
+            return self.clone();
+        }
+        self.opposite_format()
     }
     pub fn opposite_format(&self) -> HighsSparseMatrix {
-        todo!()
+        let mut t = HighsSparseMatrix::default();
+        let colwise = self.is_colwise();
+        let num_major = if colwise { self.num_col_ } else { self.num_row_ };
+        let num_minor = if colwise { self.num_row_ } else { self.num_col_ };
+        t.format_ = if colwise { MatrixFormat::kRowwise } else { MatrixFormat::kColwise };
+        t.num_row_ = self.num_row_;
+        t.num_col_ = self.num_col_;
+        t.p_end_ = self.p_end_.clone();
+        crate::util::highs_utils::highs_sparse_transpose(
+            num_minor,
+            num_major,
+            &self.start_,
+            &self.index_,
+            &self.value_,
+            &mut t.start_,
+            &mut t.index_,
+            &mut t.value_,
+        );
+        t
     }
 
     pub fn add_vec(&mut self, num_nz: HighsInt, index: &[HighsInt], value: &[f64], multiple: f64) {
