@@ -130,7 +130,7 @@ pub struct HighsPseudocost {
     pub delta_nsamplestotal: i64,
     pub delta_ninferencestotal: i64,
     pub minreliable: HighsInt,
-    pub degeneracyFactor: f64,
+    pub degeneracy_factor: f64,
 }
 
 /// `addDeltaAverage<CountType>` for HighsInt counts.
@@ -190,7 +190,7 @@ impl HighsPseudocost {
             delta_nsamplestotal: 0,
             delta_ninferencestotal: 0,
             minreliable,
-            degeneracyFactor: 1.0,
+            degeneracy_factor: 1.0,
         }
     }
 
@@ -254,9 +254,9 @@ impl HighsPseudocost {
         }
     }
 
-    pub fn set_degeneracy_factor(&mut self, degeneracyFactor: f64) {
-        debug_assert!(degeneracyFactor >= 1.0);
-        self.degeneracyFactor = degeneracyFactor;
+    pub fn set_degeneracy_factor(&mut self, degeneracy_factor: f64) {
+        debug_assert!(degeneracy_factor >= 1.0);
+        self.degeneracy_factor = degeneracy_factor;
     }
 
     pub fn increase_conflict_score_up(&mut self, col: HighsInt) {
@@ -460,8 +460,8 @@ impl HighsPseudocost {
         let conflictScore =
             max(conflictScoreUp, minThreshold) * max(conflictScoreDown, minThreshold) / max(minThreshold, conflictScoreAvg * conflictScoreAvg);
 
-        map_score(costScore) / self.degeneracyFactor
-            + self.degeneracyFactor * (1e-2 * map_score(conflictScore) + 1e-4 * (map_score(cutoffScore) + map_score(inferenceScore)))
+        map_score(costScore) / self.degeneracy_factor
+            + self.degeneracy_factor * (1e-2 * map_score(conflictScore) + 1e-4 * (map_score(cutoffScore) + map_score(inferenceScore)))
     }
 
     /// `getScore(col, frac)`.

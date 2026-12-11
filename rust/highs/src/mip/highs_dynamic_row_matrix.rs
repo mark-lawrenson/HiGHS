@@ -5,23 +5,23 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Default)]
 pub struct HighsDynamicRowMatrix {
     /// vector of index ranges in the index and value arrays of AR for each row
-    pub ARrange_: Vec<(HighsInt, HighsInt)>,
+    pub ar_range_: Vec<(HighsInt, HighsInt)>,
     /// column indices for each nonzero in AR
-    pub ARindex_: Vec<HighsInt>,
+    pub ar_index_: Vec<HighsInt>,
     /// values for each nonzero in AR
-    pub ARvalue_: Vec<f64>,
+    pub ar_value_: Vec<f64>,
 
-    pub ARrowindex_: Vec<HighsInt>,
-    pub AnextPos_: Vec<HighsInt>,
-    pub AprevPos_: Vec<HighsInt>,
-    pub AnextNeg_: Vec<HighsInt>,
-    pub AprevNeg_: Vec<HighsInt>,
+    pub ar_rowindex_: Vec<HighsInt>,
+    pub anext_pos_: Vec<HighsInt>,
+    pub aprev_pos_: Vec<HighsInt>,
+    pub anext_neg_: Vec<HighsInt>,
+    pub aprev_neg_: Vec<HighsInt>,
 
     /// head of the nonzero block list for each column
-    pub AheadPos_: Vec<HighsInt>,
-    pub AheadNeg_: Vec<HighsInt>,
+    pub ahead_pos_: Vec<HighsInt>,
+    pub ahead_neg_: Vec<HighsInt>,
 
-    pub colsLinked: Vec<u8>,
+    pub cols_linked: Vec<u8>,
 
     /// ordered set of free spaces (length, start) in the row arrays
     pub freespaces_: BTreeSet<(HighsInt, HighsInt)>,
@@ -33,14 +33,14 @@ pub struct HighsDynamicRowMatrix {
 impl HighsDynamicRowMatrix {
     pub fn new(ncols: HighsInt) -> Self {
         HighsDynamicRowMatrix {
-            AheadPos_: vec![-1; ncols as usize],
-            AheadNeg_: vec![-1; ncols as usize],
+            ahead_pos_: vec![-1; ncols as usize],
+            ahead_neg_: vec![-1; ncols as usize],
             ..Default::default()
         }
     }
 
     pub fn columns_linked(&self, rowindex: HighsInt) -> bool {
-        self.colsLinked[rowindex as usize] != 0
+        self.cols_linked[rowindex as usize] != 0
     }
 
     /// adds a row to the matrix with the given values and returns its index
@@ -58,16 +58,16 @@ impl HighsDynamicRowMatrix {
         };
         match found {
             None => {
-                start = self.ARindex_.len() as HighsInt;
+                start = self.ar_index_.len() as HighsInt;
                 end = start + Rlen;
                 let e = end as usize;
-                self.ARindex_.resize(e, 0);
-                self.ARvalue_.resize(e, 0.0);
-                self.ARrowindex_.resize(e, 0);
-                self.AprevPos_.resize(e, -1);
-                self.AnextPos_.resize(e, -1);
-                self.AprevNeg_.resize(e, -1);
-                self.AnextNeg_.resize(e, -1);
+                self.ar_index_.resize(e, 0);
+                self.ar_value_.resize(e, 0.0);
+                self.ar_rowindex_.resize(e, 0);
+                self.aprev_pos_.resize(e, -1);
+                self.anext_pos_.resize(e, -1);
+                self.aprev_neg_.resize(e, -1);
+                self.anext_neg_.resize(e, -1);
             }
             Some(freeslot) => {
                 self.freespaces_.remove(&freeslot);
@@ -84,19 +84,19 @@ impl HighsDynamicRowMatrix {
         // register the range of values for this row with a reused or a new index
         if let Some(r) = self.deletedrows_.pop() {
             rowindex = r;
-            self.ARrange_[r as usize] = (start, end);
-            self.colsLinked[r as usize] = linkCols as u8;
+            self.ar_range_[r as usize] = (start, end);
+            self.cols_linked[r as usize] = linkCols as u8;
         } else {
-            rowindex = self.ARrange_.len() as HighsInt;
-            self.ARrange_.push((start, end));
-            self.colsLinked.push(linkCols as u8);
+            rowindex = self.ar_range_.len() as HighsInt;
+            self.ar_range_.push((start, end));
+            self.cols_linked.push(linkCols as u8);
         }
 
         for i in start..end {
             let iu = i as usize;
-            self.ARindex_[iu] = Rindex[(i - start) as usize];
-            self.ARvalue_[iu] = Rvalue[(i - start) as usize];
-            self.ARrowindex_[iu] = rowindex;
+            self.ar_index_[iu] = Rindex[(i - start) as usize];
+            self.ar_value_[iu] = Rvalue[(i - start) as usize];
+            self.ar_rowindex_[iu] = rowindex;
         }
 
         // link the row values to the columns
@@ -106,22 +106,22 @@ impl HighsDynamicRowMatrix {
 
         for i in start..end {
             let iu = i as usize;
-            let col = self.ARindex_[iu] as usize;
-            if self.ARvalue_[iu] > 0.0 {
-                self.AprevPos_[iu] = -1;
-                let head = self.AheadPos_[col];
-                self.AheadPos_[col] = i;
-                self.AnextPos_[iu] = head;
+            let col = self.ar_index_[iu] as usize;
+            if self.ar_value_[iu] > 0.0 {
+                self.aprev_pos_[iu] = -1;
+                let head = self.ahead_pos_[col];
+                self.ahead_pos_[col] = i;
+                self.anext_pos_[iu] = head;
                 if head != -1 {
-                    self.AprevPos_[head as usize] = i;
+                    self.aprev_pos_[head as usize] = i;
                 }
             } else {
-                self.AprevNeg_[iu] = -1;
-                let head = self.AheadNeg_[col];
-                self.AheadNeg_[col] = i;
-                self.AnextNeg_[iu] = head;
+                self.aprev_neg_[iu] = -1;
+                let head = self.ahead_neg_[col];
+                self.ahead_neg_[col] = i;
+                self.anext_neg_[iu] = head;
                 if head != -1 {
-                    self.AprevNeg_[head as usize] = i;
+                    self.aprev_neg_[head as usize] = i;
                 }
             }
         }
@@ -132,34 +132,34 @@ impl HighsDynamicRowMatrix {
     fn unlink_range(&mut self, start: HighsInt, end: HighsInt) {
         for i in start..end {
             let iu = i as usize;
-            let col = self.ARindex_[iu] as usize;
-            if self.ARvalue_[iu] > 0.0 {
-                let prev = self.AprevPos_[iu];
-                let next = self.AnextPos_[iu];
+            let col = self.ar_index_[iu] as usize;
+            if self.ar_value_[iu] > 0.0 {
+                let prev = self.aprev_pos_[iu];
+                let next = self.anext_pos_[iu];
                 if next != -1 {
-                    debug_assert!(self.AprevPos_[next as usize] == i);
-                    self.AprevPos_[next as usize] = prev;
+                    debug_assert!(self.aprev_pos_[next as usize] == i);
+                    self.aprev_pos_[next as usize] = prev;
                 }
                 if prev != -1 {
-                    debug_assert!(self.AnextPos_[prev as usize] == i);
-                    self.AnextPos_[prev as usize] = next;
+                    debug_assert!(self.anext_pos_[prev as usize] == i);
+                    self.anext_pos_[prev as usize] = next;
                 } else {
-                    debug_assert!(self.AheadPos_[col] == i);
-                    self.AheadPos_[col] = next;
+                    debug_assert!(self.ahead_pos_[col] == i);
+                    self.ahead_pos_[col] = next;
                 }
             } else {
-                let prev = self.AprevNeg_[iu];
-                let next = self.AnextNeg_[iu];
+                let prev = self.aprev_neg_[iu];
+                let next = self.anext_neg_[iu];
                 if next != -1 {
-                    debug_assert!(self.AprevNeg_[next as usize] == i);
-                    self.AprevNeg_[next as usize] = prev;
+                    debug_assert!(self.aprev_neg_[next as usize] == i);
+                    self.aprev_neg_[next as usize] = prev;
                 }
                 if prev != -1 {
-                    debug_assert!(self.AnextNeg_[prev as usize] == i);
-                    self.AnextNeg_[prev as usize] = next;
+                    debug_assert!(self.anext_neg_[prev as usize] == i);
+                    self.anext_neg_[prev as usize] = next;
                 } else {
-                    debug_assert!(self.AheadNeg_[col] == i);
-                    self.AheadNeg_[col] = next;
+                    debug_assert!(self.ahead_neg_[col] == i);
+                    self.ahead_neg_[col] = next;
                 }
             }
         }
@@ -167,11 +167,11 @@ impl HighsDynamicRowMatrix {
 
     pub fn unlink_columns(&mut self, rowindex: HighsInt) {
         let r = rowindex as usize;
-        if self.colsLinked[r] == 0 {
+        if self.cols_linked[r] == 0 {
             return;
         }
-        self.colsLinked[r] = 0;
-        let (start, end) = self.ARrange_[r];
+        self.cols_linked[r] = 0;
+        let (start, end) = self.ar_range_[r];
         self.unlink_range(start, end);
     }
 
@@ -179,46 +179,46 @@ impl HighsDynamicRowMatrix {
     /// index can be reused for new rows
     pub fn remove_row(&mut self, rowindex: HighsInt) {
         let r = rowindex as usize;
-        let (start, end) = self.ARrange_[r];
-        if self.colsLinked[r] != 0 {
+        let (start, end) = self.ar_range_[r];
+        if self.cols_linked[r] != 0 {
             self.unlink_range(start, end);
         }
         self.deletedrows_.push(rowindex);
         self.freespaces_.insert((end - start, start));
         // set the range to -1,-1 to indicate a deleted row
-        self.ARrange_[r] = (-1, -1);
+        self.ar_range_[r] = (-1, -1);
     }
 
     pub fn nonzero_capacity(&self) -> usize {
-        self.ARvalue_.len()
+        self.ar_value_.len()
     }
 
     /// Calls `f(row, value)` for each positive entry of the column until it
     /// returns false.
     pub fn for_each_positive_column_entry<F: FnMut(HighsInt, f64) -> bool>(&self, col: HighsInt, mut f: F) {
-        let mut iter = self.AheadPos_[col as usize];
+        let mut iter = self.ahead_pos_[col as usize];
         while iter != -1 {
             let iu = iter as usize;
-            if !f(self.ARrowindex_[iu], self.ARvalue_[iu]) {
+            if !f(self.ar_rowindex_[iu], self.ar_value_[iu]) {
                 break;
             }
-            iter = self.AnextPos_[iu];
+            iter = self.anext_pos_[iu];
         }
     }
 
     pub fn for_each_negative_column_entry<F: FnMut(HighsInt, f64) -> bool>(&self, col: HighsInt, mut f: F) {
-        let mut iter = self.AheadNeg_[col as usize];
+        let mut iter = self.ahead_neg_[col as usize];
         while iter != -1 {
             let iu = iter as usize;
-            if !f(self.ARrowindex_[iu], self.ARvalue_[iu]) {
+            if !f(self.ar_rowindex_[iu], self.ar_value_[iu]) {
                 break;
             }
-            iter = self.AnextNeg_[iu];
+            iter = self.anext_neg_[iu];
         }
     }
 
     pub fn get_num_rows(&self) -> HighsInt {
-        self.ARrange_.len() as HighsInt
+        self.ar_range_.len() as HighsInt
     }
 
     pub fn get_num_del_rows(&self) -> HighsInt {
@@ -226,18 +226,18 @@ impl HighsDynamicRowMatrix {
     }
 
     pub fn get_row_start(&self, row: HighsInt) -> HighsInt {
-        self.ARrange_[row as usize].0
+        self.ar_range_[row as usize].0
     }
 
     pub fn get_row_end(&self, row: HighsInt) -> HighsInt {
-        self.ARrange_[row as usize].1
+        self.ar_range_[row as usize].1
     }
 
-    pub fn get_ARindex(&self) -> &[HighsInt] {
-        &self.ARindex_
+    pub fn get_ar_index(&self) -> &[HighsInt] {
+        &self.ar_index_
     }
 
-    pub fn get_ARvalue(&self) -> &[f64] {
-        &self.ARvalue_
+    pub fn get_ar_value(&self) -> &[f64] {
+        &self.ar_value_
     }
 }
