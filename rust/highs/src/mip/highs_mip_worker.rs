@@ -1,5 +1,10 @@
 //! Port of `mip/HighsMipWorker.h` and `mip/HighsMipWorker.cpp`.
-use crate::lp_data::h_const::HighsModelStatus;
+use crate::lp_data::h_const::{HighsModelStatus, HighsVarType};
+use crate::lp_data::h_struct::HighsSolution;
+use crate::lp_data::highs_lp_utils::calculate_row_values_quad_solution;
+use crate::mip::highs_mip_solver::MipViolation;
+use crate::util::highs_c_double::HighsCDouble;
+use crate::util::highs_utils::fractionality;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
@@ -92,7 +97,35 @@ impl HighsMipWorker {
         conflictpool: *mut HighsConflictPool,
         pseudocost: *mut HighsPseudocost,
     ) -> Box<Self> {
-        todo!("HighsMipWorker::HighsMipWorker")
+        let mipdata = mipsolver.mipdata();
+        let mut w = Box::new(HighsMipWorker {
+            mipsolver_: mipsolver,
+            lp_: lp,
+            globaldom_: domain,
+            cutpool_: cutpool,
+            conflictpool_: conflictpool,
+            pseudocost_: pseudocost,
+            heuristics_allowed: true,
+            heur_stats: HeurStatistics::default(),
+            sepa_stats: SepaStatistics::default(),
+            search_ptr_: None,
+            sepa_ptr_: None,
+            processed_nodes: Vec::new(),
+            prepared_nodes: Vec::new(),
+            prep_node_idx: 0,
+            upper_bound: mipdata.upper_bound,
+            upper_limit: mipdata.upper_limit,
+            optimality_limit: mipdata.optimality_limit,
+            early_termination: false,
+            solutions_: Vec::new(),
+            randgen: HighsRandom::new(mipsolver.options().random_seed as u32),
+        });
+        w.reset_search();
+        let sepa = Box::new(HighsSeparation::new(&mut w));
+        w.sepa_ptr_ = Some(sepa);
+        let lp = w.lp_;
+        w.sepa_ptr_.as_mut().unwrap().set_lp_relaxation(lp);
+        w
     }
 
     pub fn get_mip_solver(&self) -> &HighsMipSolver {
@@ -109,11 +142,19 @@ impl HighsMipWorker {
     }
 
     pub fn reset_search(&mut self) {
-        todo!("HighsMipWorker::resetSearch")
+        self.search_ptr_ = None;
+        // SAFETY: the pseudocost is a separate object (see the field).
+        let pseudocost = unsafe { &mut *self.pseudocost_ };
+        let mut search = Box::new(HighsSearch::new(self, pseudocost));
+        search.set_lp_relaxation(self.lp_);
+        self.search_ptr_ = Some(search);
     }
 
     pub fn reset_sepa(&mut self) {
-        todo!("HighsMipWorker::resetSepa")
+        self.sepa_ptr_ = None;
+        let mut sepa = Box::new(HighsSeparation::new(self));
+        sepa.set_lp_relaxation(self.lp_);
+        self.sepa_ptr_ = Some(sepa);
     }
 
     pub fn get_global_domain(&self) -> &mut HighsDomain {
@@ -163,15 +204,94 @@ impl HighsMipWorker {
     }
 
     pub fn add_incumbent(&mut self, sol: &[f64], solobj: f64, solution_source: i32) -> bool {
-        todo!("HighsMipWorker::addIncumbent")
+        if solobj < self.upper_bound {
+            // Get the transformed objective and solution if required
+            let transformed_solobj = self.transform_new_integer_feasible_solution(sol);
+            if transformed_solobj.0 && transformed_solobj.1 < self.upper_bound {
+                self.upper_bound = transformed_solobj.1;
+                let mipsolver = unsafe { &*self.mipsolver_ }; // SAFETY: a separate object (see the field)
+                let mipdata = mipsolver.mipdata();
+                let new_upper_limit = mipdata.compute_new_upper_limit(self.upper_bound, 0.0, 0.0);
+                if new_upper_limit < self.upper_limit {
+                    self.upper_limit = new_upper_limit;
+                    let o = mipsolver.options();
+                    self.optimality_limit = mipdata.compute_new_upper_limit(self.upper_bound, o.mip_abs_gap, o.mip_rel_gap);
+                }
+            }
+            // Can't repair solutions locally, so also buffer infeasible ones
+            self.solutions_.push((sol.to_vec(), solobj, solution_source));
+        }
+        true
     }
 
     pub fn transform_new_integer_feasible_solution(&self, sol: &[f64]) -> (bool, f64) {
-        todo!("HighsMipWorker::transformNewIntegerFeasibleSolution")
+        let mipsolver = self.get_mip_solver();
+        let mut solution = HighsSolution::default();
+        solution.col_value = sol.to_vec();
+        solution.value_valid = true;
+
+        // Perform primal postsolve to get the original column values
+        // SAFETY: the postsolve stack is a field of `mipdata_`, apart from the
+        // worker; the C++ calls it through the same non-const pointer.
+        let md = mipsolver.mipdata_ptr();
+        unsafe { (*md).post_solve_stack.undo_primal(mipsolver.options(), &mut solution, -1, true) };
+
+        // Determine the row values, as they aren't computed in primal postsolve
+        let _return_status = calculate_row_values_quad_solution(mipsolver.orig_model(), &mut solution, -1);
+
+        // compute the objective value in the original space
+        let mut violation = MipViolation::default();
+        let mut quad_objective_value = HighsCDouble::from(0.0);
+        let feasible = mipsolver.solution_feasible(
+            mipsolver.orig_model(),
+            &solution.col_value,
+            Some(&solution.row_value),
+            &mut violation,
+            &mut quad_objective_value,
+        );
+        let sense = mipsolver.orig_model().sense_ as HighsInt as f64;
+        let transformed_solobj = f64::from(sense * quad_objective_value - mipsolver.model().offset_);
+        (feasible, transformed_solobj)
     }
 
     pub fn try_solution(&mut self, solution: &[f64], solution_source: i32) -> bool {
-        todo!("HighsMipWorker::trySolution")
+        let mipsolver = self.get_mip_solver();
+        let model = mipsolver.model();
+        let mipdata = mipsolver.mipdata();
+        if solution.len() as HighsInt != model.num_col_ {
+            return false;
+        }
+
+        let mut obj = HighsCDouble::from(0.0);
+        for i in 0..model.num_col_ as usize {
+            if solution[i] < model.col_lower_[i] - mipdata.feastol {
+                return false;
+            }
+            if solution[i] > model.col_upper_[i] + mipdata.feastol {
+                return false;
+            }
+            if mipsolver.variable_type(i as HighsInt) == HighsVarType::kInteger && fractionality(solution[i], None) > mipdata.feastol {
+                return false;
+            }
+            obj += HighsCDouble::from(mipsolver.col_cost(i as HighsInt)) * solution[i];
+        }
+
+        for i in 0..model.num_row_ {
+            let mut rowactivity = 0.0;
+            let start = mipdata.ar_start_[i as usize];
+            let end = mipdata.ar_start_[i as usize + 1];
+            for j in start as usize..end as usize {
+                rowactivity += solution[mipdata.ar_index_[j] as usize] * mipdata.ar_value_[j];
+            }
+            if rowactivity > mipsolver.row_upper(i) + mipdata.feastol {
+                return false;
+            }
+            if rowactivity < mipsolver.row_lower(i) - mipdata.feastol {
+                return false;
+            }
+        }
+
+        self.add_incumbent(solution, f64::from(obj), solution_source)
     }
 
     pub fn set_allow_heuristics(&mut self, allowed: bool) {
@@ -183,7 +303,8 @@ impl HighsMipWorker {
     }
 
     pub fn get_optimality_limit(&self) -> f64 {
-        todo!("HighsMipWorker::getOptimalityLimit")
+        let mipdata = self.get_mip_solver().mipdata();
+        if !mipdata.parallel_lock_active() { mipdata.optimality_limit } else { self.optimality_limit }
     }
 
     pub fn get_num_neighbourhood_queries(&mut self) -> &mut i64 {
@@ -195,19 +316,25 @@ impl HighsMipWorker {
     }
 
     pub fn reset_sepa_stats(&mut self) {
-        todo!("HighsMipWorker::resetSepaStats")
+        self.sepa_stats.num_neighbourhood_queries = 0;
+        self.sepa_stats.sepa_lp_iterations = 0;
     }
 
     pub fn update_heur_stats_lp_iters(&mut self, lp_iters: i64, total_repair_lp: i64, total_repair_lp_feasible: i64, total_repair_lp_iters: i64) {
-        todo!("HighsMipWorker::updateHeurStatsLpIters")
+        self.heur_stats.lp_iterations += lp_iters;
+        self.heur_stats.total_repair_lp += total_repair_lp;
+        self.heur_stats.total_repair_lp_feasible += total_repair_lp_feasible;
+        self.heur_stats.total_repair_lp_iterations += total_repair_lp_iters;
     }
 
     pub fn update_heur_stats_infeas_observations(&mut self, fixing_rate: f64) {
-        todo!("HighsMipWorker::updateHeurStatsInfeasObservations")
+        self.heur_stats.infeas_observations += fixing_rate;
+        self.heur_stats.num_infeas_observations += 1;
     }
 
     pub fn update_heur_stats_success_observations(&mut self, fixing_rate: f64) {
-        todo!("HighsMipWorker::updateHeurStatsSuccessObservations")
+        self.heur_stats.success_observations += fixing_rate;
+        self.heur_stats.num_success_observations += 1;
     }
 
     pub fn get_heur_lp_iterations(&mut self) -> &mut i64 {
@@ -251,6 +378,6 @@ impl HighsMipWorker {
     }
 
     pub fn reset_heur_stats(&mut self) {
-        todo!("HighsMipWorker::resetHeurStats")
+        self.heur_stats = HeurStatistics::default();
     }
 }
