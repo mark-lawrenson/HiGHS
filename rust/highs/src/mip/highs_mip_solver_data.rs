@@ -4,7 +4,7 @@
 //! domains, pseudocosts and workers are `Vec<Box<_>>`: other objects keep
 //! pointers into them (a domain's propagation objects into the pools, a
 //! worker into all of them), so an element must not move when one is added.
-use crate::lp_data::h_const::{HighsModelStatus, HighsPresolveStatus};
+use crate::lp_data::h_const::{kHighsInf, HighsModelStatus, HighsPresolveStatus};
 use crate::lp_data::h_struct::HighsBasis;
 use crate::lp_data::highs_callback::ExternalMipSolutionQueryOrigin;
 use crate::lp_data::highs_lp::HighsLp;
@@ -43,7 +43,7 @@ pub struct HighsPrimaDualIntegral {
 
 impl HighsPrimaDualIntegral {
     pub fn initialise(&mut self) {
-        todo!("HighsPrimaDualIntegral::initialise")
+        self.value = -kHighsInf;
     }
 }
 
@@ -184,7 +184,108 @@ impl HighsMipSolverData {
     /// `HighsMipSolverData(HighsMipSolver& mipsolver)`: boxed, because the
     /// domains and pools it creates point back at it.
     pub fn new(mipsolver: *mut HighsMipSolver) -> Box<Self> {
-        todo!("HighsMipSolverData::HighsMipSolverData")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*mipsolver };
+        let mut d = Box::new(HighsMipSolverData {
+            mipsolver,
+            lps: Vec::new(),
+            cutpools: Vec::new(),
+            conflictpools: Vec::new(),
+            domains: Vec::new(),
+            pseudocosts: vec![Box::new(HighsPseudocost::default())],
+            workers: Vec::new(),
+            parallel_lock: false,
+            worker_lp_iterations_stop: AtomicI64::new(0),
+            unbounded_node_found: AtomicBool::new(false),
+            heuristics: HighsPrimalHeuristics::new(ms),
+            cliquetable: HighsCliqueTable::new(ms.num_col()),
+            implications: HighsImplications::new(ms),
+            redcostfixing: HighsRedcostFixing::default(),
+            objective_function: HighsObjectiveFunction::new(ms),
+            post_solve_stack: HighsPostsolveStack::default(),
+            presolve_status: HighsPresolveStatus::kNotSet,
+            presolved_model: HighsLp::default(),
+            cliques_extracted: false,
+            row_matrix_set: false,
+            analytic_center_computed: false,
+            analytic_center_status: HighsModelStatus::kNotset,
+            detect_symmetries: false,
+            num_restarts: 0,
+            num_restarts_root: 0,
+            num_clique_entries_after_presolve: 0,
+            num_clique_entries_after_first_presolve: 0,
+            ar_start_: Vec::new(),
+            ar_index_: Vec::new(),
+            ar_value_: Vec::new(),
+            max_abs_row_coef: Vec::new(),
+            rowintegral: Vec::new(),
+            uplocks: Vec::new(),
+            downlocks: Vec::new(),
+            integer_cols: Vec::new(),
+            implint_cols: Vec::new(),
+            integral_cols: Vec::new(),
+            continuous_cols: Vec::new(),
+            symmetries: HighsSymmetries::default(),
+            global_orbits: None,
+            feastol: 0.0,
+            epsilon: 0.0,
+            heuristic_effort: 0.0,
+            dispfreq: 0,
+            analytic_center: Vec::new(),
+            firstlpsol: Vec::new(),
+            rootlpsol: Vec::new(),
+            firstlpsolobj: -kHighsInf,
+            firstrootbasis: HighsBasis::default(),
+            rootlpsolobj: -kHighsInf,
+            numintegercols: 0,
+            max_tree_size_log2: 0,
+            pruned_treeweight: HighsCDouble::from(0.0),
+            avgrootlpiters: 0.0,
+            disptime: 0.0,
+            last_disptime: 0.0,
+            firstrootlpiters: 0,
+            num_nodes: 0,
+            num_leaves: 0,
+            num_leaves_before_run: 0,
+            num_nodes_before_run: 0,
+            total_repair_lp: 0,
+            total_repair_lp_feasible: 0,
+            total_repair_lp_iterations: 0,
+            total_lp_iterations: 0,
+            heuristic_lp_iterations: 0,
+            sepa_lp_iterations: 0,
+            sb_lp_iterations: 0,
+            total_lp_iterations_before_run: 0,
+            heuristic_lp_iterations_before_run: 0,
+            sepa_lp_iterations_before_run: 0,
+            sb_lp_iterations_before_run: 0,
+            num_disp_lines: 0,
+            num_improving_sols: 0,
+            lower_bound: -kHighsInf,
+            upper_bound: kHighsInf,
+            upper_limit: kHighsInf,
+            optimality_limit: kHighsInf,
+            incumbent: Vec::new(),
+            nodequeue: HighsNodeQueue::default(),
+            primal_dual_integral: HighsPrimaDualIntegral::default(),
+            debug_solution: HighsDebugSol::new(),
+        });
+        d.lps.push(Box::new(HighsLpRelaxation::new(ms)));
+        d.domains.push(HighsDomain::new(mipsolver));
+        let opts = ms.options();
+        d.conflictpools.push(Box::new(HighsConflictPool::new(5 * opts.mip_pool_age_limit, opts.mip_pool_soft_limit)));
+        d.cutpools.push(Box::new(HighsCutPool::new(ms.num_col(), opts.mip_pool_age_limit, opts.mip_pool_soft_limit, 0)));
+        {
+            let dd = &mut *d;
+            let cutpool: &mut HighsCutPool = &mut dd.cutpools[0];
+            dd.domains[0].add_cutpool(cutpool);
+            let conflictpool: &mut HighsConflictPool = &mut dd.conflictpools[0];
+            dd.domains[0].add_conflict_pool(conflictpool);
+        }
+        d.cliquetable.set_allow_parallel(!ms.submip);
+        d.worker_lp_iterations_stop.store(i64::MAX, Ordering::Relaxed);
+        d.unbounded_node_found.store(false, Ordering::Relaxed);
+        d
     }
 
     #[inline]
