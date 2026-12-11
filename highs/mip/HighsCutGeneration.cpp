@@ -575,6 +575,24 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   }
 
   deltas.erase(std::remove(deltas.begin(), deltas.end(), 0.0), deltas.end());
+
+  // An integer column at zero with a nonnegative coefficient adds exactly zero
+  // to the violation and nothing to the norm at every scale tried below: its
+  // rounded coefficient is nonnegative, and updateViolationAndNorm skips the
+  // norm of a positive coefficient at zero. Nothing below flips such a column,
+  // so it is left out of the sums. The bound on the scaled coefficient keeps
+  // fast_floor exact; no scale below exceeds 1 / deltas[0].
+  {
+    const double maxscale = 1.0 / deltas[0];
+    integerinds.erase(
+        std::remove_if(integerinds.begin(), integerinds.end(),
+                       [&](HighsInt j) {
+                         return solval[j] == 0.0 && vals[j] >= 0.0 &&
+                                vals[j] * maxscale < 1e15;
+                       }),
+        integerinds.end());
+  }
+
   double bestdelta = -1;
   double bestefficacy = minEfficacy;
 
@@ -996,22 +1014,26 @@ bool HighsCutGeneration::preprocessBaseInequality(bool& hasUnboundedInts,
 
   if (rowlen - numZeros > maxLen) {
     HighsInt numCancel = rowlen - numZeros - maxLen;
-    std::vector<HighsInt> cancelNzs;
+    // each candidate carries its absolute value, so that the sort compares
+    // without loading it again; it compares exactly as on the indices alone
+    std::vector<std::pair<double, HighsInt>> cancelNzs;
 
     for (HighsInt i = 0; i != rowlen; ++i) {
       double cancelSlack = vals[i] > 0 ? solval[i] : upper[i] - solval[i];
-      if (cancelSlack <= feastol) cancelNzs.push_back(i);
+      if (cancelSlack <= feastol) cancelNzs.emplace_back(std::abs(vals[i]), i);
     }
 
     if ((HighsInt)cancelNzs.size() < numCancel) return false;
     if ((HighsInt)cancelNzs.size() > numCancel)
       std::partial_sort(cancelNzs.begin(), cancelNzs.begin() + numCancel,
-                        cancelNzs.end(), [&](HighsInt a, HighsInt b) {
-                          return std::abs(vals[a]) < std::abs(vals[b]);
+                        cancelNzs.end(),
+                        [](const std::pair<double, HighsInt>& a,
+                           const std::pair<double, HighsInt>& b) {
+                          return a.first < b.first;
                         });
 
     for (HighsInt i = 0; i < numCancel; ++i) {
-      HighsInt j = cancelNzs[i];
+      HighsInt j = cancelNzs[i].second;
 
       if (vals[j] < 0) {
         rhs -= vals[j] * upper[j];
