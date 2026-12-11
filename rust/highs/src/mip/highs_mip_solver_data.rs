@@ -43,7 +43,9 @@ use crate::lp_data::h_const::{kCallbackMipSolution, kHighsIInf, ObjSense};
 use crate::io::highs_io::highs_int_to_plural;
 use crate::parallel::highs_parallel::num_threads;
 use crate::parallel::highs_task_executor::available_core_count;
-use crate::lp_data::h_const::HighsVarType;
+use crate::lp_data::h_const::{kHighsChooseString, kSolutionStatusFeasible, HighsVarType};
+use crate::lp_data::highs_options::kSimplexString;
+use crate::lp_data::highs_lp_utils::{calculate_row_values_quad, calculate_row_values_quad_solution};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1453,19 +1455,174 @@ impl HighsMipSolverData {
     pub fn feasible_in_original_space(
         &mut self,
         reduced_col_value: &[f64],
-        transformed_solobj: &mut f64,
+        mipsolver_reduced_objective_value: &mut f64,
         original_space_solution: &mut HighsSolution,
-        mipsolver_objective_value: &mut f64,
-        violation: &mut MipViolation,
+        original_space_objective_value: &mut f64,
+        original_space_violation: &mut MipViolation,
     ) -> bool {
-        todo!("HighsMipSolverData::feasibleInOriginalSpace")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        original_space_solution.col_value = reduced_col_value.to_vec();
+        original_space_solution.value_valid = true;
+        // Perform primal postsolve to get the original column values
+        let report_col: HighsInt = -kHighsIInf;
+        self.report_original_presolved_col(report_col, reduced_col_value);
+        self.post_solve_stack.undo_primal(ms.options(), original_space_solution, report_col, false);
+        // Determine the row values, as they aren't computed in primal
+        // postsolve
+        let orig = ms.orig_model();
+        let _return_status = calculate_row_values_quad_solution(orig, original_space_solution, -1);
+        let mut allow_try_again = true;
+        let mut original_space_quad_objective_value;
+        let mut feasible;
+        loop {
+            // compute the objective value in the original space
+            original_space_quad_objective_value = HighsCDouble::from(0.0);
+            feasible = ms.solution_feasible(
+                orig,
+                &original_space_solution.col_value,
+                Some(&original_space_solution.row_value),
+                original_space_violation,
+                &mut original_space_quad_objective_value,
+            );
+            *original_space_objective_value = f64::from(original_space_quad_objective_value);
+            if !feasible && allow_try_again {
+                let mut fixed_model = orig.clone();
+                fixed_model.integrality_.clear();
+                for i in 0..orig.num_col_ as usize {
+                    if orig.integrality_[i] == HighsVarType::kInteger {
+                        let solval = original_space_solution.col_value[i].round();
+                        fixed_model.col_lower_[i] = dmax(fixed_model.col_lower_[i], solval);
+                        fixed_model.col_upper_[i] = dmin(fixed_model.col_upper_[i], solval);
+                    }
+                }
+                self.total_repair_lp += 1;
+                let opts = ms.options();
+                let time_available = dmax(opts.time_limit - ms.timer_.read(0), 0.1);
+                // Highs instantiation
+                let mut tmp_solver = Highs::new();
+                tmp_solver.set_profiling(ms.profiling_);
+                tmp_solver.set_option_value("output_flag", false);
+                tmp_solver.set_option_value("time_limit", time_available);
+                // Set primal feasibility tolerance for LP solves according to
+                // mip_feasibility_tolerance. Interestingly, dual feasibility
+                // tolerance not set to smaller tolerance as in
+                // HighsLpRelaxationconstructor.
+                tmp_solver.set_option_value("primal_feasibility_tolerance", opts.mip_feasibility_tolerance);
+                // check if only root presolve is allowed
+                let use_presolve = !opts.mip_root_presolve_only;
+                let presolve = if use_presolve { kHighsChooseString } else { kHighsOffString };
+                tmp_solver.set_option_value("presolve", presolve);
+                tmp_solver.pass_model(fixed_model);
+                // Until a good decision can be made on whether to use simplex,
+                // HiPO or IPX to solve an LP without a basis, use simplex
+                tmp_solver.set_option_value("solver", kSimplexString);
+                tmp_solver.optimize_lp();
+                if use_presolve && *tmp_solver.get_model_status() == HighsModelStatus::kSolveError {
+                    tmp_solver.set_option_value("presolve", kHighsOffString);
+                    tmp_solver.optimize_lp();
+                }
+                self.total_repair_lp_iterations += tmp_solver.get_info().simplex_iteration_count as i64;
+                if tmp_solver.get_info().primal_solution_status == kSolutionStatusFeasible {
+                    self.total_repair_lp_feasible += 1;
+                    *original_space_solution = tmp_solver.get_solution().clone();
+                    let HighsSolution { col_value, row_value, .. } = original_space_solution;
+                    calculate_row_values_quad(orig, col_value, row_value, -1);
+                    allow_try_again = false;
+                    continue;
+                }
+            }
+            break;
+        }
+        // Determine the objective used by the MIP solver in the reduced
+        // space - being the objective for the reduced problem scaled by the
+        // sense (since the MIP solver only minimizes) less the offset for
+        // the reduced problem
+        *mipsolver_reduced_objective_value =
+            f64::from(original_space_quad_objective_value * (orig.sense_ as HighsInt as f64) - ms.model().offset_);
+
+        feasible
     }
-    /// `transformNewIntegerFeasibleSolution(sol, possibly_store_as_new_incumbent = true)`.
     pub fn transform_new_integer_feasible_solution(&mut self, sol: &[f64], possibly_store_as_new_incumbent: bool) -> f64 {
-        todo!("HighsMipSolverData::transformNewIntegerFeasibleSolution")
+        let mut original_space_objective_value = 0.0;
+        let mut original_space_violation = MipViolation::default();
+        let mut solution = HighsSolution::default();
+        let mut mipsolver_reduced_objective_value = 0.0;
+        let feasible = self.feasible_in_original_space(
+            sol,
+            &mut mipsolver_reduced_objective_value,
+            &mut solution,
+            &mut original_space_objective_value,
+            &mut original_space_violation,
+        );
+        let mut bound_violation_ = 0.0;
+        let mut row_violation_ = 0.0;
+        let mut integrality_violation_ = 0.0;
+        original_space_violation.copy(&mut bound_violation_, &mut row_violation_, &mut integrality_violation_);
+
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &mut *self.mipsolver };
+        // Possible MIP solution callback
+        if !ms.submip && feasible {
+            let cb = ms.callback();
+            if cb.user_callback.is_some() && cb.active[kCallbackMipSolution as usize] != 0 {
+                cb.clear_highs_callback_output();
+                cb.data_out.mip_solution = solution.col_value.clone();
+                let interrupt =
+                    self.interrupt_from_callback_with_data(kCallbackMipSolution, original_space_objective_value, "Feasible solution");
+                debug_assert!(!interrupt);
+            }
+        }
+
+        // Catch the case where the repaired solution now has worse
+        // objective (as used by the MIP solver in the reduced space) than
+        // the current stored solution
+        if mipsolver_reduced_objective_value >= self.upper_bound && !sol.is_empty() {
+            return mipsolver_reduced_objective_value;
+        }
+
+        if possibly_store_as_new_incumbent {
+            // Store the solution as incumbent in the original space if there
+            // is no solution or if it is feasible
+            if feasible {
+                ms.row_violation_ = row_violation_;
+                ms.bound_violation_ = bound_violation_;
+                ms.integrality_violation_ = integrality_violation_;
+                ms.solution_ = std::mem::take(&mut solution.col_value);
+                ms.solution_objective_ = original_space_objective_value;
+            } else {
+                let tol = ms.options().mip_feasibility_tolerance;
+                let current_feasible = ms.solution_objective_ != kHighsInf
+                    && ms.bound_violation_ <= tol
+                    && ms.integrality_violation_ <= tol
+                    && ms.row_violation_ <= tol;
+                original_space_violation.log(&ms.options().log_options, original_space_objective_value, "Solution");
+                if !current_feasible {
+                    // if the current incumbent is non existent or also not
+                    // feasible we still store the new one
+                    ms.row_violation_ = row_violation_;
+                    ms.bound_violation_ = bound_violation_;
+                    ms.integrality_violation_ = integrality_violation_;
+                    ms.solution_ = std::mem::take(&mut solution.col_value);
+                    ms.solution_objective_ = original_space_objective_value;
+                }
+
+                // return infinity so that it is not used for bounding
+                return kHighsInf;
+            }
+        }
+
+        // Return the objective used by the MIP solver in the reduced space
+        // - being the objective for the reduced problem scaled by the sense
+        // (since the MIP solver only minimizes) less the offset for the
+        // reduced problem
+        mipsolver_reduced_objective_value
     }
     pub fn percentage_inactive_integers(&self) -> f64 {
-        todo!("HighsMipSolverData::percentageInactiveIntegers")
+        100.0
+            * (1.0
+                - (self.integer_cols.len().wrapping_sub(self.cliquetable.get_substitutions().len())) as f64
+                    / self.numintegercols as f64)
     }
     pub fn perform_restart(&mut self) {
         todo!("HighsMipSolverData::performRestart")
@@ -1728,7 +1885,38 @@ impl HighsMipSolverData {
     }
 
     pub fn report_original_presolved_col(&mut self, original_col: HighsInt, presolved_solution: &[f64]) {
-        todo!("HighsMipSolverData::reportOriginalPresolvedCol")
+        let ms = self.mipsolver();
+        let orig = ms.orig_model();
+        if original_col < 0 || original_col >= orig.num_col_ {
+            return;
+        }
+        let oc = original_col as usize;
+        // Find this column in the presolved model
+        let presolved_col = self.post_solve_stack.get_presolved_column_index(original_col);
+        let kind = |t: HighsVarType| if t == HighsVarType::kContinuous { "Continuous" } else { "Discrete" };
+        print!(
+            "Original col = {} ({}) [{}, {}] {}",
+            original_col,
+            orig.col_names_[oc],
+            fmt_g(orig.col_lower_[oc], 0, 6),
+            fmt_g(orig.col_upper_[oc], 0, 6),
+            kind(orig.integrality_[oc])
+        );
+        if presolved_col > 0 {
+            let m = ms.model();
+            let pc = presolved_col as usize;
+            println!(
+                "; Presolved col = {} ({}) [{}, {}] {} has value {}",
+                presolved_col,
+                m.col_names_[pc],
+                fmt_g(m.col_lower_[pc], 0, 6),
+                fmt_g(m.col_upper_[pc], 0, 6),
+                kind(m.integrality_[pc]),
+                fmt_g(presolved_solution[pc], 0, 6)
+            );
+        } else {
+            println!("; Not in presolved model");
+        }
     }
 }
 
