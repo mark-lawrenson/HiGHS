@@ -539,15 +539,65 @@ impl HighsSearch {
 
     /// `backtrack(recoverBasis = true)`.
     pub fn backtrack(&mut self, recover_basis: bool) -> bool {
-        todo!("HighsSearch::backtrack")
+        self.backtrack_impl(recover_basis, false)
     }
 
     pub fn backtrack_plunge(&mut self) -> bool {
-        todo!("HighsSearch::backtrackPlunge")
+        self.backtrack_impl(true, true)
     }
 
     pub fn backtrack_until_depth(&mut self, target_depth: HighsInt) -> bool {
-        todo!("HighsSearch::backtrackUntilDepth")
+        if self.nodestack.is_empty() {
+            return false;
+        }
+        if self.get_current_depth() >= target_depth {
+            self.nodestack.last_mut().unwrap().opensubtrees = 0;
+        }
+
+        while self.nodestack.last().unwrap().opensubtrees == 0 {
+            self.depthoffset += self.nodestack.last().unwrap().skip_depth_count as HighsInt;
+            self.nodestack.pop();
+            self.localdom.backtrack();
+            if self.nodestack.is_empty() {
+                self.lpr().flush_domain(&mut self.localdom, false);
+                return false;
+            }
+            if self.get_current_depth() >= target_depth {
+                self.nodestack.last_mut().unwrap().opensubtrees = 0;
+            }
+        }
+
+        {
+            let currnode = self.nodestack.last_mut().unwrap();
+            debug_assert!(currnode.opensubtrees == 1);
+            currnode.opensubtrees = 0;
+            Self::flip_branching_decision_of(currnode);
+        }
+
+        let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
+        let decision = self.nodestack.last().unwrap().branchingdecision;
+        let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
+        self.localdom.change_bound(decision, Reason::branching());
+        let c = self.nodestack.last().unwrap();
+        let mut child = NodeData::new(
+            c.lower_bound,
+            c.estimate,
+            c.node_basis.clone(),
+            if pass_stabilizer { c.stabilizer_orbits.clone() } else { None },
+        );
+        child.domgchg_stack_pos = domchg_pos;
+        self.nodestack.push(child);
+
+        self.lpr().flush_domain(&mut self.localdom, false);
+        let num_row = self.lpr().get_lp().num_row_;
+        if let Some(b) = self.nodestack.last().unwrap().node_basis.clone() {
+            if b.row_status.len() as HighsInt == num_row {
+                self.lpr().set_stored_basis(Some(b));
+            }
+        }
+        self.lpr().recover_basis();
+
+        true
     }
 
     /// `printDisplayLine(first, header = false)`.
@@ -800,5 +850,141 @@ impl HighsSearch {
             }
         }
         self.nodestack.last_mut().unwrap().opensubtrees = 0;
+    }
+
+    /// The body of `backtrack` and of `backtrackPlunge` (`plunge`), which
+    /// always recovers the basis and sends a child whose bound exceeds the
+    /// optimality limit to the processed nodes instead of diving into it.
+    fn backtrack_impl(&mut self, recover_basis: bool, plunge: bool) -> bool {
+        if self.nodestack.is_empty() {
+            return false;
+        }
+        debug_assert!(self.nodestack.last().unwrap().opensubtrees == 0);
+        loop {
+            while self.nodestack.last().unwrap().opensubtrees == 0 {
+                self.count_tree_weight = true;
+                self.depthoffset += self.nodestack.last().unwrap().skip_depth_count as HighsInt;
+                if self.nodestack.len() == 1 {
+                    if recover_basis {
+                        if let Some(b) = self.nodestack.last_mut().unwrap().node_basis.take() {
+                            self.lpr().set_stored_basis(Some(b));
+                        }
+                    }
+                    self.nodestack.pop();
+                    self.localdom.backtrack_to_global();
+                    self.lpr().flush_domain(&mut self.localdom, false);
+                    if recover_basis {
+                        self.lpr().recover_basis();
+                    }
+                    return false;
+                }
+
+                self.nodestack.pop();
+                self.localdom.backtrack();
+
+                if self.nodestack.last().unwrap().opensubtrees != 0 {
+                    self.count_tree_weight = self.nodestack.last().unwrap().skip_depth_count == 0;
+                    // repropagate the node, as it may have become infeasible due
+                    // to conflicts
+                    let old_num_domchgs = self.localdom.get_num_domain_changes();
+                    let old_num_changed_cols = self.localdom.get_changed_cols().len();
+                    self.localdom.propagate();
+                    if !self.localdom.infeasible() && old_num_domchgs != self.localdom.get_num_domain_changes() {
+                        let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
+                        if let Some(o) = orbits {
+                            o.orbital_fixing(&mut self.localdom);
+                        } else {
+                            self.get_symmetries().propagate_orbitopes(&mut self.localdom);
+                        }
+                    }
+                    if self.localdom.infeasible() {
+                        self.localdom.clear_changed_cols_from(old_num_changed_cols);
+                        if self.count_tree_weight {
+                            self.treeweight += std_ldexp(1.0, -self.get_current_depth());
+                        }
+                        self.nodestack.last_mut().unwrap().opensubtrees = 0;
+                    }
+                }
+            }
+
+            {
+                let currnode = self.nodestack.last_mut().unwrap();
+                debug_assert!(currnode.opensubtrees == 1);
+                currnode.opensubtrees = 0;
+                Self::flip_branching_decision_of(currnode);
+            }
+            let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
+            let num_changed_cols = self.localdom.get_changed_cols().len();
+            let decision = self.nodestack.last().unwrap().branchingdecision;
+            let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
+            self.localdom.change_bound(decision, Reason::branching());
+            let (lower_bound, other_child_lb, estimate) = {
+                let c = self.nodestack.last().unwrap();
+                (c.lower_bound, c.other_child_lb, c.estimate)
+            };
+            // std::max(a, b): `a` unless `a < b`
+            let mut nodelb = if lower_bound < other_child_lb { other_child_lb } else { lower_bound };
+            let mut prune = nodelb > self.get_cutoff_bound() || self.localdom.infeasible();
+            if !prune {
+                self.localdom.propagate();
+                prune = self.localdom.infeasible();
+                if prune {
+                    let globaldom = self.worker().get_global_domain();
+                    let pool = self.get_conflict_pool();
+                    let pc = self.pc();
+                    self.localdom.conflict_analysis(pool, globaldom, pc);
+                }
+            }
+            if !prune {
+                self.get_symmetries().propagate_orbitopes(&mut self.localdom);
+                prune = self.localdom.infeasible();
+            }
+            let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
+            if !prune && pass_stabilizer {
+                if let Some(o) = &orbits {
+                    o.orbital_fixing(&mut self.localdom);
+                    prune = self.localdom.infeasible();
+                }
+            }
+            if prune {
+                self.localdom.backtrack();
+                self.localdom.clear_changed_cols_from(num_changed_cols);
+                if self.count_tree_weight {
+                    self.treeweight += std_ldexp(1.0, -self.get_current_depth());
+                }
+                continue;
+            }
+
+            if plunge {
+                let olb = self.localdom.get_objective_lower_bound();
+                if nodelb < olb {
+                    nodelb = olb;
+                }
+                let node_to_queue = nodelb > self.worker().get_optimality_limit();
+                if node_to_queue {
+                    let depth = self.get_current_depth() + 1;
+                    self.stash_node_to_processed(nodelb, estimate, depth);
+                    self.localdom.backtrack();
+                    self.localdom.clear_changed_cols_from(num_changed_cols);
+                    continue;
+                }
+            }
+
+            let basis = self.nodestack.last().unwrap().node_basis.clone();
+            let mut child = NodeData::new(nodelb, estimate, basis, if pass_stabilizer { orbits } else { None });
+            self.lpr().flush_domain(&mut self.localdom, false);
+            child.domgchg_stack_pos = domchg_pos;
+            self.nodestack.push(child);
+            break;
+        }
+
+        if recover_basis {
+            if let Some(b) = self.nodestack.last().unwrap().node_basis.clone() {
+                self.lpr().set_stored_basis(Some(b));
+                self.lpr().recover_basis();
+            }
+        }
+
+        true
     }
 }
