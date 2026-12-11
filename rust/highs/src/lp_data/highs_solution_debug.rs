@@ -23,3 +23,47 @@ pub fn debug_highs_basis_consistent(
     }
     return_status
 }
+
+/// `debugHighsLpSolution`
+pub fn debug_highs_lp_solution(
+    message: &str,
+    solver_object: &crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
+) -> crate::lp_data::h_const::HighsDebugStatus {
+    // Called to check the unscaled model status and solution params
+    let check_model_status_and_highs_info = true;
+    // Define an empty Hessian
+    let hessian = crate::model::highs_hessian::HighsHessian::default();
+    debug_highs_solution(
+        message,
+        solver_object.options(),
+        solver_object.lp(),
+        &hessian,
+        solver_object.solution(),
+        solver_object.basis(),
+        solver_object.model_status_,
+        solver_object.highs_info(),
+        check_model_status_and_highs_info,
+    )
+}
+
+/// `debugHighsSolution` (the overload with a Hessian and a model status).
+/// Added by api for solveLp; the body below the debug-level guard is
+/// api-checks' to port.
+#[allow(clippy::too_many_arguments)]
+pub fn debug_highs_solution(
+    message: &str,
+    options: &crate::lp_data::highs_options::HighsOptions,
+    lp: &crate::lp_data::highs_lp::HighsLp,
+    hessian: &crate::model::highs_hessian::HighsHessian,
+    solution: &crate::lp_data::h_struct::HighsSolution,
+    basis: &crate::lp_data::h_struct::HighsBasis,
+    model_status: crate::lp_data::h_const::HighsModelStatus,
+    highs_info: &crate::lp_data::highs_info::HighsInfo,
+    check_model_status_and_highs_info: bool,
+) -> crate::lp_data::h_const::HighsDebugStatus {
+    use crate::lp_data::h_const::{kHighsDebugLevelCheap, HighsDebugStatus};
+    if options.highs_debug_level < kHighsDebugLevelCheap {
+        return HighsDebugStatus::kNotChecked;
+    }
+    todo!()
+}

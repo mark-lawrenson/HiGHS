@@ -255,7 +255,42 @@ pub fn is_basis_right_size(lp: &crate::lp_data::highs_lp::HighsLp, basis: &Highs
 pub fn reset_model_status_and_highs_info(
     solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
 ) {
-    todo!()
+    let highs_info = solver_object.highs_info();
+    reset_model_status_and_highs_info_parts(&mut solver_object.model_status_, highs_info);
+}
+
+/// `resetModelStatusAndHighsInfo(HighsModelStatus&, HighsInfo&)`
+pub fn reset_model_status_and_highs_info_parts(
+    model_status: &mut HighsModelStatus,
+    highs_info: &mut crate::lp_data::highs_info::HighsInfo,
+) {
+    *model_status = HighsModelStatus::kNotset;
+    highs_info.objective_function_value = 0.0;
+    highs_info.primal_solution_status = kSolutionStatusNone;
+    highs_info.dual_solution_status = kSolutionStatusNone;
+    highs_info.invalidate_kkt();
+}
+
+pub fn is_col_primal_solution_right_size(lp: &crate::lp_data::highs_lp::HighsLp, solution: &HighsSolution) -> bool {
+    solution.col_value.len() == lp.num_col_ as usize
+}
+pub fn is_row_primal_solution_right_size(lp: &crate::lp_data::highs_lp::HighsLp, solution: &HighsSolution) -> bool {
+    solution.row_value.len() == lp.num_row_ as usize
+}
+pub fn is_primal_solution_right_size(lp: &crate::lp_data::highs_lp::HighsLp, solution: &HighsSolution) -> bool {
+    is_col_primal_solution_right_size(lp, solution) && is_row_primal_solution_right_size(lp, solution)
+}
+pub fn is_col_dual_solution_right_size(lp: &crate::lp_data::highs_lp::HighsLp, solution: &HighsSolution) -> bool {
+    solution.col_dual.len() == lp.num_col_ as usize
+}
+pub fn is_row_dual_solution_right_size(lp: &crate::lp_data::highs_lp::HighsLp, solution: &HighsSolution) -> bool {
+    solution.row_dual.len() == lp.num_row_ as usize
+}
+pub fn is_dual_solution_right_size(lp: &crate::lp_data::highs_lp::HighsLp, solution: &HighsSolution) -> bool {
+    is_col_dual_solution_right_size(lp, solution) && is_row_dual_solution_right_size(lp, solution)
+}
+pub fn is_solution_right_size(lp: &crate::lp_data::highs_lp::HighsLp, solution: &HighsSolution) -> bool {
+    is_primal_solution_right_size(lp, solution) && is_dual_solution_right_size(lp, solution)
 }
 
 /// Signature added by simplex (solveLpSimplex); api ports the body.

@@ -100,7 +100,35 @@ pub fn has_names_with_spaces_in(
 }
 
 pub fn util_model_status_to_string(model_status: crate::lp_data::h_const::HighsModelStatus) -> String {
-    todo!()
+    use crate::lp_data::h_const::HighsModelStatus;
+    #[allow(unreachable_patterns)]
+    let s = match model_status {
+        HighsModelStatus::kNotset => "Not Set",
+        HighsModelStatus::kLoadError => "Load error",
+        HighsModelStatus::kModelError => "Model error",
+        HighsModelStatus::kPresolveError => "Presolve error",
+        HighsModelStatus::kSolveError => "Solve error",
+        HighsModelStatus::kPostsolveError => "Postsolve error",
+        HighsModelStatus::kModelEmpty => "Empty",
+        HighsModelStatus::kMemoryLimit => "Memory limit reached",
+        HighsModelStatus::kOptimal => "Optimal",
+        HighsModelStatus::kInfeasible => "Infeasible",
+        HighsModelStatus::kUnboundedOrInfeasible => "Primal infeasible or unbounded",
+        HighsModelStatus::kUnbounded => "Unbounded",
+        HighsModelStatus::kObjectiveBound => "Bound on objective reached",
+        HighsModelStatus::kObjectiveTarget => "Target for objective reached",
+        HighsModelStatus::kTimeLimit => "Time limit reached",
+        HighsModelStatus::kIterationLimit => "Iteration limit reached",
+        HighsModelStatus::kSolutionLimit => "Solution limit reached",
+        HighsModelStatus::kInterrupt => "Interrupted by user",
+        HighsModelStatus::kHighsInterrupt => "Interrupted by HiGHS",
+        HighsModelStatus::kUnknown => "Unknown",
+        _ => {
+            debug_assert!(1 == 0);
+            "Unrecognised HiGHS model status"
+        }
+    };
+    s.to_string()
 }
 
 // normaliseNames and its helpers, ported by factor (for Highs::writeBasis)
