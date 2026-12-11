@@ -380,7 +380,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
         debug_assert!(basis.valid);
         highs_info.basis_validity = kBasisValidityValid;
     }
-    *incumbent_lp = std::mem::take(&mut ekk_instance.lp_);
+    *incumbent_lp = crate::simplex::h_ekk::take_moved_lp(&mut ekk_instance.lp_);
     incumbent_lp.is_moved_ = false;
     ekk_instance.set_nla_pointers_for_lp_and_scale(incumbent_lp);
     if return_status == HighsStatus::kError {

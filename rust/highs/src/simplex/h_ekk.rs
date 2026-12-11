@@ -622,7 +622,7 @@ impl HEkk {
     pub fn move_lp(&mut self, solver_object: &mut HighsLpSolverObject) {
         // Move the incumbent LP to EKK
         let incumbent_lp = solver_object.lp();
-        self.lp_ = std::mem::take(incumbent_lp);
+        self.lp_ = take_moved_lp(incumbent_lp);
         incumbent_lp.is_moved_ = true;
         self.status_.has_ar_matrix = false;
         self.simplex_in_scaled_space_ = self.lp_.is_scaled_;
@@ -3702,4 +3702,31 @@ mod nla_facing {
             HighsStatus::kOk
         }
     }
+}
+
+/// `std::move` of a HighsLp: the vectors, strings and maps are taken and the
+/// moved-from LP keeps its scalars, as a C++ move leaves them (see PORTING.md).
+/// To be replaced by `HighsLp::take_moved` once api pushes it.
+pub(crate) fn take_moved_lp(lp: &mut HighsLp) -> HighsLp {
+    let moved = std::mem::take(lp);
+    lp.num_col_ = moved.num_col_;
+    lp.num_row_ = moved.num_row_;
+    lp.a_matrix_.format_ = moved.a_matrix_.format_;
+    lp.a_matrix_.num_col_ = moved.a_matrix_.num_col_;
+    lp.a_matrix_.num_row_ = moved.a_matrix_.num_row_;
+    lp.sense_ = moved.sense_;
+    lp.offset_ = moved.offset_;
+    lp.col_name_suffix_ = moved.col_name_suffix_;
+    lp.row_name_suffix_ = moved.row_name_suffix_;
+    lp.scale_.strategy = moved.scale_.strategy;
+    lp.scale_.has_scaling = moved.scale_.has_scaling;
+    lp.scale_.num_col = moved.scale_.num_col;
+    lp.scale_.num_row = moved.scale_.num_row;
+    lp.scale_.cost = moved.scale_.cost;
+    lp.is_scaled_ = moved.is_scaled_;
+    lp.is_moved_ = moved.is_moved_;
+    lp.cost_row_location_ = moved.cost_row_location_;
+    lp.has_infinite_cost_ = moved.has_infinite_cost_;
+    lp.fme_obj_col_ = moved.fme_obj_col_;
+    moved
 }

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# ekk-compare.sh [solve|ranging] instance.mps...: runs the Rust HEkk (example
+# ekk-compare.sh [solve|ranging|run] instance.mps...: runs the Rust HEkk (example
 # ekk_compare_<mode>) and the C++ Highs::run on each instance, presolve and
 # scaling off, less_infeasible_DSE_check off, and prints SAME or DIFF with both
 # lines. Solve compares status, iterations, objective bits and hashes of the
-# primal values and row duals; ranging compares a hash of each ranging record.
+# primal values and row duals; ranging compares a hash of each ranging record;
+# run is solve through Highs::run with default scaling (solveLpSimplex).
 # The C++ side links the shared library of a C++ build of this tree:
 # HIGHS_CPP_BUILD (default ~/workspace/build-cpp, configured with
 # -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release).
@@ -14,7 +15,7 @@ B=${HIGHS_CPP_BUILD:-$HOME/workspace/build-cpp}
 oracle=/tmp/ekk_oracle_$mode
 g++ -O2 -std=c++17 "$here/oracle_$mode.cpp" -I"$root/highs" -I"$B" -I"$root/extern" \
     -o "$oracle" -L"$B/lib" -lhighs -Wl,-rpath,"$B/lib"
-(cd "$root/rust" && cargo build -q --release --example "ekk_compare_$mode")
+(cd "$root/rust" && cargo build -q --release --example "ekk_compare_$mode" 2>/dev/null)
 for p in "$@"; do
   r=$(timeout 300 "$root/rust/target/release/examples/ekk_compare_$mode" "$p" 2>&1 | tail -1)
   c=$(timeout 300 "$oracle" "$p" | tail -1)
