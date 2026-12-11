@@ -271,9 +271,7 @@ impl HighsLp {
     /// moved-from HighsLp: vectors, strings and maps emptied, scalars kept
     /// (including those of scale_ and a_matrix_)
     pub fn take_moved(&mut self) -> HighsLp {
-        let scale = self.scale_.take_moved();
-        let mut moved = std::mem::take(self);
-        moved.scale_ = scale;
+        let moved = std::mem::take(self);
         self.num_col_ = moved.num_col_;
         self.num_row_ = moved.num_row_;
         self.a_matrix_.format_ = moved.a_matrix_.format_;
@@ -283,8 +281,6 @@ impl HighsLp {
         self.offset_ = moved.offset_;
         self.col_name_suffix_ = moved.col_name_suffix_;
         self.row_name_suffix_ = moved.row_name_suffix_;
-        // scale_ keeps its scalars from take_moved above, but mem::take
-        // reset them, so copy them back
         self.scale_.strategy = moved.scale_.strategy;
         self.scale_.has_scaling = moved.scale_.has_scaling;
         self.scale_.num_col = moved.scale_.num_col;
