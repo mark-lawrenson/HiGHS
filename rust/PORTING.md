@@ -62,6 +62,12 @@ What that takes:
   (`set_option_value(name, value: impl Into<OptionValue>)`). Other overloads take
   the C API's name for them (`Highs_changeColsBoundsByRange` ->
   `change_cols_bounds_by_range`). Default arguments become explicit arguments.
+- A C++ `enum class` is a Rust enum (`HighsModelStatus::kOptimal`); an unscoped C++
+  enum is a set of `HighsInt` consts (`kSolutionStatusFeasible`).
+- `HighsLogOptions` holds the values of `output_flag`, `log_to_console` and
+  `log_dev_level`, where the C++ holds pointers to them. Every option setter refreshes
+  them; code that writes one of those fields of `HighsOptions` directly calls
+  `options.set_log_options()` afterwards.
 - Fields are `pub`. Structs that C++ value-initialises implement `Default` with the
   C++ initial values.
 - Back-pointers and shared mutable state (`HighsMipSolver` <-> `mipdata_` <->
