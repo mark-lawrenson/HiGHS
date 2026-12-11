@@ -1,7 +1,4 @@
 //! Port of `check/TestCrossover.cpp`.
-// Off until the types these tests call are pushed: Highs and the HighsLp
-// methods (api). Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 
 use crate::instance;
 use highs::highs_api::highs::Highs;
@@ -73,7 +70,7 @@ fn run_crossover(highs: &mut Highs, lp: &mut HighsLp) {
     assert!(return_status == HighsStatus::kOk);
     highs.run();
     let from_primal_value: Vec<f64> = vec![2.0, 1.0];
-    let model_status = highs.get_model_status();
+    let model_status = *highs.get_model_status();
     let require_optimal_objective = highs.get_info().objective_function_value;
 
     highs.clear_solver();
@@ -85,18 +82,18 @@ fn run_crossover(highs: &mut Highs, lp: &mut HighsLp) {
     let return_status = highs.crossover(&solution);
     if model_status == HighsModelStatus::kOptimal {
         assert!(return_status == HighsStatus::kOk);
-        assert!(highs.get_model_status() == model_status);
+        assert!(*highs.get_model_status() == model_status);
         assert!(require_optimal_objective == highs.get_info().objective_function_value);
     } else if model_status == HighsModelStatus::kInfeasible {
         // Crossover returns "imprecise" => HighsStatus::kWarning and
         // HighsModelStatus::kUnknown
         assert!(return_status == HighsStatus::kWarning);
-        assert!(highs.get_model_status() == HighsModelStatus::kUnknown);
+        assert!(*highs.get_model_status() == HighsModelStatus::kUnknown);
     } else if model_status == HighsModelStatus::kUnbounded {
         // Crossover returns "imprecise" => HighsStatus::kWarning and
         // HighsModelStatus::kUnknown
         assert!(return_status == HighsStatus::kWarning);
-        assert!(highs.get_model_status() == HighsModelStatus::kUnknown);
+        assert!(*highs.get_model_status() == HighsModelStatus::kUnknown);
     } else {
         unreachable!();
     }
@@ -122,10 +119,12 @@ fn report(message: &str, lp: &HighsLp, solution: &HighsSolution, basis: &HighsBa
     println!(" Obj {:11.4}", objective);
 }
 
-/// The C++ adds kHipoString under `#ifdef HIPO`; the port asks hipo_available().
+/// `#ifdef HIPO` in the C++: off in the default build, which is the oracle.
+const HIPO: bool = false;
+
 fn solvers() -> Vec<&'static str> {
     let mut solvers = vec![kPdlpString, kHiPdlpString, kIpxString];
-    if hipo_available() {
+    if HIPO {
         solvers.push(kHipoString);
     }
     solvers
@@ -206,12 +205,12 @@ fn issue_3459() {
                 h.set_option_value(kSolverString, solver);
                 let return_status = h.run();
                 assert!(return_status == HighsStatus::kOk);
-                assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+                assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
                 assert!(objective_error(h) < 1e-6);
                 let solution = h.get_solution().clone();
                 let return_status = h.crossover(&solution);
                 assert!(return_status == HighsStatus::kOk);
-                assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+                assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
                 assert!(objective_error(h) < 1e-6);
             }
         };
@@ -263,6 +262,6 @@ fn issue_3710() {
     // Scheduler never initialised on this thread
     Highs::reset_thread_scheduler(true);
     assert!(h.crossover(&solution) == HighsStatus::kOk);
-    assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
     assert!(h.get_info().objective_function_value == 4.0);
 }

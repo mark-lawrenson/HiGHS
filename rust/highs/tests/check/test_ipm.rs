@@ -1,7 +1,4 @@
 //! Port of `check/TestIpm.cpp`.
-// Off until the types these tests call are pushed: Highs and the HighsLp
-// methods (api). Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 
 use crate::instance;
 use highs::highs_api::highs::Highs;
@@ -54,7 +51,7 @@ fn test_analytic_centre_infeasible() {
     highs.set_option_value("ipm_optimality_tolerance", 1e-2);
     let run_status = highs.run();
     assert!(run_status == HighsStatus::kOk);
-    assert!(highs.get_model_status() == HighsModelStatus::kInfeasible);
+    assert!(*highs.get_model_status() == HighsModelStatus::kInfeasible);
 
     Highs::reset_thread_scheduler(true);
 }
@@ -149,7 +146,7 @@ fn test_1966() {
         let info = highs.get_info();
         assert!(info.primal_solution_status != kSolutionStatusFeasible);
         assert!(info.dual_solution_status != kSolutionStatusFeasible);
-        assert!(highs.get_model_status() == require_model_status);
+        assert!(*highs.get_model_status() == require_model_status);
         highs.clear_solver();
     }
     Highs::reset_thread_scheduler(true);
@@ -213,7 +210,7 @@ fn test_3397() {
         h.set_option_value("time_limit", 10);
         assert!(h.pass_model(lp) == HighsStatus::kOk);
         h.run();
-        assert!(h.get_model_status() == HighsModelStatus::kUnbounded);
+        assert!(*h.get_model_status() == HighsModelStatus::kUnbounded);
 
         Highs::reset_thread_scheduler(true);
     }
@@ -239,7 +236,7 @@ fn test_3397() {
         assert!(h.pass_model(lp) == HighsStatus::kOk);
         h.clear_solver();
         h.run();
-        assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+        assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
         assert!((h.get_info().objective_function_value + 185.875).abs() < 1e-6);
 
         Highs::reset_thread_scheduler(true);
@@ -257,7 +254,7 @@ fn test_3512() {
         let filename = instance(&format!("{}.lp", models[i_model]));
         assert!(h.read_model(&filename) == HighsStatus::kOk);
         assert!(h.run() == HighsStatus::kOk);
-        assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+        assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
         let objective = h.get_objective_value();
         let objective_error = (objective - objectives[i_model]).abs() / (1.0 + objective.abs());
         assert!(objective_error < 1e-8);
