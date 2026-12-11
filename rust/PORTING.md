@@ -112,7 +112,7 @@ comparisons. A faithful port makes them hold.
   small and often; `git pull --rebase` and push at least every hour, so that other
   threads see your types early. Push types and signatures before their bodies.
 - Before every push: `cargo build --release --all-targets` passes on the rebased
-  tree, and `cargo nextest run --release --test check` passes no fewer tests than
+  tree (judge it by the exit code, never by the last line of output), and `cargo nextest run --release --test check` passes no fewer tests than
   before (except a test that was passing by accident, said in the commit).
 - Each thread owns the files listed for it below. Do not edit another thread's
   files beyond adding a missing signature with a `todo!()` body (say so in the
