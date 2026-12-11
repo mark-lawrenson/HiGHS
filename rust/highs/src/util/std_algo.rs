@@ -802,10 +802,3 @@ mod tests {
         }
     }
 }
-
-/// `std::nth_element(first, first + nth, last)` with `std::less` (libstdc++
-/// introselect). Signature added by simplex (HEkkDualRHS::createInfeasList);
-/// util ports the body.
-pub fn nth_element<T: PartialOrd>(v: &mut [T], nth: usize) {
-    todo!()
-}
