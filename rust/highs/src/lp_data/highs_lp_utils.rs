@@ -2156,7 +2156,45 @@ pub fn report_presolve_reductions(
 }
 
 pub fn is_less_infeasible_dse_candidate(log_options: &HighsLogOptions, lp: &HighsLp) -> bool {
-    todo!()
+    let mut max_col_num_en: HighsInt = -1;
+    let max_allowed_col_num_en: HighsInt = 24;
+    let max_assess_col_num_en: HighsInt = (9 as HighsInt).max(max_allowed_col_num_en);
+    let max_average_col_num_en: HighsInt = 6;
+    let mut col_length_k: Vec<HighsInt> = vec![0; (1 + max_assess_col_num_en) as usize];
+    let mut li_dse_candidate = true;
+    let start = &lp.a_matrix_.start_;
+    for col in 0..lp.num_col_ as usize {
+        // Check limit on number of entries in the column has not been breached
+        let col_num_en = start[col + 1] - start[col];
+        max_col_num_en = max_col_num_en.max(col_num_en);
+        if col_num_en > max_assess_col_num_en {
+            return false;
+        }
+        col_length_k[col_num_en as usize] += 1;
+        for en in start[col] as usize..start[col + 1] as usize {
+            // All nonzeros must be +1 or -1
+            if lp.a_matrix_.value_[en].abs() != 1.0 {
+                return false;
+            }
+        }
+    }
+    let mut average_col_num_en = start[lp.num_col_ as usize] as f64;
+    average_col_num_en = average_col_num_en / lp.num_col_ as f64;
+    li_dse_candidate = li_dse_candidate && average_col_num_en <= max_average_col_num_en as f64;
+    highs_log_dev(
+        log_options,
+        HighsLogType::kInfo,
+        &format!(
+            "LP {} has all |entries|=1; max column count = {} (limit {}); average column count = {} (limit {}): LP {} a candidate for LiDSE\n",
+            lp.model_name_,
+            max_col_num_en,
+            max_allowed_col_num_en,
+            c_format_g(average_col_num_en, 2),
+            max_average_col_num_en,
+            if li_dse_candidate { "is" } else { "is not" }
+        ),
+    );
+    li_dse_candidate
 }
 
 pub fn without_semi_variables(lp: &HighsLp, solution: &mut HighsSolution, mip_feasibility_tolerance: f64) -> HighsLp {
