@@ -10,7 +10,10 @@ use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
-use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
+use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Playground, Status};
+use crate::mip::highs_mip_solver_data::{kSolutionSourceBranching, kSolutionSourceHeuristic};
+use crate::io::highs_io::{c_format_g, highs_log_user};
+use crate::lp_data::h_const::HighsLogType;
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::highs_mip_worker::HighsMipWorker;
 use crate::mip::highs_node_queue::{HighsNodeQueue, OpenNode};
@@ -504,7 +507,7 @@ impl HighsSearch {
     pub fn add_infeasible_conflict(&mut self) {
         let mut rhs = 0.0;
         if *self.lpr().get_lp_solver().get_model_status() == HighsModelStatus::kObjectiveBound {
-            self.lpr().perform_aging(true);
+            self.lpr().perform_aging(false);
         }
         if self.lpr().compute_dual_inf_proof(self.get_domain(), &mut self.inds, &mut self.vals, &mut rhs) {
             if self.get_domain().infeasible() {
@@ -515,7 +518,108 @@ impl HighsSearch {
     }
 
     pub fn select_branching_candidate(&mut self, max_sb_iters: i64, down_node_lb: &mut f64, up_node_lb: &mut f64) -> HighsInt {
-        todo!("HighsSearch::selectBranchingCandidate")
+        debug_assert!(!self.lpr().get_fractional_integers().is_empty());
+        // the C++ holds a reference; only `resolveLp` changes the list, and
+        // strong branching solves with `run`
+        let fracints: Vec<(HighsInt, f64)> = self.lpr().get_fractional_integers().clone();
+        let numfrac = fracints.len();
+        let lb = self.get_current_lower_bound();
+        let mut sb = SbScores {
+            upscore: vec![kHighsInf; numfrac],
+            downscore: vec![kHighsInf; numfrac],
+            upscorereliable: vec![false; numfrac],
+            downscorereliable: vec![false; numfrac],
+            upbound: vec![lb; numfrac],
+            downbound: vec![lb; numfrac],
+        };
+
+        // initialize up and down scores of variables that have a reliable
+        // pseudocost so that they do not get evaluated
+        let feastol = self.get_feas_tol();
+        for k in 0..numfrac {
+            let (col, fracval) = fracints[k];
+            let c = col as usize;
+            let log_options = &self.ms().options().log_options;
+
+            let lower_residual = (fracval - self.localdom.col_lower_[c]) - feastol;
+            if !(lower_residual > 0.0) {
+                highs_log_user(
+                    log_options,
+                    HighsLogType::kError,
+                    &format!(
+                        "HighsSearch::selectBranchingCandidate Error fracval = {} <= {} = {} + {} = localdom.col_lower_[col] + getFeasTol(): Residual {}\n",
+                        c_format_g(fracval, 6),
+                        c_format_g(self.localdom.col_lower_[c] + feastol, 6),
+                        c_format_g(self.localdom.col_lower_[c], 6),
+                        c_format_g(feastol, 6),
+                        c_format_g(lower_residual, 6)
+                    ),
+                );
+            }
+            let upper_residual = (self.localdom.col_upper_[c] - fracval) - feastol;
+            if !(upper_residual > 0.0) {
+                highs_log_user(
+                    log_options,
+                    HighsLogType::kError,
+                    &format!(
+                        "HighsSearch::selectBranchingCandidate Error fracval = {} >= {} = {} - {} = localdom.col_upper_[col] - getFeasTol(): Residual {}\n",
+                        c_format_g(fracval, 6),
+                        c_format_g(self.localdom.col_upper_[c] - feastol, 6),
+                        c_format_g(self.localdom.col_upper_[c], 6),
+                        c_format_g(feastol, 6),
+                        c_format_g(upper_residual, 6)
+                    ),
+                );
+            }
+
+            let pc = self.pc();
+            if pc.is_reliable(col) {
+                sb.upscore[k] = pc.get_pseudocost_up(col, fracval);
+                sb.downscore[k] = pc.get_pseudocost_down(col, fracval);
+                sb.upscorereliable[k] = true;
+                sb.downscorereliable[k] = true;
+            } else {
+                let flags = self.branching_var_reliable_at_node_flags(col);
+                if flags & kUpReliable != 0 {
+                    sb.upscore[k] = pc.get_pseudocost_up(col, fracval);
+                    sb.upscorereliable[k] = true;
+                }
+                if flags & kDownReliable != 0 {
+                    sb.downscore[k] = pc.get_pseudocost_down(col, fracval);
+                    sb.downscorereliable[k] = true;
+                }
+            }
+        }
+
+        let mut min_score = feastol;
+        let mut playground = self.lpr().playground();
+
+        loop {
+            let must_stop = self.get_strong_branching_lp_iterations() >= max_sb_iters || self.check_limits(0);
+
+            let candidate = self.select_best_score(&fracints, &mut sb, &mut min_score, must_stop);
+            let cu = candidate as usize;
+
+            if (sb.upscorereliable[cu] && sb.downscorereliable[cu]) || must_stop {
+                *down_node_lb = sb.downbound[cu];
+                *up_node_lb = sb.upbound[cu];
+                return candidate;
+            }
+
+            let ul = self.get_upper_limit();
+            self.lpr().set_objective_limit(ul);
+
+            let col = fracints[cu].0;
+            let pc = self.pc();
+            // std::make_pair(downscore, avgInfDown) >= std::make_pair(upscore, avgInfUp)
+            let (d0, d1) = (sb.downscore[cu], pc.get_avg_inferences_down(col));
+            let (u0, u1) = (sb.upscore[cu], pc.get_avg_inferences_up(col));
+            let down_not_less = !(d0 < u0 || (!(u0 < d0) && d1 < u1));
+            let upbranch = !(!sb.downscorereliable[cu] && (sb.upscorereliable[cu] || down_not_less));
+            if self.strong_branch(&mut playground, &fracints, &mut sb, candidate, upbranch) {
+                return -1;
+            }
+        }
     }
 
     pub fn eval_unreliable_branch_cands(&mut self) {
@@ -987,4 +1091,316 @@ impl HighsSearch {
 
         true
     }
+
+    /// The lambda `selectBestScore` of `selectBranchingCandidate`.
+    fn select_best_score(&self, fracints: &[(HighsInt, f64)], sb: &mut SbScores, min_score: &mut f64, final_selection: bool) -> HighsInt {
+        let pc = self.pc();
+        let nq = self.get_node_queue();
+        let feastol = self.get_feas_tol();
+        let mut best: HighsInt = -1;
+        let mut bestscore = -1.0;
+        let mut bestnodes = -1.0;
+        let mut bestnumnodes: i64 = 0;
+
+        let oldminscore = *min_score;
+        for k in 0..fracints.len() {
+            if sb.upscore[k] <= oldminscore {
+                sb.upscorereliable[k] = true;
+            }
+            if sb.downscore[k] <= oldminscore {
+                sb.downscorereliable[k] = true;
+            }
+
+            let s = 1e-3
+                * smin(
+                    if sb.upscorereliable[k] { sb.upscore[k] } else { 0.0 },
+                    if sb.downscorereliable[k] { sb.downscore[k] } else { 0.0 },
+                );
+            *min_score = smax(s, *min_score);
+
+            let col = fracints[k].0;
+            let score = if sb.upscore[k] <= oldminscore || sb.downscore[k] <= oldminscore {
+                pc.get_score_costs(col, smin(sb.upscore[k], oldminscore), smin(sb.downscore[k], oldminscore))
+            } else if sb.upscore[k] == kHighsInf || sb.downscore[k] == kHighsInf {
+                if final_selection { pc.get_score(col, fracints[k].1) } else { kHighsInf }
+            } else {
+                pc.get_score_costs(col, sb.upscore[k], sb.downscore[k])
+            };
+
+            debug_assert!(score >= 0.0);
+            let upnodes = nq.num_nodes_up(col);
+            let downnodes = nq.num_nodes_down(col);
+            let mut nodes = 0.0;
+            let numnodes = upnodes + downnodes;
+            if upnodes != 0 || downnodes != 0 {
+                nodes = (downnodes as f64 / numnodes as f64) * (upnodes as f64 / numnodes as f64);
+            }
+            // std::make_pair(nodes, numnodes) > std::make_pair(bestnodes, bestnumnodes)
+            let pair_greater = bestnodes < nodes || (!(nodes < bestnodes) && bestnumnodes < numnodes);
+            if score > bestscore || (score > bestscore - feastol && pair_greater) {
+                bestscore = score;
+                best = k as HighsInt;
+                bestnodes = nodes;
+                bestnumnodes = numnodes;
+            }
+        }
+        best
+    }
+
+    /// The step `strongBranch` ends with when a branch is pruned or exceeds the
+    /// optimality limit: open the other child, with the parent closed or not.
+    fn open_other_child_after_strong_branch(&mut self, col: HighsInt, upbranch: bool, downval: f64, upval: f64, fracval: f64, opensubtrees: u8) {
+        if upbranch {
+            self.branch_downwards(col, downval, fracval);
+        } else {
+            self.branch_upwards(col, upval, fracval);
+        }
+        let n = self.nodestack.len();
+        self.nodestack[n - 2].opensubtrees = opensubtrees;
+        self.nodestack[n - 2].skip_depth_count = 1;
+        self.depthoffset -= 1;
+    }
+
+    /// The lambda `strongBranch` of `selectBranchingCandidate`: true if the
+    /// node was branched on its result.
+    fn strong_branch(&mut self, playground: &mut Playground, fracints: &[(HighsInt, f64)], sb: &mut SbScores, candidate: HighsInt, upbranch: bool) -> bool {
+        let cu = candidate as usize;
+        let (col, fracval) = fracints[cu];
+        let upval = fracval.ceil();
+        let downval = fracval.floor();
+
+        let mut inferences: i64 = -(self.localdom.get_domain_change_stack().len() as i64) - 1;
+        let boundtype = if upbranch { HighsBoundType::kLower } else { HighsBoundType::kUpper };
+        let boundval = if upbranch { upval } else { downval };
+        let domchg = HighsDomainChange::new(boundval, col, boundtype);
+
+        let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
+        let orbital_fixing = orbits.is_some() && self.orbits_valid_in_child_node(&domchg);
+        self.localdom.change_bound(domchg, Reason::branching());
+        self.localdom.propagate();
+
+        if !self.localdom.infeasible() {
+            if orbital_fixing {
+                orbits.as_ref().unwrap().orbital_fixing(&mut self.localdom);
+            } else {
+                self.get_symmetries().propagate_orbitopes(&mut self.localdom);
+            }
+        }
+
+        inferences += self.localdom.get_domain_change_stack().len() as i64;
+        if self.localdom.infeasible() {
+            let globaldom = self.worker().get_global_domain();
+            let pool = self.get_conflict_pool();
+            let pc = self.pc();
+            self.localdom.conflict_analysis(pool, globaldom, pc);
+            pc.add_cutoff_observation(col, upbranch);
+            self.localdom.backtrack();
+            self.localdom.clear_changed_cols();
+            self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
+            return true;
+        }
+
+        self.pc().add_inference_observation(col, inferences as HighsInt, upbranch);
+
+        let lp = self.lpr();
+        let mut numiters = lp.get_num_lp_iterations();
+        let status = playground.solve_lp(&mut self.localdom);
+        numiters = lp.get_num_lp_iterations() - numiters;
+        self.lpiterations += numiters;
+        self.sblpiterations += numiters;
+
+        if HighsLpRelaxation::scaled_optimal(status) {
+            lp.perform_aging(false);
+
+            let delta = if upbranch { upval - fracval } else { downval - fracval };
+            let mut integerfeasible = false;
+            let sol: &[f64] = &lp.get_solution().col_value;
+            let solobj = self.check_sol(sol, &mut integerfeasible);
+
+            let mut objdelta = smax(solobj - lp.get_objective(), 0.0);
+            if objdelta <= self.get_epsilon() {
+                objdelta = 0.0;
+            }
+
+            if upbranch {
+                sb.upscore[cu] = objdelta;
+                sb.upscorereliable[cu] = true;
+                self.mark_branching_var_up_reliable_at_node(col);
+            } else {
+                sb.downscore[cu] = objdelta;
+                sb.downscorereliable[cu] = true;
+                self.mark_branching_var_down_reliable_at_node(col);
+            }
+            self.pc().add_observation(col, delta, objdelta);
+            self.analyze_solution(fracints, sb, col, objdelta, sol);
+
+            if HighsLpRelaxation::unscaled_primal_feasible(status) && integerfeasible {
+                let cutoffbnd = self.get_cutoff_bound();
+                let source = if self.inheuristic { kSolutionSourceHeuristic } else { kSolutionSourceBranching };
+                let lpsol: &[f64] = &lp.get_lp_solver().get_solution().col_value;
+                self.add_incumbent(lpsol, solobj, source, true);
+                if self.get_upper_limit() < cutoffbnd {
+                    lp.set_objective_limit(self.get_upper_limit());
+                }
+            }
+
+            if HighsLpRelaxation::unscaled_dual_feasible(status) {
+                if upbranch {
+                    sb.upbound[cu] = solobj;
+                } else {
+                    sb.downbound[cu] = solobj;
+                }
+                if solobj > self.worker().get_optimality_limit() {
+                    self.add_bound_exceeding_conflict();
+
+                    let pruned = solobj > self.get_cutoff_bound();
+                    if pruned {
+                        self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
+                    }
+
+                    self.localdom.backtrack();
+                    lp.flush_domain(&mut self.localdom, false);
+
+                    self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, if pruned { 0 } else { 1 });
+                    let n = self.nodestack.len();
+                    self.nodestack[n - 2].other_child_lb = solobj;
+                    return true;
+                }
+            } else if solobj > self.get_cutoff_bound() {
+                self.add_bound_exceeding_conflict();
+                self.localdom.propagate();
+                if self.localdom.infeasible() {
+                    self.localdom.backtrack();
+                    lp.flush_domain(&mut self.localdom, false);
+                    self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
+                    return true;
+                }
+            }
+        } else if status == Status::kInfeasible {
+            self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
+            self.add_infeasible_conflict();
+            self.pc().add_cutoff_observation(col, upbranch);
+            self.localdom.backtrack();
+            lp.flush_domain(&mut self.localdom, false);
+            self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
+            return true;
+        } else {
+            // in case of an LP error we set the score of this variable to zero
+            // to avoid choosing it as branching candidate if possible
+            sb.downscore[cu] = 0.0;
+            sb.upscore[cu] = 0.0;
+            sb.downscorereliable[cu] = true;
+            sb.upscorereliable[cu] = true;
+            self.mark_branching_var_up_reliable_at_node(col);
+            self.mark_branching_var_down_reliable_at_node(col);
+        }
+
+        self.localdom.backtrack();
+        lp.flush_domain(&mut self.localdom, false);
+        false
+    }
+
+    /// One side of the lambda `analyzeSolution`: fixes `col` to `bound` by
+    /// `boundtype`, propagates, and says whether the strong branching solution
+    /// stays valid under the implied changes (false also when infeasible).
+    fn probe_other_fixing(&mut self, boundtype: HighsBoundType, col: HighsInt, bound: f64, sol: &[f64]) -> bool {
+        let feastol = self.get_feas_tol();
+        let num_changed_cols = self.localdom.get_changed_cols().len();
+        let domchg_stack_size = self.localdom.get_domain_change_stack().len();
+
+        // `changeBound(boundtype, col, val)`: the reason defaults to branching
+        self.localdom.change_bound_col(boundtype, col, bound, Reason::branching());
+        if !self.localdom.infeasible() {
+            self.localdom.propagate();
+        }
+        if self.localdom.infeasible() {
+            let globaldom = self.worker().get_global_domain();
+            let pool = self.get_conflict_pool();
+            let pc = self.pc();
+            self.localdom.conflict_analysis(pool, globaldom, pc);
+            self.localdom.backtrack();
+            self.localdom.clear_changed_cols_from(num_changed_cols);
+            return false;
+        }
+
+        let domchgstack = self.localdom.get_domain_change_stack();
+        let new_stack_size = domchgstack.len();
+        let mut solution_valid = true;
+        for j in domchg_stack_size + 1..new_stack_size {
+            let ch = &domchgstack[j];
+            if ch.boundtype == HighsBoundType::kLower {
+                if ch.boundval > sol[ch.column as usize] + feastol {
+                    solution_valid = false;
+                    break;
+                }
+            } else if ch.boundval < sol[ch.column as usize] - feastol {
+                solution_valid = false;
+                break;
+            }
+        }
+
+        self.localdom.backtrack();
+        self.localdom.clear_changed_cols_from(num_changed_cols);
+        solution_valid
+    }
+
+    /// The lambda `analyzeSolution` of `selectBranchingCandidate`.
+    fn analyze_solution(&mut self, fracints: &[(HighsInt, f64)], sb: &mut SbScores, col: HighsInt, objdelta: f64, sol: &[f64]) {
+        let feastol = self.get_feas_tol();
+        for k in 0..fracints.len() {
+            let (kcol, otherfracval) = fracints[k];
+            if kcol == col {
+                continue;
+            }
+            let kc = kcol as usize;
+            let otherdownval = otherfracval.floor();
+            let otherupval = otherfracval.ceil();
+            if sol[kc] <= otherdownval + feastol {
+                if self.localdom.col_upper_[kc] > otherdownval + feastol
+                    && !self.probe_other_fixing(HighsBoundType::kUpper, kcol, otherdownval, sol)
+                {
+                    continue;
+                }
+                if objdelta <= feastol {
+                    self.pc().add_observation(kcol, otherdownval - otherfracval, objdelta);
+                    self.mark_branching_var_down_reliable_at_node(kcol);
+                }
+                sb.downscore[k] = smin(sb.downscore[k], objdelta);
+            } else if sol[kc] >= otherupval - feastol {
+                if self.localdom.col_lower_[kc] < otherupval - feastol
+                    && !self.probe_other_fixing(HighsBoundType::kLower, kcol, otherupval, sol)
+                {
+                    continue;
+                }
+                if objdelta <= feastol {
+                    self.pc().add_observation(kcol, otherupval - otherfracval, objdelta);
+                    self.mark_branching_var_up_reliable_at_node(kcol);
+                }
+                sb.upscore[k] = smin(sb.upscore[k], objdelta);
+            }
+        }
+    }
+}
+
+/// The scores `selectBranchingCandidate` keeps per fractional column; the
+/// C++ lambdas capture them by reference.
+struct SbScores {
+    upscore: Vec<f64>,
+    downscore: Vec<f64>,
+    upscorereliable: Vec<bool>,
+    downscorereliable: Vec<bool>,
+    upbound: Vec<f64>,
+    downbound: Vec<f64>,
+}
+
+/// `std::min(a, b)`: `a` unless `b < a`.
+#[inline]
+fn smin(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+/// `std::max(a, b)`: `a` unless `a < b`.
+#[inline]
+fn smax(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
 }
