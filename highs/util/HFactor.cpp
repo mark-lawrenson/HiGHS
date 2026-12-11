@@ -331,7 +331,7 @@ void HFactor::setupGeneral(
   mr_count_before.resize(num_row);
   mr_index.resize(basis_matrix_limit_size * kMRExtraEntriesMultiplier);
 
-  mwz_column_mark.assign(num_row, false);
+  mwz_column_mark.assign(num_row, 0);
   mwz_column_index.resize(num_row);
   mwz_column_array.assign(num_row, 0);
 
@@ -1000,6 +1000,10 @@ HighsInt HFactor::buildKernel() {
 
   runningAverageMu();
   const HighsInt check_nwork = -11;
+  // Stamps for mwz_column_mark: see 2.2 and 2.4.2. A pivot takes at
+  // most num_basic + 1 of them
+  HighsInt mark_stamp = 0;
+  if (nwork > 0) mwz_column_mark.assign(num_row, 0);
   while (nwork-- > 0) {
     //    printf("\nnwork = %d\n", (int)nwork);
     if (nwork == check_nwork) {
@@ -1055,6 +1059,10 @@ HighsInt HFactor::buildKernel() {
       // Clear the record of vectors of indices and values having to
       // be moved in order to be resized
       resize_data_shift = false;
+    }
+    if (mark_stamp > kHighsIInf - num_basic - 2) {
+      mwz_column_mark.assign(num_row, 0);
+      mark_stamp = 0;
     }
     /**
      * 1. Search for the pivot
@@ -1162,8 +1170,9 @@ HighsInt HFactor::buildKernel() {
             HighsInt column_count = mc_count_a[j];
             double merit_local = 1.0 * (count - 1) * (column_count - 1);
             if (merit_local < merit_pivot) {
-              HighsInt ifind = mc_start[j];
-              while (mc_index[ifind] != i) ifind++;
+              const HighsInt ifind =
+                  findIndex(mc_index.data(), mc_start[j],
+                            mc_start[j] + column_count, i);
               if (fabs(mc_value[ifind]) >= mc_min_pivot[j]) {
 #ifndef NDEBUG
                 candidate_pivot_value = fabs(mc_value[ifind]);
@@ -1259,6 +1268,11 @@ HighsInt HFactor::buildKernel() {
     this->refactor_info_.pivot_type.push_back(kPivotMarkowitz);
 
     // 2.2. Store active pivot column to L
+    //
+    // The rows of the pivotal column are marked with pivot_stamp,
+    // which exceeds every stamp of earlier pivots, so no marks have to
+    // be cleared
+    const HighsInt pivot_stamp = ++mark_stamp;
     HighsInt start_A = mc_start[jColPivot];
     HighsInt end_A = start_A + mc_count_a[jColPivot];
     HighsInt mwz_column_count = 0;
@@ -1267,7 +1281,7 @@ HighsInt HFactor::buildKernel() {
       const double value = mc_value[k] / pivot_multiplier;
       mwz_column_index[mwz_column_count++] = iRow;
       mwz_column_array[iRow] = value;
-      mwz_column_mark[iRow] = true;
+      mwz_column_mark[iRow] = pivot_stamp;
       l_index.push_back(iRow);
       l_value.push_back(value);
       mr_count_before[iRow] = mr_count[iRow];
@@ -1305,22 +1319,42 @@ HighsInt HFactor::buildKernel() {
       num_active_nz_--;
 
       // 2.4.2. Elimination on the overlapping part
+      //
+      // A row of the pivotal column that this column shares is marked
+      // with col_stamp, so the rows still marked below col_stamp are
+      // fill-in. The largest active value of the column, which
+      // colFixMax would find, is accumulated on the way
+      const HighsInt col_stamp = ++mark_stamp;
       HighsInt nFillin = mwz_column_count;
       HighsInt nCancel = 0;
+      // The arrays are not resized before 2.4.4, and through local
+      // pointers the compiler can keep the loop state in registers.
+      // The maximum is taken separately over the updated and the
+      // untouched values, which shortens its chain and is exact
+      HighsInt* col_index = mc_index.data();
+      double* col_value = mc_value.data();
+      HighsInt* col_mark = mwz_column_mark.data();
+      const double* col_array = mwz_column_array.data();
+      double max_updated = 0;
+      double max_untouched = 0;
       for (HighsInt my_k = my_start; my_k < my_end; my_k++) {
-        HighsInt iRow = mc_index[my_k];
-        double value = mc_value[my_k];
-        if (mwz_column_mark[iRow]) {
-          mwz_column_mark[iRow] = false;
+        const HighsInt iRow = col_index[my_k];
+        double value = col_value[my_k];
+        if (col_mark[iRow] >= pivot_stamp) {
+          col_mark[iRow] = col_stamp;
           nFillin--;
-          value -= my_pivot * mwz_column_array[iRow];
+          value -= my_pivot * col_array[iRow];
           if (fabs(value) < kHighsTiny) {
             value = 0;
             nCancel++;
           }
-          mc_value[my_k] = value;
+          col_value[my_k] = value;
+          max_updated = max(max_updated, fabs(value));
+        } else {
+          max_untouched = max(max_untouched, fabs(value));
         }
       }
+      double max_value = max(max_updated, max_untouched);
       // One active entry is lost for each instance of cancellation
       num_active_nz_ -= nCancel;
       fake_eliminate += mwz_column_count;
@@ -1330,11 +1364,13 @@ HighsInt HFactor::buildKernel() {
       if (nCancel > 0) {
         HighsInt new_end = my_start;
         for (HighsInt my_k = my_start; my_k < my_end; my_k++) {
-          if (mc_value[my_k] != 0) {
-            mc_index[new_end] = mc_index[my_k];
-            mc_value[new_end++] = mc_value[my_k];
+          const HighsInt iRow = col_index[my_k];
+          const double value = col_value[my_k];
+          if (value != 0) {
+            col_index[new_end] = iRow;
+            col_value[new_end++] = value;
           } else {
-            rowDelete(iCol, mc_index[my_k]);
+            rowDelete(iCol, iRow);
           }
         }
         mc_count_a[iCol] = new_end - my_start;
@@ -1360,20 +1396,15 @@ HighsInt HFactor::buildKernel() {
           copy(&mc_value[p3], &mc_value[p4], &mc_value[p7]);
         }
 
-        // 2.4.4.2 Fill into column copy
+        // 2.4.4.2 Fill into the column copy and the row copy
         for (HighsInt i = 0; i < mwz_column_count; i++) {
           HighsInt iRow = mwz_column_index[i];
-          if (mwz_column_mark[iRow]) {
-            colInsert(iCol, iRow, -my_pivot * mwz_column_array[iRow]);
+          if (mwz_column_mark[iRow] != col_stamp) {
+            const double value = -my_pivot * mwz_column_array[iRow];
+            colInsert(iCol, iRow, value);
+            max_value = max(max_value, fabs(value));
             // One active entry is gained for each instance of fill-in
             num_active_nz_++;
-          }
-        }
-
-        // 2.4.4.3 Fill into the row copy
-        for (HighsInt i = 0; i < mwz_column_count; i++) {
-          HighsInt iRow = mwz_column_index[i];
-          if (mwz_column_mark[iRow]) {
             // Expand row space
             if (mr_count[iRow] == mr_space[iRow]) {
               HighsInt p1 = mr_start[iRow];
@@ -1388,23 +1419,15 @@ HighsInt HFactor::buildKernel() {
         }
       }
 
-      // 2.4.5. Reset pivot column mark
-      for (HighsInt i = 0; i < mwz_column_count; i++)
-        mwz_column_mark[mwz_column_index[i]] = true;
-
-      // 2.4.6. Fix max value and link list
-      colFixMax(iCol);
+      // 2.4.5. Fix max value and link list
+      colSetMinPivot(iCol, max_value);
       if (my_count != mc_count_a[iCol]) {
         clinkDel(iCol);
         clinkAdd(iCol, mc_count_a[iCol]);
       }
     }
 
-    // 2.5. Clear pivot column buffer
-    for (HighsInt i = 0; i < mwz_column_count; i++)
-      mwz_column_mark[mwz_column_index[i]] = false;
-
-    // 2.6. Correct row links for the remain active part
+    // 2.5. Correct row links for the remain active part
     for (HighsInt i = start_A; i < end_A; i++) {
       HighsInt iRow = mc_index[i];
       if (mr_count_before[iRow] != mr_count[iRow]) {

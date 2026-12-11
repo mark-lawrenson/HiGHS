@@ -411,7 +411,9 @@ class HFactor {
 
   // Kernel column buffer
   vector<HighsInt> mwz_column_index;
-  vector<HighsBool> mwz_column_mark;
+  // Stamp of the pivot (or of the column being updated) that last
+  // marked each row: see HFactor::buildKernel
+  vector<HighsInt> mwz_column_mark;
   vector<double> mwz_column_array;
 
   // Count link list
@@ -524,6 +526,9 @@ class HFactor {
     for (HighsInt k = mc_start[iCol]; k < mc_start[iCol] + mc_count_a[iCol];
          k++)
       max_value = max(max_value, fabs(mc_value[k]));
+    colSetMinPivot(iCol, max_value);
+  }
+  void colSetMinPivot(const HighsInt iCol, const double max_value) {
     // Record the minimum value for an acceptable pivot in this
     // column. Note that it can't just be max_value * pivot_threshold,
     // since this may be less than pivot_tolerance
@@ -549,10 +554,23 @@ class HFactor {
     mc_min_pivot[iCol] = max(max_value * pivot_threshold, pivot_tolerance);
   }
 
+  // The position of target in index[k, end), where it is known to be
+  static HighsInt findIndex(const HighsInt* index, HighsInt k,
+                            const HighsInt end, const HighsInt target) {
+    // Compare eight entries at a time, which compilers vectorize
+    for (; k + 8 <= end; k += 8) {
+      HighsInt hits = 0;
+      for (HighsInt u = 0; u < 8; u++) hits |= index[k + u] == target;
+      if (hits) break;
+    }
+    while (index[k] != target) k++;
+    return k;
+  }
+
   double colDelete(const HighsInt iCol, const HighsInt iRow) {
-    HighsInt idel = mc_start[iCol];
-    HighsInt imov = idel + (--mc_count_a[iCol]);
-    while (mc_index[idel] != iRow) idel++;
+    const HighsInt start = mc_start[iCol];
+    const HighsInt imov = start + (--mc_count_a[iCol]);
+    const HighsInt idel = findIndex(mc_index.data(), start, imov + 1, iRow);
     double pivot_multiplier = mc_value[idel];
     mc_index[idel] = mc_index[imov];
     mc_value[idel] = mc_value[imov];
@@ -565,9 +583,9 @@ class HFactor {
   }
 
   void rowDelete(const HighsInt iCol, const HighsInt iRow) {
-    HighsInt idel = mr_start[iRow];
-    HighsInt imov = idel + (--mr_count[iRow]);
-    while (mr_index[idel] != iCol) idel++;
+    const HighsInt start = mr_start[iRow];
+    const HighsInt imov = start + (--mr_count[iRow]);
+    const HighsInt idel = findIndex(mr_index.data(), start, imov + 1, iCol);
     mr_index[idel] = mr_index[imov];
   }
 
