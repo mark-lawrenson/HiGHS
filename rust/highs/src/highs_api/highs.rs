@@ -4810,8 +4810,30 @@ impl Highs {
         }
         let presolve_return_status;
         if lp.is_mip() && !force_lp_presolve {
-            // MIP presolve through HighsMipSolver::runMipPresolve
-            todo!()
+            // Use presolve for MIP
+            //
+            // Presolved model is extracted now since it's part of solver,
+            // which is lost on return. (Ported by mip-cuts in api's file by
+            // agreement.)
+            let mut solver = crate::mip::highs_mip_solver::HighsMipSolver::new(
+                &mut self.callback_,
+                &self.options_,
+                lp,
+                &self.solution_,
+                false,
+                0,
+            );
+            solver.set_profiling(self.profiling_);
+            // Start the MIP solver's timer so that timeout in presolve can be
+            // identified
+            solver.timer_.start(0);
+            // Only place that HighsMipSolver::runMipPresolve is called
+            solver.run_mip_presolve(self.options_.presolve_reduction_limit);
+            presolve_return_status = solver.get_presolve_status();
+            // Assign values to data members of presolve
+            self.presolve_.data_.reduced_lp_ = solver.get_presolved_model().clone();
+            self.presolve_.data_.post_solve_stack = solver.get_postsolve_stack();
+            self.presolve_.presolve_status_ = presolve_return_status;
         } else {
             self.presolve_.init(lp, &mut self.timer_, false);
             self.presolve_.options_ = &self.options_;
