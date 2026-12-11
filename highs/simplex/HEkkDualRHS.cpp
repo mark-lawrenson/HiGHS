@@ -53,7 +53,8 @@ void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
     analysis->simplexTimerStart(ChuzrDualClock);
   }
 
-  std::vector<double>& edge_weight = ekk_instance_.dual_edge_weight_;
+  const double* edge_weight = ekk_instance_.dual_edge_weight_.data();
+  const double* work_infeasibility = this->work_infeasibility.data();
   if (workCount < 0) {
     // DENSE mode
     const HighsInt numRow = -workCount;
@@ -82,12 +83,12 @@ void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
     HighsInt randomStart = ekk_instance_.random_.integer(workCount);
     double bestMerit = 0;
     HighsInt bestIndex = -1;
-    std::vector<double>& edge_weight = ekk_instance_.dual_edge_weight_;
+    const HighsInt* work_index = workIndex.data();
     for (HighsInt section = 0; section < 2; section++) {
       const HighsInt start = (section == 0) ? randomStart : 0;
       const HighsInt end = (section == 0) ? workCount : randomStart;
       for (HighsInt i = start; i < end; i++) {
-        HighsInt iRow = workIndex[i];
+        HighsInt iRow = work_index[i];
         if (work_infeasibility[iRow] > kHighsZero) {
           const double myInfeas = work_infeasibility[iRow];
           const double myWeight = edge_weight[iRow];
@@ -320,14 +321,19 @@ bool HEkkDualRHS::updatePrimal(HVector* column, double theta) {
 
   HighsInt num_excessive_primal = 0;
   bool updatePrimal_inDense = columnCount < 0 || columnCount > 0.4 * numRow;
+  // Read into locals: a store into baseValue or work_infeasibility might
+  // otherwise change the flag as far as the compiler knows
+  const bool store_squared =
+      ekk_instance_.info_.store_squared_primal_infeasibility;
+  double* infeasibility = work_infeasibility.data();
 
   const HighsInt to_entry = updatePrimal_inDense ? numRow : columnCount;
   for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
     const HighsInt iRow =
         updatePrimal_inDense ? iEntry : variable_index[iEntry];
-    baseValue[iRow] -= theta * columnArray[iRow];
     // @primal_infeasibility calculation
-    const double value = baseValue[iRow];
+    const double value = baseValue[iRow] - theta * columnArray[iRow];
+    baseValue[iRow] = value;
     const double lower = baseLower[iRow];
     const double upper = baseUpper[iRow];
     double primal_infeasibility = 0;
@@ -336,12 +342,11 @@ bool HEkkDualRHS::updatePrimal(HVector* column, double theta) {
     } else if (value > upper + Tp) {
       primal_infeasibility = value - upper;
     }
-    if (ekk_instance_.info_.store_squared_primal_infeasibility)
-      work_infeasibility[iRow] = primal_infeasibility * primal_infeasibility;
+    if (store_squared)
+      infeasibility[iRow] = primal_infeasibility * primal_infeasibility;
     else
-      work_infeasibility[iRow] = fabs(primal_infeasibility);
-    if (baseValue[iRow] <= -kExcessivePrimalValue ||
-        baseValue[iRow] >= kExcessivePrimalValue)
+      infeasibility[iRow] = fabs(primal_infeasibility);
+    if (value <= -kExcessivePrimalValue || value >= kExcessivePrimalValue)
       num_excessive_primal++;
   }
   analysis->simplexTimerStop(UpdatePrimalClock);

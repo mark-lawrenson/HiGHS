@@ -220,17 +220,6 @@ void HSimplexNla::transformForUpdate(HVector* aq, HVector* ep,
     ep->packValue[ix] /= cp_scale_factor;
 }
 
-double HSimplexNla::variableScaleFactor(const HighsInt iVar) const {
-  if (scale_ == NULL) return 1.0;
-  return iVar < lp_->num_col_ ? scale_->col[iVar]
-                              : 1.0 / scale_->row[iVar - lp_->num_col_];
-}
-
-double HSimplexNla::basicColScaleFactor(const HighsInt iCol) const {
-  if (scale_ == NULL) return 1.0;
-  return variableScaleFactor(basic_index_[iCol]);
-}
-
 double HSimplexNla::pivotInScaledSpace(const HVector* aq,
                                        const HighsInt variable_in,
                                        const HighsInt row_out) const {

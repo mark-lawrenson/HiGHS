@@ -79,8 +79,17 @@ class HSimplexNla {
 
   void transformForUpdate(HVector* column, HVector* row_ep,
                           const HighsInt variable_in, const HighsInt row_out);
-  double variableScaleFactor(const HighsInt iVar) const;
-  double basicColScaleFactor(const HighsInt iCol) const;
+  // Defined here so that loops over rows, such as the update of the
+  // dual steepest edge weights, need not call them
+  double variableScaleFactor(const HighsInt iVar) const {
+    if (scale_ == NULL) return 1.0;
+    return iVar < lp_->num_col_ ? scale_->col[iVar]
+                                : 1.0 / scale_->row[iVar - lp_->num_col_];
+  }
+  double basicColScaleFactor(const HighsInt iCol) const {
+    if (scale_ == NULL) return 1.0;
+    return variableScaleFactor(basic_index_[iCol]);
+  }
   double pivotInScaledSpace(const HVector* aq, const HighsInt variable_in,
                             const HighsInt row_out) const;
   void setPivotThreshold(const double new_pivot_threshold);
