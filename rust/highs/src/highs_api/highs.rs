@@ -23,7 +23,7 @@ use crate::lp_data::highs_info::*;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::*;
 use crate::lp_data::highs_ranging::HighsRanging;
-use crate::lp_data::highs_run_data::HighsRunData;
+use crate::lp_data::highs_run_data::*;
 use crate::io::load_options::*;
 use crate::lp_data::highs_status::*;
 use crate::model::highs_hessian::HighsHessian;
@@ -38,10 +38,10 @@ use crate::util::highs_timer::HighsTimer;
 
 pub use crate::lp_data::highs::{HIGHS_GITHASH, HIGHS_VERSION_MAJOR, HIGHS_VERSION_MINOR, HIGHS_VERSION_PATCH};
 
-/// The members of the C++ `Highs`. Not yet held, because its owner has not pushed
-/// the type: `callback_` (HighsCallback, api-checks). `ekk_instance_.options_` and
-/// `.timer_` point into this struct; they are set where the C++ sets them, so a
-/// `Highs` must not move while the simplex runs.
+/// The members of the C++ `Highs`. `callback_.highs`, `ekk_instance_.options_` and
+/// `.timer_` point into this struct. The C++ constructor sets `callback_(this)`;
+/// a Rust constructor returns by value, so the pointers are set where the C++
+/// uses them, and a `Highs` must not move while it solves.
 pub struct Highs {
     pub solution_: HighsSolution,
     pub basis_: HighsBasis,
@@ -53,6 +53,7 @@ pub struct Highs {
     pub presolved_model_: HighsModel,
     pub timer_: HighsTimer,
 
+    pub callback_: HighsCallback,
     pub options_: HighsOptions,
     pub info_: HighsInfo,
     pub run_data_: HighsRunData,
@@ -107,6 +108,7 @@ impl Highs {
             multi_linear_objective_: Vec::new(),
             presolved_model_: HighsModel::default(),
             timer_: HighsTimer::new(),
+            callback_: HighsCallback::new(None),
             options_: HighsOptions::new(),
             info_: HighsInfo::new(),
             run_data_: HighsRunData::default(),
@@ -164,8 +166,13 @@ impl Highs {
     }
 
     /// The C++ overloads of `getRunDataValue` for HighsInt, int64_t and double.
-    pub fn get_run_data_value<T>(&self, run_data: &str, value: &mut T) -> HighsStatus {
-        todo!()
+    pub fn get_run_data_value<T: RunDataValueOut>(&self, run_data: &str, value: &mut T) -> HighsStatus {
+        self.log_header();
+        match get_local_run_data_value(&self.options_.log_options, run_data, self.run_data_.valid, &self.run_data_, value) {
+            RunDataStatus::kOk => HighsStatus::kOk,
+            RunDataStatus::kUnavailable => HighsStatus::kWarning,
+            _ => HighsStatus::kError,
+        }
     }
 
     pub fn log_header(&self) {
@@ -523,11 +530,39 @@ impl Highs {
     }
 
     pub fn get_run_data_type(&self, run_data: &str, type_: &mut HighsRunDataType) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if get_local_run_data_type(&self.options_.log_options, run_data, &self.run_data_, type_) == RunDataStatus::kOk {
+            return HighsStatus::kOk;
+        }
+        HighsStatus::kError
     }
 
     pub fn write_run_data(&self, filename: &str) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut return_status = HighsStatus::kOk;
+        let mut file: Option<std::fs::File> = None;
+        let mut file_type = HighsFileType::kFull;
+        return_status = interpret_call_status(
+            &self.options_.log_options,
+            self.open_write_file(filename, "writeRunData", &mut file, &mut file_type),
+            return_status,
+            "openWriteFile",
+        );
+        if return_status == HighsStatus::kError {
+            return return_status;
+        }
+        // Report to user that options are being written to a file
+        if !filename.is_empty() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, &format!("Writing the run_data values to {filename}\n"));
+        }
+        let status = match file {
+            Some(f) => {
+                let mut w = std::io::BufWriter::new(f);
+                write_run_data_to_file(&mut w, self.run_data_.valid, &self.run_data_, file_type)
+            }
+            None => write_run_data_to_file(&mut std::io::stdout().lock(), self.run_data_.valid, &self.run_data_, file_type),
+        };
+        interpret_call_status(&self.options_.log_options, status, return_status, "writeRunDataToFile")
     }
 
     pub fn get_info(&self) -> &HighsInfo {
