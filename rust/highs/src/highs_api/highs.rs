@@ -24,7 +24,8 @@ use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::*;
 use crate::lp_data::highs_ranging::HighsRanging;
 use crate::lp_data::highs_run_data::HighsRunData;
-use crate::lp_data::highs_status::HighsStatus;
+use crate::io::load_options::*;
+use crate::lp_data::highs_status::*;
 use crate::model::highs_hessian::HighsHessian;
 use crate::model::highs_model::HighsModel;
 use crate::presolve::i_crash::ICrashInfo;
@@ -400,11 +401,24 @@ impl Highs {
     }
 
     pub fn read_options(&mut self, filename: &str) -> HighsStatus {
-        todo!()
+        if filename.is_empty() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kWarning, "Empty file name so not reading options\n");
+            return HighsStatus::kWarning;
+        }
+        let report_log_options = self.options_.log_options.clone();
+        match load_options_from_file(&report_log_options, &mut self.options_, filename) {
+            HighsLoadOptionsStatus::kError | HighsLoadOptionsStatus::kEmpty => return HighsStatus::kError,
+            _ => {}
+        }
+        self.option_change_action()
     }
 
     pub fn pass_options(&mut self, options: &HighsOptions) -> HighsStatus {
-        todo!()
+        let report_log_options = self.options_.log_options.clone();
+        if pass_local_options(&report_log_options, options, &mut self.options_) == OptionStatus::kOk {
+            return self.option_change_action();
+        }
+        HighsStatus::kError
     }
 
     pub fn get_options(&self) -> &HighsOptions {
@@ -412,11 +426,43 @@ impl Highs {
     }
 
     pub fn reset_options(&mut self) -> HighsStatus {
-        todo!()
+        reset_local_options(&mut self.options_);
+        self.option_change_action()
     }
 
     pub fn write_options(&self, filename: &str, report_only_deviations: bool) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut return_status = HighsStatus::kOk;
+        let mut file: Option<std::fs::File> = None;
+        let mut file_type = HighsFileType::kFull;
+        return_status = interpret_call_status(
+            &self.options_.log_options,
+            self.open_write_file(filename, "writeOptions", &mut file, &mut file_type),
+            return_status,
+            "openWriteFile",
+        );
+        if return_status == HighsStatus::kError {
+            return return_status;
+        }
+        if filename.is_empty() {
+            file_type = HighsFileType::kMinimal;
+        }
+        // Report to user that options are being written to a file
+        if !filename.is_empty() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, &format!("Writing the option values to {filename}\n"));
+        }
+        let mut writer = file.map(std::io::BufWriter::new);
+        let mut out = match writer.as_mut() {
+            Some(w) => HighsOutput::File(w),
+            None => HighsOutput::Stdout,
+        };
+        return_status = interpret_call_status(
+            &self.options_.log_options,
+            write_options_to_file(&mut out, &self.options_.log_options, &self.options_, report_only_deviations, file_type),
+            return_status,
+            "writeOptionsToFile",
+        );
+        return_status
     }
 
     pub fn get_num_options(&self) -> HighsInt {
@@ -424,23 +470,45 @@ impl Highs {
     }
 
     pub fn get_option_name(&self, index: HighsInt, name: &mut String) -> HighsStatus {
-        todo!()
+        let num_option = self.options_.records.len() as HighsInt;
+        if index < 0 || index >= num_option {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Index {index} passed to getOptionName is not in the valid range [0, {num_option})\n"),
+            );
+            return HighsStatus::kError;
+        }
+        *name = self.options_.records[index as usize].name().to_string();
+        HighsStatus::kOk
     }
 
     pub fn get_bool_option_values(&self, option: &str, current_value: Option<&mut bool>, default_value: Option<&mut bool>) -> HighsStatus {
-        todo!()
+        if get_local_option_values_bool(&self.options_.log_options, option, &self.options_, current_value, default_value) != OptionStatus::kOk {
+            return HighsStatus::kError;
+        }
+        HighsStatus::kOk
     }
 
-    pub fn get_int_option_values(&self, option: &str, current_value: Option<&mut [HighsInt]>, min_value: Option<&mut [HighsInt]>, max_value: Option<&mut [HighsInt]>, default_value: Option<&mut [HighsInt]>) -> HighsStatus {
-        todo!()
+    pub fn get_int_option_values(&self, option: &str, current_value: Option<&mut HighsInt>, min_value: Option<&mut HighsInt>, max_value: Option<&mut HighsInt>, default_value: Option<&mut HighsInt>) -> HighsStatus {
+        if get_local_option_values_int(&self.options_.log_options, option, &self.options_, current_value, min_value, max_value, default_value) != OptionStatus::kOk {
+            return HighsStatus::kError;
+        }
+        HighsStatus::kOk
     }
 
-    pub fn get_double_option_values(&self, option: &str, current_value: Option<&mut [f64]>, min_value: Option<&mut [f64]>, max_value: Option<&mut [f64]>, default_value: Option<&mut [f64]>) -> HighsStatus {
-        todo!()
+    pub fn get_double_option_values(&self, option: &str, current_value: Option<&mut f64>, min_value: Option<&mut f64>, max_value: Option<&mut f64>, default_value: Option<&mut f64>) -> HighsStatus {
+        if get_local_option_values_double(&self.options_.log_options, option, &self.options_, current_value, min_value, max_value, default_value) != OptionStatus::kOk {
+            return HighsStatus::kError;
+        }
+        HighsStatus::kOk
     }
 
     pub fn get_string_option_values(&self, option: &str, current_value: Option<&mut String>, default_value: Option<&mut String>) -> HighsStatus {
-        todo!()
+        if get_local_option_values_string(&self.options_.log_options, option, &self.options_, current_value, default_value) != OptionStatus::kOk {
+            return HighsStatus::kError;
+        }
+        HighsStatus::kOk
     }
 
     pub fn get_run_data(&self) -> &HighsRunData {
@@ -460,7 +528,11 @@ impl Highs {
     }
 
     pub fn get_info_type(&self, info: &str, type_: &mut HighsInfoType) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if get_local_info_type(&self.options_.log_options, info, &self.info_.records, type_) == InfoStatus::kOk {
+            return HighsStatus::kOk;
+        }
+        HighsStatus::kError
     }
 
     pub fn write_info(&self, filename: &str) -> HighsStatus {
@@ -988,7 +1060,41 @@ impl Highs {
     }
 
     pub fn null_argument_error(&self, method: &str, argument: &str) -> HighsStatus {
-        todo!()
+        highs_log_user(&self.options_.log_options, HighsLogType::kError, &format!("Highs::{method}: Parameter \"{argument}\" cannot be NULL\n"));
+        HighsStatus::kError
+    }
+
+    /// `openWriteFile` (private in the C++): `file` is None for stdout (an empty filename).
+    pub fn open_write_file(&self, filename: &str, method_name: &str, file: &mut Option<std::fs::File>, file_type: &mut HighsFileType) -> HighsStatus {
+        *file_type = HighsFileType::kFull;
+        if filename.is_empty() {
+            // Empty file name: use stdout
+            *file = None;
+        } else {
+            match std::fs::File::create(filename) {
+                Ok(f) => *file = Some(f),
+                Err(_) => {
+                    highs_log_user(
+                        &self.options_.log_options,
+                        HighsLogType::kError,
+                        &format!("Cannot open writable file \"{filename}\" in {method_name}\n"),
+                    );
+                    return HighsStatus::kError;
+                }
+            }
+            // strrchr(filename, '.') that is not the first character
+            if let Some(dot) = filename.rfind('.') {
+                if dot != 0 {
+                    match &filename[dot + 1..] {
+                        "mps" => *file_type = HighsFileType::kMps,
+                        "lp" => *file_type = HighsFileType::kLp,
+                        "md" => *file_type = HighsFileType::kMd,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        HighsStatus::kOk
     }
 
     pub fn optimize_highs(&mut self) -> HighsStatus {

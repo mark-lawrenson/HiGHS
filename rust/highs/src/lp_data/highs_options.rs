@@ -918,7 +918,7 @@ pub fn option_off_on_ok(report_log_options: &HighsLogOptions, name: &str, value:
     false
 }
 
-fn hipo_available() -> bool {
+pub fn hipo_available() -> bool {
     use crate::highs_api::highs_external_api::{HighsExternalApi, highs_extras};
     HighsExternalApi::is_available::<highs_extras::hipo>()
 }
