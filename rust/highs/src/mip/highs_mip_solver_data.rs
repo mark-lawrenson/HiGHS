@@ -22,7 +22,8 @@ use crate::mip::highs_node_queue::HighsNodeQueue;
 use crate::mip::highs_objective_function::HighsObjectiveFunction;
 use crate::mip::highs_primal_heuristics::HighsPrimalHeuristics;
 use crate::mip::highs_pseudocost::{HighsPseudocost, HighsPseudocostInitialization};
-use crate::lp_data::h_const::HighsBasisStatus;
+use crate::lp_data::h_const::{kCallbackMipImprovingSolution, kCallbackMipLogging, kCallbackMipUserSolution, HighsBasisStatus};
+use crate::lp_data::h_struct::HighsObjectiveSolution;
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
 use crate::mip::highs_separation::HighsSeparation;
 use crate::parallel::highs_parallel::TaskGroup;
@@ -684,7 +685,6 @@ impl HighsMipSolverData {
         }
     }
 
-    /// `updatePrimalDualIntegral(..., check_bound_change = true, check_prev_data = true)`.
     pub fn update_primal_dual_integral(
         &mut self,
         from_lower_bound: f64,
@@ -694,7 +694,49 @@ impl HighsMipSolverData {
         check_bound_change: bool,
         check_prev_data: bool,
     ) {
-        todo!("HighsMipSolverData::updatePrimalDualIntegral")
+        // Parameters to updatePrimalDualIntegral are lower and upper bounds
+        // before/after a change
+        let mut from_lb = 0.0;
+        let mut from_ub = 0.0;
+        let from_gap = self.limits_to_gap(from_lower_bound, from_upper_bound, &mut from_lb, &mut from_ub);
+        let mut to_lb = 0.0;
+        let mut to_ub = 0.0;
+        let to_gap = self.limits_to_gap(to_lower_bound, to_upper_bound, &mut to_lb, &mut to_ub);
+
+        let lb_difference = poss_inf_rel_diff(from_lb, to_lb, to_lb);
+        let ub_difference = poss_inf_rel_diff(from_ub, to_ub, to_ub);
+        let bound_change_tolerance = 0.0;
+        let bound_change = lb_difference > bound_change_tolerance || ub_difference > bound_change_tolerance;
+
+        if check_bound_change {
+            if !bound_change && from_lower_bound == to_lower_bound && from_upper_bound == to_upper_bound {
+                debug_assert!(bound_change);
+            }
+        } else if bound_change && (from_lower_bound != to_lower_bound || from_upper_bound != to_upper_bound) {
+            debug_assert!(!bound_change);
+        }
+        let time = self.mipsolver().timer_.read(0);
+        let pdi = &mut self.primal_dual_integral;
+        if pdi.value <= -kHighsInf {
+            // First call, so zero the P-D integral and no housekeeping to test
+            pdi.value = 0.0;
+            pdi.prev_gap = 1.0;
+        } else if check_prev_data {
+            // updatePrimalDualIntegral has been called previously, so can test
+            // housekeeping, except after restart
+            debug_assert!(poss_inf_rel_diff(from_lb, pdi.prev_lb, pdi.prev_lb) < 1e-12);
+            debug_assert!(poss_inf_rel_diff(from_ub, pdi.prev_ub, pdi.prev_ub) < 1e-12);
+            debug_assert!(poss_inf_rel_diff(from_gap, pdi.prev_gap, 1.0) < 1e-12);
+        }
+        // Update the P-D integral using the gap capped at 1, so an infinite gap
+        // (no incumbent, no lower bound, or gap bigger than 1) contributes 1
+        let time_diff = time - pdi.prev_time;
+        debug_assert!(time_diff >= 0.0);
+        pdi.value += time_diff * dmin(pdi.prev_gap, 1.0);
+        pdi.prev_time = time;
+        pdi.prev_lb = to_lb;
+        pdi.prev_ub = to_ub;
+        pdi.prev_gap = to_gap;
     }
     pub fn limits_to_gap(&self, use_lower_bound: f64, use_upper_bound: f64, lb: &mut f64, ub: &mut f64) -> f64 {
         let offset = self.mipsolver().model().offset_;
@@ -965,7 +1007,33 @@ impl HighsMipSolverData {
         self.domains[0].compute_row_activities();
     }
     pub fn save_report_mip_solution(&mut self, new_upper_limit: f64) {
-        todo!("HighsMipSolverData::saveReportMipSolution")
+        let non_improving = new_upper_limit >= self.upper_limit;
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &mut *self.mipsolver };
+        if ms.submip {
+            return;
+        }
+        if non_improving {
+            return;
+        }
+
+        if ms.callback().user_callback.is_some() && ms.callback().active[kCallbackMipImprovingSolution as usize] != 0 {
+            ms.callback().clear_highs_callback_output();
+            ms.callback().data_out.mip_solution = ms.solution_.clone();
+            let interrupt =
+                self.interrupt_from_callback_with_data(kCallbackMipImprovingSolution, ms.solution_objective_, "Improving solution");
+            debug_assert!(!interrupt);
+        }
+
+        if ms.options().mip_improving_solution_save {
+            let mut record = HighsObjectiveSolution::default();
+            record.objective = ms.solution_objective_;
+            record.col_value = ms.solution_.clone();
+            ms.saved_objective_and_solution_.push(record);
+        }
+        if ms.improving_solution_file_.is_some() {
+            todo!("HighsMipSolverData::saveReportMipSolution: needs io's writeLpObjective and writePrimalSolution");
+        }
     }
     pub fn check_add_solution(&mut self, from_cleanup_solve: bool) {
         // Run when (re-)starting the MIP solver, or in cleanupSolve
@@ -1920,9 +1988,100 @@ impl HighsMipSolverData {
         todo!("HighsMipSolverData::evaluateRootNode")
     }
 
-    /// `addIncumbent(sol, solobj, solution_source, print_display_line = true, is_user_solution = false)`.
-    pub fn add_incumbent(&mut self, sol: &[f64], solobj: f64, solution_source: i32, print_display_line: bool, is_user_solution: bool) -> bool {
-        todo!("HighsMipSolverData::addIncumbent")
+    pub fn add_incumbent(&mut self, sol: &[f64], mut solobj: f64, solution_source: i32, print_display_line: bool, is_user_solution: bool) -> bool {
+        debug_assert!(!self.parallel_lock_active());
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &mut *self.mipsolver };
+        let execute_mip_solution_callback = !is_user_solution && !ms.submip && {
+            let cb = ms.callback();
+            if cb.user_callback.is_some() { cb.active[kCallbackMipSolution as usize] != 0 } else { false }
+        };
+        // Determine whether the potential new incumbent should be
+        // transformed
+        //
+        // Happens if solobj improves on the upper bound or the MIP solution
+        // callback is active
+        let possibly_store_as_new_incumbent = solobj < self.upper_bound;
+        let get_transformed_solution = possibly_store_as_new_incumbent || execute_mip_solution_callback;
+        // Get the objective used by the MIP solver in the reduced space and
+        // solution if required
+        let mipsolver_reduced_objective_value = if get_transformed_solution {
+            self.transform_new_integer_feasible_solution(sol, possibly_store_as_new_incumbent)
+        } else {
+            0.0
+        };
+        if possibly_store_as_new_incumbent {
+            solobj = mipsolver_reduced_objective_value;
+            if solobj >= self.upper_bound {
+                return false;
+            }
+
+            let prev_upper_bound = self.upper_bound;
+
+            self.upper_bound = solobj;
+            for worker in self.workers.iter_mut() {
+                worker.upper_bound = solobj;
+            }
+
+            let bound_change = self.upper_bound != prev_upper_bound;
+            if !ms.submip && bound_change {
+                self.update_primal_dual_integral(self.lower_bound, self.lower_bound, prev_upper_bound, self.upper_bound, true, true);
+            }
+
+            // Assigning new incumbent
+            self.incumbent = sol.to_vec();
+            let new_upper_limit = self.compute_new_upper_limit(solobj, 0.0, 0.0);
+
+            if !is_user_solution && !ms.submip {
+                self.save_report_mip_solution(new_upper_limit);
+            }
+            if new_upper_limit < self.upper_limit {
+                self.num_improving_sols += 1;
+                self.upper_limit = new_upper_limit;
+                self.optimality_limit = self.compute_new_upper_limit(solobj, ms.options().mip_abs_gap, ms.options().mip_rel_gap);
+                self.nodequeue.set_optimality_limit(self.optimality_limit);
+                let (ul, ol) = (self.upper_limit, self.optimality_limit);
+                for worker in self.workers.iter_mut() {
+                    worker.upper_limit = ul;
+                    worker.optimality_limit = ol;
+                }
+                self.debug_solution.new_incumbent_found();
+                self.domains[0].propagate();
+                if !self.domains[0].infeasible() {
+                    self.redcostfixing.propagate_root_redcost(ms);
+                }
+
+                // Two calls to printDisplayLine added for completeness,
+                // ensuring that when the root node has an integer solution, a
+                // logging line is issued
+
+                if self.domains[0].infeasible() {
+                    self.pruned_treeweight = HighsCDouble::from(1.0);
+                    self.nodequeue.clear();
+                    if print_display_line {
+                        self.print_display_line(solution_source); // Added for completeness
+                    }
+                    return true;
+                }
+                self.cliquetable.extract_obj_cliques(ms);
+                if self.domains[0].infeasible() {
+                    self.pruned_treeweight = HighsCDouble::from(1.0);
+                    self.nodequeue.clear();
+                    if print_display_line {
+                        self.print_display_line(solution_source); // Added for completeness
+                    }
+                    return true;
+                }
+                let w = self.nodequeue.perform_bounding(self.upper_limit);
+                self.pruned_treeweight += w;
+                self.print_display_line(solution_source);
+            }
+        } else if self.incumbent.is_empty() {
+            // Assigning new incumbent
+            self.incumbent = sol.to_vec();
+        }
+
+        true
     }
 
     pub fn get_solution(&self) -> &Vec<f64> {
@@ -1961,11 +2120,141 @@ impl HighsMipSolverData {
         if code { c.to_string() } else { name.to_string() }
     }
     pub fn print_solution_source_key(&self) {
-        todo!("HighsMipSolverData::printSolutionSourceKey")
+        // Last MipSolutionSource enum is kSolutionSourceCleanup - which is
+        // not a solution source, but used to force the last logging line to
+        // be printed
+        let last_enum = kSolutionSourceCount - 1;
+        // Set the index of the last solution source to be printed in each
+        // line of the key. Four or five can be printed, depending on the
+        // lengths of the solution source strings in that line
+        let limits = [4, 9, 14, last_enum];
+        debug_assert!(last_enum > limits[limits.len() - 2]);
+        let log = &self.mipsolver().options().log_options;
+
+        let mut ss = String::new();
+        for k in 0..limits[0] {
+            if k == 0 {
+                ss.push_str("\nSrc: ");
+            } else {
+                ss.push_str("; ");
+            }
+            ss.push_str(&format!("{} => {}", self.solution_source_to_string(k, true), self.solution_source_to_string(k, false)));
+        }
+        highs_log_user(log, HighsLogType::kInfo, &format!("{};\n", ss));
+        let to_line = limits.len() - 1;
+        for line in 0..to_line {
+            ss.clear();
+            for k in limits[line]..limits[line + 1] {
+                if k == limits[line] {
+                    ss.push_str("     ");
+                } else {
+                    ss.push_str("; ");
+                }
+                ss.push_str(&format!("{} => {}", self.solution_source_to_string(k, true), self.solution_source_to_string(k, false)));
+            }
+            highs_log_user(log, HighsLogType::kInfo, &format!("{}{}\n", ss, if line < to_line - 1 { ";" } else { "" }));
+        }
     }
-    /// `printDisplayLine(solution_source = kSolutionSourceNone)`.
     pub fn print_display_line(&mut self, solution_source: i32) {
-        todo!("HighsMipSolverData::printDisplayLine")
+        // MIP logging method
+        //
+        // Note that if the original problem is a maximization, the cost
+        // coefficients are negated so that the MIP solver only solves a
+        // minimization. Hence, in preparing to print the display line, the
+        // dual bound (lb) is always less than the primal bound (ub). When
+        // printed, the sense of the optimization is applied so that the
+        // values printed correspond to the original objective.
+
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        let opts = ms.options();
+        // No point in computing all the logging values if logging is off
+        if !opts.log_options.output_flag {
+            return;
+        }
+
+        let timeless_log = opts.timeless_log;
+        self.disptime = if timeless_log { self.disptime + 1.0 } else { ms.timer_.read(0) };
+        if solution_source == kSolutionSourceNone && self.disptime - self.last_disptime < opts.mip_min_logging_interval {
+            return;
+        }
+        self.last_disptime = self.disptime;
+        let time_string = if timeless_log { String::new() } else { format!(" {:7.1}s", self.disptime) };
+        let log = &opts.log_options;
+
+        if self.num_disp_lines % 20 == 0 {
+            if self.num_disp_lines == 0 {
+                self.print_solution_source_key();
+            }
+            let work_string0 = if timeless_log { "   Work" } else { "      Work      " };
+            let work_string1 = if timeless_log { "LpIters" } else { "LpIters     Time" };
+            highs_log_user(
+                log,
+                HighsLogType::kInfo,
+                &format!(
+                    "\n        Nodes      |    B&B Tree     |            Objective Bounds              |  Dynamic Constraints | {}\nSrc  Proc. InQueue |  Leaves   Expl. | BestBound       BestSol              Gap |   Cuts   InLp Confl. | {}\n\n",
+                    work_string0, work_string1
+                ),
+            );
+        }
+
+        self.num_disp_lines += 1;
+
+        let print_nodes = convert_to_print_string_i64(self.num_nodes);
+        let queue_nodes = convert_to_print_string_i64(self.nodequeue.num_active_nodes());
+        let print_leaves = convert_to_print_string_i64(self.num_leaves - self.num_leaves_before_run);
+
+        let explored = 100.0 * f64::from(self.pruned_treeweight);
+
+        let mut lb = 0.0;
+        let mut ub = 0.0;
+        let mut gap = self.limits_to_gap(self.lower_bound, self.upper_bound, &mut lb, &mut ub);
+        gap *= 1e2;
+        if opts.objective_bound < ub {
+            ub = opts.objective_bound;
+        }
+
+        let print_lp_iters = convert_to_print_string_i64(self.total_lp_iterations);
+        let lp = &self.lps[0];
+        let dynamic_constraints_in_lp = if lp.num_rows() > 0 { lp.num_rows() - lp.get_num_model_rows() } else { 0 };
+        let sense = ms.orig_model().sense_ as HighsInt as f64;
+        let ub_string = if opts.objective_bound < ub {
+            convert_to_print_string_f64(sense * ub, "*")
+        } else {
+            convert_to_print_string_f64(sense * ub, "")
+        };
+        let lb_string = convert_to_print_string_f64(sense * lb, "");
+        let gap_field = if self.upper_bound != kHighsInf {
+            let gap_string = if gap >= 9999.0 { "Large".to_string() } else { format!("{:.2}%", gap) };
+            format!("{:>8}", gap_string)
+        } else {
+            format!("{:8.2}", gap)
+        };
+        highs_log_user(
+            log,
+            HighsLogType::kInfo,
+            &format!(
+                " {} {:>7} {:>7}   {:>7} {:6.2}%   {:<15} {:<15} {}   {:>6} {:>6} {:>6}   {:>7}{}\n",
+                self.solution_source_to_string(solution_source, true),
+                print_nodes,
+                queue_nodes,
+                print_leaves,
+                explored,
+                lb_string,
+                ub_string,
+                gap_field,
+                self.cutpools[0].get_num_cuts(),
+                dynamic_constraints_in_lp,
+                self.conflictpools[0].get_num_conflicts(),
+                print_lp_iters,
+                time_string
+            ),
+        );
+
+        // Possibly interrupt from MIP logging callback
+        ms.callback().clear_highs_callback_output();
+        let interrupt = self.interrupt_from_callback_with_data(kCallbackMipLogging, ms.solution_objective_, "MIP logging");
+        debug_assert!(!interrupt);
     }
 
     /// `getRow(row, rowlen, rowinds, rowvals)`: the indices and values.
@@ -1980,40 +2269,134 @@ impl HighsMipSolverData {
         todo!("HighsMipSolverData::checkLimits")
     }
     pub fn limits_to_bounds(&self, dual_bound: &mut f64, primal_bound: &mut f64, mip_rel_gap: &mut f64) {
-        todo!("HighsMipSolverData::limitsToBounds")
+        let ms = self.mipsolver();
+        *mip_rel_gap = self.limits_to_gap(self.lower_bound, self.upper_bound, dual_bound, primal_bound);
+        *primal_bound = dmin(ms.options().objective_bound, *primal_bound);
+        // Adjust objective sense in case of maximization problem
+        if ms.orig_model().sense_ == ObjSense::kMaximize {
+            *dual_bound = -*dual_bound;
+            *primal_bound = -*primal_bound;
+        }
     }
-    /// `updateLowerBound(new_lower_bound, check_bound_change = true, check_prev_data = true)`.
     pub fn update_lower_bound(&mut self, new_lower_bound: f64, check_bound_change: bool, check_prev_data: bool) {
-        todo!("HighsMipSolverData::updateLowerBound")
+        // Update lower bound
+        let prev_lower_bound = self.lower_bound;
+        self.lower_bound = new_lower_bound;
+        if !self.mipsolver().submip && self.lower_bound != prev_lower_bound {
+            self.update_primal_dual_integral(
+                prev_lower_bound,
+                self.lower_bound,
+                self.upper_bound,
+                self.upper_bound,
+                check_bound_change,
+                check_prev_data,
+            );
+        }
     }
-    pub fn set_callback_data_out(&self, mipsolver_objective_value: f64) {
-        todo!("HighsMipSolverData::setCallbackDataOut")
+    pub fn set_callback_data_out(&self, original_space_objective_value: f64) {
+        let mut dual_bound = 0.0;
+        let mut primal_bound = 0.0;
+        let mut mip_rel_gap = 0.0;
+        self.limits_to_bounds(&mut dual_bound, &mut primal_bound, &mut mip_rel_gap);
+        let ms = self.mipsolver();
+        let out = &mut ms.callback().data_out;
+        out.running_time = ms.timer_.read(0);
+        out.objective_function_value = original_space_objective_value;
+        out.mip_node_count = self.num_nodes;
+        out.mip_total_lp_iterations = self.total_lp_iterations;
+        out.mip_primal_bound = primal_bound;
+        out.mip_dual_bound = dual_bound;
+        out.mip_gap = mip_rel_gap;
     }
-    /// `interruptFromCallbackWithData(callback_type, mipsolver_objective_value, message = "")`.
     pub fn interrupt_from_callback_with_data(&self, callback_type: i32, mipsolver_objective_value: f64, message: &str) -> bool {
-        todo!("HighsMipSolverData::interruptFromCallbackWithData")
+        let ms = self.mipsolver();
+        if !ms.callback().callback_active(callback_type) {
+            return false;
+        }
+        debug_assert!(!ms.submip);
+        self.set_callback_data_out(mipsolver_objective_value);
+        ms.callback().callback_action(callback_type, message)
     }
     pub fn query_external_solution(&mut self, mipsolver_objective_value: f64, external_solution_query_origin: ExternalMipSolutionQueryOrigin) {
-        todo!("HighsMipSolverData::queryExternalSolution")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        debug_assert!(!ms.submip);
+        let callback = ms.callback();
+        let use_callback = callback.user_callback.is_some() && callback.active[kCallbackMipUserSolution as usize] != 0;
+        if use_callback {
+            self.set_callback_data_out(mipsolver_objective_value);
+            callback.data_out.external_solution_query_origin = external_solution_query_origin;
+            callback.clear_highs_callback_input();
+
+            let interrupt = callback.callback_action(kCallbackMipUserSolution, "MIP User solution");
+            debug_assert!(!interrupt);
+            if callback.data_in.user_has_solution {
+                // Objective is assumed to be original_offset +
+                // (original_c)^T(original_x), but MIP solver bounds are based on
+                // the reduced objective (reduced_c)^T(reduced_x)
+                //
+                // (reduced_c)^T(reduced_x) = original_sense*[original_offset +
+                // (original_c)^T(original_x) - reduced_offset]
+                let user_solution = callback.data_in.user_solution.clone();
+                let mut original_space_violation = MipViolation::default();
+                let mut user_solution_quad_objective_value = HighsCDouble::from(0.0);
+                let feasible = ms.solution_feasible(
+                    ms.orig_model(),
+                    &user_solution,
+                    None,
+                    &mut original_space_violation,
+                    &mut user_solution_quad_objective_value,
+                );
+                if !feasible {
+                    original_space_violation.log(
+                        &ms.options().log_options,
+                        f64::from(user_solution_quad_objective_value),
+                        "User-supplied solution",
+                    );
+                    return;
+                }
+                let reduced_user_solution = self.post_solve_stack.get_reduced_primal_solution(&user_solution);
+                let reduced_user_solution_objective_value = f64::from(
+                    user_solution_quad_objective_value * (ms.orig_model().sense_ as HighsInt as f64) - ms.model().offset_,
+                );
+                self.add_incumbent(
+                    &reduced_user_solution,
+                    reduced_user_solution_objective_value,
+                    kSolutionSourceUserSolution,
+                    true,
+                    true,
+                );
+            }
+        }
     }
 
     pub fn terminator_concurrency(&self) -> HighsInt {
-        todo!("HighsMipSolverData::terminatorConcurrency")
+        self.mipsolver().terminator_.num_instance
     }
     pub fn terminator_active(&self) -> bool {
         self.terminator_concurrency() > 0
     }
     pub fn terminator_my_instance(&self) -> HighsInt {
-        todo!("HighsMipSolverData::terminatorMyInstance")
+        self.mipsolver().terminator_.my_instance
     }
     pub fn terminator_terminate(&mut self) {
-        todo!("HighsMipSolverData::terminatorTerminate")
+        debug_assert!(self.terminator_active());
+        // SAFETY: see the field `mipsolver`.
+        unsafe { (*self.mipsolver).terminator_.terminate() };
     }
     pub fn terminator_terminated(&self) -> bool {
-        todo!("HighsMipSolverData::terminatorTerminated")
+        // SAFETY: the C++ writes the solver's mutable termination status.
+        let ms = unsafe { &mut *self.mipsolver };
+        if self.terminator_active() {
+            ms.termination_status_ = ms.terminator_.termination_status();
+        }
+        ms.termination_status_ != HighsModelStatus::kNotset
     }
     pub fn terminator_report(&self) {
-        todo!("HighsMipSolverData::terminatorReport")
+        if self.terminator_active() {
+            let ms = self.mipsolver();
+            ms.terminator_.report(&ms.options().log_options);
+        }
     }
 
     pub fn parallel_lock_active(&self) -> bool {
@@ -2114,4 +2497,41 @@ fn dmin(a: f64, b: f64) -> f64 {
 #[inline]
 fn dmax(a: f64, b: f64) -> f64 {
     if a < b { b } else { a }
+}
+
+/// `convertToPrintString(int64_t)`.
+fn convert_to_print_string_i64(val: i64) -> String {
+    let l = dmax(1.0, val as f64).log10();
+    match l as i32 {
+        0..=5 => format!("{}", val),
+        6..=8 => format!("{}k", val / 1000),
+        _ => format!("{}m", val / 1000000),
+    }
+}
+
+/// `convertToPrintString(double, trailingStr = "")`.
+fn convert_to_print_string_f64(val: f64, trailing_str: &str) -> String {
+    let l = if val.abs() == kHighsInf { 0.0 } else { dmax(1e-6, val.abs()).log10() };
+    let prec = match l as i32 {
+        0..=3 => 10,
+        4 => 11,
+        5 => 12,
+        6..=10 => 13,
+        _ => 9,
+    };
+    let mut s = format!("{}{}", fmt_g(val, 0, prec), trailing_str);
+    // the C++ prints into a char[22]
+    s.truncate(21);
+    s
+}
+
+/// `possInfRelDiff(v0, v1, den)`.
+fn poss_inf_rel_diff(v0: f64, v1: f64, den: f64) -> f64 {
+    if v0.abs() == kHighsInf {
+        if v1.abs() == kHighsInf { 0.0 } else { kHighsInf }
+    } else if v1.abs() == kHighsInf {
+        kHighsInf
+    } else {
+        (v1 - v0).abs() / dmax(1.0, den.abs())
+    }
 }
