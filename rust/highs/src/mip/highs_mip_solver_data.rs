@@ -196,9 +196,6 @@ impl HighsMipSolverData {
     pub fn solution_row_feasible(&self, solution: &[f64]) -> bool {
         todo!("HighsMipSolverData::solutionRowFeasible")
     }
-    pub fn feasibility_jump(&mut self) -> HighsModelStatus {
-        todo!("HighsMipSolverData::feasibilityJump")
-    }
     pub fn trivial_heuristics(&mut self) -> HighsModelStatus {
         todo!("HighsMipSolverData::trivialHeuristics")
     }
