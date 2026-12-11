@@ -3,14 +3,11 @@
 //! The C++ keeps the basis of "Basis-data" in a global; here it is passed to the
 //! helpers as `basis_data`. The C++ holds `const&` to the LP, basis, solution and
 //! info across calls; here they are fetched again at each use.
-// Off until api's Highs, HighsInfo and HighsModelStatus declarations are on
-// `rust`. Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::*;
 use highs::lp_data::h_struct::HighsBasis;
 use highs::lp_data::highs_lp::HighsLp;
-use highs::lp_data::highs_status::{HighsModelStatus, HighsStatus};
+use highs::lp_data::highs_status::HighsStatus;
 use highs::util::highs_int::HighsInt;
 use std::io::Write;
 
@@ -128,7 +125,7 @@ fn set_pathological_basis() {
     basis.row_status.push(HighsBasisStatus::kLower);
     highs.set_basis(&basis, "");
     highs.run();
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
 
     basis.clear();
     highs.clear_model();
@@ -136,7 +133,7 @@ fn set_pathological_basis() {
     basis.col_status.push(HighsBasisStatus::kBasic);
     highs.set_basis(&basis, "");
     highs.run();
-    assert!(highs.get_model_status() == HighsModelStatus::kUnbounded);
+    assert!(*highs.get_model_status() == HighsModelStatus::kUnbounded);
 
     Highs::reset_thread_scheduler(true);
 }
@@ -165,7 +162,7 @@ fn basis_no_basic() {
         highs.write_solution("", 1);
     }
     assert!(highs.get_info().objective_function_value == -0.5);
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
 
     Highs::reset_thread_scheduler(true);
 }

@@ -2,15 +2,13 @@
 //!
 //! The long run of `changeColBounds`/`changeRowBounds`/`changeCoeff`/`changeColCost`
 //! calls of issue669 is written as tables, applied in the C++'s order.
-// Off until api's Highs, HighsInfo and HighsModelStatus declarations are on
-// `rust`. Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use crate::special_lps::{SpecialLps, inf};
 use highs::highs_api::highs::Highs;
+use highs::io::highs_io::*;
 use highs::lp_data::h_const::*;
 use highs::lp_data::h_struct::HighsBasis;
 use highs::lp_data::highs_lp::HighsLp;
-use highs::lp_data::highs_status::{HighsModelStatus, HighsStatus};
+use highs::lp_data::highs_status::HighsStatus;
 use highs::util::highs_int::HighsInt;
 
 const dev_run: bool = false;
@@ -42,7 +40,7 @@ fn solve(
 
     assert!(highs.run() == HighsStatus::kOk);
 
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
 
     if require_model_status == HighsModelStatus::kOptimal {
         assert!(special_lps.objective_ok(
@@ -428,7 +426,7 @@ fn singular_starting_basis(highs: &mut Highs) {
 
     assert!(highs.run() == HighsStatus::kOk);
 
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
 
     if require_model_status == HighsModelStatus::kOptimal {
         assert!(SpecialLps.objective_ok(
@@ -458,21 +456,21 @@ fn unconstrained(highs: &mut Highs) {
     assert!(highs.pass_model(lp) == HighsStatus::kOk);
     // Unconstrained LPs are automatically solved directly
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
     assert!(highs.get_objective_value() == 1.0);
     assert!(highs.change_objective_sense(ObjSense::kMaximize) == HighsStatus::kOk);
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == HighsModelStatus::kUnbounded);
+    assert!(*highs.get_model_status() == HighsModelStatus::kUnbounded);
     assert!(highs.change_col_cost(0, -1.0) == HighsStatus::kOk);
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
     assert!(highs.get_objective_value() == -6.0);
     assert!(highs.change_col_bounds(0, 4.0, 1.0) == HighsStatus::kOk);
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == HighsModelStatus::kInfeasible);
+    assert!(*highs.get_model_status() == HighsModelStatus::kInfeasible);
 
     Highs::reset_thread_scheduler(true);
 }

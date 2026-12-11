@@ -3,16 +3,13 @@
 //! The three loops of `testRanging` (column costs, column bounds, row bounds) share
 //! `solve_ranged`, which makes the same changes and solves in the same order as the
 //! C++. The dev_run printing is left out.
-// Off until api's Highs, HighsInfo and HighsModelStatus declarations are on
-// `rust`. Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use crate::special_lps::SpecialLps;
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::*;
 use highs::lp_data::h_struct::HighsBasis;
 use highs::lp_data::highs_lp::HighsLp;
 use highs::lp_data::highs_ranging::HighsRanging;
-use highs::lp_data::highs_status::{HighsModelStatus, HighsStatus};
+use highs::lp_data::highs_status::HighsStatus;
 use highs::util::highs_int::HighsInt;
 
 const dev_run: bool = false;
@@ -80,7 +77,7 @@ fn assess_new_bounds(lower: &mut f64, upper: &mut f64) {
 }
 
 fn model_status_ok(highs: &Highs) -> bool {
-    highs.get_model_status() == HighsModelStatus::kOptimal
+    *highs.get_model_status() == HighsModelStatus::kOptimal
 }
 
 #[derive(Clone, Copy, PartialEq)]

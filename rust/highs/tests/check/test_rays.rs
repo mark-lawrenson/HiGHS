@@ -3,15 +3,12 @@
 //! `getDualRay(has, value = nullptr)` is `get_dual_ray(&mut has, Option<&mut [f64]>)`,
 //! and likewise for the primal ray and the dual unboundedness direction. The C++
 //! holds `const HighsLp& lp` across solves; here the LP is fetched again at each use.
-// Off until api's Highs, HighsInfo and HighsModelStatus declarations are on
-// `rust`. Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use crate::special_lps::{SpecialLps, inf};
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::*;
 use highs::lp_data::highs_lp::HighsLp;
 use highs::lp_data::highs_options::*;
-use highs::lp_data::highs_status::{HighsModelStatus, HighsStatus};
+use highs::lp_data::highs_status::HighsStatus;
 use highs::model::highs_model::HighsModel;
 use highs::util::highs_int::HighsInt;
 
@@ -235,7 +232,7 @@ fn test_infeasible_mps_lp(model: &str, has_dual_ray_: bool) {
     let lp = highs.get_lp().clone();
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
 
     // Check that there is a dual ray
     let mut has_dual_ray = false;
@@ -270,7 +267,7 @@ fn test_infeasible_mps_mip(model: &str) {
     highs.pass_model(lp);
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
 
     // Check that there is no dual ray
     let mut has_dual_ray = true;
@@ -307,7 +304,7 @@ fn test_unbounded_mps_lp(model: &str, sense: ObjSense) {
     lp.model_name_ = model.to_string();
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
 
     // Check that there is no dual ray
     require_no_dual_ray(&mut highs, lp.num_row_);
@@ -348,7 +345,7 @@ fn rays() {
         // Loop twice, without and with presolve
         assert!(highs.set_logical_basis() == HighsStatus::kOk);
         assert!(highs.run() == HighsStatus::kOk);
-        assert!(highs.get_model_status() == require_model_status);
+        assert!(*highs.get_model_status() == require_model_status);
 
         // Get the dual ray twice, to check that, second time, it's
         // copied from ekk_instance_.dual_ray_
@@ -387,7 +384,7 @@ fn rays() {
     assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
     require_no_dual_ray(&mut highs, lp.num_row_);
     require_no_primal_ray(&mut highs, lp.num_col_);
 
@@ -398,7 +395,7 @@ fn rays() {
     assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
 
     // Check that there is no dual ray
     assert!(highs.get_dual_ray(&mut has_dual_ray, None) == HighsStatus::kOk);
@@ -425,7 +422,7 @@ fn rays() {
     assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
     assert!(highs.set_logical_basis() == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
 
     // Check that there is no immediate dual ray
     assert!(highs.get_dual_ray(&mut has_dual_ray, None) == HighsStatus::kOk);
@@ -521,7 +518,7 @@ fn test_464(col_lower: f64, name: &str, allow_unbounded_or_infeasible: bool) {
         } else {
             HighsModelStatus::kUnbounded
         };
-        assert!(highs.get_model_status() == require_model_status);
+        assert!(*highs.get_model_status() == require_model_status);
         // Get the primal ray twice, to check that, second time, it's
         // copied from ekk_instance_.primal_ray_
         for p in 0..num_pass {
@@ -593,7 +590,7 @@ fn rays_infeasible_qp() {
     highs.set_option_value("output_flag", dev_run);
     assert!(highs.pass_model(model) == HighsStatus::kOk);
     highs.run();
-    assert!(highs.get_model_status() == HighsModelStatus::kInfeasible);
+    assert!(*highs.get_model_status() == HighsModelStatus::kInfeasible);
     let mut has_dual_ray = false;
     assert!(highs.get_dual_ray(&mut has_dual_ray, None) == HighsStatus::kOk);
     assert!(!has_dual_ray);

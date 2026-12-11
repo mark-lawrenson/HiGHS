@@ -3,14 +3,11 @@
 //! The C++ holds `const HighsInfo&` and `const HighsSimplexStats&` across solves;
 //! here they are fetched again after each solve. The dev_run headings and reports
 //! are left out.
-// Off until api's Highs, HighsInfo and HighsModelStatus declarations are on
-// `rust`. Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::*;
 use highs::lp_data::highs_lp::HighsLp;
 use highs::lp_data::highs_options::*;
-use highs::lp_data::highs_status::{HighsModelStatus, HighsStatus};
+use highs::lp_data::highs_status::HighsStatus;
 use highs::util::highs_int::HighsInt;
 
 const dev_run: bool = false;
@@ -75,7 +72,7 @@ fn dual_objective_upper_bound() {
     status = highs.run();
     assert!(status == HighsStatus::kOk);
 
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
 
     let error = ((highs.get_info().objective_function_value - min_objective_function_value)
         / min_objective_function_value)
@@ -107,7 +104,7 @@ fn dual_objective_upper_bound() {
     status = highs.run();
     assert!(status == HighsStatus::kOk);
 
-    assert!(highs.get_model_status() == HighsModelStatus::kObjectiveBound);
+    assert!(*highs.get_model_status() == HighsModelStatus::kObjectiveBound);
 
     // This smaller dual objective value upper bound is satisfied at the start of
     // phase 2
@@ -120,7 +117,7 @@ fn dual_objective_upper_bound() {
     status = highs.run();
     assert!(status == HighsStatus::kOk);
 
-    assert!(highs.get_model_status() == HighsModelStatus::kObjectiveBound);
+    assert!(*highs.get_model_status() == HighsModelStatus::kObjectiveBound);
 
     // Solve as maximization and ensure that the dual objective value upper bound
     // is used
@@ -135,7 +132,7 @@ fn dual_objective_upper_bound() {
     status = highs.run();
     assert!(status == HighsStatus::kOk);
 
-    assert!(highs.get_model_status() == HighsModelStatus::kObjectiveBound);
+    assert!(*highs.get_model_status() == HighsModelStatus::kObjectiveBound);
 
     Highs::reset_thread_scheduler(true);
 }
@@ -159,7 +156,7 @@ fn blending_lp_ipm() {
     highs.set_option_value("solver", kIpmString);
     highs.set_option_value("presolve", kHighsOffString);
     highs.run();
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
 
     Highs::reset_thread_scheduler(true);
 }
@@ -253,7 +250,7 @@ fn test_standard_form(lp: &HighsLp) {
     standard_form_lp.a_matrix_.value_ = value;
     assert!(highs.pass_model(standard_form_lp) == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kOk);
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
     highs.write_solution("", kSolutionStylePretty);
     let objective_function_value = sense as f64 * highs.get_info().objective_function_value;
     let objective_difference = (objective_function_value - required_objective_function_value).abs()
@@ -507,7 +504,7 @@ fn release_memory() {
     // First solve
     assert!(h.read_model(&model_file) == HighsStatus::kOk);
     assert!(h.run() == HighsStatus::kOk);
-    assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
     let first_objective = h.get_info().objective_function_value;
 
     // Release memory and verify we can solve again
@@ -517,7 +514,7 @@ fn release_memory() {
     let model_file2 = crate::instance("adlittle.mps");
     assert!(h.read_model(&model_file2) == HighsStatus::kOk);
     assert!(h.run() == HighsStatus::kOk);
-    assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
     let second_objective = h.get_info().objective_function_value;
 
     // Verify objectives are different (different problems)
@@ -540,7 +537,7 @@ fn issue_2300() {
     }
     assert!(h.read_model(&model_file) == HighsStatus::kOk);
     assert!(h.run() == HighsStatus::kOk);
-    assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
     let optimal_objective = 4.0735475989e-04;
     assert!((h.get_info().objective_function_value - optimal_objective).abs() < 1e-12);
 
@@ -565,7 +562,7 @@ x0 +452 x3 <= -6058.146484375\nbounds\n -2 <= x0\n -inf <= x1 <= \
     h.set_option_value("log_dev_level", 1);
     assert!(h.read_model(model_file) == HighsStatus::kOk);
     assert!(h.run() == HighsStatus::kOk);
-    assert!(h.get_model_status() == HighsModelStatus::kUnbounded);
+    assert!(*h.get_model_status() == HighsModelStatus::kUnbounded);
 
     let _ = std::fs::remove_file(model_file);
 
@@ -589,7 +586,7 @@ fn issue_3726_lp() {
             h.clear_solver();
             h.set_option_value("objective_bound", objective_bound);
             assert!(h.run() == HighsStatus::kOk);
-            assert!(h.get_model_status() == require_model_status);
+            assert!(*h.get_model_status() == require_model_status);
         };
 
     h.set_option_value("output_flag", dev_run);
@@ -643,7 +640,7 @@ rhs s1 14623\n    rhs s2 6263\n    rhs d0 7615\n    rhs d1 5870\n   \
         h.set_option_value("solver", solver);
         h.clear_solver();
         assert!(h.run() == HighsStatus::kOk);
-        assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+        assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
     }
     let _ = std::fs::remove_file(model_file);
 
@@ -675,7 +672,7 @@ fn issue_3756() {
     lp.mods_.save_inf_cost_variable_upper = vec![-1.0];
     assert!(h.pass_model(lp) == HighsStatus::kOk);
     assert!(h.run() == HighsStatus::kOk);
-    assert!(h.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
     let incumbent_lp = h.get_lp();
     assert!(incumbent_lp.col_cost_[0] == kHighsInf);
     assert!(incumbent_lp.col_lower_[0] == 1.0);

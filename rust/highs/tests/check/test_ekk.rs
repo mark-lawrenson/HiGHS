@@ -1,13 +1,11 @@
 //! Port of `check/TestEkk.cpp`.
-// Off until api's Highs, HighsInfo and HighsModelStatus declarations are on
-// `rust`. Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use crate::special_lps::SpecialLps;
 use highs::highs_api::highs::Highs;
+use highs::io::highs_io::*;
 use highs::lp_data::h_const::*;
-use highs::lp_data::highs_callback_struct::{HighsCallbackDataIn, HighsCallbackDataOut};
+use highs::lp_data::highs_callback::{HighsCallbackInput, HighsCallbackOutput};
 use highs::lp_data::highs_lp::HighsLp;
-use highs::lp_data::highs_status::{HighsModelStatus, HighsStatus};
+use highs::lp_data::highs_status::HighsStatus;
 use highs::simplex::simplex_const::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -33,7 +31,7 @@ fn ekk_solve(
 
     assert!(highs.run() == HighsStatus::kOk);
 
-    assert!(highs.get_model_status() == require_model_status);
+    assert!(*highs.get_model_status() == require_model_status);
 
     if require_model_status == HighsModelStatus::kOptimal {
         assert!(special_lps.objective_ok(
@@ -128,13 +126,14 @@ fn ekk_excessive_primal_value() {
         highs.set_callback(Box::new(
             move |callback_type: i32,
                   message: &str,
-                  _: Option<&HighsCallbackDataOut>,
-                  _: Option<&mut HighsCallbackDataIn>| {
+                  _: &HighsCallbackOutput,
+                  _: &mut HighsCallbackInput,
+                  _: *mut std::ffi::c_void| {
                 if callback_type == kCallbackLogging {
                     log_in.borrow_mut().push_str(message);
                 }
             }
-        )) == HighsStatus::kOk
+        ), std::ptr::null_mut()) == HighsStatus::kOk
     );
     assert!(highs.start_callback(kCallbackLogging) == HighsStatus::kOk);
 
