@@ -13,7 +13,9 @@
 #define HIGHS_GFk_SOLVE_H_
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cstdint>
 #include <functional>
 #include <queue>
 #include <tuple>
@@ -185,8 +187,90 @@ class HighsGFkSolve {
     rhs[kNumRhs * row + rhsIndex] = ((unsigned int)std::abs(val)) % k;
   }
 
+  // Whether the system can have a solution for any of the right hand sides.
+  // That does not depend on the order of the pivots, so this is a plain dense
+  // elimination, many times cheaper on the systems it takes than the one in
+  // solve(), which keeps the row trees for the order in which it reports
+  // solutions. Most systems have no solution, and this spares solve() on them.
+  template <unsigned int k, int kNumRhs>
+  bool mayHaveSolution() const {
+    // only the rows and columns with a nonzero take part; an empty row needs
+    // a zero right hand side
+    std::vector<HighsInt> denseRow(numRow, -1);
+    std::array<bool, kNumRhs> solvable;
+    solvable.fill(true);
+    HighsInt numDenseRow = 0;
+    HighsInt numDenseCol = 0;
+    for (HighsInt row = 0; row != numRow; ++row) {
+      if (rowsize[row] != 0)
+        denseRow[row] = numDenseRow++;
+      else
+        for (int i = 0; i < kNumRhs; ++i)
+          if (rhs[kNumRhs * row + i] != 0) solvable[i] = false;
+    }
+    for (HighsInt col = 0; col != numCol; ++col)
+      numDenseCol += colsize[col] != 0;
+    if (std::none_of(solvable.begin(), solvable.end(),
+                     [](bool b) { return b; }))
+      return false;
+
+    // dense elimination pays when the nonzeros cover a 64th of the area or
+    // more: the sparse one in solve() fills those rows in anyway. A sparser
+    // or a large system is left to solve().
+    const size_t width = size_t(numDenseCol) + kNumRhs;
+    const size_t area = size_t(numDenseRow) * width;
+    if (area > 64 * size_t(numNonzeros()) || area > (size_t{1} << 22))
+      return true;
+
+    std::vector<uint8_t> a(size_t(numDenseRow) * width, 0);
+    HighsInt denseCol = 0;
+    for (HighsInt col = 0; col != numCol; ++col) {
+      if (colsize[col] == 0) continue;
+      for (HighsInt pos = colhead[col]; pos != -1; pos = Anext[pos])
+        a[denseRow[Arow[pos]] * width + denseCol] = Avalue[pos];
+      ++denseCol;
+    }
+    for (HighsInt row = 0; row != numRow; ++row)
+      if (denseRow[row] != -1)
+        for (int i = 0; i < kNumRhs; ++i)
+          a[denseRow[row] * width + numDenseCol + i] = rhs[kNumRhs * row + i];
+
+    // reduce the rows one by one with the pivot rows found so far: a row
+    // that keeps a nonzero becomes the pivot row of its first one, and a row
+    // that does not needs a zero right hand side
+    std::vector<HighsInt> pivotRowOfCol(numDenseCol, -1);
+    std::vector<uint8_t> pivotInverse(numDenseCol);
+    for (HighsInt row = 0; row != numDenseRow; ++row) {
+      uint8_t* r = &a[row * width];
+      HighsInt col = 0;
+      for (; col != numDenseCol; ++col) {
+        if (r[col] == 0) continue;
+        const HighsInt pivotRow = pivotRowOfCol[col];
+        if (pivotRow == -1) break;
+        // the columns before col are zero in the pivot row
+        const uint8_t* p = &a[pivotRow * width];
+        const unsigned int scale = (pivotInverse[col] * (k - r[col])) % k;
+        for (size_t j = col; j != width; ++j) r[j] = (r[j] + scale * p[j]) % k;
+      }
+      if (col != numDenseCol) {
+        pivotRowOfCol[col] = row;
+        pivotInverse[col] = HighsGFk<k>::inverse(r[col]);
+        continue;
+      }
+      bool anySolvable = false;
+      for (int i = 0; i < kNumRhs; ++i) {
+        if (r[numDenseCol + i] != 0) solvable[i] = false;
+        anySolvable = anySolvable || solvable[i];
+      }
+      if (!anySolvable) return false;
+    }
+    return true;
+  }
+
   template <unsigned int k, int kNumRhs = 1, typename ReportSolution>
   void solve(ReportSolution&& reportSolution) {
+    if (!mayHaveSolution<k, kNumRhs>()) return;
+
     auto cmpPrio = [](const std::pair<HighsInt, HighsInt>& a,
                       const std::pair<HighsInt, HighsInt>& b) {
       return a.first > b.first;

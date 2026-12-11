@@ -100,3 +100,58 @@ TEST_CASE("GFkSolve", "[mip]") {
   testGFkSolve<7>(Avalue, Aindex, Astart, numRow);
   testGFkSolve<11>(Avalue, Aindex, Astart, numRow);
 }
+
+// solve() reports a solution exactly when the system has one, which a search
+// over all candidate solutions decides here
+template <int k>
+void testGFkSolvable(HighsRandom& randgen) {
+  const HighsInt numRow = randgen.integer(1, 6);
+  const HighsInt numCol = randgen.integer(1, 6);
+  std::vector<HighsInt> Avalue, Aindex, Astart{0};
+  for (HighsInt i = 0; i != numCol; ++i) {
+    for (HighsInt r = 0; r != numRow; ++r) {
+      if (randgen.integer(0, 3) != 0) continue;
+      Avalue.push_back(randgen.integer(-20, 21));
+      Aindex.push_back(r);
+    }
+    Astart.push_back(Avalue.size());
+  }
+  const HighsInt rhsRow = randgen.integer(0, numRow);
+
+  bool solvable = false;
+  std::vector<int> x(numCol, 0);
+  while (!solvable) {
+    std::vector<int64_t> sums(numRow, 0);
+    for (HighsInt i = 0; i != numCol; ++i)
+      for (HighsInt j = Astart[i]; j != Astart[i + 1]; ++j)
+        sums[Aindex[j]] += Avalue[j] * x[i];
+    solvable = true;
+    for (HighsInt r = 0; r != numRow; ++r) {
+      int64_t val = sums[r] % k;
+      if (val < 0) val += k;
+      if (val != (r == rhsRow ? k - 1 : 0)) solvable = false;
+    }
+    HighsInt i = 0;
+    while (i != numCol && ++x[i] == k) x[i++] = 0;
+    if (i == numCol) break;
+  }
+
+  HighsGFkSolve GFkSolve;
+  GFkSolve.fromCSC<k>(Avalue, Aindex, Astart, numRow);
+  GFkSolve.setRhs<k>(rhsRow, k - 1);
+  HighsInt numReported = 0;
+  GFkSolve.solve<k>(
+      [&](const std::vector<HighsGFkSolve::SolutionEntry>&, int) {
+        ++numReported;
+      });
+  REQUIRE((numReported != 0) == solvable);
+}
+
+TEST_CASE("GFkSolve-solvable", "[mip]") {
+  HighsRandom randgen;
+  for (HighsInt trial = 0; trial != 300; ++trial) {
+    testGFkSolvable<2>(randgen);
+    testGFkSolvable<3>(randgen);
+    testGFkSolvable<7>(randgen);
+  }
+}
