@@ -124,6 +124,23 @@ comparisons. A faithful port makes them hold.
   other way), done by the integration thread, which ports the C++ diff or hands
   each part to its owner.
 
+## Working within the usage limit
+
+All threads share one account-wide usage limit, a five-hour window. Together they use
+it up in about 25 minutes of work, and then every thread stops until the window
+ends. When the limit ends a turn, the orb is suspended within minutes, and that
+kills a build, a test run or a gate, even one running as an `amp orb service`.
+
+- Spend turns on porting. Never poll a build, a test run or a harness run in a loop
+  of short waits: each check costs the same limit as writing code.
+- For anything longer than a few minutes, start it as an `amp orb service`, keep
+  the orb awake with `rust/tools/keepawake.sh` (its header says how), set a
+  schedule for when it should be done, and end the turn.
+- Never trust a timing that was suspended part way: the wall clock and
+  `/proc/uptime` must have advanced by the same amount over the run
+  (`keepawake.sh gaps` lists every suspension).
+- Commit and push before a long pause, so that nothing is lost if an orb goes.
+
 ## The oracle
 
 The integration thread builds the C++ of `PORT_BASE` (`cmake -DCMAKE_BUILD_TYPE=Release`)
