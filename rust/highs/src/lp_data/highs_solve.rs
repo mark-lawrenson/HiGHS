@@ -1,6 +1,6 @@
 //! Port of `highs/lp_data/HighsSolve.cpp`, `highs/lp_data/HighsSolve.h`.
 
-use crate::io::highs_io::{highs_log_user, HighsLogOptions};
+use crate::io::highs_io::{c_format_g, highs_log_user, HighsLogOptions};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_info::HighsInfo;
 use crate::lp_data::highs_lp::HighsLp;
@@ -483,3 +483,374 @@ pub fn use_hipo(options: &HighsOptions, specific_solver_option: &str, _lp: &High
     use_hipo
 }
 
+
+/// Assuming that any user scaling in user_scale_data has been applied,
+/// determine the model coefficient ranges, assess it for values
+/// outside the [small, large] range, and give appropriate scaling
+/// recommendations
+pub fn assess_excessive_objective_bound_scaling(
+    options: &HighsOptions,
+    model: &crate::model::highs_model::HighsModel,
+    user_scale_data: &mut crate::lp_data::h_struct::HighsUserScaleData,
+) {
+    use crate::lp_data::highs_solution::{fe, get_effective_costs, CppMinMax};
+    let log_options = &options.log_options;
+    let lp = &model.lp_;
+    if lp.num_col_ == 0 || lp.num_row_ == 0 {
+        return;
+    }
+    let effective_cost = get_effective_costs(lp, options);
+    let user_cost_or_bound_scale = user_scale_data.user_objective_scale != 0 || user_scale_data.user_bound_scale != 0;
+    let small_objective_coefficient = kExcessivelySmallObjectiveCoefficient;
+    let large_objective_coefficient = kExcessivelyLargeObjectiveCoefficient;
+    let small_bound = kExcessivelySmallBoundValue;
+    let large_bound = kExcessivelyLargeBoundValue;
+    let large_integer_bound = kExcessivelyLargeIntegerBoundValue;
+    let mut message = String::new();
+    if user_cost_or_bound_scale {
+        if user_scale_data.user_objective_scale != 0 {
+            message += &format!(" user_objective_scale option value of {}", user_scale_data.user_objective_scale);
+        }
+        if user_scale_data.user_bound_scale != 0 {
+            if user_scale_data.user_objective_scale != 0 {
+                message += " and";
+            }
+            message += &format!(" user_bound_scale option value of {}", user_scale_data.user_bound_scale);
+        }
+        highs_log_user(log_options, HighsLogType::kInfo, &format!("Assessing costs and bounds after applying{}\n", message));
+    }
+    // Assessing a finite nonzero
+    let assess = |value: f64, min_value: &mut f64, max_value: &mut f64| {
+        let abs_value = value.abs();
+        if abs_value > 0.0 && abs_value < kHighsInf {
+            *min_value = abs_value.min_cpp(*min_value);
+            *max_value = abs_value.max_cpp(*max_value);
+        }
+    };
+    let mut min_continuous_col_cost = kHighsInf;
+    let mut min_noncontinuous_col_cost = kHighsInf;
+    let mut max_continuous_col_cost = -kHighsInf;
+    let mut max_noncontinuous_col_cost = -kHighsInf;
+    let mut min_effective_continuous_col_cost = kHighsInf;
+    let mut min_effective_noncontinuous_col_cost = kHighsInf;
+    let mut max_effective_continuous_col_cost = -kHighsInf;
+    let mut max_effective_noncontinuous_col_cost = -kHighsInf;
+    let mut min_continuous_col_bound = kHighsInf;
+    let mut min_noncontinuous_col_bound = kHighsInf;
+    let mut max_continuous_col_bound = -kHighsInf;
+    let mut max_noncontinuous_col_bound = -kHighsInf;
+    let is_mip = !lp.integrality_.is_empty();
+    let mut num_continuous_variable: HighsInt = 0;
+    let mut num_noncontinuous_variable: HighsInt = 0;
+    for i_col in 0..lp.num_col_ as usize {
+        if is_mip && lp.integrality_[i_col] != HighsVarType::kContinuous {
+            assess(lp.col_cost_[i_col], &mut min_noncontinuous_col_cost, &mut max_noncontinuous_col_cost);
+            assess(effective_cost[i_col], &mut min_effective_noncontinuous_col_cost, &mut max_effective_noncontinuous_col_cost);
+            assess(lp.col_lower_[i_col], &mut min_noncontinuous_col_bound, &mut max_noncontinuous_col_bound);
+            assess(lp.col_upper_[i_col], &mut min_noncontinuous_col_bound, &mut max_noncontinuous_col_bound);
+            num_noncontinuous_variable += 1;
+        } else {
+            assess(lp.col_cost_[i_col], &mut min_continuous_col_cost, &mut max_continuous_col_cost);
+            assess(effective_cost[i_col], &mut min_effective_continuous_col_cost, &mut max_effective_continuous_col_cost);
+            assess(lp.col_lower_[i_col], &mut min_continuous_col_bound, &mut max_continuous_col_bound);
+            assess(lp.col_upper_[i_col], &mut min_continuous_col_bound, &mut max_continuous_col_bound);
+            num_continuous_variable += 1;
+        }
+    }
+    let mut min_col_cost = min_continuous_col_cost.min_cpp(min_noncontinuous_col_cost);
+    let mut max_col_cost = max_continuous_col_cost.max_cpp(max_noncontinuous_col_cost);
+    let mut min_effective_col_cost = min_effective_continuous_col_cost.min_cpp(min_effective_noncontinuous_col_cost);
+    let mut max_effective_col_cost = max_effective_continuous_col_cost.max_cpp(max_effective_noncontinuous_col_cost);
+
+    let mut min_matrix_value = kHighsInf;
+    let mut max_matrix_value = -kHighsInf;
+    let num_matrix_nz = lp.num_nz();
+    for i_el in 0..num_matrix_nz as usize {
+        assess(lp.a_matrix_.value_[i_el], &mut min_matrix_value, &mut max_matrix_value);
+    }
+    let mut min_row_bound = kHighsInf;
+    let mut max_row_bound = -kHighsInf;
+    for i_row in 0..lp.num_row_ as usize {
+        assess(lp.row_lower_[i_row], &mut min_row_bound, &mut max_row_bound);
+        assess(lp.row_upper_[i_row], &mut min_row_bound, &mut max_row_bound);
+    }
+    let mut min_continuous_hessian_value = kHighsInf;
+    let mut max_continuous_hessian_value = -kHighsInf;
+    let num_hessian_nz = model.hessian_.num_nz();
+    for i_el in 0..num_hessian_nz as usize {
+        assess(model.hessian_.value_[i_el], &mut min_continuous_hessian_value, &mut max_continuous_hessian_value);
+    }
+    let mut min_scalable_bound = min_continuous_col_bound.min_cpp(min_row_bound);
+    let mut max_scalable_bound = max_continuous_col_bound.max_cpp(max_row_bound);
+    if min_scalable_bound == kHighsInf {
+        min_scalable_bound = 0.0;
+    }
+    if max_scalable_bound == -kHighsInf {
+        max_scalable_bound = 0.0;
+    }
+    let _ = min_scalable_bound;
+    if min_col_cost == kHighsInf {
+        min_col_cost = 0.0;
+    }
+    if max_col_cost == -kHighsInf {
+        max_col_cost = 0.0;
+    }
+    if min_effective_col_cost == kHighsInf {
+        min_effective_col_cost = 0.0;
+    }
+    if max_effective_col_cost == -kHighsInf {
+        max_effective_col_cost = 0.0;
+    }
+    if min_continuous_col_bound == kHighsInf {
+        min_continuous_col_bound = 0.0;
+    }
+    if max_continuous_col_bound == -kHighsInf {
+        max_continuous_col_bound = 0.0;
+    }
+    if min_noncontinuous_col_bound == kHighsInf {
+        min_noncontinuous_col_bound = 0.0;
+    }
+    if max_noncontinuous_col_bound == -kHighsInf {
+        max_noncontinuous_col_bound = 0.0;
+    }
+    if min_row_bound == kHighsInf {
+        min_row_bound = 0.0;
+    }
+    if max_row_bound == -kHighsInf {
+        max_row_bound = 0.0;
+    }
+    let mut min_hessian_value = min_continuous_hessian_value;
+    let mut max_hessian_value = max_continuous_hessian_value;
+    if min_hessian_value == kHighsInf {
+        min_hessian_value = 0.0;
+    }
+    if max_hessian_value == -kHighsInf {
+        max_hessian_value = 0.0;
+    }
+    let range = |a: f64, b: f64| format!("[{}, {}]", fe(a, 5, 0), fe(b, 5, 0));
+    // Report on the coefficient ranges
+    highs_log_user(log_options, HighsLogType::kInfo, "Coefficient ranges:\n");
+    if num_matrix_nz != 0 {
+        highs_log_user(log_options, HighsLogType::kInfo, &format!("  Matrix  {}\n", range(min_matrix_value, max_matrix_value)));
+    }
+    if lp.num_col_ != 0 {
+        highs_log_user(log_options, HighsLogType::kInfo, &format!("  Cost    {}\n", range(min_col_cost, max_col_cost)));
+        if min_effective_col_cost != min_col_cost || max_effective_col_cost != max_col_cost {
+            highs_log_user(
+                log_options,
+                HighsLogType::kInfo,
+                &format!("  Cost    {} (effective)\n", range(min_effective_col_cost, max_effective_col_cost)),
+            );
+        }
+        if num_hessian_nz != 0 {
+            highs_log_user(log_options, HighsLogType::kInfo, &format!("  Hessian {}\n", range(min_hessian_value, max_hessian_value)));
+        }
+        if num_continuous_variable != 0 {
+            highs_log_user(
+                log_options,
+                HighsLogType::kInfo,
+                &format!(
+                    "  Bound   {}{}\n",
+                    range(min_continuous_col_bound, max_continuous_col_bound),
+                    if num_noncontinuous_variable > 0 { " (continuous)" } else { "" }
+                ),
+            );
+        }
+        if num_noncontinuous_variable != 0 {
+            highs_log_user(
+                log_options,
+                HighsLogType::kInfo,
+                &format!(
+                    "  Bound   {}{}\n",
+                    range(min_noncontinuous_col_bound, max_noncontinuous_col_bound),
+                    if num_continuous_variable > 0 { " (non-continuous)" } else { "" }
+                ),
+            );
+        }
+    }
+    if lp.num_row_ != 0 {
+        highs_log_user(log_options, HighsLogType::kInfo, &format!("  RHS     {}\n", range(min_row_bound, max_row_bound)));
+    }
+    debug_assert!(max_col_cost >= 0.0);
+    debug_assert!(max_continuous_col_bound >= 0.0);
+    debug_assert!(max_noncontinuous_col_bound >= 0.0);
+    debug_assert!(max_row_bound >= 0.0);
+
+    let problem = if user_cost_or_bound_scale { "User-scaled problem" } else { "Problem" };
+    let warn = |text: String| highs_log_user(log_options, HighsLogType::kWarning, &text);
+
+    if 0.0 < min_col_cost
+        && min_col_cost < small_objective_coefficient
+        && 0.0 < min_effective_col_cost
+        && min_effective_col_cost < small_objective_coefficient
+    {
+        warn(format!("{} has some excessively small costs\n", problem));
+    }
+    if max_col_cost > large_objective_coefficient && max_effective_col_cost > large_objective_coefficient {
+        warn(format!("{} has some excessively large costs\n", problem));
+    }
+    if 0.0 < min_effective_col_cost && min_effective_col_cost != min_col_cost && min_effective_col_cost < small_objective_coefficient {
+        warn(format!("{} has some excessively small effective costs\n", problem));
+    }
+    if max_effective_col_cost != max_col_cost && max_effective_col_cost > large_objective_coefficient {
+        warn(format!("{} has some excessively large effective costs\n", problem));
+    }
+    if 0.0 < min_hessian_value && min_hessian_value < small_objective_coefficient {
+        warn(format!("{} has some excessively small Hessian values\n", problem));
+    }
+    if max_hessian_value > large_objective_coefficient {
+        warn(format!("{} has some excessively large Hessian values\n", problem));
+    }
+    let on_cont = if is_mip { " continuous" } else { "" };
+    if 0.0 < min_continuous_col_bound && min_continuous_col_bound < small_bound {
+        warn(format!("{} has some excessively small bounds on{} variables\n", problem, on_cont));
+    }
+    if max_continuous_col_bound > large_bound {
+        warn(format!("{} has some excessively large bounds on{} variables\n", problem, on_cont));
+    }
+    if 0.0 < min_noncontinuous_col_bound && min_noncontinuous_col_bound < small_bound {
+        warn(format!("{} has some excessively small bounds on non-continuous variables\n", problem));
+    }
+    if max_noncontinuous_col_bound > large_integer_bound {
+        warn(format!("{} has some excessively large bounds on non-continuous variables\n", problem));
+    }
+    if 0.0 < min_row_bound && min_row_bound < small_bound {
+        warn(format!("{} has some excessively small bounds on constraints\n", problem));
+    }
+    if max_row_bound > large_bound {
+        warn(format!("{} has some excessively large bounds on constraints\n", problem));
+    }
+
+    // Recommended user scaling values
+    let suggest_scaling = |_min_value: f64, max_value: f64, small_value: f64, large_value: f64| -> f64 {
+        let mut ratio = 1.0;
+        if max_value > large_value {
+            ratio = large_value / max_value;
+        } else if 0.0 < max_value && max_value < small_value {
+            ratio = small_value / max_value;
+        }
+        debug_assert!(ratio != 0.0);
+        ratio
+    };
+    // Outward rounding of log
+    let outer_rounded_log = |value: f64, base: HighsInt| -> HighsInt {
+        debug_assert!(value > 0.0);
+        debug_assert!(base == 2 || base == 10);
+        if base == 2 {
+            (if value < 1.0 { value.log2().floor() } else { value.log2().ceil() }) as HighsInt
+        } else {
+            (if value < 1.0 { value.log10().floor() } else { value.log10().ceil() }) as HighsInt
+        }
+    };
+    let suggested_bound_scaling = suggest_scaling(min_scalable_bound, max_scalable_bound, small_bound, large_bound);
+    let dl_user_bound_scale = outer_rounded_log(suggested_bound_scaling, 2);
+    user_scale_data.suggested_user_bound_scale = user_scale_data.user_bound_scale + dl_user_bound_scale;
+    let suggested_bound_scale_order_of_magnitude = outer_rounded_log(suggested_bound_scaling, 10);
+    let suggested_user_bound_scale_value = 2.0f64.powf(user_scale_data.suggested_user_bound_scale as f64);
+    min_effective_noncontinuous_col_cost *= suggested_user_bound_scale_value;
+    max_effective_noncontinuous_col_cost *= suggested_user_bound_scale_value;
+    min_hessian_value /= suggested_user_bound_scale_value;
+    max_hessian_value /= suggested_user_bound_scale_value;
+    let _ = min_hessian_value;
+
+    min_effective_col_cost = min_effective_continuous_col_cost.min_cpp(min_effective_noncontinuous_col_cost);
+    max_effective_col_cost = max_effective_continuous_col_cost.max_cpp(max_effective_noncontinuous_col_cost);
+    let mut min_objective_coefficient = min_effective_col_cost.min_cpp(min_continuous_hessian_value);
+    let mut max_objective_coefficient = max_effective_col_cost.max_cpp(max_continuous_hessian_value);
+    if min_objective_coefficient == kHighsInf {
+        min_objective_coefficient = 0.0;
+    }
+    if max_objective_coefficient == -kHighsInf {
+        max_objective_coefficient = 0.0;
+    }
+    let suggested_objective_scaling = suggest_scaling(
+        min_objective_coefficient,
+        max_objective_coefficient,
+        small_objective_coefficient,
+        large_objective_coefficient,
+    );
+    let dl_user_objective_scale = outer_rounded_log(suggested_objective_scaling, 2);
+    user_scale_data.suggested_user_objective_scale = user_scale_data.user_objective_scale + dl_user_objective_scale;
+    let suggested_objective_scale_order_of_magnitude = outer_rounded_log(suggested_objective_scaling, 10);
+
+    let mut warning_issued = false;
+    let mut order_of_magnitude_message =
+        suggested_objective_scale_order_of_magnitude != 0 && user_scale_data.user_objective_scale == 0;
+    message.clear();
+    if order_of_magnitude_message {
+        message += &format!("   Consider scaling the objective by 1e{:+}", suggested_objective_scale_order_of_magnitude);
+    }
+    if dl_user_objective_scale != 0 {
+        message += if !order_of_magnitude_message { "   Consider" } else { ", or" };
+        message += &format!(" setting the user_objective_scale option to {}", user_scale_data.suggested_user_objective_scale);
+    }
+    if order_of_magnitude_message || dl_user_objective_scale != 0 {
+        warn(format!("{}\n", message));
+        warning_issued = true;
+    }
+
+    message.clear();
+    order_of_magnitude_message = suggested_bound_scale_order_of_magnitude != 0 && user_scale_data.user_bound_scale == 0;
+    if order_of_magnitude_message {
+        message += &format!("   Consider scaling the    bounds by 1e{:+}", suggested_bound_scale_order_of_magnitude);
+    }
+    if dl_user_bound_scale != 0 {
+        message += if !order_of_magnitude_message { "   Consider" } else { ", or" };
+        message += &format!(" setting the user_bound_scale option to {}", user_scale_data.suggested_user_bound_scale);
+    }
+    if order_of_magnitude_message || dl_user_bound_scale != 0 {
+        warn(format!("{}\n", message));
+        warning_issued = true;
+    }
+
+    // Assess the relationship between extreme objective/bound values and
+    // feasibility tolerances
+    let use_mip_feasibility_tolerances = model.is_mip() && !options.solve_relaxation;
+    let use_primal_feasibility_tolerance = if use_mip_feasibility_tolerances {
+        options.get_mip_primal_feasibility_tolerance()
+    } else {
+        options.primal_feasibility_tolerance
+    };
+    let use_dual_feasibility_tolerance = if use_mip_feasibility_tolerances {
+        options.get_mip_dual_feasibility_tolerance()
+    } else {
+        options.dual_feasibility_tolerance
+    };
+    let max_objective = max_effective_col_cost.max_cpp(max_hessian_value);
+    let max_bound = max_continuous_col_bound.max_cpp(max_noncontinuous_col_bound.max_cpp(max_row_bound));
+    let primal_ratio = max_bound / use_primal_feasibility_tolerance;
+    let dual_ratio = max_objective / use_dual_feasibility_tolerance;
+    let primal_fragile = primal_ratio > 1e-1 / kHighsMacheps;
+    let dual_fragile = dual_ratio > 1e-1 / kHighsMacheps;
+    let numerically_fragile = primal_fragile || dual_fragile;
+    if numerically_fragile {
+        let blanks = " ".repeat(problem.len());
+        if primal_fragile {
+            warn(format!(
+                "{} has excessively large ratio ({}) between max variable or constraint bound ({}) and primal feasibility tolerance ({})\n",
+                problem,
+                c_format_g(primal_ratio, 1),
+                c_format_g(max_bound, 1),
+                c_format_g(use_primal_feasibility_tolerance, 1)
+            ));
+        }
+        if dual_fragile {
+            warn(format!(
+                "{} has excessively large ratio ({}) between max objective coefficient ({}) and dual feasibility tolerance ({})\n",
+                if primal_fragile { blanks.as_str() } else { problem },
+                c_format_g(dual_ratio, 1),
+                c_format_g(max_objective, 1),
+                c_format_g(use_dual_feasibility_tolerance, 1)
+            ));
+        }
+        warn("   Improve scaling and/or increase tolerance\n".to_string());
+        warning_issued = true;
+    }
+    if warning_issued {
+        warn(format!(
+            "{} is badly scaled, {}which may compromise the speed, accuracy and reliability of solvers in HiGHS\n",
+            problem,
+            if numerically_fragile { "particularly relative to tolerances, " } else { "" }
+        ));
+    }
+}

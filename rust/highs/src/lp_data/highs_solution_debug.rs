@@ -67,3 +67,63 @@ pub fn debug_highs_solution(
     }
     todo!()
 }
+
+/// Added by api for returnFromOptimizeModel.
+pub fn debug_basis_right_size(
+    options: &crate::lp_data::highs_options::HighsOptions,
+    lp: &crate::lp_data::highs_lp::HighsLp,
+    basis: &crate::lp_data::h_struct::HighsBasis,
+) -> crate::lp_data::h_const::HighsDebugStatus {
+    use crate::lp_data::h_const::{kHighsDebugLevelCheap, HighsDebugStatus, HighsLogType};
+    if options.highs_debug_level < kHighsDebugLevelCheap {
+        return HighsDebugStatus::kNotChecked;
+    }
+    let mut return_status = HighsDebugStatus::kOk;
+    let right_size = crate::lp_data::highs_solution::is_basis_right_size(lp, basis);
+    if !right_size {
+        crate::io::highs_io::highs_log_user(&options.log_options, HighsLogType::kError, "HiGHS basis size error\n");
+        debug_assert!(right_size);
+        return_status = HighsDebugStatus::kLogicalError;
+    }
+    return_status
+}
+
+/// Added by api for returnFromOptimizeModel.
+pub fn debug_primal_solution_right_size(
+    options: &crate::lp_data::highs_options::HighsOptions,
+    lp: &crate::lp_data::highs_lp::HighsLp,
+    solution: &crate::lp_data::h_struct::HighsSolution,
+) -> crate::lp_data::h_const::HighsDebugStatus {
+    use crate::lp_data::h_const::{kHighsDebugLevelCheap, HighsDebugStatus, HighsLogType};
+    if options.highs_debug_level < kHighsDebugLevelCheap {
+        return HighsDebugStatus::kNotChecked;
+    }
+    let mut return_status = HighsDebugStatus::kOk;
+    let right_size = crate::lp_data::highs_solution::is_primal_solution_right_size(lp, solution);
+    if !right_size {
+        crate::io::highs_io::highs_log_user(&options.log_options, HighsLogType::kError, "HiGHS primal solution size error\n");
+        debug_assert!(right_size);
+        return_status = HighsDebugStatus::kLogicalError;
+    }
+    return_status
+}
+
+/// Added by api for returnFromOptimizeModel.
+pub fn debug_dual_solution_right_size(
+    options: &crate::lp_data::highs_options::HighsOptions,
+    lp: &crate::lp_data::highs_lp::HighsLp,
+    solution: &crate::lp_data::h_struct::HighsSolution,
+) -> crate::lp_data::h_const::HighsDebugStatus {
+    use crate::lp_data::h_const::{kHighsDebugLevelCheap, HighsDebugStatus, HighsLogType};
+    if options.highs_debug_level < kHighsDebugLevelCheap {
+        return HighsDebugStatus::kNotChecked;
+    }
+    let mut return_status = HighsDebugStatus::kOk;
+    let right_size = crate::lp_data::highs_solution::is_dual_solution_right_size(lp, solution);
+    if !right_size {
+        crate::io::highs_io::highs_log_user(&options.log_options, HighsLogType::kError, "HiGHS dual solution size error\n");
+        debug_assert!(right_size);
+        return_status = HighsDebugStatus::kLogicalError;
+    }
+    return_status
+}

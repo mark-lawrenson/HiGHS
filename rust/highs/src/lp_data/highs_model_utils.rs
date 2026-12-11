@@ -377,11 +377,35 @@ pub fn util_presolve_rule_type_to_string(rule_type: crate::util::highs_int::High
 pub fn highs_status_from_highs_model_status(
     model_status: crate::lp_data::h_const::HighsModelStatus,
 ) -> crate::lp_data::highs_status::HighsStatus {
-    todo!()
+    use crate::lp_data::h_const::HighsModelStatus::*;
+    use crate::lp_data::highs_status::HighsStatus;
+    #[allow(unreachable_patterns)]
+    match model_status {
+        kNotset | kLoadError | kModelError | kPresolveError | kSolveError | kPostsolveError | kMemoryLimit => {
+            HighsStatus::kError
+        }
+        kModelEmpty | kOptimal | kInfeasible | kUnboundedOrInfeasible | kUnbounded | kObjectiveBound
+        | kObjectiveTarget => HighsStatus::kOk,
+        kTimeLimit | kIterationLimit | kSolutionLimit | kInterrupt | kHighsInterrupt | kUnknown => {
+            HighsStatus::kWarning
+        }
+        _ => HighsStatus::kError,
+    }
 }
 
 /// `statusToString(HighsBasisStatus, lower, upper)`. Signature added by
 /// simplex (writeRangingFile); api ports the body.
 pub fn status_to_string(status: HighsBasisStatus, lower: f64, upper: f64) -> String {
     todo!("statusToString")
+}
+
+pub fn util_postsolve_status_to_string(postsolve_status: crate::lp_data::h_const::HighsPostsolveStatus) -> String {
+    use crate::lp_data::h_const::HighsPostsolveStatus::*;
+    match postsolve_status {
+        kNotPresolved => "Not presolved",
+        kNoPrimalSolutionError => "Primal solution error",
+        kSolutionRecovered => "Solution recovered",
+        kBasisError => "Basis error",
+    }
+    .to_string()
 }

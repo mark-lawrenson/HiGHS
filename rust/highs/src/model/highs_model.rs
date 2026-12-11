@@ -63,7 +63,18 @@ impl HighsModel {
         HighsStatus::kOk
     }
     pub fn assess(&mut self, options: &HighsOptions) -> HighsStatus {
-        todo!()
+        let lp_status = self.lp_.assess(options);
+        let hessian_status = self.hessian_.assess(options, None);
+        if lp_status == HighsStatus::kError
+            || hessian_status == HighsStatus::kError
+            || self.lp_hessian_dimensions_compatible(&options.log_options) == HighsStatus::kError
+        {
+            return HighsStatus::kError;
+        }
+        if lp_status == HighsStatus::kWarning || hessian_status == HighsStatus::kWarning {
+            return HighsStatus::kWarning;
+        }
+        HighsStatus::kOk
     }
     pub fn clear(&mut self) {
         self.lp_.clear();

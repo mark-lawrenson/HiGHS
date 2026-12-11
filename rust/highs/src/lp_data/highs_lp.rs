@@ -251,7 +251,8 @@ impl HighsLp {
         self.a_matrix_.ensure_rowwise();
     }
     pub fn clear_scaling(&mut self) {
-        todo!()
+        self.unapply_scale();
+        self.clear_scale();
     }
     pub fn reset_scale(&mut self) {
         // Should allow user-supplied scale to be retained
@@ -267,13 +268,53 @@ impl HighsLp {
         self.scale_.row.clear();
     }
     pub fn apply_scale(&mut self) {
-        todo!()
+        // Ensure that any scaling is applied
+        if self.is_scaled_ {
+            // Already scaled - so check that there is scaling and return
+            debug_assert!(self.scale_.has_scaling);
+            return;
+        }
+        // No scaling currently applied
+        self.is_scaled_ = false;
+        if self.scale_.has_scaling {
+            for i_col in 0..self.num_col_ as usize {
+                self.col_lower_[i_col] /= self.scale_.col[i_col];
+                self.col_upper_[i_col] /= self.scale_.col[i_col];
+                self.col_cost_[i_col] *= self.scale_.col[i_col];
+            }
+            for i_row in 0..self.num_row_ as usize {
+                self.row_lower_[i_row] *= self.scale_.row[i_row];
+                self.row_upper_[i_row] *= self.scale_.row[i_row];
+            }
+            self.a_matrix_.apply_scale(&self.scale_);
+            self.is_scaled_ = true;
+        }
     }
     pub fn unapply_scale(&mut self) {
-        todo!()
+        // Ensure that any scaling is not applied
+        if !self.is_scaled_ {
+            return;
+        }
+        debug_assert!(self.scale_.has_scaling);
+        for i_col in 0..self.num_col_ as usize {
+            self.col_lower_[i_col] *= self.scale_.col[i_col];
+            self.col_upper_[i_col] *= self.scale_.col[i_col];
+            self.col_cost_[i_col] /= self.scale_.col[i_col];
+        }
+        for i_row in 0..self.num_row_ as usize {
+            self.row_lower_[i_row] /= self.scale_.row[i_row];
+            self.row_upper_[i_row] /= self.scale_.row[i_row];
+        }
+        self.a_matrix_.unapply_scale(&self.scale_);
+        self.is_scaled_ = false;
     }
+    /// `*this = std::move(lp)`: lp is left as a default HighsLp, as the
+    /// C++ move leaves it empty
     pub fn move_back_lp_and_unapply_scaling(&mut self, lp: &mut HighsLp) {
-        todo!()
+        debug_assert!(self.is_moved_);
+        *self = std::mem::take(lp);
+        self.unapply_scale();
+        debug_assert!(!self.is_moved_);
     }
     pub fn exact_resize(&mut self) {
         let num_col = self.num_col_ as usize;
@@ -316,7 +357,36 @@ impl HighsLp {
         todo!()
     }
     pub fn unapply_mods(&mut self) {
-        todo!()
+        // Restore any non-semi types
+        for k in 0..self.mods_.save_non_semi_variable_index.len() {
+            let i_col = self.mods_.save_non_semi_variable_index[k] as usize;
+            debug_assert!(
+                self.integrality_[i_col] == HighsVarType::kContinuous || self.integrality_[i_col] == HighsVarType::kInteger
+            );
+            self.integrality_[i_col] = if self.integrality_[i_col] == HighsVarType::kContinuous {
+                HighsVarType::kSemiContinuous
+            } else {
+                HighsVarType::kSemiInteger
+            };
+        }
+        // Restore any inconsistent semi variables
+        for k in 0..self.mods_.save_inconsistent_semi_variable_index.len() {
+            let i_col = self.mods_.save_inconsistent_semi_variable_index[k] as usize;
+            self.col_lower_[i_col] = self.mods_.save_inconsistent_semi_variable_lower_bound_value[k];
+            self.col_upper_[i_col] = self.mods_.save_inconsistent_semi_variable_upper_bound_value[k];
+            self.integrality_[i_col] = self.mods_.save_inconsistent_semi_variable_type[k];
+        }
+        // Restore any relaxed lower bounds
+        for k in 0..self.mods_.save_relaxed_semi_variable_lower_bound_index.len() {
+            let i_col = self.mods_.save_relaxed_semi_variable_lower_bound_index[k] as usize;
+            self.col_lower_[i_col] = self.mods_.save_relaxed_semi_variable_lower_bound_value[k];
+        }
+        // Restore any tightened upper bounds
+        for k in 0..self.mods_.save_tightened_semi_variable_upper_bound_index.len() {
+            let i_col = self.mods_.save_tightened_semi_variable_upper_bound_index[k] as usize;
+            self.col_upper_[i_col] = self.mods_.save_tightened_semi_variable_upper_bound_value[k];
+        }
+        self.mods_.clear();
     }
     pub fn clear_all_name_hash(&mut self) {
         self.col_hash_.clear();
@@ -506,7 +576,9 @@ impl HighsLp {
         status
     }
     pub fn assess(&mut self, options: &HighsOptions) -> HighsStatus {
-        todo!()
+        // Just in case it's not yet been done
+        self.set_matrix_dimensions();
+        crate::lp_data::highs_lp_utils::assess_lp(self, options)
     }
 
     pub fn clear(&mut self) {

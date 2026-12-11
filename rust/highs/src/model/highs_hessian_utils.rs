@@ -420,3 +420,83 @@ pub fn complete_hessian(full_dim: HighsInt, hessian: &mut HighsHessian) {
     hessian.dim_ = full_dim;
     debug_assert!(hessian.start_.len() as HighsInt == hessian.dim_ + 1);
 }
+
+pub fn ok_hessian_diagonal(
+    options: &crate::lp_data::highs_options::HighsOptions,
+    hessian: &mut crate::model::highs_hessian::HighsHessian,
+    sense: crate::lp_data::h_const::ObjSense,
+) -> bool {
+    use crate::lp_data::h_const::{kHighsInf, HighsLogType, ObjSense};
+    let mut min_diagonal_value = kHighsInf;
+    let mut max_diagonal_value = -kHighsInf;
+    let dim = if hessian.is_oracle() { hessian.oracle_.dim_ } else { hessian.dim_ };
+    let sense_sign = sense as crate::util::highs_int::HighsInt;
+    let mut num_illegal_diagonal_value: crate::util::highs_int::HighsInt = 0;
+    for i_col in 0..dim {
+        let diagonal_value = sense_sign as f64 * hessian.diag(i_col);
+        min_diagonal_value = if diagonal_value < min_diagonal_value { diagonal_value } else { min_diagonal_value };
+        max_diagonal_value = if max_diagonal_value < diagonal_value { diagonal_value } else { max_diagonal_value };
+        // Diagonal entries signed by sense must be non-negative
+        if diagonal_value < 0.0 {
+            num_illegal_diagonal_value += 1;
+        }
+    }
+    let _ = max_diagonal_value;
+    let certainly_not_positive_semidefinite = num_illegal_diagonal_value > 0;
+    if certainly_not_positive_semidefinite {
+        use crate::io::highs_io::{c_format_g, highs_log_user};
+        if sense == ObjSense::kMinimize {
+            highs_log_user(
+                &options.log_options,
+                HighsLogType::kError,
+                &format!(
+                    "Hessian has {} diagonal entries in [{}, 0) so is not positive semidefinite for minimization\n",
+                    num_illegal_diagonal_value,
+                    c_format_g(min_diagonal_value, 6)
+                ),
+            );
+        } else {
+            highs_log_user(
+                &options.log_options,
+                HighsLogType::kError,
+                &format!(
+                    "Hessian has {} diagonal entries in (0, {}] so is not negative semidefinite for maximization\n",
+                    num_illegal_diagonal_value,
+                    c_format_g(-min_diagonal_value, 6)
+                ),
+            );
+        }
+    }
+    !certainly_not_positive_semidefinite
+}
+
+pub fn user_scale_hessian(
+    hessian: &mut crate::model::highs_hessian::HighsHessian,
+    data: &mut crate::lp_data::h_struct::HighsUserScaleData,
+    apply: bool,
+) {
+    debug_assert!(!hessian.is_oracle());
+    if hessian.is_oracle() {
+        return;
+    }
+    data.num_infinite_hessian_values = 0;
+    if hessian.dim_ == 0 {
+        return;
+    }
+    let user_objective_scale = data.user_objective_scale;
+    let user_bound_scale = data.user_bound_scale;
+    if user_objective_scale == 0 && user_bound_scale == 0 {
+        return;
+    }
+    let objective_scale_value = 2.0f64.powi(user_objective_scale);
+    let bound_scale_value = 2.0f64.powi(-user_bound_scale);
+    for i_el in 0..hessian.start_[hessian.dim_ as usize] as usize {
+        let value = hessian.value_[i_el] * objective_scale_value * bound_scale_value;
+        if value.abs() > data.infinite_cost {
+            data.num_infinite_hessian_values += 1;
+        }
+        if apply {
+            hessian.value_[i_el] = value;
+        }
+    }
+}

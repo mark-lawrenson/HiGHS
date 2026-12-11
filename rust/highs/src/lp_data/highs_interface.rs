@@ -71,3 +71,604 @@ impl crate::lp_data::h_struct::HighsProfiling {
         self.initialized = false;
     }
 }
+
+use crate::highs_api::highs::Highs;
+use crate::io::highs_io::{c_format_g, highs_int_to_plural, highs_log_dev, highs_log_user};
+use crate::lp_data::h_const::*;
+use crate::lp_data::h_struct::{HighsBasis, HighsUserScaleData};
+use crate::lp_data::highs_status::HighsStatus;
+use crate::util::highs_int::HighsInt;
+
+impl Highs {
+    pub fn report_model_stats(&self) {
+        let lp = &self.model_.lp_;
+        let hessian = &self.model_.hessian_;
+        let log_options = &self.options_.log_options;
+        if !self.options_.output_flag {
+            return;
+        }
+        let mut num_integer: HighsInt = 0;
+        let mut num_binary: HighsInt = 0;
+        let mut num_semi_continuous: HighsInt = 0;
+        let mut num_semi_integer: HighsInt = 0;
+        for i_col in 0..lp.integrality_.len() {
+            match lp.integrality_[i_col] {
+                HighsVarType::kInteger => {
+                    num_integer += 1;
+                    if lp.col_lower_[i_col] == 0.0 && lp.col_upper_[i_col] == 1.0 {
+                        num_binary += 1;
+                    }
+                }
+                HighsVarType::kSemiContinuous => num_semi_continuous += 1,
+                HighsVarType::kSemiInteger => num_semi_integer += 1,
+                _ => {}
+            }
+        }
+        let non_continuous = num_integer + num_semi_continuous + num_semi_integer != 0;
+        let problem_type = if self.model_.is_qp() {
+            if non_continuous { "MIQP" } else { "QP" }
+        } else if non_continuous {
+            "MIP"
+        } else {
+            "LP"
+        };
+        let a_num_nz = lp.a_matrix_.num_nz();
+        let q_num_nz = if hessian.dim_ > 0 { hessian.num_nz() } else { 0 };
+        if self.options_.log_dev_level != 0 {
+            highs_log_dev(log_options, HighsLogType::kInfo, &format!("{:<4}      : {}\n", problem_type, lp.model_name_));
+            highs_log_dev(log_options, HighsLogType::kInfo, &format!("Rows      : {}\n", lp.num_row_));
+            highs_log_dev(log_options, HighsLogType::kInfo, &format!("Cols      : {}\n", lp.num_col_));
+            if q_num_nz != 0 {
+                highs_log_dev(log_options, HighsLogType::kInfo, &format!("Matrix Nz : {}\n", a_num_nz));
+                highs_log_dev(log_options, HighsLogType::kInfo, &format!("Hessian Nz: {}\n", q_num_nz));
+            } else {
+                highs_log_dev(log_options, HighsLogType::kInfo, &format!("Nonzeros  : {}\n", a_num_nz));
+            }
+            if num_integer != 0 {
+                highs_log_dev(
+                    log_options,
+                    HighsLogType::kInfo,
+                    &format!("Integer   : {} ({} binary)\n", num_integer, num_binary),
+                );
+            }
+            if num_semi_continuous != 0 {
+                highs_log_dev(log_options, HighsLogType::kInfo, &format!("SemiConts : {}\n", num_semi_continuous));
+            }
+            if num_semi_integer != 0 {
+                highs_log_dev(log_options, HighsLogType::kInfo, &format!("SemiInt   : {}\n", num_semi_integer));
+            }
+        } else {
+            let mut stats_line = problem_type.to_string();
+            if !lp.model_name_.is_empty() {
+                stats_line += &format!(" {}", lp.model_name_);
+            }
+            stats_line += &format!(
+                " has {} row{}; {} col{}",
+                lp.num_row_,
+                highs_int_to_plural(lp.num_row_, false),
+                lp.num_col_,
+                highs_int_to_plural(lp.num_col_, false)
+            );
+            if q_num_nz != 0 {
+                stats_line += &format!("; {} matrix nonzero{}", a_num_nz, highs_int_to_plural(a_num_nz, false));
+                stats_line += &format!("; {} Hessian nonzero{}", q_num_nz, highs_int_to_plural(q_num_nz, false));
+            } else {
+                stats_line += &format!("; {} nonzero{}", a_num_nz, highs_int_to_plural(a_num_nz, false));
+            }
+            if hessian.is_oracle() {
+                stats_line += "; Hessian as oracle";
+            }
+            if num_integer != 0 {
+                stats_line += &format!(
+                    "; {} integer variable{} ({} binary)",
+                    num_integer,
+                    highs_int_to_plural(num_integer, false),
+                    num_binary
+                );
+            }
+            if num_semi_continuous != 0 {
+                stats_line += &format!(
+                    "; {} semi-continuous variable{}",
+                    num_semi_continuous,
+                    highs_int_to_plural(num_semi_continuous, false)
+                );
+            }
+            if num_semi_integer != 0 {
+                stats_line +=
+                    &format!("; {} semi-integer variable{}", num_semi_integer, highs_int_to_plural(num_semi_integer, false));
+            }
+            highs_log_user(log_options, HighsLogType::kInfo, &format!("{}\n", stats_line));
+        }
+    }
+
+    pub fn basis_for_solution(&mut self) -> HighsStatus {
+        let lp = &self.model_.lp_;
+        debug_assert!(!lp.is_mip() || self.options_.solve_relaxation);
+        debug_assert!(self.solution_.value_valid);
+        self.invalidate_basis();
+        let lp = &self.model_.lp_;
+        let tol = self.options_.primal_feasibility_tolerance;
+        let mut num_basic: HighsInt = 0;
+        let mut basis = HighsBasis::default();
+        for i_col in 0..lp.num_col_ as usize {
+            if (lp.col_lower_[i_col] - self.solution_.col_value[i_col]).abs() <= tol {
+                basis.col_status.push(HighsBasisStatus::kLower);
+            } else if (lp.col_upper_[i_col] - self.solution_.col_value[i_col]).abs() <= tol {
+                basis.col_status.push(HighsBasisStatus::kUpper);
+            } else {
+                num_basic += 1;
+                basis.col_status.push(HighsBasisStatus::kBasic);
+            }
+        }
+        let num_basic_col = num_basic;
+        for i_row in 0..lp.num_row_ as usize {
+            if (lp.row_lower_[i_row] - self.solution_.row_value[i_row]).abs() <= tol {
+                basis.row_status.push(HighsBasisStatus::kLower);
+            } else if (lp.row_upper_[i_row] - self.solution_.row_value[i_row]).abs() <= tol {
+                basis.row_status.push(HighsBasisStatus::kUpper);
+            } else {
+                num_basic += 1;
+                basis.row_status.push(HighsBasisStatus::kBasic);
+            }
+        }
+        let num_basic_row = num_basic - num_basic_col;
+        highs_log_dev(
+            &self.options_.log_options,
+            HighsLogType::kInfo,
+            &format!(
+                "LP has {} rows and solution yields {} possible basic variables ({} / {}; {} / {})\n",
+                lp.num_row_, num_basic, num_basic_col, lp.num_col_, num_basic_row, lp.num_row_
+            ),
+        );
+        self.set_basis(&basis, "")
+    }
+
+    pub fn zero_iteration_counts(&mut self) {
+        self.info_.simplex_iteration_count = 0;
+        self.info_.ipm_iteration_count = 0;
+        self.info_.crossover_iteration_count = 0;
+        self.info_.pdlp_iteration_count = 0;
+        self.info_.qp_iteration_count = 0;
+    }
+
+    /// `callLpKktCheck(lp, message)`: lp may be the incumbent LP or
+    /// presolve's reduced LP, so it is passed as a pointer
+    pub fn call_lp_kkt_check(&mut self, lp: *const crate::lp_data::highs_lp::HighsLp, message: &str) {
+        // SAFETY: lp points at self.model_.lp_ or presolve_'s reduced LP,
+        // neither of which lp_kkt_check modifies
+        let lp = unsafe { &*lp };
+        crate::lp_data::highs_solution::lp_kkt_check(
+            &mut self.model_status_,
+            &mut self.info_,
+            lp,
+            &self.solution_,
+            &self.basis_,
+            &self.options_,
+            message,
+        );
+    }
+
+    pub fn handle_inf_cost(&mut self) -> HighsStatus {
+        let log_options = &self.options_.log_options;
+        let lp = &mut self.model_.lp_;
+        if !lp.has_infinite_cost_ {
+            return HighsStatus::kOk;
+        }
+        let inf_cost = self.options_.infinite_cost;
+        for k in 0..2 {
+            // Pass twice: first checking that infinite costs can be handled,
+            // then handling them, so that model is unmodified if infinite
+            // costs cannot be handled
+            for i_col in 0..lp.num_col_ as usize {
+                let cost = lp.col_cost_[i_col];
+                if cost > -inf_cost && cost < inf_cost {
+                    continue;
+                }
+                let mut lower = lp.col_lower_[i_col];
+                let mut upper = lp.col_upper_[i_col];
+                if lp.is_mip() && lp.integrality_[i_col] == HighsVarType::kInteger {
+                    lower = lower.ceil();
+                    upper = upper.floor();
+                }
+                let error = |what: &str, bound_name: &str, bound: f64| {
+                    highs_log_user(
+                        log_options,
+                        HighsLogType::kError,
+                        &format!(
+                            "Cannot {} with a cost on variable {} of {} and {} bound of {}\n",
+                            what,
+                            i_col,
+                            c_format_g(cost, 6),
+                            bound_name,
+                            c_format_g(bound, 6)
+                        ),
+                    );
+                };
+                if cost <= -inf_cost {
+                    if lp.sense_ == ObjSense::kMinimize {
+                        // Minimizing with -inf cost so try to fix at upper bound
+                        if upper < kHighsInf {
+                            if k != 0 {
+                                lp.col_lower_[i_col] = upper;
+                            }
+                        } else {
+                            error("minimize", "upper", upper);
+                            return HighsStatus::kError;
+                        }
+                    } else if lower > -kHighsInf {
+                        // Maximizing with -inf cost so try to fix at lower bound
+                        if k != 0 {
+                            lp.col_upper_[i_col] = lower;
+                        }
+                    } else {
+                        error("maximize", "lower", lower);
+                        return HighsStatus::kError;
+                    }
+                } else if lp.sense_ == ObjSense::kMinimize {
+                    // Minimizing with inf cost so try to fix at lower bound
+                    if lower > -kHighsInf {
+                        if k != 0 {
+                            lp.col_upper_[i_col] = lower;
+                        }
+                    } else {
+                        error("minimize", "lower", lower);
+                        return HighsStatus::kError;
+                    }
+                } else if upper < kHighsInf {
+                    // Maximizing with inf cost so try to fix at upper bound
+                    if k != 0 {
+                        lp.col_lower_[i_col] = upper;
+                    }
+                } else {
+                    error("maximize", "upper", upper);
+                    return HighsStatus::kError;
+                }
+                if k != 0 {
+                    lp.mods_.save_inf_cost_variable_index.push(i_col as HighsInt);
+                    lp.mods_.save_inf_cost_variable_cost.push(cost);
+                    lp.mods_.save_inf_cost_variable_lower.push(lower);
+                    lp.mods_.save_inf_cost_variable_upper.push(upper);
+                    lp.col_cost_[i_col] = 0.0;
+                }
+            }
+        }
+        // Infinite costs have been removed, but their presence in the
+        // original model is known from mods.save_inf_cost_variable_*
+        lp.has_infinite_cost_ = false;
+        HighsStatus::kOk
+    }
+
+    pub fn restore_inf_cost(&mut self, return_status: &mut HighsStatus) {
+        let lp = &mut self.model_.lp_;
+        let basis = &mut self.basis_;
+        let num_inf_cost = lp.mods_.save_inf_cost_variable_index.len();
+        if num_inf_cost == 0 {
+            return;
+        }
+        for ix in 0..num_inf_cost {
+            let i_col = lp.mods_.save_inf_cost_variable_index[ix] as usize;
+            let cost = lp.mods_.save_inf_cost_variable_cost[ix];
+            let lower = lp.mods_.save_inf_cost_variable_lower[ix];
+            let upper = lp.mods_.save_inf_cost_variable_upper[ix];
+            let value = if self.solution_.value_valid { self.solution_.col_value[i_col] } else { 0.0 };
+            if basis.valid {
+                debug_assert!(basis.col_status[i_col] != HighsBasisStatus::kBasic);
+                basis.col_status[i_col] =
+                    if lp.col_lower_[i_col] == lower { HighsBasisStatus::kLower } else { HighsBasisStatus::kUpper };
+            }
+            debug_assert!(lp.col_cost_[i_col] == 0.0);
+            if value != 0.0 {
+                self.info_.objective_function_value += value * cost;
+            }
+            lp.col_cost_[i_col] = cost;
+            lp.col_lower_[i_col] = lower;
+            lp.col_upper_[i_col] = upper;
+        }
+        // Infinite costs have been reintroduced, so reset to true the flag
+        // that was set false in handle_inf_cost
+        lp.has_infinite_cost_ = true;
+        if self.model_status_ == HighsModelStatus::kInfeasible {
+            // Model is infeasible with the infinite cost variables fixed at
+            // appropriate values, so model status cannot be determined
+            self.model_status_ = HighsModelStatus::kUnknown;
+            self.set_highs_model_status_and_clear_solution_and_basis(self.model_status_);
+            *return_status = crate::lp_data::highs_model_utils::highs_status_from_highs_model_status(self.model_status_);
+        }
+    }
+
+    pub fn user_scale(&mut self, data: &mut HighsUserScaleData) -> HighsStatus {
+        if self.options_.user_objective_scale == 0 && self.options_.user_bound_scale == 0 {
+            return HighsStatus::kOk;
+        }
+        if self.model_.hessian_.is_oracle() {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kWarning,
+                "Hessian is represented via an oracle, so user scaling cannot be applied\n",
+            );
+            return HighsStatus::kWarning;
+        }
+        crate::lp_data::highs_lp_utils::initialise_user_scale_data(&self.options_, data);
+        if self.user_scale_model(data) == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.user_scale_solution(data, false);
+        data.applied = true;
+        HighsStatus::kOk
+    }
+
+    pub fn user_unscale(&mut self, data: &mut HighsUserScaleData) -> HighsStatus {
+        if !data.applied {
+            return HighsStatus::kOk;
+        }
+        let mut status = HighsStatus::kOk;
+        // Flip the scaling sign
+        data.user_objective_scale *= -1;
+        data.user_bound_scale *= -1;
+        let mut unscale_status = self.user_scale_model(data);
+        if unscale_status == HighsStatus::kError {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                "Unexpected error removing user scaling from the incumbent model\n",
+            );
+            debug_assert!(unscale_status != HighsStatus::kError);
+        }
+        let update_kkt = true;
+        unscale_status = self.user_scale_solution(data, update_kkt);
+        highs_log_user(
+            &self.options_.log_options,
+            HighsLogType::kInfo,
+            &format!(
+                "After solving the user-scaled model, the unscaled solution has objective value {}\n",
+                c_format_g(self.info_.objective_function_value, 12)
+            ),
+        );
+        if self.model_status_ == HighsModelStatus::kOptimal && unscale_status != HighsStatus::kOk {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kWarning,
+                "User scaled problem solved to optimality, but unscaled solution does not satisfy feasibility and optimality tolerances\n",
+            );
+            status = HighsStatus::kWarning;
+        }
+        status
+    }
+
+    pub fn user_scale_model(&mut self, data: &mut HighsUserScaleData) -> HighsStatus {
+        use crate::lp_data::highs_lp_utils::{user_scale_lp, user_scale_status};
+        use crate::model::highs_hessian_utils::user_scale_hessian;
+        user_scale_lp(&mut self.model_.lp_, data, false);
+        user_scale_hessian(&mut self.model_.hessian_, data, false);
+        let return_status = user_scale_status(&self.options_.log_options, data);
+        if return_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        user_scale_lp(&mut self.model_.lp_, data, true);
+        user_scale_hessian(&mut self.model_.hessian_, data, true);
+        return_status
+    }
+
+    pub fn user_scale_solution(&mut self, data: &mut HighsUserScaleData, update_kkt: bool) -> HighsStatus {
+        let return_status = HighsStatus::kOk;
+        if data.user_objective_scale == 0 && data.user_bound_scale == 0 {
+            return HighsStatus::kOk;
+        }
+        let objective_scale_value = 2.0f64.powf(data.user_objective_scale as f64);
+        let bound_scale_value = 2.0f64.powf(data.user_bound_scale as f64);
+        let lp = &self.model_.lp_;
+        let has_integrality = !lp.integrality_.is_empty();
+        if self.info_.primal_solution_status != kSolutionStatusNone && data.user_bound_scale != 0 {
+            for i_col in 0..lp.num_col_ as usize {
+                if has_integrality && lp.integrality_[i_col] != HighsVarType::kContinuous {
+                    continue;
+                }
+                self.solution_.col_value[i_col] *= bound_scale_value;
+            }
+            for i_row in 0..lp.num_row_ as usize {
+                self.solution_.row_value[i_row] *= bound_scale_value;
+            }
+        }
+        if self.info_.dual_solution_status != kSolutionStatusNone && data.user_objective_scale != 0 {
+            for i_col in 0..lp.num_col_ as usize {
+                self.solution_.col_dual[i_col] *= objective_scale_value;
+            }
+            for i_row in 0..lp.num_row_ as usize {
+                self.solution_.row_dual[i_row] *= objective_scale_value;
+            }
+        }
+        if !update_kkt {
+            return return_status;
+        }
+        self.info_.objective_function_value *= bound_scale_value * objective_scale_value;
+        if has_integrality {
+            self.info_.mip_dual_bound *= bound_scale_value * objective_scale_value;
+        }
+        // Check primal feasibility using the tolerance used when the
+        // model was solved
+        let saved_primal_feasibility_tolerance = self.options_.primal_feasibility_tolerance;
+        if self.model_.is_mip() && !self.options_.solve_relaxation {
+            self.options_.primal_feasibility_tolerance = self.options_.get_mip_primal_feasibility_tolerance();
+        }
+        crate::lp_data::highs_solution::get_kkt_failures(
+            &self.options_,
+            &self.model_,
+            &self.solution_,
+            &self.basis_,
+            &mut self.info_,
+            None,
+            false,
+        );
+        self.options_.primal_feasibility_tolerance = saved_primal_feasibility_tolerance;
+        if crate::lp_data::highs_solution::report_kkt_failures(
+            &self.model_.lp_,
+            &self.options_,
+            &self.info_,
+            "After removing user scaling",
+        ) {
+            HighsStatus::kWarning
+        } else {
+            return_status
+        }
+    }
+
+    pub fn processed_bounds_finds_infeasibility(&mut self) -> bool {
+        let log_options = self.options_.log_options.clone();
+        let primal_feasibility_tolerance = self.options_.primal_feasibility_tolerance;
+        let mip_feasibility_tolerance = self.options_.mip_feasibility_tolerance;
+        let solve_relaxation = self.options_.solve_relaxation;
+        let lp = &mut self.model_.lp_;
+
+        let mut num_true_infeasible_bound: HighsInt = 0;
+        let mut num_ok_infeasible_bound: HighsInt = 0;
+        let has_integrality = !lp.integrality_.is_empty();
+        let mut performed_inward_integer_rounding = false;
+        let g = |v: f64| c_format_g(v, 6);
+        let mut infeasible_bound_ok = |type_: &str,
+                                       i_x: usize,
+                                       lower: &mut f64,
+                                       upper: &mut f64,
+                                       performed_inward_integer_rounding: bool|
+         -> bool {
+            let range = *upper - *lower;
+            debug_assert!(range < 0.0);
+            if range >= 0.0 {
+                return true;
+            }
+            if range > -primal_feasibility_tolerance {
+                num_ok_infeasible_bound += 1;
+                let report = num_ok_infeasible_bound <= 10;
+                let integer_lower = *lower == (*lower + 0.5).floor();
+                let integer_upper = *upper == (*upper + 0.5).floor();
+                debug_assert!(!integer_lower || !integer_upper);
+                if integer_lower {
+                    if report {
+                        highs_log_user(
+                            &log_options,
+                            HighsLogType::kInfo,
+                            &format!(
+                                "{} {} bounds [{}, {}] have infeasibility = {} so set upper bound to {}\n",
+                                type_,
+                                i_x,
+                                g(*lower),
+                                g(*upper),
+                                g(range),
+                                g(*lower)
+                            ),
+                        );
+                    }
+                    *upper = *lower;
+                } else if integer_upper {
+                    if report {
+                        highs_log_user(
+                            &log_options,
+                            HighsLogType::kInfo,
+                            &format!(
+                                "{} {} bounds [{}, {}] have infeasibility = {} so set lower bound to {}\n",
+                                type_,
+                                i_x,
+                                g(*lower),
+                                g(*upper),
+                                g(range),
+                                g(*upper)
+                            ),
+                        );
+                    }
+                    *lower = *upper;
+                } else {
+                    let mid = 0.5 * (*lower + *upper);
+                    if report {
+                        highs_log_user(
+                            &log_options,
+                            HighsLogType::kInfo,
+                            &format!(
+                                "{} {} bounds [{}, {}] have infeasibility = {} so set both bounds to {}\n",
+                                type_,
+                                i_x,
+                                g(*lower),
+                                g(*upper),
+                                g(range),
+                                g(mid)
+                            ),
+                        );
+                    }
+                    *lower = mid;
+                    *upper = mid;
+                }
+                return true;
+            }
+            num_true_infeasible_bound += 1;
+            if num_true_infeasible_bound <= 10 {
+                highs_log_user(
+                    &log_options,
+                    HighsLogType::kInfo,
+                    &format!(
+                        "{} {} bounds [{}, {}] have excessive infeasibility = {}{}\n",
+                        type_,
+                        i_x,
+                        g(*lower),
+                        g(*upper),
+                        g(range),
+                        if performed_inward_integer_rounding { " after inward integer rounding" } else { "" }
+                    ),
+                );
+            }
+            false
+        };
+
+        let perform_inward_integer_rounding = !solve_relaxation;
+        for i_col in 0..lp.num_col_ as usize {
+            performed_inward_integer_rounding = false;
+            let mut lower = lp.col_lower_[i_col];
+            let mut upper = lp.col_upper_[i_col];
+            if has_integrality {
+                // Semi-variables cannot have inconsistent bounds
+                if lp.integrality_[i_col] == HighsVarType::kSemiContinuous
+                    || lp.integrality_[i_col] == HighsVarType::kSemiInteger
+                {
+                    continue;
+                }
+                if perform_inward_integer_rounding && lp.integrality_[i_col] == HighsVarType::kInteger {
+                    let feastol = mip_feasibility_tolerance;
+                    let integer_lower = (lower - feastol).ceil();
+                    let integer_upper = (upper + feastol).floor();
+                    debug_assert!(integer_lower >= lower - feastol);
+                    debug_assert!(integer_upper <= upper + feastol);
+                    performed_inward_integer_rounding = integer_lower > lower || integer_upper < upper;
+                    lower = integer_lower;
+                    upper = integer_upper;
+                }
+            }
+            if lower > upper
+                && infeasible_bound_ok("Column", i_col, &mut lower, &mut upper, performed_inward_integer_rounding)
+            {
+                lp.col_lower_[i_col] = lower;
+                lp.col_upper_[i_col] = upper;
+            }
+        }
+        performed_inward_integer_rounding = false;
+        for i_row in 0..lp.num_row_ as usize {
+            if lp.row_lower_[i_row] > lp.row_upper_[i_row] {
+                let (mut lower, mut upper) = (lp.row_lower_[i_row], lp.row_upper_[i_row]);
+                infeasible_bound_ok("Row", i_row, &mut lower, &mut upper, performed_inward_integer_rounding);
+                lp.row_lower_[i_row] = lower;
+                lp.row_upper_[i_row] = upper;
+            }
+        }
+        if num_ok_infeasible_bound > 0 {
+            highs_log_user(
+                &log_options,
+                HighsLogType::kInfo,
+                &format!("Model has {} small inconsistent bound(s): rectified\n", num_ok_infeasible_bound),
+            );
+        }
+        if num_true_infeasible_bound > 0 {
+            highs_log_user(
+                &log_options,
+                HighsLogType::kInfo,
+                &format!("Model has {} significant inconsistent bound(s): infeasible\n", num_true_infeasible_bound),
+            );
+        }
+        num_true_infeasible_bound > 0
+    }
+}

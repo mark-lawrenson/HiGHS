@@ -677,7 +677,73 @@ impl Highs {
     }
 
     pub fn run(&mut self) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut status = HighsStatus::kOk;
+        if !self.options_.read_solution_file.is_empty() {
+            let f = self.options_.read_solution_file.clone();
+            status = self.read_solution(&f, kSolutionStyleRaw);
+        }
+        if !self.options_.read_basis_file.is_empty() {
+            let f = self.options_.read_basis_file.clone();
+            status = self.read_basis(&f);
+        }
+        if !self.options_.write_model_file.is_empty() {
+            let f = self.options_.write_model_file.clone();
+            status = self.write_model(&f);
+        }
+        if status != HighsStatus::kOk {
+            return status;
+        }
+        // Report on the incumbent model
+        self.report_model_stats();
+        // Possibly apply user-defined scaling to the incumbent model and
+        // solution
+        let mut user_scale_data = HighsUserScaleData::default();
+        if self.user_scale(&mut user_scale_data) == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        // Ensure that the LP is column-wise
+        self.model_.lp_.a_matrix_.ensure_colwise();
+        crate::lp_data::highs_solve::assess_excessive_objective_bound_scaling(
+            &self.options_,
+            &self.model_,
+            &mut user_scale_data,
+        );
+        // Check the model is valid
+        status = self.model_.assess(&self.options_);
+        if status != HighsStatus::kOk {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!("Highs::run: model_.assess returns status {}\n", self.highs_status_to_string(status)),
+            );
+            self.user_unscale(&mut user_scale_data);
+            return HighsStatus::kError;
+        }
+        status = self.optimize_highs();
+        // Possibly remove any user scaling from the incumbent model
+        let unscale_status = self.user_unscale(&mut user_scale_data);
+        if status == HighsStatus::kError {
+            return status;
+        }
+        if unscale_status == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        self.run_data_.valid = true;
+        if !self.options_.write_iis_model_file.is_empty() {
+            let f = self.options_.write_iis_model_file.clone();
+            status = self.write_iis_model(&f);
+        }
+        if !self.options_.solution_file.is_empty() {
+            let f = self.options_.solution_file.clone();
+            let style = self.options_.write_solution_style;
+            status = self.write_solution(&f, style);
+        }
+        if !self.options_.write_basis_file.is_empty() {
+            let f = self.options_.write_basis_file.clone();
+            status = self.write_basis(&f);
+        }
+        status
     }
 
     pub fn postsolve(&mut self, solution: &HighsSolution) -> HighsStatus {
@@ -1583,7 +1649,13 @@ impl Highs {
         todo!()
     }
 
+    /// Only the return without sub-solver profiling is ported; the
+    /// report (HighsInterface.cpp) is still to do
     pub fn report_profiling(&self) {
+        // SAFETY: called while profiling_ points at the caller's profiling
+        if !unsafe { (*self.profiling_).sub_solver_ } {
+            return;
+        }
         todo!()
     }
 
@@ -1600,15 +1672,36 @@ impl Highs {
     }
 
     pub fn highs_status_to_string(&self, status: HighsStatus) -> String {
-        todo!()
+        #[allow(unreachable_patterns)]
+        match status {
+            HighsStatus::kOk => "Ok",
+            HighsStatus::kWarning => "Warning",
+            HighsStatus::kError => "Error",
+            _ => "Unrecognised Highs status",
+        }
+        .to_string()
     }
 
     pub fn presolve_status_to_string(&self, presolve_status: HighsPresolveStatus) -> String {
-        todo!()
+        #[allow(unreachable_patterns)]
+        match presolve_status {
+            HighsPresolveStatus::kNotPresolved => "Not presolved",
+            HighsPresolveStatus::kNotReduced => "Not reduced",
+            HighsPresolveStatus::kInfeasible => "Infeasible",
+            HighsPresolveStatus::kUnboundedOrInfeasible => "Unbounded or infeasible",
+            HighsPresolveStatus::kReduced => "Reduced",
+            HighsPresolveStatus::kReducedToEmpty => "Reduced to empty",
+            HighsPresolveStatus::kTimeout => "Timeout",
+            HighsPresolveStatus::kOutOfMemory => "Memory allocation error",
+            HighsPresolveStatus::kException => "Exception error",
+            HighsPresolveStatus::kMatrixValueError => "Matrix value error",
+            _ => "Unrecognised presolve status",
+        }
+        .to_string()
     }
 
     pub fn model_status_to_string(&self, model_status: HighsModelStatus) -> String {
-        todo!()
+        crate::lp_data::highs_model_utils::util_model_status_to_string(model_status)
     }
 
     pub fn solution_status_to_string(&self, solution_status: HighsInt) -> String {
@@ -1624,11 +1717,53 @@ impl Highs {
     }
 
     pub fn presolve_rule_type_to_string(&self, presolve_rule: HighsInt) -> String {
-        todo!()
+        crate::lp_data::highs_model_utils::util_presolve_rule_type_to_string(presolve_rule)
     }
 
     pub fn initialize_multi_threading(&mut self) -> HighsStatus {
-        todo!()
+        crate::parallel::highs_parallel::initialize_scheduler(self.options_.threads);
+        self.max_threads_ = crate::parallel::highs_parallel::num_threads();
+        let log_options = &self.options_.log_options;
+        // available_core_count() is slow: only call it when it is logged
+        if self.options_.output_flag && self.options_.log_dev_level != 0 {
+            let available_cores = crate::parallel::highs_task_executor::available_core_count() as i32;
+            highs_log_dev(
+                log_options,
+                HighsLogType::kInfo,
+                &format!(
+                    "Scheduler initialized: {} threads (physical cores: {})\n",
+                    self.max_threads_, available_cores
+                ),
+            );
+            if self.max_threads_ > available_cores {
+                highs_log_dev(
+                    log_options,
+                    HighsLogType::kWarning,
+                    &format!(
+                        "Thread count ({}) exceeds physical cores ({}); consider reducing threads or calling Highs::resetThreadScheduler()\n",
+                        self.max_threads_, available_cores
+                    ),
+                );
+            }
+        }
+        if self.options_.threads != 0 && self.max_threads_ != self.options_.threads {
+            highs_log_user(
+                log_options,
+                HighsLogType::kError,
+                &format!(
+                    "Option 'threads' is set to {} but the scheduler has already been initialized to use {} threads. The previous scheduler instance can be destroyed by calling Highs::resetThreadScheduler().\n",
+                    self.options_.threads, self.max_threads_
+                ),
+            );
+            return HighsStatus::kError;
+        }
+        if self.max_threads_ <= 0 {
+            highs_log_dev(log_options, HighsLogType::kError, &format!("max_threads() returns {}\n", self.max_threads_));
+            debug_assert!(self.max_threads_ > 0);
+            return HighsStatus::kError;
+        }
+        highs_log_dev(log_options, HighsLogType::kDetailed, &format!("Running with {} thread(s)\n", self.max_threads_));
+        HighsStatus::kOk
     }
 
     pub fn reset_thread_scheduler(blocking: bool) {
@@ -1742,19 +1877,52 @@ impl Highs {
     }
 
     pub fn optimize_highs(&mut self) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if !self.multi_linear_objective_.is_empty() {
+            self.multiobjective_solve()
+        } else {
+            self.optimize_model()
+        }
     }
 
     pub fn optimize_lp(&mut self) -> HighsStatus {
-        todo!()
+        self.log_header();
+        debug_assert!(!self.model_.is_qp());
+        debug_assert!(!self.model_.lp_.has_semi_variables());
+        debug_assert!(self.multi_linear_objective_.is_empty());
+        self.optimize_model_try_catch()
     }
 
     pub fn optimize_model(&mut self) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut status = self.initialize_multi_threading();
+        if status != HighsStatus::kOk {
+            return status;
+        }
+        let already_profiling = !self.profiling_.is_null();
+        let mut profiling = HighsProfiling::default();
+        if !already_profiling {
+            self.initialize_profiling(&mut profiling);
+        }
+        status = self.optimize_model_try_catch();
+        if !already_profiling {
+            self.report_profiling();
+            self.clear_profiling();
+        }
+        status
     }
 
+    /// The C++ catches exceptions from calledOptimizeModel; the Rust
+    /// solvers do not throw, so this calls it.
     pub fn optimize_model_try_catch(&mut self) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut context = OptimizeModelContext::default();
+        let status = self.called_optimize_model(&mut context);
+        // The C++ undoes context.options_undo when context is destroyed
+        if let Some(level) = context.saved_highs_debug_level {
+            self.options_.highs_debug_level = level;
+        }
+        status
     }
 
     pub fn get_simplex_stats(&self) -> &HighsSimplexStats {
@@ -2174,4 +2342,1262 @@ pub fn highs_githash() -> &'static str {
 }
 pub fn highs_compilation_date() -> &'static str {
     todo!()
+}
+
+// ---- optimizeModel and its phases (Highs.cpp 41-80, 1436-2500, 4296-4460, 4694-4760, 5063-5380) ----
+
+/// State shared by the phases of optimizeModelLp
+#[derive(Clone, Debug)]
+pub struct LpState {
+    pub possibly_use_log_dev_level_2: bool,
+    pub use_log_dev_level: HighsInt,
+    pub use_output_flag: bool,
+    pub solver_will_use_basis: bool,
+    pub may_require_basis_postsolve: bool,
+    pub no_incumbent_lp_solution_or_basis: bool,
+    /// Pivot threshold resulting from solving the presolved LP with
+    /// simplex: illegal value unless updated
+    pub factor_pivot_threshold: f64,
+    pub presolved_lp_pdlp_iteration_count: HighsInt,
+    pub postsolve_recovered_basis: bool,
+    pub initial_time: f64,
+    pub presolve_time: f64,
+    pub solve_presolved_lp_time: f64,
+    pub postsolve_time: f64,
+    pub solve_original_lp_time: f64,
+    pub postsolve_iteration_count: HighsInt,
+}
+
+impl Default for LpState {
+    fn default() -> Self {
+        LpState {
+            possibly_use_log_dev_level_2: false,
+            use_log_dev_level: 0,
+            use_output_flag: false,
+            solver_will_use_basis: false,
+            may_require_basis_postsolve: false,
+            no_incumbent_lp_solution_or_basis: false,
+            factor_pivot_threshold: -1.0,
+            presolved_lp_pdlp_iteration_count: 0,
+            postsolve_recovered_basis: false,
+            initial_time: -1.0,
+            presolve_time: -1.0,
+            solve_presolved_lp_time: -1.0,
+            postsolve_time: -1.0,
+            solve_original_lp_time: -1.0,
+            postsolve_iteration_count: -1,
+        }
+    }
+}
+
+/// State shared by the phases of calledOptimizeModel. The C++ records
+/// option changes that last to the end of the optimization in a
+/// HighsUndoStack; the only one is highs_debug_level, saved here and
+/// restored by `optimize_model_try_catch` as the C++ destructor does.
+#[derive(Clone, Debug)]
+pub struct OptimizeModelContext {
+    pub min_highs_debug_level: HighsInt,
+    pub undo_mods: bool,
+    pub status: HighsStatus,
+    pub saved_highs_debug_level: Option<HighsInt>,
+    pub lp_state: LpState,
+}
+
+impl Default for OptimizeModelContext {
+    fn default() -> Self {
+        OptimizeModelContext {
+            min_highs_debug_level: kHighsDebugLevelMin,
+            undo_mods: false,
+            status: HighsStatus::kOk,
+            saved_highs_debug_level: None,
+            lp_state: LpState::default(),
+        }
+    }
+}
+
+impl Highs {
+    pub fn exact_resize_model(&mut self) {
+        self.model_.lp_.exact_resize();
+        self.model_.hessian_.exact_resize();
+    }
+
+    pub fn set_highs_model_status_and_clear_solution_and_basis(&mut self, model_status: HighsModelStatus) {
+        self.model_status_ = model_status;
+        self.invalidate_solution();
+        self.invalidate_basis();
+        self.info_.valid = true;
+    }
+
+    /// Checks the options, calls presolve and postsolve if needed. LP
+    /// solvers are called with call_solve_lp
+    pub fn called_optimize_model(&mut self, context: &mut OptimizeModelContext) -> HighsStatus {
+        self.log_header();
+        if self.optimize_model_pre_checks(context) {
+            return context.status;
+        }
+        if self.optimize_model_apply_mods(context) {
+            return context.status;
+        }
+        if self.optimize_model_complete_solution(context) {
+            return context.status;
+        }
+        self.optimize_model_running_ = true;
+        if !self.optimize_model_prepare(context) {
+            if self.model_.is_qp() {
+                self.optimize_model_qp(context);
+            } else if self.model_.is_mip() {
+                self.optimize_model_mip(context);
+            } else {
+                self.optimize_model_lp(context);
+            }
+        }
+        self.return_from_optimize_model(context)
+    }
+
+    pub fn optimize_model_pre_checks(&mut self, context: &mut OptimizeModelContext) -> bool {
+        if self.optimize_model_running_ {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                "Highs::optimizeModel() called while it is running\n",
+            );
+            context.status = HighsStatus::kError;
+            return true;
+        }
+        context.min_highs_debug_level = kHighsDebugLevelMin;
+        if self.options_.highs_debug_level < context.min_highs_debug_level {
+            context.saved_highs_debug_level = Some(self.options_.highs_debug_level);
+            self.options_.highs_debug_level = context.min_highs_debug_level;
+        }
+        self.model_.lp_.clear_all_name_hash();
+        if !self.options_.use_warm_start {
+            self.clear_solver();
+        }
+        if self.ekk_instance_.status_.has_nla {
+            debug_assert!(self.ekk_instance_.lp_factor_row_compatible_with(self.model_.lp_.num_row_));
+        }
+        self.exact_resize_model();
+        debug_assert!(self.model_.clone().assess(&self.options_) == HighsStatus::kOk);
+        context.status = HighsStatus::kOk;
+        false
+    }
+
+    pub fn optimize_model_apply_mods(&mut self, context: &mut OptimizeModelContext) -> bool {
+        context.undo_mods = false;
+        if self.model_mods_applied_ {
+            debug_assert!(!self.model_.lp_.has_infinite_cost_);
+            context.status = HighsStatus::kOk;
+            return false;
+        }
+        self.model_.lp_.mods_.clear();
+        if self.model_.lp_.has_infinite_cost_ {
+            debug_assert!(self.model_.lp_.has_infinite_cost(self.options_.infinite_cost));
+            let inf_cost_status = self.handle_inf_cost();
+            if inf_cost_status != HighsStatus::kOk {
+                debug_assert!(inf_cost_status == HighsStatus::kError);
+                return self.return_from_optimize_model_before_running(context, HighsModelStatus::kUnknown);
+            }
+            debug_assert!(!self.model_.lp_.has_infinite_cost_);
+            self.model_mods_applied_ = true;
+            context.undo_mods = true;
+        } else {
+            debug_assert!(!self.model_.lp_.has_infinite_cost(self.options_.infinite_cost));
+        }
+        let mut made_semi_variable_mods = false;
+        if self.options_.solve_relaxation {
+            crate::lp_data::highs_lp_utils::relax_semi_variables(&mut self.model_.lp_, &mut made_semi_variable_mods);
+        } else {
+            let call_status = crate::lp_data::highs_lp_utils::assess_semi_variables(
+                &mut self.model_.lp_,
+                &self.options_,
+                &mut made_semi_variable_mods,
+            );
+            if call_status == HighsStatus::kError {
+                debug_assert!(!made_semi_variable_mods);
+                return self.return_from_optimize_model_before_running(context, HighsModelStatus::kSolveError);
+            }
+        }
+        if made_semi_variable_mods {
+            self.model_mods_applied_ = true;
+            context.undo_mods = true;
+        }
+        context.status = HighsStatus::kOk;
+        false
+    }
+
+    pub fn optimize_model_complete_solution(&mut self, context: &mut OptimizeModelContext) -> bool {
+        if !self.model_.is_mip() || !self.solution_.value_valid {
+            return false;
+        }
+        self.model_status_ = HighsModelStatus::kNotset;
+        if self.complete_solution_from_discrete_assignment() != HighsStatus::kOk {
+            let model_status = if self.model_status_ == HighsModelStatus::kNotset {
+                HighsModelStatus::kSolveError
+            } else {
+                self.model_status_
+            };
+            return self.return_from_optimize_model_before_running(context, model_status);
+        }
+        false
+    }
+
+    pub fn return_from_optimize_model_before_running(
+        &mut self,
+        context: &mut OptimizeModelContext,
+        model_status: HighsModelStatus,
+    ) -> bool {
+        self.model_status_ = model_status;
+        self.invalidate_info();
+        self.invalidate_run_data();
+        self.invalidate_solution();
+        self.invalidate_basis();
+        let mut undo_status = HighsStatus::kOk;
+        self.optimize_model_undo_mods(context, &mut undo_status);
+        context.status = HighsStatus::kError;
+        true
+    }
+
+    pub fn optimize_model_undo_mods(&mut self, context: &mut OptimizeModelContext, return_status: &mut HighsStatus) {
+        if !context.undo_mods {
+            return;
+        }
+        self.restore_inf_cost(return_status);
+        self.model_.lp_.unapply_mods();
+        self.model_mods_applied_ = false;
+        context.undo_mods = false;
+    }
+
+    pub fn optimize_model_prepare(&mut self, context: &mut OptimizeModelContext) -> bool {
+        self.model_status_ = HighsModelStatus::kNotset;
+        self.invalidate_info();
+        self.invalidate_run_data();
+        self.zero_iteration_counts();
+        self.timer_.start(0);
+        if self.model_.lp_.num_col_ == 0 {
+            self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kModelEmpty);
+            context.status = HighsStatus::kOk;
+            return true;
+        }
+        if self.processed_bounds_finds_infeasibility() {
+            self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kInfeasible);
+            context.status = HighsStatus::kOk;
+            return true;
+        }
+        self.model_.lp_.ensure_colwise();
+        if self.options_.highs_debug_level > context.min_highs_debug_level {
+            let call_status = self.model_.lp_.assess(&self.options_);
+            debug_assert!(call_status == HighsStatus::kOk);
+            if interpret_call_status(&self.options_.log_options, call_status, context.status, "assessLp")
+                == HighsStatus::kError
+            {
+                context.status = HighsStatus::kError;
+                return true;
+            }
+            if check_options(&self.options_.log_options, &self.options_) != OptionStatus::kOk {
+                context.status = HighsStatus::kError;
+                return true;
+            }
+        }
+        if !self.model_.lp_.model_name_.is_empty() {
+            highs_log_dev(
+                &self.options_.log_options,
+                HighsLogType::kVerbose,
+                &format!("Solving model: {}\n", self.model_.lp_.model_name_),
+            );
+        }
+        context.status = HighsStatus::kOk;
+        false
+    }
+
+    pub fn optimize_model_qp(&mut self, context: &mut OptimizeModelContext) {
+        if self.model_.is_mip() && !self.options_.solve_relaxation {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "Cannot solve MIQP problems with HiGHS\n");
+            context.status = HighsStatus::kError;
+            return;
+        }
+        let sense = self.model_.lp_.sense_;
+        if !crate::model::highs_hessian_utils::ok_hessian_diagonal(&self.options_, &mut self.model_.hessian_, sense) {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                "Cannot solve non-convex QP problems with HiGHS\n",
+            );
+            context.status = HighsStatus::kError;
+            return;
+        }
+        if !solver_valid_for_qp(&self.options_.solver) {
+            warn_solver_invalid(&self.options_, "QP");
+        }
+        let call_status = self.call_solve_qp("Solve incumbent QP");
+        context.status = interpret_call_status(&self.options_.log_options, call_status, context.status, "callSolveQp");
+    }
+
+    pub fn optimize_model_mip(&mut self, context: &mut OptimizeModelContext) {
+        if self.options_.solve_relaxation {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kInfo,
+                "Solving LP relaxation since solve_relaxation is true\n",
+            );
+            self.optimize_model_lp(context);
+            return;
+        }
+        if !solver_valid_for_mip(&self.options_.solver) {
+            warn_solver_invalid(&self.options_, "MIP");
+        }
+        let call_status = self.call_solve_mip("Solve incumbent MIP");
+        context.status = interpret_call_status(&self.options_.log_options, call_status, context.status, "callSolveMip");
+    }
+
+    pub fn optimize_model_lp(&mut self, context: &mut OptimizeModelContext) {
+        if self.lp_setup(context) {
+            return;
+        }
+        let incumbent_lp: *mut HighsLp = &mut self.model_.lp_;
+        let mut lp_solve_msg = String::new();
+        if !self.lp_use_presolve(context, &mut lp_solve_msg) {
+            if self.basis_.useful {
+                crate::lp_data::highs_solution::refine_basis(&self.model_.lp_, &self.solution_, &mut self.basis_);
+            }
+            let msg = lp_solve_msg.clone();
+            if self.lp_solve_original(context, incumbent_lp, &msg, &msg) {
+                return;
+            }
+        } else {
+            let mut lp = incumbent_lp;
+            if self.lp_presolve(context, &mut lp) {
+                return;
+            }
+            let presolve_status = self.model_presolve_status_;
+            if self.lp_solve_reduced(context, presolve_status, lp) {
+                return;
+            }
+            if self.lp_postsolve(context, presolve_status) {
+                return;
+            }
+            if self.lp_cleanup_original(context) {
+                return;
+            }
+        }
+        self.lp_finish(context, incumbent_lp);
+    }
+
+    pub fn lp_setup(&mut self, context: &mut OptimizeModelContext) -> bool {
+        let lp_state = &mut context.lp_state;
+        lp_state.possibly_use_log_dev_level_2 = false;
+        lp_state.use_log_dev_level = self.options_.log_dev_level;
+        lp_state.use_output_flag = self.options_.output_flag;
+        // The C++ has a debugging check that can only be entered when
+        // possibly_use_log_dev_level_2 is true, which it never is here
+        if !solver_valid_for_lp(&self.options_.solver) {
+            warn_solver_invalid(&self.options_, "LP");
+        }
+        lp_state.initial_time = self.timer_.read(0);
+        lp_state.may_require_basis_postsolve = may_require_basis_postsolve(&self.options_);
+        if self.options_.icrash {
+            let icrash_status = self.lp_i_crash();
+            if icrash_status != HighsStatus::kOk {
+                context.status = icrash_status;
+                return true;
+            }
+        }
+        let lp_state = &mut context.lp_state;
+        lp_state.solver_will_use_basis =
+            self.options_.solver == kSimplexString || self.options_.solver == kHighsChooseString;
+        if lp_state.solver_will_use_basis {
+            if !self.basis_.valid && self.solution_.value_valid {
+                let call_status = self.basis_for_solution();
+                context.status =
+                    interpret_call_status(&self.options_.log_options, call_status, context.status, "basisForSolution");
+                if context.status == HighsStatus::kError {
+                    return true;
+                }
+                debug_assert!(self.basis_.valid);
+            }
+        } else {
+            self.basis_.clear();
+        }
+        false
+    }
+
+    pub fn lp_i_crash(&mut self) -> HighsStatus {
+        todo!()
+    }
+
+    pub fn lp_use_presolve(&self, context: &OptimizeModelContext, lp_solve_msg: &mut String) -> bool {
+        let lp = &self.model_.lp_;
+        let unconstrained_lp = lp.num_nz() == 0;
+        debug_assert!(lp.num_row_ != 0 || unconstrained_lp);
+        let has_basis = self.basis_.useful;
+        if has_basis {
+            debug_assert!(self.basis_.col_status.len() == lp.num_col_ as usize);
+            debug_assert!(self.basis_.row_status.len() == lp.num_row_ as usize);
+        }
+        if self.basis_.valid {
+            debug_assert!(self.basis_.useful);
+        }
+        let without_presolve = self.options_.presolve == kHighsOffString;
+        if !((has_basis && context.lp_state.solver_will_use_basis) || without_presolve || unconstrained_lp) {
+            return true;
+        }
+        *lp_solve_msg = if unconstrained_lp {
+            "Solving unconstrained LP"
+        } else if has_basis {
+            if without_presolve {
+                "Solving LP with useful basis"
+            } else {
+                "Solving LP with useful basis so presolve not used"
+            }
+        } else {
+            debug_assert!(without_presolve);
+            "Solving LP without presolve or useful basis"
+        }
+        .to_string();
+        false
+    }
+
+    pub fn lp_solve_original(
+        &mut self,
+        context: &mut OptimizeModelContext,
+        lp: *mut HighsLp,
+        lp_name: &str,
+        message: &str,
+    ) -> bool {
+        self.ekk_instance_.lp_name_ = lp_name.to_string();
+        let mut time = context.lp_state.solve_original_lp_time;
+        let call_status = self.lp_timed_solve(context, lp, message, &mut time);
+        context.lp_state.solve_original_lp_time = time;
+        self.run_data_.solve_time = time;
+        context.status = interpret_call_status(&self.options_.log_options, call_status, context.status, "callSolveLp");
+        context.status == HighsStatus::kError
+    }
+
+    /// `lpPresolve(context, presolve_, lp)`: always presolve_, so `lp` is
+    /// the incumbent LP on entry and may point at the reduced LP on return
+    pub fn lp_presolve(&mut self, context: &mut OptimizeModelContext, lp: &mut *mut HighsLp) -> bool {
+        let from_presolve_time = self.timer_.read(self.timer_.presolve_clock);
+        context.lp_state.presolve_time = -from_presolve_time;
+        self.timer_.start(self.timer_.presolve_clock);
+        let force_lp_presolve = true;
+        let presolve_status = self.run_presolve(*lp, force_lp_presolve, false);
+        self.model_presolve_status_ = presolve_status;
+        self.timer_.stop(self.timer_.presolve_clock);
+        let to_presolve_time = self.timer_.read(self.timer_.presolve_clock);
+        context.lp_state.presolve_time += to_presolve_time;
+        self.presolve_.info_.presolve_time = context.lp_state.presolve_time;
+        self.run_data_.presolve_time = context.lp_state.presolve_time;
+
+        // Log the presolve reductions
+        // SAFETY: *lp is the incumbent LP, not presolve_'s reduced LP
+        crate::lp_data::highs_lp_utils::report_presolve_reductions(
+            &self.options_.log_options,
+            presolve_status,
+            unsafe { &**lp },
+            &self.presolve_.data_.reduced_lp_,
+        );
+        let reduced_lp = &self.presolve_.data_.reduced_lp_;
+        self.run_data_.presolved_model_num_col = reduced_lp.num_col_;
+        self.run_data_.presolved_model_num_row = reduced_lp.num_row_;
+        self.run_data_.presolved_model_num_nz = reduced_lp.a_matrix_.num_nz();
+
+        if self.lp_handle_presolve_status(context, presolve_status) {
+            return true;
+        }
+        if presolve_status == HighsPresolveStatus::kReduced {
+            if self.lp_prepare_reduced_lp(context) {
+                return true;
+            }
+            *lp = &mut self.presolve_.data_.reduced_lp_;
+        }
+        if presolve_status == HighsPresolveStatus::kReducedToEmpty {
+            self.lp_set_reduced_to_empty_solution();
+        }
+        false
+    }
+
+    pub fn lp_handle_presolve_status(
+        &mut self,
+        context: &mut OptimizeModelContext,
+        presolve_status: HighsPresolveStatus,
+    ) -> bool {
+        match presolve_status {
+            HighsPresolveStatus::kNotPresolved
+            | HighsPresolveStatus::kNotReduced
+            | HighsPresolveStatus::kReduced
+            | HighsPresolveStatus::kReducedToEmpty => false,
+            HighsPresolveStatus::kInfeasible => {
+                self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kInfeasible);
+                highs_log_user(
+                    &self.options_.log_options,
+                    HighsLogType::kInfo,
+                    &format!(
+                        "Problem status detected on presolve: {}\n",
+                        self.model_status_to_string(self.model_status_)
+                    ),
+                );
+                true
+            }
+            HighsPresolveStatus::kUnboundedOrInfeasible => {
+                highs_log_user(
+                    &self.options_.log_options,
+                    HighsLogType::kInfo,
+                    &format!(
+                        "Problem status detected on presolve: {}\n",
+                        self.model_status_to_string(HighsModelStatus::kUnboundedOrInfeasible)
+                    ),
+                );
+                if self.options_.allow_unbounded_or_infeasible {
+                    self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kUnboundedOrInfeasible);
+                    return true;
+                }
+                self.lp_resolve_unbounded_or_infeasible(context);
+                true
+            }
+            HighsPresolveStatus::kTimeout => {
+                self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kTimeLimit);
+                highs_log_dev(&self.options_.log_options, HighsLogType::kWarning, "Presolve reached timeout\n");
+                context.status = HighsStatus::kWarning;
+                true
+            }
+            HighsPresolveStatus::kOutOfMemory => {
+                self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kMemoryLimit);
+                context.status = HighsStatus::kError;
+                true
+            }
+            HighsPresolveStatus::kException => {
+                self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kSolveError);
+                context.status = HighsStatus::kError;
+                true
+            }
+            HighsPresolveStatus::kMatrixValueError => {
+                self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kPresolveError);
+                context.status = HighsStatus::kError;
+                true
+            }
+            _ => {
+                debug_assert!(presolve_status == HighsPresolveStatus::kNullError);
+                self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kPresolveError);
+                highs_log_dev(
+                    &self.options_.log_options,
+                    HighsLogType::kError,
+                    &format!("Presolve returned status {}\n", self.presolve_status_to_string(presolve_status)),
+                );
+                context.status = HighsStatus::kError;
+                true
+            }
+        }
+    }
+
+    pub fn lp_resolve_unbounded_or_infeasible(&mut self, context: &mut OptimizeModelContext) {
+        // Use primal simplex on the original LP
+        let saved_solver = std::mem::replace(&mut self.options_.solver, "simplex".to_string());
+        let saved_simplex_strategy = std::mem::replace(&mut self.options_.simplex_strategy, crate::simplex::simplex_const::kSimplexStrategyPrimal);
+        let lp: *mut HighsLp = &mut self.model_.lp_;
+        let mut time = context.lp_state.solve_original_lp_time;
+        self.lp_timed_solve(
+            context,
+            lp,
+            "Solving the original LP with primal simplex to determine infeasible or unbounded",
+            &mut time,
+        );
+        context.lp_state.solve_original_lp_time = time;
+        // Recover the options, most recent first
+        self.options_.simplex_strategy = saved_simplex_strategy;
+        self.options_.solver = saved_solver;
+        debug_assert!(matches!(
+            self.model_status_,
+            HighsModelStatus::kInfeasible
+                | HighsModelStatus::kUnbounded
+                | HighsModelStatus::kTimeLimit
+                | HighsModelStatus::kIterationLimit
+                | HighsModelStatus::kInterrupt
+        ));
+        let resolved =
+            self.model_status_ == HighsModelStatus::kInfeasible || self.model_status_ == HighsModelStatus::kUnbounded;
+        if resolved {
+            self.info_.valid = true;
+        } else {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kInfo,
+                &format!(
+                    "Unable to resolve whether LP is unbounded or infeasible: primal simplex yields model status of {}\n",
+                    self.model_status_to_string(self.model_status_)
+                ),
+            );
+            self.model_status_ = HighsModelStatus::kUnboundedOrInfeasible;
+            self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kUnboundedOrInfeasible);
+        }
+    }
+
+    /// `lpPrepareReducedLp(context, reduced_lp)`: always presolve_'s reduced LP
+    pub fn lp_prepare_reduced_lp(&mut self, context: &mut OptimizeModelContext) -> bool {
+        let lp = &mut self.presolve_.data_.reduced_lp_;
+        lp.origin_name_ = "Reduced LP".to_string();
+        lp.set_matrix_dimensions();
+        if kAllowDeveloperAssert {
+            debug_assert!(crate::lp_data::highs_lp_utils::assess_lp(lp, &self.options_) == HighsStatus::kOk);
+        } else {
+            lp.a_matrix_.assess_extreme_values("of presolved problem ", &self.options_);
+        }
+        let call_status = crate::lp_data::highs_lp_utils::clean_bounds(&self.options_, lp);
+        if interpret_call_status(&self.options_.log_options, call_status, context.status, "cleanBounds")
+            == HighsStatus::kError
+        {
+            context.status = HighsStatus::kError;
+            return true;
+        }
+        false
+    }
+
+    pub fn lp_set_reduced_to_empty_solution(&mut self) {
+        self.solution_.clear();
+        self.basis_.clear();
+        self.basis_.debug_origin_name = "Presolve to empty".to_string();
+        self.basis_.valid = true;
+        self.basis_.alien = false;
+        self.basis_.useful = true;
+        self.basis_.was_alien = false;
+        self.solution_.value_valid = true;
+        self.solution_.dual_valid = true;
+        self.model_status_ = HighsModelStatus::kOptimal;
+    }
+
+    pub fn lp_solve_reduced(
+        &mut self,
+        context: &mut OptimizeModelContext,
+        presolve_status: HighsPresolveStatus,
+        lp: *mut HighsLp,
+    ) -> bool {
+        match presolve_status {
+            HighsPresolveStatus::kNotPresolved => {
+                return self.lp_solve_original(context, lp, "Original LP", "Not presolved: solving the LP");
+            }
+            HighsPresolveStatus::kNotReduced => {
+                return self.lp_solve_original(
+                    context,
+                    lp,
+                    "Unreduced LP",
+                    "Problem not reduced by presolve: solving the LP",
+                );
+            }
+            HighsPresolveStatus::kReduced => {
+                self.ekk_instance_.clear();
+                self.ekk_instance_.lp_name_ = "Presolved LP".to_string();
+                // Don't try dual cut-off when solving the presolved LP
+                let saved_objective_bound = std::mem::replace(&mut self.options_.objective_bound, kHighsInf);
+                let mut time = context.lp_state.solve_presolved_lp_time;
+                let call_status = self.lp_timed_solve(context, lp, "Solving the presolved LP", &mut time);
+                context.lp_state.solve_presolved_lp_time = time;
+                self.run_data_.solve_time = time;
+                if self.ekk_instance_.status_.initialised_for_solve {
+                    context.lp_state.factor_pivot_threshold = self.ekk_instance_.info_.factor_pivot_threshold;
+                }
+                self.options_.objective_bound = saved_objective_bound;
+                context.status =
+                    interpret_call_status(&self.options_.log_options, call_status, context.status, "callSolveLp");
+                if context.status == HighsStatus::kError {
+                    return true;
+                }
+                context.lp_state.no_incumbent_lp_solution_or_basis = matches!(
+                    self.model_status_,
+                    HighsModelStatus::kInfeasible
+                        | HighsModelStatus::kUnbounded
+                        | HighsModelStatus::kUnboundedOrInfeasible
+                        | HighsModelStatus::kTimeLimit
+                        | HighsModelStatus::kIterationLimit
+                        | HighsModelStatus::kInterrupt
+                );
+                if context.lp_state.no_incumbent_lp_solution_or_basis {
+                    self.ekk_instance_.clear();
+                    self.set_highs_model_status_and_clear_solution_and_basis(self.model_status_);
+                }
+            }
+            HighsPresolveStatus::kReducedToEmpty => {
+                self.run_data_.solve_time = 0.0;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub fn lp_timed_solve(
+        &mut self,
+        context: &mut OptimizeModelContext,
+        lp: *mut HighsLp,
+        description: &str,
+        time: &mut f64,
+    ) -> HighsStatus {
+        let lp_state = &context.lp_state;
+        *time = -self.timer_.read(self.timer_.solve_clock);
+        let mut saved = None;
+        if lp_state.possibly_use_log_dev_level_2 {
+            saved = Some((self.options_.log_dev_level, self.options_.output_flag));
+            self.options_.log_dev_level = lp_state.use_log_dev_level;
+            self.options_.output_flag = lp_state.use_output_flag;
+        }
+        self.timer_.start(self.timer_.solve_clock);
+        // SAFETY: lp points at model_.lp_ or presolve_'s reduced LP
+        let call_status = self.call_solve_lp(unsafe { &mut *lp }, description);
+        self.timer_.stop(self.timer_.solve_clock);
+        if let Some((log_dev_level, output_flag)) = saved {
+            self.options_.output_flag = output_flag;
+            self.options_.log_dev_level = log_dev_level;
+        }
+        *time += self.timer_.read(self.timer_.solve_clock);
+        call_status
+    }
+
+    /// `lpPostsolve(context, presolve_, presolve_status, incumbent_lp)`
+    pub fn lp_postsolve(&mut self, context: &mut OptimizeModelContext, presolve_status: HighsPresolveStatus) -> bool {
+        debug_assert!(matches!(
+            presolve_status,
+            HighsPresolveStatus::kNotPresolved
+                | HighsPresolveStatus::kNotReduced
+                | HighsPresolveStatus::kReduced
+                | HighsPresolveStatus::kReducedToEmpty
+        ));
+        if !context.lp_state.may_require_basis_postsolve {
+            self.invalidate_basis();
+        }
+        let have_optimal_reduced_solution = presolve_status == HighsPresolveStatus::kReducedToEmpty
+            || (presolve_status == HighsPresolveStatus::kReduced && self.model_status_ == HighsModelStatus::kOptimal);
+        let have_unknown_reduced_solution =
+            presolve_status == HighsPresolveStatus::kReduced && self.model_status_ == HighsModelStatus::kUnknown;
+        context.lp_state.presolved_lp_pdlp_iteration_count = self.info_.pdlp_iteration_count;
+        if have_optimal_reduced_solution || have_unknown_reduced_solution {
+            if have_unknown_reduced_solution {
+                highs_log_user(
+                    &self.options_.log_options,
+                    HighsLogType::kWarning,
+                    "Running postsolve on non-optimal solution of reduced LP\n\n",
+                );
+            }
+            self.presolve_.data_.recovered_solution_ = self.solution_.clone();
+            self.presolve_.data_.recovered_basis_ = self.basis_.clone();
+
+            if presolve_status == HighsPresolveStatus::kReduced {
+                let reduced_lp: *const HighsLp = &self.presolve_.data_.reduced_lp_;
+                self.call_lp_kkt_check(reduced_lp, "Before postsolve");
+            }
+            context.lp_state.postsolve_time = -self.timer_.read(self.timer_.postsolve_clock);
+            self.timer_.start(self.timer_.postsolve_clock);
+            let postsolve_status = self.run_postsolve();
+            self.timer_.stop(self.timer_.postsolve_clock);
+            context.lp_state.postsolve_time += self.timer_.read(self.timer_.postsolve_clock);
+            self.presolve_.info_.postsolve_time = context.lp_state.postsolve_time;
+            self.run_data_.postsolve_time = context.lp_state.postsolve_time;
+
+            if postsolve_status == HighsPostsolveStatus::kSolutionRecovered {
+                if presolve_status == HighsPresolveStatus::kReduced
+                    || presolve_status == HighsPresolveStatus::kReducedToEmpty
+                {
+                    highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Performed postsolve\n");
+                }
+                self.solution_.clear();
+                self.solution_ = self.presolve_.data_.recovered_solution_.clone();
+                self.solution_.value_valid = true;
+                if !self.basis_.valid {
+                    self.solution_.dual_valid = true;
+                    self.invalidate_basis();
+                } else {
+                    self.solution_.dual_valid = true;
+                    self.basis_.valid = true;
+                    self.basis_.useful = true;
+                    self.basis_.col_status = self.presolve_.data_.recovered_basis_.col_status.clone();
+                    self.basis_.row_status = self.presolve_.data_.recovered_basis_.row_status.clone();
+                    self.basis_.debug_origin_name += ": after postsolve";
+                    context.lp_state.postsolve_recovered_basis = true;
+                }
+            } else {
+                self.ekk_instance_.clear();
+                highs_log_user(
+                    &self.options_.log_options,
+                    HighsLogType::kError,
+                    &format!(
+                        "Postsolve return status: {}\n",
+                        crate::lp_data::highs_model_utils::util_postsolve_status_to_string(postsolve_status)
+                    ),
+                );
+                self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kPostsolveError);
+                context.status = HighsStatus::kError;
+                return true;
+            }
+        } else {
+            self.run_data_.postsolve_time = 0.0;
+        }
+        false
+    }
+
+    /// `lpCleanupOriginal(context, incumbent_lp)`. The PDLP clean-up is
+    /// switched off in the C++ (consider_pdlp_cleanup = false), so it is
+    /// not ported
+    pub fn lp_cleanup_original(&mut self, context: &mut OptimizeModelContext) -> bool {
+        if context.lp_state.postsolve_recovered_basis {
+            // KKT check on what's returned from postsolve
+            if crate::lp_data::highs_solution_debug::debug_highs_solution(
+                "After returning from postsolve",
+                &self.options_,
+                &self.model_.lp_,
+                &self.model_.hessian_,
+                &self.solution_,
+                &self.basis_,
+                HighsModelStatus::kNotset,
+                &self.info_,
+                false,
+            ) == HighsDebugStatus::kLogicalError
+            {
+                context.status = HighsStatus::kError;
+                return true;
+            }
+            // Force the use of simplex to clean up
+            let saved_solver = std::mem::replace(&mut self.options_.solver, kSimplexString.to_string());
+            let saved_simplex_strategy = std::mem::replace(&mut self.options_.simplex_strategy, crate::simplex::simplex_const::kSimplexStrategyChoose);
+            let saved_min_concurrency = std::mem::replace(&mut self.options_.simplex_min_concurrency, 1);
+            let saved_max_concurrency = std::mem::replace(&mut self.options_.simplex_max_concurrency, 1);
+            let saved_factor_pivot_threshold = if context.lp_state.factor_pivot_threshold > 0.0 {
+                Some(std::mem::replace(
+                    &mut self.options_.factor_pivot_threshold,
+                    context.lp_state.factor_pivot_threshold,
+                ))
+            } else {
+                None
+            };
+            crate::lp_data::highs_solution::refine_basis(&self.model_.lp_, &self.solution_, &mut self.basis_);
+            self.ekk_instance_.invalidate();
+            self.ekk_instance_.lp_name_ = "Postsolve LP".to_string();
+            context.lp_state.postsolve_iteration_count = -self.info_.simplex_iteration_count;
+            let incumbent_lp: *mut HighsLp = &mut self.model_.lp_;
+            let mut time = context.lp_state.solve_original_lp_time;
+            let call_status = self.lp_timed_solve(
+                context,
+                incumbent_lp,
+                "Solving the original LP from the solution after postsolve",
+                &mut time,
+            );
+            context.lp_state.solve_original_lp_time = time;
+            self.run_data_.postsolve_time += time;
+            context.lp_state.postsolve_iteration_count += self.info_.simplex_iteration_count;
+            context.status = HighsStatus::kOk;
+            context.status =
+                interpret_call_status(&self.options_.log_options, call_status, context.status, "callSolveLp");
+            // Recover the options, most recent first
+            if let Some(v) = saved_factor_pivot_threshold {
+                self.options_.factor_pivot_threshold = v;
+            }
+            self.options_.simplex_max_concurrency = saved_max_concurrency;
+            self.options_.simplex_min_concurrency = saved_min_concurrency;
+            self.options_.simplex_strategy = saved_simplex_strategy;
+            self.options_.solver = saved_solver;
+            if context.status == HighsStatus::kError {
+                return true;
+            }
+            self.run_data_.num_simplex_iterations_after_postsolve = context.lp_state.postsolve_iteration_count;
+            if context.lp_state.postsolve_iteration_count > 0 {
+                highs_log_user(
+                    &self.options_.log_options,
+                    HighsLogType::kInfo,
+                    &format!(
+                        "Required {} simplex iterations after postsolve\n",
+                        context.lp_state.postsolve_iteration_count
+                    ),
+                );
+            }
+        }
+        false
+    }
+
+    pub fn lp_finish(&mut self, context: &mut OptimizeModelContext, lp: *const HighsLp) {
+        if !context.lp_state.no_incumbent_lp_solution_or_basis {
+            self.call_lp_kkt_check(lp, "");
+            self.info_.valid = true;
+        }
+        self.lp_report_times(&context.lp_state);
+        context.status = crate::lp_data::highs_model_utils::highs_status_from_highs_model_status(self.model_status_);
+    }
+
+    pub fn lp_report_times(&self, lp_state: &LpState) {
+        use crate::lp_data::highs_solution::fg;
+        let solve_time = self.timer_.read(0) - lp_state.initial_time;
+        let log_options = &self.options_.log_options;
+        let dev = |s: String| highs_log_dev(log_options, HighsLogType::kInfo, &s);
+        let f82 = |v: f64| format!("{:8.2}", v);
+        if lp_state.postsolve_iteration_count < 0 {
+            dev("Postsolve  : \n".to_string());
+        } else {
+            dev(format!("Postsolve  : {}\n", lp_state.postsolve_iteration_count));
+        }
+        if solve_time > 0.0 {
+            dev(format!("Time           : {}\n", f82(solve_time)));
+        }
+        if lp_state.presolve_time > 0.0 {
+            dev(format!("Time Pre       : {}\n", f82(lp_state.presolve_time)));
+        }
+        if lp_state.solve_presolved_lp_time > 0.0 {
+            dev(format!("Time PreLP     : {}\n", f82(lp_state.solve_presolved_lp_time)));
+        }
+        if lp_state.solve_original_lp_time > 0.0 {
+            dev(format!("Time OriginalLP: {}\n", f82(lp_state.solve_original_lp_time)));
+        }
+        if solve_time > 0.0 {
+            dev(format!("For LP {:>16}", self.model_.lp_.model_name_));
+            let mut sum_time = 0.0;
+            let mut part = |t: f64, name: &str| {
+                if t > 0.0 {
+                    sum_time += t;
+                    let pct = ((100.0 * t) / solve_time) as HighsInt;
+                    dev(format!("    : {} {} ({:>3}%)", name, f82(t), pct));
+                }
+            };
+            part(lp_state.presolve_time, "Presolve");
+            part(lp_state.solve_presolved_lp_time, "Solve presolved LP");
+            part(lp_state.postsolve_time, "Postsolve");
+            part(lp_state.solve_original_lp_time, "Solve original LP");
+            dev("\n".to_string());
+            let rlv_time_difference = (sum_time - solve_time).abs() / solve_time;
+            if rlv_time_difference > 0.1 {
+                dev(format!(
+                    "Strange: Solve time = {}; Sum times = {}: relative difference = {}\n",
+                    c_format_g(solve_time, 6),
+                    c_format_g(sum_time, 6),
+                    c_format_g(rlv_time_difference, 6)
+                ));
+            }
+        }
+        let _ = fg;
+    }
+
+    /// `runPresolve(presolve_, lp, force_lp_presolve, force_presolve)`
+    pub fn run_presolve(&mut self, lp: *mut HighsLp, force_lp_presolve: bool, force_presolve: bool) -> HighsPresolveStatus {
+        // SAFETY: lp is not presolve_'s reduced LP (asserted below)
+        let lp = unsafe { &mut *lp };
+        debug_assert!(!std::ptr::eq(lp, &self.presolve_.data_.reduced_lp_));
+        self.presolve_.clear();
+        if self.options_.presolve == kHighsOffString && !force_presolve {
+            return HighsPresolveStatus::kNotPresolved;
+        }
+        if lp.is_empty() {
+            debug_assert!(false);
+            return HighsPresolveStatus::kNotReduced;
+        }
+        lp.ensure_colwise();
+        if lp.is_empty() {
+            return HighsPresolveStatus::kNullError;
+        }
+        if !self.timer_.running(0) {
+            self.timer_.start(0);
+        }
+        let start_presolve = self.timer_.read(0);
+        if self.options_.time_limit > 0.0 && self.options_.time_limit < kHighsInf {
+            let left = self.options_.time_limit - start_presolve;
+            if left <= 0.0 {
+                highs_log_dev(
+                    &self.options_.log_options,
+                    HighsLogType::kError,
+                    "Time limit reached while reading in matrix\n",
+                );
+                return HighsPresolveStatus::kTimeout;
+            }
+            highs_log_dev(
+                &self.options_.log_options,
+                HighsLogType::kVerbose,
+                &format!(
+                    "Time limit set: reading matrix took {}, presolve time left: {}\n",
+                    c_format_g(start_presolve, 2),
+                    c_format_g(left, 2)
+                ),
+            );
+        }
+        let presolve_return_status;
+        if lp.is_mip() && !force_lp_presolve {
+            // MIP presolve through HighsMipSolver::runMipPresolve
+            todo!()
+        } else {
+            self.presolve_.init(lp, &mut self.timer_, false);
+            self.presolve_.options_ = &self.options_;
+            if self.options_.time_limit > 0.0 && self.options_.time_limit < kHighsInf {
+                let current = self.timer_.read(0);
+                let time_init = current - start_presolve;
+                let left = self.options_.time_limit - time_init;
+                if left <= 0.0 {
+                    highs_log_dev(
+                        &self.options_.log_options,
+                        HighsLogType::kError,
+                        "Time limit reached while copying matrix into presolve.\n",
+                    );
+                    return HighsPresolveStatus::kTimeout;
+                }
+                highs_log_dev(
+                    &self.options_.log_options,
+                    HighsLogType::kVerbose,
+                    &format!(
+                        "Time limit set: copying matrix took {}, presolve time left: {}\n",
+                        c_format_g(time_init, 2),
+                        c_format_g(left, 2)
+                    ),
+                );
+            }
+            presolve_return_status = self.presolve_.run();
+            crate::lp_data::highs_lp_utils::report_presolve_reductions(
+                &self.options_.log_options,
+                presolve_return_status,
+                lp,
+                &self.presolve_.data_.reduced_lp_,
+            );
+        }
+        highs_log_dev(
+            &self.options_.log_options,
+            HighsLogType::kVerbose,
+            &format!("presolve_.run() returns status: {}\n", self.presolve_status_to_string(presolve_return_status)),
+        );
+        debug_assert!(presolve_return_status == self.presolve_.presolve_status_);
+        self.presolve_log_ = self.presolve_.data_.presolve_log_.clone();
+        match self.presolve_.presolve_status_ {
+            HighsPresolveStatus::kReduced => {
+                let reduced_lp = &mut self.presolve_.data_.reduced_lp_;
+                self.presolve_.info_.n_cols_removed = lp.num_col_ - reduced_lp.num_col_;
+                self.presolve_.info_.n_rows_removed = lp.num_row_ - reduced_lp.num_row_;
+                self.presolve_.info_.n_nnz_removed = lp.num_nz() - reduced_lp.num_nz();
+                reduced_lp.clear_scale();
+                debug_assert!(reduced_lp.legal_dimensions("RunPresolve: reduced_lp", &self.options_.log_options));
+            }
+            HighsPresolveStatus::kReducedToEmpty => {
+                self.presolve_.info_.n_cols_removed = lp.num_col_;
+                self.presolve_.info_.n_rows_removed = lp.num_row_;
+                self.presolve_.info_.n_nnz_removed = lp.num_nz();
+            }
+            _ => {}
+        }
+        if !lp.is_mip() {
+            self.presolve_.data_.reduced_lp_.integrality_.clear();
+        }
+        presolve_return_status
+    }
+
+    /// `runPostsolve(presolve_, model_.lp_)`
+    pub fn run_postsolve(&mut self) -> HighsPostsolveStatus {
+        let presolve = &mut self.presolve_;
+        let lp = &self.model_.lp_;
+        let have_primal_solution = presolve.data_.recovered_solution_.value_valid;
+        if !have_primal_solution {
+            return HighsPostsolveStatus::kNoPrimalSolutionError;
+        }
+        let have_dual_solution = presolve.data_.recovered_solution_.dual_valid;
+        let report_3040_col: HighsInt = -578;
+        let have_basis = presolve.data_.recovered_basis_.valid;
+        presolve.data_.post_solve_stack.undo(
+            &self.options_,
+            &mut presolve.data_.recovered_solution_,
+            &mut presolve.data_.recovered_basis_,
+            0,
+            report_3040_col,
+            false,
+        );
+        if have_basis && !crate::lp_data::highs_solution::is_basis_consistent(lp, &presolve.data_.recovered_basis_) {
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                "Highs::runPostsolve: Error in basis after postsolve\n",
+            );
+            return HighsPostsolveStatus::kBasisError;
+        }
+        debug_assert!(lp.a_matrix_.is_colwise());
+        crate::lp_data::highs_lp_utils::calculate_row_values_quad_solution(lp, &mut presolve.data_.recovered_solution_, -1);
+        if have_dual_solution && lp.sense_ == ObjSense::kMaximize {
+            for i_col in 0..lp.num_col_ as usize {
+                presolve.data_.recovered_solution_.col_dual[i_col] *= -1.0;
+            }
+            for i_row in 0..lp.num_row_ as usize {
+                presolve.data_.recovered_solution_.row_dual[i_row] *= -1.0;
+            }
+        }
+        let postsolve_status = HighsPostsolveStatus::kSolutionRecovered;
+        presolve.postsolve_status_ = postsolve_status;
+        postsolve_status
+    }
+
+    pub fn call_solve_lp(&mut self, lp: &mut HighsLp, message: &str) -> HighsStatus {
+        debug_assert!(lp.a_matrix_.is_colwise());
+        // The C++ constructor sets callback_(this); a Rust Highs may have
+        // moved since it was built
+        let this: *mut Highs = self;
+        self.callback_.highs = this;
+        self.callback_.data_out.highs = this;
+        self.callback_.data_in.highs = this;
+        let mut solver_object = crate::lp_data::highs_lp_solver_object::HighsLpSolverObject::new(
+            lp,
+            &mut self.basis_,
+            &mut self.solution_,
+            &mut self.info_,
+            &mut self.ekk_instance_,
+            &mut self.callback_,
+            &mut self.options_,
+            &mut self.timer_,
+        );
+        solver_object.set_profiling(self.profiling_);
+        let return_status = crate::lp_data::highs_solve::solve_lp(&mut solver_object, message);
+        self.model_status_ = solver_object.model_status_;
+        return_status
+    }
+
+    pub fn call_solve_mip(&mut self, message: &str) -> HighsStatus {
+        let _ = message;
+        todo!()
+    }
+
+    pub fn call_solve_qp(&mut self, message: &str) -> HighsStatus {
+        let _ = message;
+        todo!()
+    }
+
+    pub fn complete_solution_from_discrete_assignment(&mut self) -> HighsStatus {
+        todo!()
+    }
+
+    pub fn multiobjective_solve(&mut self) -> HighsStatus {
+        todo!()
+    }
+
+    pub fn return_from_optimize_model(&mut self, context: &mut OptimizeModelContext) -> HighsStatus {
+        use crate::lp_data::highs_solution_debug::*;
+        let run_return_status = context.status;
+        let mut return_status =
+            crate::lp_data::highs_model_utils::highs_status_from_highs_model_status(self.model_status_);
+        if return_status != run_return_status {
+            highs_log_dev(
+                &self.options_.log_options,
+                HighsLogType::kError,
+                &format!(
+                    "Highs::returnFromOptimizeModel: run_return_status = {} != {} = return_status = highsStatusFromHighsModelStatus(model_status_ = {})\n",
+                    run_return_status as i32,
+                    return_status as i32,
+                    self.model_status_to_string(self.model_status_)
+                ),
+            );
+        }
+        debug_assert!(return_status == run_return_status);
+        match self.model_status_ {
+            HighsModelStatus::kNotset
+            | HighsModelStatus::kLoadError
+            | HighsModelStatus::kModelError
+            | HighsModelStatus::kPresolveError
+            | HighsModelStatus::kSolveError
+            | HighsModelStatus::kPostsolveError
+            | HighsModelStatus::kMemoryLimit
+            | HighsModelStatus::kModelEmpty => {
+                self.invalidate_info();
+                self.invalidate_run_data();
+                self.invalidate_solution();
+                self.invalidate_basis();
+            }
+            HighsModelStatus::kUnboundedOrInfeasible => {
+                if !(self.options_.allow_unbounded_or_infeasible
+                    || (use_ipm(&self.options_.solver) && self.options_.run_crossover == kHighsOnString)
+                    || self.options_.solver == kPdlpString
+                    || self.model_.is_mip())
+                {
+                    highs_log_user(
+                        &self.options_.log_options,
+                        HighsLogType::kError,
+                        "returnFromHighs: HighsModelStatus::kUnboundedOrInfeasible is not permitted\n",
+                    );
+                    debug_assert!(self.options_.allow_unbounded_or_infeasible);
+                    return_status = HighsStatus::kError;
+                }
+            }
+            _ => {}
+        }
+        let have_primal_solution = self.solution_.value_valid;
+        let have_dual_solution = self.solution_.dual_valid;
+        debug_assert!(have_primal_solution || !have_dual_solution);
+        let have_basis = self.basis_.valid;
+        if have_primal_solution
+            && debug_primal_solution_right_size(&self.options_, &self.model_.lp_, &self.solution_)
+                == HighsDebugStatus::kLogicalError
+        {
+            return_status = HighsStatus::kError;
+        }
+        if have_dual_solution
+            && debug_dual_solution_right_size(&self.options_, &self.model_.lp_, &self.solution_)
+                == HighsDebugStatus::kLogicalError
+        {
+            return_status = HighsStatus::kError;
+        }
+        if have_basis
+            && debug_basis_right_size(&self.options_, &self.model_.lp_, &self.basis_) == HighsDebugStatus::kLogicalError
+        {
+            return_status = HighsStatus::kError;
+        }
+        if have_primal_solution
+            && debug_highs_solution(
+                "Return from optimizeModel()",
+                &self.options_,
+                &self.model_.lp_,
+                &self.model_.hessian_,
+                &self.solution_,
+                &self.basis_,
+                self.model_status_,
+                &self.info_,
+                true,
+            ) == HighsDebugStatus::kLogicalError
+        {
+            return_status = HighsStatus::kError;
+        }
+        if crate::lp_data::highs_info_debug::debug_info(
+            &self.options_,
+            &self.model_.lp_,
+            &self.basis_,
+            &self.solution_,
+            &self.info_,
+            self.model_status_,
+        ) == HighsDebugStatus::kLogicalError
+        {
+            return_status = HighsStatus::kError;
+        }
+        self.optimize_model_running_ = false;
+        self.optimize_model_undo_mods(context, &mut return_status);
+        let solved_as_mip = self.model_.is_mip() && !self.options_.solve_relaxation;
+        if !solved_as_mip {
+            self.report_solved_lp_qp_stats();
+        }
+        self.return_from_highs(return_status)
+    }
+
+    pub fn report_solved_lp_qp_stats(&self) {
+        if !self.options_.output_flag {
+            return;
+        }
+        let log_options = &self.options_.log_options;
+        let info = |s: String| highs_log_user(log_options, HighsLogType::kInfo, &s);
+        if !self.model_.lp_.model_name_.is_empty() {
+            info(format!("Model name          : {}\n", self.model_.lp_.model_name_));
+        }
+        info(format!("Model status        : {}\n", self.model_status_to_string(self.model_status_)));
+        let e = |v: f64| crate::lp_data::highs_solution::fe(v, 17, 10);
+        if self.info_.valid {
+            if self.info_.simplex_iteration_count != 0 {
+                info(format!("Simplex   iterations: {}\n", self.info_.simplex_iteration_count));
+            }
+            if self.info_.ipm_iteration_count != 0 {
+                info(format!("IPM       iterations: {}\n", self.info_.ipm_iteration_count));
+            }
+            if self.info_.crossover_iteration_count != 0 {
+                info(format!("Crossover iterations: {}\n", self.info_.crossover_iteration_count));
+            }
+            if self.info_.pdlp_iteration_count != 0 {
+                info(format!("PDLP      iterations: {}\n", self.info_.pdlp_iteration_count));
+            }
+            if self.info_.qp_iteration_count != 0 {
+                info(format!("QP ASM    iterations: {}\n", self.info_.qp_iteration_count));
+            }
+            info(format!("Objective value     : {}\n", e(self.info_.objective_function_value)));
+        }
+        if self.solution_.dual_valid && self.info_.primal_dual_objective_error < kHighsInf {
+            info(format!("P-D objective error : {}\n", e(self.info_.primal_dual_objective_error)));
+        }
+        if !self.options_.timeless_log {
+            let run_time = self.timer_.read(0);
+            info(format!("HiGHS run time      : {:13.2}\n", run_time));
+        }
+    }
 }
