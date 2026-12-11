@@ -37,3 +37,4 @@ pub mod highs_type;
 pub mod highs_undo_stack;
 pub mod highs_utils;
 pub mod stringutil;
+pub mod std_algo;
