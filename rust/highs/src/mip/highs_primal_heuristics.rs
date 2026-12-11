@@ -8,8 +8,11 @@ use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Status};
 use crate::lp_data::h_const::{kHighsInf, HighsVarType, ObjSense};
 use crate::lp_data::highs_lp_utils::{calculate_row_values_quad, get_lp_row_bounds};
 use crate::mip::highs_mip_solver_data::{
-    kSolutionSourceRandomizedRounding, kSolutionSourceShifting, kSolutionSourceZiRound,
+    kSolutionSourceCentralRounding, kSolutionSourceFeasibilityPump, kSolutionSourceRandomizedRounding,
+    kSolutionSourceShifting, kSolutionSourceZiRound,
 };
+use crate::simplex::simplex_const::kSimplexStrategyPrimal;
+use std::collections::HashSet;
 use crate::util::highs_c_double::HighsCDouble;
 use std::collections::HashMap;
 use crate::util::highs_utils::fractionality;
@@ -252,11 +255,137 @@ impl HighsPrimalHeuristics {
     }
 
     pub fn feasibility_pump(&mut self, worker: &mut HighsMipWorker) {
-        todo!("HighsPrimalHeuristics::feasibilityPump")
+        let mipsolver = self.mipsolver();
+        let mipdata = mipsolver.mipdata();
+        // LP relaxation instantiation
+        let mut lprelax = HighsLpRelaxation::clone_from_other(worker.get_lp_relaxation());
+        lprelax.set_mip_worker(worker);
+        lprelax.set_profiling(mipsolver.profiling_);
+        // Never iterated, so the hash order does not matter.
+        let mut referencepoints: HashSet<Vec<HighsInt>> = HashSet::new();
+        let mut roundedsol: Vec<f64>;
+        let mut status = lprelax.resolve_lp(None);
+        *worker.get_heur_lp_iterations() += lprelax.get_num_lp_iterations();
+
+        let use_worker_randgen = mipdata.parallel_lock_active();
+        macro_rules! randgen {
+            () => {
+                if use_worker_randgen { &mut worker.randgen } else { &mut self.randgen }
+            };
+        }
+
+        let mask: Vec<HighsInt> = vec![1; mipsolver.num_col() as usize];
+        let mut cost: Vec<f64> = vec![0.0; mipsolver.num_col() as usize];
+
+        lprelax.get_lp_solver_mut().set_option_value("simplex_strategy", kSimplexStrategyPrimal);
+        lprelax.set_objective_limit(kHighsInf);
+        lprelax.get_lp_solver_mut().set_option_value("primal_simplex_bound_perturbation_multiplier", 0.0);
+
+        lprelax.set_iteration_limit((5.0 * mipdata.avgrootlpiters) as HighsInt);
+
+        while !lprelax.get_fractional_integers().is_empty() {
+            // The C++ holds a reference; the solution does not change until
+            // the resolve at the end of the iteration, after its last use.
+            let lpsol: Vec<f64> = lprelax.get_lp_solver().get_solution().col_value.clone();
+            roundedsol = lpsol.clone();
+
+            let mut referencepoint: Vec<HighsInt> = Vec::with_capacity(mipdata.integer_cols.len());
+
+            let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain());
+            for &i in &mipdata.integer_cols {
+                debug_assert!(mipsolver.is_col_integer(i));
+                let iu = i as usize;
+                let mut intval = (roundedsol[iu] + randgen!().real(0.4, 0.6)).floor();
+                intval = max_f(intval, localdom.col_lower_[iu]);
+                intval = min_f(intval, localdom.col_upper_[iu]);
+                roundedsol[iu] = intval;
+                referencepoint.push(intval as HighsInt);
+                if !localdom.infeasible() {
+                    fix_and_propagate(&mut localdom, worker, i, intval);
+                }
+            }
+
+            let mut havecycle = !referencepoints.insert(referencepoint.clone());
+            let mut k = 0;
+            while havecycle && k < 2 {
+                for _ in 0..10 {
+                    let flippos = randgen!().integer_sup(mipdata.integer_cols.len() as HighsInt) as usize;
+                    let col = mipdata.integer_cols[flippos] as usize;
+                    if roundedsol[col] > lpsol[col] {
+                        roundedsol[col] = lpsol[col].floor() as HighsInt as f64;
+                    } else if roundedsol[col] < lpsol[col] {
+                        roundedsol[col] = lpsol[col].ceil() as HighsInt as f64;
+                    } else if roundedsol[col] < worker.get_global_domain().col_upper_[col] {
+                        roundedsol[col] = worker.get_global_domain().col_upper_[col];
+                    } else {
+                        roundedsol[col] = worker.get_global_domain().col_lower_[col];
+                    }
+
+                    referencepoint[flippos] = roundedsol[col] as HighsInt;
+                }
+                havecycle = !referencepoints.insert(referencepoint.clone());
+                k += 1;
+            }
+
+            if havecycle {
+                return;
+            }
+
+            if self.linesearch_rounding(worker, &lpsol, &roundedsol, kSolutionSourceFeasibilityPump) {
+                return;
+            }
+
+            if lprelax.get_num_lp_iterations() as f64 >= 1000.0 + mipdata.avgrootlpiters * 5.0 {
+                break;
+            }
+
+            for &i in &mipdata.integer_cols {
+                debug_assert!(mipsolver.is_col_integer(i));
+                let iu = i as usize;
+
+                if mipdata.uplocks[iu] == 0 || mipdata.downlocks[iu] == 0 {
+                    cost[iu] = 0.0;
+                } else if lpsol[iu] > roundedsol[iu] - mipdata.feastol {
+                    cost[iu] = -1.0 + randgen!().real(-1e-4, 1e-4);
+                } else {
+                    cost[iu] = 1.0 + randgen!().real(-1e-4, 1e-4);
+                }
+            }
+
+            lprelax.get_lp_solver_mut().change_cols_cost_by_mask(&mask, &cost);
+            let mut niters = -lprelax.get_num_lp_iterations();
+            status = lprelax.resolve_lp(None);
+            niters += lprelax.get_num_lp_iterations();
+            if niters == 0 {
+                break;
+            }
+            *worker.get_heur_lp_iterations() += niters;
+        }
+
+        if lprelax.get_fractional_integers().is_empty() && HighsLpRelaxation::unscaled_primal_feasible(status) {
+            let sol = lprelax.get_lp_solver().get_solution().col_value.clone();
+            self.add_incumbent(&sol, lprelax.get_objective(), kSolutionSourceFeasibilityPump, worker);
+        }
     }
 
     pub fn central_rounding(&mut self, worker: &mut HighsMipWorker) {
-        todo!("HighsPrimalHeuristics::centralRounding")
+        let mipdata = self.mipsolver().mipdata();
+        if mipdata.analytic_center.len() != self.mipsolver().num_col() as usize {
+            return;
+        }
+
+        if !mipdata.firstlpsol.is_empty() {
+            self.linesearch_rounding(worker, &mipdata.firstlpsol, &mipdata.analytic_center, kSolutionSourceCentralRounding);
+        } else if !mipdata.rootlpsol.is_empty() {
+            self.linesearch_rounding(worker, &mipdata.rootlpsol, &mipdata.analytic_center, kSolutionSourceCentralRounding);
+        } else {
+            self.linesearch_rounding(
+                worker,
+                &mipdata.analytic_center,
+                &mipdata.analytic_center,
+                kSolutionSourceCentralRounding,
+            );
+        }
     }
 
     pub fn flush_statistics(&mut self, mipsolver: &mut HighsMipSolver, worker: &mut HighsMipWorker) {
