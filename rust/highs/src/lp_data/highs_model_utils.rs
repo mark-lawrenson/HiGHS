@@ -98,3 +98,7 @@ pub fn has_names_with_spaces_in(
     }
     num_names_with_spaces > 0
 }
+
+pub fn util_model_status_to_string(model_status: crate::lp_data::h_const::HighsModelStatus) -> String {
+    todo!()
+}

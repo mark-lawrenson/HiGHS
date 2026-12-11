@@ -101,3 +101,12 @@ pub fn assess_user_col_values(
 ) -> crate::lp_data::highs_status::HighsStatus {
     todo!("assessUserColValues")
 }
+
+/// `formSimplexLpBasisAndFactor` (simplex's, declared here by simplex; todo!()
+/// until simplex ports it with considerScaling and accommodateAlienBasis)
+pub fn form_simplex_lp_basis_and_factor(
+    solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
+    only_from_known_basis: bool,
+) -> crate::lp_data::highs_status::HighsStatus {
+    todo!()
+}
