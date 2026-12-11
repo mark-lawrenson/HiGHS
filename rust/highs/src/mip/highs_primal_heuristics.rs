@@ -1,7 +1,12 @@
 //! Port of `highs/mip/HighsPrimalHeuristics.cpp`, `highs/mip/HighsPrimalHeuristics.h`.
 
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
-use crate::lp_data::h_const::HighsModelStatus;
+use crate::lp_data::h_const::{kHighsOffString, kHighsOnString, HighsModelStatus};
+use crate::mip::highs_cut_generation::HighsCutGeneration;
+use crate::mip::highs_domain::{HighsDomain, Reason};
+use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Status};
+use crate::mip::highs_mip_solver_data::kSolutionSourceRandomizedRounding;
+use crate::util::highs_utils::fractionality;
 use crate::lp_data::h_struct::HighsBasis;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_mip_solver::HighsMipSolver;
@@ -10,6 +15,83 @@ use crate::mip::highs_search::HighsSearch;
 use crate::util::highs_hash::HighsHashHelpers;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_random::HighsRandom;
+
+/// `std::min` on doubles: `(b < a) ? b : a`.
+#[inline]
+fn min_f(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+/// `std::max` on doubles: `(a < b) ? b : a`.
+#[inline]
+fn max_f(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+/// Fixes `col` to `val` in `localdom` and propagates; on infeasibility runs
+/// conflict analysis and returns false (the repeated block of the C++).
+fn fix_and_propagate(localdom: &mut HighsDomain, worker: &mut HighsMipWorker, col: HighsInt, val: f64) -> bool {
+    localdom.fix_col(col, val, Reason::branching());
+    if localdom.infeasible() {
+        localdom.conflict_analysis(worker.get_conflict_pool(), worker.get_global_domain(), worker.get_pseudocost());
+        return false;
+    }
+    localdom.propagate();
+    if localdom.infeasible() {
+        localdom.conflict_analysis(worker.get_conflict_pool(), worker.get_global_domain(), worker.get_pseudocost());
+        return false;
+    }
+    true
+}
+
+/// The LP of tryRoundedPoint and randomizedRounding: the model with the
+/// bounds of `localdom`, its iteration limit and presolve or root basis.
+fn setup_rounding_lp(
+    mipsolver: &HighsMipSolver,
+    worker: &mut HighsMipWorker,
+    localdom: &HighsDomain,
+    numintcols: usize,
+    origin: &str,
+) -> HighsLpRelaxation {
+    let mipdata = mipsolver.mipdata();
+    // LP relaxation instantiation
+    let mut lprelax = HighsLpRelaxation::new(mipsolver);
+    lprelax.set_mip_worker(worker);
+    lprelax.set_profiling(mipsolver.profiling_);
+    lprelax.load_model();
+    lprelax.set_iteration_limit(std::cmp::max(10000i64, 2 * mipdata.firstrootlpiters) as HighsInt);
+    lprelax.get_lp_solver_mut().change_cols_bounds_by_range(
+        0,
+        mipsolver.num_col() - 1,
+        &localdom.col_lower_,
+        &localdom.col_upper_,
+    );
+
+    // check if only root presolve is allowed
+    let options = mipsolver.options();
+    if options.mip_root_presolve_only {
+        lprelax.get_lp_solver_mut().set_option_value("presolve", kHighsOffString);
+    }
+    if !options.mip_root_presolve_only && (5 * numintcols) / mipsolver.num_col() as usize >= 1 {
+        // LP to solve is very much smaller, so use presolve rather than the
+        // root basis
+        lprelax.get_lp_solver_mut().set_option_value("presolve", kHighsOnString);
+    } else {
+        lprelax.get_lp_solver_mut().set_basis(&mipdata.firstrootbasis, origin);
+    }
+    lprelax
+}
+
+/// The C++ block that turns an infeasible LP into a conflict.
+fn conflict_from_infeasible_lp(lprelax: &HighsLpRelaxation, worker: &mut HighsMipWorker, localdom: &HighsDomain) {
+    let mut inds: Vec<HighsInt> = Vec::new();
+    let mut vals: Vec<f64> = Vec::new();
+    let mut rhs = 0.0;
+    if lprelax.compute_dual_inf_proof(worker.get_global_domain(), &mut inds, &mut vals, &mut rhs) {
+        let mut cut_gen = HighsCutGeneration::new(lprelax, worker.get_cut_pool());
+        cut_gen.generate_conflict(localdom, worker.get_global_domain(), &mut inds, &mut vals, &mut rhs);
+    }
+}
 
 /// `std::tuple<double, u64, HighsInt>` compared with `>` (lexicographic).
 #[inline]
@@ -194,7 +276,60 @@ impl HighsPrimalHeuristics {
     }
 
     pub fn try_rounded_point(&mut self, worker: &mut HighsMipWorker, point: &[f64], solution_source: i32) -> bool {
-        todo!("HighsPrimalHeuristics::tryRoundedPoint")
+        let mipsolver = self.mipsolver();
+        let feastol = mipsolver.mipdata().feastol;
+        let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain());
+        let mut integer_feasible = true;
+
+        let numintcols = self.intcols.len();
+        for i in 0..numintcols {
+            let col = self.intcols[i];
+            let c = col as usize;
+            let mut intval = point[c];
+            let mut rounded = 0.0;
+            // check if solution value of integer-constrained variable is
+            // actually integral
+            let feasible = fractionality(intval, Some(&mut rounded)) <= feastol;
+            integer_feasible = integer_feasible && feasible;
+            if !feasible {
+                continue;
+            }
+            // use rounded solution value and check against bounds
+            intval = rounded;
+            intval = min_f(localdom.col_upper_[c], intval);
+            intval = max_f(localdom.col_lower_[c], intval);
+
+            if !fix_and_propagate(&mut localdom, worker, col, intval) {
+                return false;
+            }
+        }
+
+        if numintcols as HighsInt != mipsolver.num_col() {
+            let mut lprelax =
+                setup_rounding_lp(mipsolver, worker, &localdom, numintcols, "HighsPrimalHeuristics::tryRoundedPoint");
+
+            let st = lprelax.resolve_lp(None);
+
+            if st == Status::kInfeasible {
+                conflict_from_infeasible_lp(&lprelax, worker, &localdom);
+                return false;
+            } else if HighsLpRelaxation::unscaled_primal_feasible(st) {
+                let lpsol = lprelax.get_lp_solver().get_solution().col_value.clone();
+                if !integer_feasible {
+                    // there may be fractional integer variables -> try ziRound
+                    // heuristic
+                    self.zi_round(worker, &lpsol);
+                    return self.try_solution(&lpsol, solution_source, worker);
+                } else {
+                    // all integer variables are fixed -> add incumbent
+                    self.add_incumbent(&lpsol, lprelax.get_objective(), solution_source, worker);
+                    return true;
+                }
+            }
+        }
+
+        let sol = localdom.col_lower_.clone();
+        self.try_solution(&sol, solution_source, worker)
     }
 
     pub fn linesearch_rounding(
@@ -204,11 +339,114 @@ impl HighsPrimalHeuristics {
         point2: &[f64],
         solution_source: i32,
     ) -> bool {
-        todo!("HighsPrimalHeuristics::linesearchRounding")
+        let mipsolver = self.mipsolver();
+        let mipdata = mipsolver.mipdata();
+        let feastol = mipdata.feastol;
+        let numintcols = self.intcols.len();
+        let mut roundedpoint: Vec<f64> = vec![0.0; mipsolver.num_col() as usize];
+
+        let mut alpha = 0.0;
+        debug_assert!(mipdata.uplocks.len() as HighsInt == mipsolver.num_col());
+        debug_assert!(point1.len() as HighsInt == mipsolver.num_col());
+        debug_assert!(point2.len() as HighsInt == mipsolver.num_col());
+
+        while alpha < 1.0 {
+            let mut nextalpha = 1.0;
+            let mut reachedpoint2 = true;
+            for i in 0..numintcols {
+                let c = self.intcols[i] as usize;
+                if mipdata.uplocks[c] == 0 {
+                    roundedpoint[c] = (max_f(point1[c], point2[c]) - feastol).ceil();
+                    continue;
+                }
+
+                if mipdata.downlocks[c] == 0 {
+                    roundedpoint[c] = (min_f(point1[c], point2[c]) + feastol).floor();
+                    continue;
+                }
+
+                let convexcomb = (1.0 - alpha) * point1[c] + alpha * point2[c];
+                let intpoint2 = (point2[c] + 0.5).floor();
+                roundedpoint[c] = (convexcomb + 0.5).floor();
+
+                if roundedpoint[c] == intpoint2 {
+                    continue;
+                }
+
+                reachedpoint2 = false;
+                let tmpalpha = (roundedpoint[c] + 0.5 + feastol - point1[c]) / (point2[c] - point1[c]).abs();
+                if tmpalpha < nextalpha && tmpalpha > alpha + 1e-2 {
+                    nextalpha = tmpalpha;
+                }
+            }
+
+            if self.try_rounded_point(worker, &roundedpoint, solution_source) {
+                return true;
+            }
+
+            if reachedpoint2 {
+                return false;
+            }
+
+            alpha = nextalpha;
+        }
+
+        false
     }
 
     pub fn randomized_rounding(&mut self, worker: &mut HighsMipWorker, relaxationsol: &[f64]) {
-        todo!("HighsPrimalHeuristics::randomizedRounding")
+        let mipsolver = self.mipsolver();
+        if relaxationsol.len() != mipsolver.num_col() as usize {
+            return;
+        }
+        let mipdata = mipsolver.mipdata();
+        let feastol = mipdata.feastol;
+
+        let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain());
+        let use_worker_randgen = mipdata.parallel_lock_active();
+
+        for k in 0..self.intcols.len() {
+            let i = self.intcols[k];
+            let iu = i as usize;
+            let mut intval;
+            if mipdata.uplocks[iu] == 0 {
+                intval = (relaxationsol[iu] - feastol).ceil();
+            } else if mipdata.downlocks[iu] == 0 {
+                intval = (relaxationsol[iu] + feastol).floor();
+            } else {
+                let randgen = if use_worker_randgen { &mut worker.randgen } else { &mut self.randgen };
+                intval = (relaxationsol[iu] + randgen.real(0.1, 0.9)).floor();
+            }
+
+            intval = min_f(localdom.col_upper_[iu], intval);
+            intval = max_f(localdom.col_lower_[iu], intval);
+
+            if !fix_and_propagate(&mut localdom, worker, i, intval) {
+                return;
+            }
+        }
+
+        if mipdata.integer_cols.len() != mipsolver.num_col() as usize {
+            let mut lprelax = setup_rounding_lp(
+                mipsolver,
+                worker,
+                &localdom,
+                self.intcols.len(),
+                "HighsPrimalHeuristics::randomizedRounding",
+            );
+
+            let st = lprelax.resolve_lp(None);
+
+            if st == Status::kInfeasible {
+                conflict_from_infeasible_lp(&lprelax, worker, &localdom);
+            } else if HighsLpRelaxation::unscaled_primal_feasible(st) {
+                let sol = lprelax.get_lp_solver().get_solution().col_value.clone();
+                self.add_incumbent(&sol, lprelax.get_objective(), kSolutionSourceRandomizedRounding, worker);
+            }
+        } else {
+            let sol = localdom.col_lower_.clone();
+            self.try_solution(&sol, kSolutionSourceRandomizedRounding, worker);
+        }
     }
 
     pub fn shifting(&mut self, worker: &mut HighsMipWorker, relaxationsol: &[f64]) {
