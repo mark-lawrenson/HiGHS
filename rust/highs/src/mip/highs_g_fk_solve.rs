@@ -5,9 +5,12 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use crate::lp_data::h_const::kHighsIInf;
+
 
 use crate::util::highs_int::{HighsInt, HighsUInt};
 use crate::util::highs_splay::{highs_splay, highs_splay_link, highs_splay_unlink};
+use crate::util::std_algo::PriorityQueue;
 
 /// `HighsGFk<k>`: the multiplicative inverse in GF(k) by Fermat's theorem.
 ///
@@ -348,9 +351,378 @@ impl HighsGFkSolve {
         &mut self,
         mut report_solution: impl FnMut(&mut Vec<SolutionEntry>, i32),
     ) {
-        // The body is ported and checked locally; it waits for
-        // util::std_algo::PriorityQueue.
-        let _ = &mut report_solution;
-        todo!()
+        // std::priority_queue with a comparator that compares the first entry
+        // only: ties are broken by libstdc++'s heap, so the exact port is used.
+        let mut pqueue: PriorityQueue<(HighsInt, HighsInt), _> =
+            PriorityQueue::new(|a: &(HighsInt, HighsInt), b: &(HighsInt, HighsInt)| a.0 > b.0);
+
+        for i in 0..self.num_col {
+            pqueue.push((self.colsize[i as usize], i));
+        }
+
+        let max_pivot = self.num_row.min(self.num_col);
+        self.factor_col_perm.clear();
+        self.factor_row_perm.clear();
+        self.factor_col_perm.reserve(max_pivot as usize);
+        self.factor_row_perm.reserve(max_pivot as usize);
+        self.col_basis_status.clear();
+        self.col_basis_status.resize(self.num_col as usize, 0);
+        self.row_used.clear();
+        self.row_used.resize(self.num_row as usize, false);
+        let mut num_pivot: HighsInt = 0;
+
+        while !pqueue.empty() {
+            let (old_col_size, pivot_col) = *pqueue.top();
+            pqueue.pop();
+
+            if self.colsize[pivot_col as usize] == 0 {
+                continue;
+            }
+
+            debug_assert!(self.col_basis_status[pivot_col as usize] == 0);
+
+            if self.colsize[pivot_col as usize] != old_col_size {
+                pqueue.push((self.colsize[pivot_col as usize], pivot_col));
+                continue;
+            }
+
+            let mut pivot: HighsInt = -1;
+            let mut pivot_row: HighsInt = -1;
+            let mut pivot_row_len: HighsInt = kHighsIInf;
+            let mut coliter = self.colhead[pivot_col as usize];
+            while coliter != -1 {
+                let row = self.arow[coliter as usize];
+                if !self.row_used[row as usize] && self.rowsize[row as usize] < pivot_row_len {
+                    pivot_row_len = self.rowsize[row as usize];
+                    pivot_row = row;
+                    pivot = coliter;
+                }
+                coliter = self.anext[coliter as usize];
+            }
+
+            debug_assert!(pivot != -1);
+            debug_assert!(self.acol[pivot as usize] == pivot_col);
+            debug_assert!(self.arow[pivot as usize] == pivot_row);
+            debug_assert!(self.avalue[pivot as usize] > 0);
+            debug_assert!(self.avalue[pivot as usize] < K);
+
+            let pivot_inverse = HighsGFk::<K>::inverse(self.avalue[pivot as usize]);
+            debug_assert!((self.avalue[pivot as usize] * pivot_inverse) % K == 1);
+
+            self.rowpositions.clear();
+            self.row_pos_colsizes.clear();
+            self.store_row_positions(self.rowroot[pivot_row as usize]);
+            debug_assert!(pivot_row_len == self.rowpositions.len() as HighsInt);
+            let mut coliter = self.colhead[pivot_col as usize];
+            while coliter != -1 {
+                let next = self.anext[coliter as usize];
+                if coliter == pivot {
+                    coliter = next;
+                    continue;
+                }
+
+                debug_assert!(self.acol[coliter as usize] == pivot_col);
+                debug_assert!(self.arow[coliter as usize] != pivot_row);
+                debug_assert!(self.avalue[coliter as usize] != 0);
+
+                let row = self.arow[coliter as usize];
+                if self.row_used[row as usize] {
+                    coliter = next;
+                    continue;
+                }
+
+                let pivot_row_scale =
+                    pivot_inverse.wrapping_mul(K - self.avalue[coliter as usize]);
+
+                for i in 0..K_NUM_RHS {
+                    let r = K_NUM_RHS * row as usize + i;
+                    let pr = K_NUM_RHS * pivot_row as usize + i;
+                    self.rhs[r] = self.rhs[r]
+                        .wrapping_add(pivot_row_scale.wrapping_mul(self.rhs[pr]))
+                        % K;
+                }
+
+                for k in 0..self.rowpositions.len() {
+                    let pivot_row_pos = self.rowpositions[k] as usize;
+                    let nonzero_pos =
+                        self.find_nonzero(self.arow[coliter as usize], self.acol[pivot_row_pos]);
+
+                    if nonzero_pos == -1 {
+                        debug_assert!(self.acol[pivot_row_pos] != pivot_col);
+                        let val = pivot_row_scale.wrapping_mul(self.avalue[pivot_row_pos]) % K;
+                        if val != 0 {
+                            self.add_nonzero(row, self.acol[pivot_row_pos], val);
+                        }
+                    } else {
+                        let nz = nonzero_pos as usize;
+                        self.avalue[nz] = self.avalue[nz]
+                            .wrapping_add(pivot_row_scale.wrapping_mul(self.avalue[pivot_row_pos]))
+                            % K;
+                        debug_assert!(
+                            self.acol[pivot_row_pos] != pivot_col || self.avalue[nz] == 0
+                        );
+                        self.drop_if_zero(nonzero_pos);
+                    }
+                }
+                coliter = next;
+            }
+
+            num_pivot += 1;
+            self.factor_col_perm.push(pivot_col);
+            self.factor_row_perm.push(pivot_row);
+            self.col_basis_status[pivot_col as usize] = 1;
+            self.row_used[pivot_row as usize] = true;
+            if num_pivot == max_pivot {
+                break;
+            }
+
+            for i in 0..pivot_row_len as usize {
+                debug_assert!(self.arow[self.rowpositions[i] as usize] == pivot_row);
+                let col = self.acol[self.rowpositions[i] as usize];
+                let oldsize = self.row_pos_colsizes[i];
+
+                // we only want to count rows that are not used so far, so we need
+                // to decrease the counter for all columns in the pivot row by one
+                self.colsize[col as usize] -= 1;
+
+                // the column size should never get negative
+                debug_assert!(self.colsize[col as usize] >= 0);
+
+                if self.colsize[col as usize] == 0 {
+                    continue;
+                }
+
+                // the pivot column should occur in zero unused rows
+                debug_assert!(col != pivot_col);
+
+                // only reinsert the column if the size is smaller, as it otherwise
+                // either is already at the correct position in the queue, or is at
+                // a too good position and will be lazily reinserted when it is
+                // extracted from the queue and the size does not match
+                if self.colsize[col as usize] < oldsize {
+                    pqueue.push((self.colsize[col as usize], col));
+                }
+            }
+        }
+
+        // check if a solution exists by scanning the linearly dependent rows for
+        // nonzero right hand sides
+        let mut has_solution = [false; K_NUM_RHS];
+        let mut num_rhs_with_solution: HighsInt = 0;
+        for rhs_index in 0..K_NUM_RHS {
+            has_solution[rhs_index] = true;
+            for i in 0..self.num_row as usize {
+                // if the row was used it is linearly independent
+                if self.row_used[i] {
+                    continue;
+                }
+
+                // if the row is linearly dependent, the right hand side must be
+                // zero, otherwise no solution exists
+                if self.rhs[K_NUM_RHS * i + rhs_index] != 0 {
+                    has_solution[rhs_index] = false;
+                    break;
+                }
+            }
+
+            num_rhs_with_solution += has_solution[rhs_index] as HighsInt;
+        }
+
+        if num_rhs_with_solution == 0 {
+            return;
+        }
+
+        // now iterate a subset of the basic solutions.
+        // When a column leaves the basis we do not allow it to enter again so
+        // that we iterate at most one solution for each nonbasic column
+        let mut solution: [Vec<SolutionEntry>; K_NUM_RHS] = std::array::from_fn(|_| Vec::new());
+        for rhs_index in 0..K_NUM_RHS {
+            if has_solution[rhs_index] {
+                solution[rhs_index].reserve(self.num_col as usize);
+            }
+        }
+
+        let num_factor_rows = self.factor_row_perm.len() as HighsInt;
+
+        // create vector for swapping different columns into the basis
+        // For each column we want to iterate one basic solution where the
+        // column is basic
+        let mut basis_swaps: Vec<(HighsInt, HighsInt)> = Vec::new();
+        debug_assert!(self.iterstack.is_empty());
+        for i in (0..num_factor_rows).rev() {
+            let row = self.factor_row_perm[i as usize];
+            self.iterstack.push(self.rowroot[row as usize]);
+
+            while let Some(rowpos) = self.iterstack.pop() {
+                debug_assert!(rowpos != -1);
+                let rp = rowpos as usize;
+
+                if self.a_rleft[rp] != -1 {
+                    self.iterstack.push(self.a_rleft[rp]);
+                }
+                if self.a_rright[rp] != -1 {
+                    self.iterstack.push(self.a_rright[rp]);
+                }
+
+                let col = self.acol[rp];
+                if self.col_basis_status[col as usize] != 0 {
+                    continue;
+                }
+
+                self.col_basis_status[col as usize] = -1;
+                basis_swaps.push((i, col));
+            }
+        }
+
+        // The rows of the factor do not change while the basic solutions are
+        // iterated. Copy each into an array sorted by column, so that the back
+        // substitution below needs no lookups in the splay trees.
+        self.factor_row_start.resize(num_factor_rows as usize + 1, 0);
+        self.factor_row_entries.clear();
+        for i in 0..num_factor_rows as usize {
+            self.factor_row_start[i] = self.factor_row_entries.len() as HighsInt;
+            self.iterstack.push(self.rowroot[self.factor_row_perm[i] as usize]);
+            while let Some(rowpos) = self.iterstack.pop() {
+                let rp = rowpos as usize;
+                if self.a_rleft[rp] != -1 {
+                    self.iterstack.push(self.a_rleft[rp]);
+                }
+                if self.a_rright[rp] != -1 {
+                    self.iterstack.push(self.a_rright[rp]);
+                }
+                self.factor_row_entries.push((self.acol[rp], self.avalue[rp]));
+            }
+            // the columns of a row are distinct, so any sort gives std::sort's order
+            let start = self.factor_row_start[i] as usize;
+            self.factor_row_entries[start..].sort_unstable();
+        }
+        self.factor_row_start[num_factor_rows as usize] = self.factor_row_entries.len() as HighsInt;
+        self.solution_weight.clear();
+        self.solution_weight.resize(K_NUM_RHS * self.num_col as usize, 0);
+
+        // position of a column in the sorted factor row i, or -1
+        let find_in_factor_row =
+            |entries: &[(HighsInt, u32)], starts: &[HighsInt], i: usize, col: HighsInt| -> HighsInt {
+                let row_start = starts[i] as usize;
+                let row_end = starts[i + 1] as usize;
+                let it = row_start
+                    + entries[row_start..row_end].partition_point(|e| *e < (col, 0u32));
+                if it == row_end || entries[it].0 != col {
+                    return -1;
+                }
+                it as HighsInt
+            };
+
+        let mut basis_swap_pos: HighsInt = 0;
+
+        loop {
+            let mut performed_basis_swap = false;
+
+            for rhs_index in 0..K_NUM_RHS {
+                solution[rhs_index].clear();
+            }
+
+            for i in (0..num_factor_rows as usize).rev() {
+                let row = self.factor_row_perm[i] as usize;
+                let row_start = self.factor_row_start[i];
+                let row_len = self.factor_row_start[i + 1] - row_start;
+
+                let mut solval = [0u32; K_NUM_RHS];
+
+                for rhs_index in 0..K_NUM_RHS {
+                    if !has_solution[rhs_index] {
+                        continue;
+                    }
+                    solval[rhs_index] = 0;
+
+                    // the sum over the columns in both the row and the solution:
+                    // scan the row when it is short, and look up each solution
+                    // entry in the row otherwise
+                    let sol = &solution[rhs_index];
+                    if row_len <= 8 * sol.len() as HighsInt {
+                        for p in row_start..row_start + row_len {
+                            let (c, v) = self.factor_row_entries[p as usize];
+                            solval[rhs_index] = solval[rhs_index].wrapping_add(v.wrapping_mul(
+                                self.solution_weight[K_NUM_RHS * c as usize + rhs_index],
+                            ));
+                        }
+                    } else {
+                        for solentry in sol {
+                            let pos = find_in_factor_row(
+                                &self.factor_row_entries,
+                                &self.factor_row_start,
+                                i,
+                                solentry.index,
+                            );
+                            if pos != -1 {
+                                solval[rhs_index] = solval[rhs_index].wrapping_add(
+                                    self.factor_row_entries[pos as usize]
+                                        .1
+                                        .wrapping_mul(solentry.weight),
+                                );
+                            }
+                        }
+                    }
+
+                    solval[rhs_index] = self.rhs[K_NUM_RHS * row + rhs_index]
+                        .wrapping_add(K)
+                        .wrapping_sub(solval[rhs_index] % K);
+                }
+
+                let col = self.factor_col_perm[i];
+                let pos =
+                    find_in_factor_row(&self.factor_row_entries, &self.factor_row_start, i, col);
+                debug_assert!(pos != -1);
+                let col_val_inverse =
+                    HighsGFk::<K>::inverse(self.factor_row_entries[pos as usize].1);
+
+                for rhs_index in 0..K_NUM_RHS {
+                    if !has_solution[rhs_index] {
+                        continue;
+                    }
+                    debug_assert!(col_val_inverse != 0);
+
+                    solval[rhs_index] = solval[rhs_index].wrapping_mul(col_val_inverse) % K;
+
+                    debug_assert!(solval[rhs_index] < K);
+
+                    // only record nonzero solution values
+                    if solval[rhs_index] != 0 {
+                        solution[rhs_index].push(SolutionEntry {
+                            index: col,
+                            weight: solval[rhs_index],
+                        });
+                        self.solution_weight[K_NUM_RHS * col as usize + rhs_index] =
+                            solval[rhs_index];
+                    }
+                }
+            }
+
+            for rhs_index in 0..K_NUM_RHS {
+                for solentry in &solution[rhs_index] {
+                    self.solution_weight[K_NUM_RHS * solentry.index as usize + rhs_index] = 0;
+                }
+            }
+
+            for rhs_index in 0..K_NUM_RHS {
+                if has_solution[rhs_index] {
+                    report_solution(&mut solution[rhs_index], rhs_index as i32);
+                }
+            }
+
+            if basis_swap_pos < basis_swaps.len() as HighsInt {
+                let (basis_index, entering_col) = basis_swaps[basis_swap_pos as usize];
+                let leaving_col = self.factor_col_perm[basis_index as usize];
+                debug_assert!(self.col_basis_status[leaving_col as usize] == 1);
+                self.factor_col_perm[basis_index as usize] = entering_col;
+                self.col_basis_status[entering_col as usize] = 1;
+                self.col_basis_status[leaving_col as usize] = 0;
+                performed_basis_swap = true;
+                basis_swap_pos += 1;
+            }
+            if !performed_basis_swap {
+                break;
+            }
+        }
     }
 }
