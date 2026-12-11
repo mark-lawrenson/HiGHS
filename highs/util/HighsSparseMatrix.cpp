@@ -1414,14 +1414,17 @@ void HighsSparseMatrix::priceByColumn(const bool quad_precision,
         value0 += column_array[index[iEl]] * value[iEl];
       for (HighsInt iEl = start1 + both; iEl < end1; iEl++)
         value1 += column_array[index[iEl]] * value[iEl];
-      if (fabs(value0) > kHighsTiny) {
-        result_array[iCol] = value0;
-        result_index[result_count++] = iCol;
-      }
-      if (fabs(value1) > kHighsTiny) {
-        result_array[iCol + 1] = value1;
-        result_index[result_count++] = iCol + 1;
-      }
+      // Whether a column is nonzero is hard to predict, so the result is
+      // stored without branches: a value that is too small leaves the
+      // entry as it was, and an index is kept by counting it
+      const bool keep0 = fabs(value0) > kHighsTiny;
+      const bool keep1 = fabs(value1) > kHighsTiny;
+      result_array[iCol] = keep0 ? value0 : result_array[iCol];
+      result_array[iCol + 1] = keep1 ? value1 : result_array[iCol + 1];
+      result_index[result_count] = iCol;
+      result_count += keep0;
+      result_index[result_count] = iCol + 1;
+      result_count += keep1;
     }
   }
   for (; iCol < num_col; iCol++) {

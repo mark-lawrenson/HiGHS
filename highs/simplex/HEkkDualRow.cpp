@@ -69,12 +69,16 @@ void HEkkDualRow::chooseMakepack(const HVector* row, const HighsInt offset) {
   const HighsInt rowCount = row->count;
   const HighsInt* rowIndex = row->index.data();
   const double* rowArray = row->array.data();
+  // The count is kept in a local: a store into packIndex might otherwise
+  // change packCount as far as the compiler knows
+  HighsInt* pack_index = packIndex.data() + packCount;
+  double* pack_value = packValue.data() + packCount;
   for (HighsInt i = 0; i < rowCount; i++) {
     const HighsInt index = rowIndex[i];
-    const double value = rowArray[index];
-    packIndex[packCount] = index + offset;
-    packValue[packCount++] = value;
+    pack_index[i] = index + offset;
+    pack_value[i] = rowArray[index];
   }
+  packCount += rowCount;
 }
 
 void HEkkDualRow::choosePossible() {
@@ -87,19 +91,32 @@ void HEkkDualRow::choosePossible() {
                                                             : 1e-6;
   const double Td = ekk_instance_.options_->dual_feasibility_tolerance;
   const HighsInt move_out = workDelta < 0 ? -1 : 1;
-  workTheta = kHighsInf;
-  workCount = 0;
+  // The count and theta are kept in locals: a store into workData might
+  // otherwise change them as far as the compiler knows
+  const HighsInt pack_count = packCount;
+  const HighsInt* pack_index = packIndex.data();
+  const double* pack_value = packValue.data();
+  std::pair<HighsInt, double>* work_data = workData.data();
+  const int8_t* work_move = workMove;
+  const double* work_dual = workDual;
+  double work_theta = kHighsInf;
+  HighsInt work_count = 0;
 
-  for (HighsInt i = 0; i < packCount; i++) {
-    const HighsInt iCol = packIndex[i];
-    const HighsInt move = workMove[iCol];
-    const double alpha = packValue[i] * move_out * move;
-    if (alpha > Ta) {
-      workData[workCount++] = make_pair(iCol, alpha);
-      const double relax = workDual[iCol] * move + Td;
-      if (workTheta * alpha > relax) workTheta = relax / alpha;
-    }
+  for (HighsInt i = 0; i < pack_count; i++) {
+    const HighsInt iCol = pack_index[i];
+    const HighsInt move = work_move[iCol];
+    const double alpha = pack_value[i] * move_out * move;
+    // Whether alpha passes is hard to predict, so every entry is written
+    // and kept by counting it, and theta is tested on every entry. Only
+    // a candidate can lower theta, as before; that is rare and predicted
+    const bool possible = alpha > Ta;
+    work_data[work_count] = make_pair(iCol, alpha);
+    work_count += possible;
+    const double relax = work_dual[iCol] * move + Td;
+    if (possible & (work_theta * alpha > relax)) work_theta = relax / alpha;
   }
+  workTheta = work_theta;
+  workCount = work_count;
 }
 
 void HEkkDualRow::chooseJoinpack(const HEkkDualRow* otherRow) {
@@ -548,16 +565,24 @@ void HEkkDualRow::updateFlip(HVector* bfrtColumn) {
 void HEkkDualRow::updateDual(double theta) {
   analysis->simplexTimerStart(UpdateDualClock);
   double* workDual = ekk_instance_.info_.workDual_.data();
+  // Read into locals: a store into workDual might otherwise change
+  // cost_scale_ as far as the compiler knows
+  const double* work_value = ekk_instance_.info_.workValue_.data();
+  const int8_t* nonbasic_flag = ekk_instance_.basis_.nonbasicFlag_.data();
+  const double cost_scale = ekk_instance_.cost_scale_;
+  const HighsInt pack_count = packCount;
+  const HighsInt* pack_index = packIndex.data();
+  const double* pack_value = packValue.data();
   double dual_objective_value_change = 0;
-  for (HighsInt i = 0; i < packCount; i++) {
-    workDual[packIndex[i]] -= theta * packValue[i];
+  for (HighsInt i = 0; i < pack_count; i++) {
+    workDual[pack_index[i]] -= theta * pack_value[i];
     // Identify the change to the dual objective
-    HighsInt iCol = packIndex[i];
-    const double delta_dual = theta * packValue[i];
-    const double local_value = ekk_instance_.info_.workValue_[iCol];
+    HighsInt iCol = pack_index[i];
+    const double delta_dual = theta * pack_value[i];
+    const double local_value = work_value[iCol];
     double local_dual_objective_change =
-        ekk_instance_.basis_.nonbasicFlag_[iCol] * (-local_value * delta_dual);
-    local_dual_objective_change *= ekk_instance_.cost_scale_;
+        nonbasic_flag[iCol] * (-local_value * delta_dual);
+    local_dual_objective_change *= cost_scale;
     dual_objective_value_change += local_dual_objective_change;
   }
   ekk_instance_.info_.updated_dual_objective_value +=

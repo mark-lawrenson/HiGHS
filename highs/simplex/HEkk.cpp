@@ -2228,6 +2228,7 @@ void HEkk::updateDualSteepestEdgeWeights(
   const bool use_row_indices =
       simplex_nla_.sparseLoopStyle(column_count, num_row, to_entry);
   const bool convert_to_scaled_space = !simplex_in_scaled_space_;
+  double* dual_edge_weight = dual_edge_weight_.data();
   for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
     const HighsInt iRow = use_row_indices ? variable_index[iEntry] : iEntry;
     double aa_iRow = column_array[iRow];
@@ -2251,10 +2252,10 @@ void HEkk::updateDualSteepestEdgeWeights(
       }
       assert(pivotal_column_error < 1e-4);
     }
-    dual_edge_weight_[iRow] += aa_iRow * (new_pivotal_edge_weight * aa_iRow +
-                                          Kai * dual_steepest_edge_array_value);
-    dual_edge_weight_[iRow] =
-        std::max(kMinDualSteepestEdgeWeight, dual_edge_weight_[iRow]);
+    dual_edge_weight[iRow] += aa_iRow * (new_pivotal_edge_weight * aa_iRow +
+                                         Kai * dual_steepest_edge_array_value);
+    dual_edge_weight[iRow] =
+        std::max(kMinDualSteepestEdgeWeight, dual_edge_weight[iRow]);
   }
   analysis_.simplexTimerStop(DseUpdateWeightClock);
 }
