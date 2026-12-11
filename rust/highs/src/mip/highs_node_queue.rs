@@ -10,7 +10,10 @@ use crate::mip::highs_domain_change::HighsDomainChange;
 use crate::mip::highs_redcost_fixing::OrdF64;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
-use crate::util::highs_rb_tree::RbTreeLinks;
+use crate::util::highs_rb_tree::{RbTree, RbTreeLinks};
+use crate::util::highs_c_double::std_ldexp;
+use crate::mip::highs_domain::Reason;
+use crate::mip::highs_domain_change::HighsBoundType;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::ops::Bound;
@@ -29,6 +32,8 @@ pub struct OpenNode {
     pub depth: HighsInt,
     pub lower_links: RbTreeLinks<i64>,
     pub hybrid_estim_links: RbTreeLinks<i64>,
+    /// the slot of the node, which the C++ trees take from the link itself
+    pub self_index: i64,
 }
 
 impl Default for OpenNode {
@@ -42,6 +47,7 @@ impl Default for OpenNode {
             depth: 0,
             lower_links: RbTreeLinks::default(),
             hybrid_estim_links: RbTreeLinks::default(),
+            self_index: -1,
         }
     }
 }
@@ -93,38 +99,100 @@ impl Default for HighsNodeQueue {
 
 impl HighsNodeQueue {
     pub fn check_global_bounds(&mut self, col: HighsInt, lb: f64, ub: f64, feastol: f64, treeweight: &mut HighsCDouble) {
-        todo!("HighsNodeQueue::checkGlobalBounds")
+        let c = col as usize;
+        let mut delnodes: BTreeSet<i64> = BTreeSet::new();
+
+        for &(_, node) in self.col_lower_nodes_ptr[c].range((OrdF64(ub + feastol), -1i64)..) {
+            delnodes.insert(node);
+        }
+        for &(_, node) in self.col_upper_nodes_ptr[c].range(..=(OrdF64(lb - feastol), kHighsIInf as i64)) {
+            delnodes.insert(node);
+        }
+
+        for delnode in delnodes {
+            let n = &self.nodes[delnode as usize];
+            if n.estimate != kHighsInf {
+                *treeweight += depth_weight(n.depth);
+            }
+            self.unlink(delnode);
+        }
     }
 
     fn link_estim(&mut self, node: i64) {
-        todo!("HighsNodeQueue::link_estim")
+        debug_assert!(node != -1);
+        NodeHybridEstimRbTree { q: self }.link_by_key(node);
     }
     fn unlink_estim(&mut self, node: i64) {
-        todo!("HighsNodeQueue::unlink_estim")
+        debug_assert!(node != -1);
+        NodeHybridEstimRbTree { q: self }.unlink(node);
     }
     fn link_lower(&mut self, node: i64) {
-        todo!("HighsNodeQueue::link_lower")
+        debug_assert!(node != -1);
+        NodeLowerRbTree { q: self }.link_by_key(node);
     }
     fn unlink_lower(&mut self, node: i64) {
-        todo!("HighsNodeQueue::unlink_lower")
+        debug_assert!(node != -1);
+        NodeLowerRbTree { q: self }.unlink(node);
     }
     fn link_suboptimal(&mut self, node: i64) {
-        todo!("HighsNodeQueue::link_suboptimal")
+        debug_assert!(node != -1);
+        SuboptimalNodeRbTree { q: self }.link_by_key(node);
+        self.num_suboptimal += 1;
     }
     fn unlink_suboptimal(&mut self, node: i64) {
-        todo!("HighsNodeQueue::unlink_suboptimal")
+        debug_assert!(node != -1);
+        SuboptimalNodeRbTree { q: self }.unlink(node);
+        self.num_suboptimal -= 1;
     }
     fn link_domchgs(&mut self, node: i64) {
-        todo!("HighsNodeQueue::link_domchgs")
+        debug_assert!(node != -1);
+        let n = &mut self.nodes[node as usize];
+        n.domchglinks.clear();
+        for ch in &n.domchgstack {
+            let key = (OrdF64(ch.boundval), node);
+            let set = match ch.boundtype {
+                HighsBoundType::kLower => &mut self.col_lower_nodes_ptr[ch.column as usize],
+                HighsBoundType::kUpper => &mut self.col_upper_nodes_ptr[ch.column as usize],
+            };
+            set.insert(key);
+            n.domchglinks.push(key);
+        }
     }
     fn unlink_domchgs(&mut self, node: i64) {
-        todo!("HighsNodeQueue::unlink_domchgs")
+        debug_assert!(node != -1);
+        let n = &mut self.nodes[node as usize];
+        for (ch, key) in n.domchgstack.iter().zip(n.domchglinks.iter()) {
+            let set = match ch.boundtype {
+                HighsBoundType::kLower => &mut self.col_lower_nodes_ptr[ch.column as usize],
+                HighsBoundType::kUpper => &mut self.col_upper_nodes_ptr[ch.column as usize],
+            };
+            set.remove(key);
+        }
+        n.domchglinks = Vec::new();
     }
     fn link(&mut self, node: i64) -> f64 {
-        todo!("HighsNodeQueue::link")
+        let nu = node as usize;
+        if self.nodes[nu].lower_bound > self.optimality_limit {
+            debug_assert!(self.nodes[nu].estimate != kHighsInf);
+            self.nodes[nu].estimate = kHighsInf;
+            self.link_suboptimal(node);
+            self.link_domchgs(node);
+            return depth_weight(self.nodes[nu].depth);
+        }
+        self.link_estim(node);
+        self.link_lower(node);
+        self.link_domchgs(node);
+        0.0
     }
     fn unlink(&mut self, node: i64) {
-        todo!("HighsNodeQueue::unlink")
+        if self.nodes[node as usize].estimate == kHighsInf {
+            self.unlink_suboptimal(node);
+        } else {
+            self.unlink_estim(node);
+            self.unlink_lower(node);
+        }
+        self.unlink_domchgs(node);
+        self.freeslots.push(Reverse(node));
     }
 
     pub fn set_optimality_limit(&mut self, optimality_limit: f64) {
@@ -132,25 +200,99 @@ impl HighsNodeQueue {
     }
 
     pub fn perform_bounding(&mut self, upper_limit: f64) -> f64 {
-        todo!("HighsNodeQueue::performBounding")
+        let q: *mut HighsNodeQueue = self;
+        let lower_tree = NodeLowerRbTree { q };
+        if lower_tree.empty() {
+            return 0.0;
+        }
+
+        let mut treeweight = HighsCDouble::from(0.0);
+
+        let mut max_lb_node = lower_tree.last();
+        while max_lb_node != -1 {
+            if self.nodes[max_lb_node as usize].lower_bound < upper_limit {
+                break;
+            }
+            let next = lower_tree.predecessor(max_lb_node);
+            treeweight += self.prune_node(max_lb_node);
+            max_lb_node = next;
+        }
+
+        if self.optimality_limit < upper_limit {
+            while max_lb_node != -1 {
+                let nu = max_lb_node as usize;
+                if self.nodes[nu].lower_bound < self.optimality_limit {
+                    break;
+                }
+                let next = lower_tree.predecessor(max_lb_node);
+                debug_assert!(self.nodes[nu].estimate != kHighsInf);
+                self.unlink_estim(max_lb_node);
+                self.unlink_lower(max_lb_node);
+                treeweight += depth_weight(self.nodes[nu].depth);
+                self.nodes[nu].estimate = kHighsInf;
+                self.link_suboptimal(max_lb_node);
+                max_lb_node = next;
+            }
+        }
+
+        if self.num_suboptimal != 0 {
+            let suboptimal_tree = SuboptimalNodeRbTree { q };
+            max_lb_node = suboptimal_tree.last();
+            while max_lb_node != -1 {
+                if self.nodes[max_lb_node as usize].lower_bound < upper_limit {
+                    break;
+                }
+                let next = suboptimal_tree.predecessor(max_lb_node);
+                self.unlink(max_lb_node);
+                max_lb_node = next;
+            }
+        }
+
+        f64::from(treeweight)
     }
 
     pub fn set_num_col(&mut self, numcol: HighsInt) {
-        todo!("HighsNodeQueue::setNumCol")
+        if self.num_col == numcol {
+            return;
+        }
+        self.num_col = numcol;
+        self.col_lower_nodes_ptr = Vec::new();
+        self.col_upper_nodes_ptr = Vec::new();
+        if numcol == 0 {
+            return;
+        }
+        self.col_lower_nodes_ptr.resize_with(numcol as usize, NodeSet::new);
+        self.col_upper_nodes_ptr.resize_with(numcol as usize, NodeSet::new);
     }
 
     pub fn emplace_node(&mut self, domchgs: Vec<HighsDomainChange>, branchings: Vec<HighsInt>, lower_bound: f64, estimate: f64, depth: HighsInt) -> f64 {
-        todo!("HighsNodeQueue::emplaceNode")
+        debug_assert!(estimate != kHighsInf);
+        let pos: i64;
+        let mut node = OpenNode::new(domchgs, branchings, lower_bound, estimate, depth);
+        if let Some(Reverse(p)) = self.freeslots.pop() {
+            pos = p;
+            node.self_index = pos;
+            self.nodes[pos as usize] = node;
+        } else {
+            pos = self.nodes.len() as i64;
+            node.self_index = pos;
+            self.nodes.push(node);
+        }
+        self.link(pos)
     }
 
     /// `popBestNode()`: the C++ returns an rvalue reference to the node in
     /// its slot, which the caller moves from; this moves it out.
     pub fn pop_best_node(&mut self) -> OpenNode {
-        todo!("HighsNodeQueue::popBestNode")
+        let best_node = self.hybrid_estim_min;
+        self.unlink(best_node);
+        self.take_node(best_node)
     }
 
     pub fn pop_best_bound_node(&mut self) -> OpenNode {
-        todo!("HighsNodeQueue::popBestBoundNode")
+        let best_bound_node = self.lower_min;
+        self.unlink(best_bound_node);
+        self.take_node(best_bound_node)
     }
 
     pub fn num_nodes_up(&self, col: HighsInt) -> i64 {
@@ -186,23 +328,84 @@ impl HighsNodeQueue {
     }
 
     pub fn prune_infeasible_nodes(&mut self, globaldomain: &mut HighsDomain, feastol: f64) -> f64 {
-        todo!("HighsNodeQueue::pruneInfeasibleNodes")
+        let mut treeweight = HighsCDouble::from(0.0);
+        loop {
+            if globaldomain.infeasible() {
+                break;
+            }
+            let numchgs = globaldomain.get_domain_change_stack().len();
+            debug_assert!(self.num_col as usize == globaldomain.col_lower_.len());
+
+            for i in 0..self.num_col {
+                let (lb, ub) = (globaldomain.col_lower_[i as usize], globaldomain.col_upper_[i as usize]);
+                self.check_global_bounds(i, lb, ub, feastol, &mut treeweight);
+            }
+
+            let numopennodes = self.num_nodes() as usize;
+            if numopennodes == 0 {
+                break;
+            }
+
+            for i in 0..self.num_col {
+                let iu = i as usize;
+                if self.col_lower_nodes_ptr[iu].len() == numopennodes {
+                    let globallb = self.col_lower_nodes_ptr[iu].first().unwrap().0 .0;
+                    if globallb > globaldomain.col_lower_[iu] {
+                        globaldomain.change_bound_col(HighsBoundType::kLower, i, globallb, Reason::unspecified());
+                        if globaldomain.infeasible() {
+                            break;
+                        }
+                    }
+                }
+                if self.col_upper_nodes_ptr[iu].len() == numopennodes {
+                    let globalub = self.col_upper_nodes_ptr[iu].last().unwrap().0 .0;
+                    if globalub < globaldomain.col_upper_[iu] {
+                        globaldomain.change_bound_col(HighsBoundType::kUpper, i, globalub, Reason::unspecified());
+                        if globaldomain.infeasible() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            globaldomain.propagate();
+            if numchgs == globaldomain.get_domain_change_stack().len() {
+                break;
+            }
+        }
+        f64::from(treeweight)
     }
 
     pub fn prune_node(&mut self, node_id: i64) -> f64 {
-        todo!("HighsNodeQueue::pruneNode")
+        let n = &self.nodes[node_id as usize];
+        let treeweight = if n.estimate != kHighsInf { depth_weight(n.depth) } else { 0.0 };
+        self.unlink(node_id);
+        treeweight
     }
 
     pub fn get_best_lower_bound(&self) -> f64 {
-        todo!("HighsNodeQueue::getBestLowerBound")
+        let lb = if self.lower_min == -1 { kHighsInf } else { self.nodes[self.lower_min as usize].lower_bound };
+        if self.suboptimal_min == -1 {
+            return lb;
+        }
+        // std::min(a, b): `a` unless `b < a`
+        let a = self.nodes[self.suboptimal_min as usize].lower_bound;
+        if lb < a { lb } else { a }
     }
 
     pub fn get_best_bound_domchg_stack_size(&self) -> HighsInt {
-        todo!("HighsNodeQueue::getBestBoundDomchgStackSize")
+        let size = if self.lower_min == -1 { kHighsIInf } else { self.nodes[self.lower_min as usize].domchgstack.len() as HighsInt };
+        if self.suboptimal_min == -1 {
+            return size;
+        }
+        (self.nodes[self.suboptimal_min as usize].domchgstack.len() as HighsInt).min(size)
     }
 
+    /// `clear()`: everything back to a fresh queue of the same columns.
     pub fn clear(&mut self) {
-        todo!("HighsNodeQueue::clear")
+        let num_col = self.num_col;
+        *self = HighsNodeQueue::default();
+        self.set_num_col(num_col);
     }
 
     pub fn num_nodes(&self) -> i64 {
@@ -216,4 +419,86 @@ impl HighsNodeQueue {
     pub fn empty(&self) -> bool {
         self.num_active_nodes() == 0
     }
+
+    /// The C++ `std::move(nodes[node])`: the node's vectors move out, its
+    /// numbers stay in the slot.
+    fn take_node(&mut self, node: i64) -> OpenNode {
+        let n = &mut self.nodes[node as usize];
+        let kept = OpenNode {
+            lower_bound: n.lower_bound,
+            estimate: n.estimate,
+            depth: n.depth,
+            self_index: n.self_index,
+            lower_links: n.lower_links,
+            hybrid_estim_links: n.hybrid_estim_links,
+            ..Default::default()
+        };
+        std::mem::replace(n, kept)
+    }
+}
+
+/// The three trees of the C++ over the queue's nodes. Each holds a pointer
+/// to the queue, as the C++ classes do, so that a tree lives while the
+/// queue changes the nodes.
+macro_rules! node_tree {
+    ($name:ident, $root:ident, $min:ident, $links:ident, $key:ty, |$q:ident, $n:ident| $getkey:expr) => {
+        struct $name {
+            // SAFETY: the queue outlives the tree, which is local.
+            q: *mut HighsNodeQueue,
+        }
+        impl $name {
+            #[allow(clippy::mut_from_ref)]
+            fn q<'a>(&self) -> &'a mut HighsNodeQueue {
+                // SAFETY: see the field.
+                unsafe { &mut *self.q }
+            }
+        }
+        impl RbTree for $name {
+            type Key = $key;
+            type Link = i64;
+            fn root_node(&self) -> i64 {
+                self.q().$root
+            }
+            fn set_root_node(&mut self, root: i64) {
+                self.q().$root = root;
+            }
+            fn get_rb_tree_links(&self, node: i64) -> &RbTreeLinks<i64> {
+                &self.q().nodes[node as usize].$links
+            }
+            fn get_rb_tree_links_mut(&mut self, node: i64) -> &mut RbTreeLinks<i64> {
+                &mut self.q().nodes[node as usize].$links
+            }
+            fn get_key(&self, node: i64) -> $key {
+                let $q = self.q();
+                let $n = &$q.nodes[node as usize];
+                $getkey
+            }
+            fn cached_first(&self) -> Option<i64> {
+                Some(self.q().$min)
+            }
+            fn set_cached_first(&mut self, first: i64) {
+                self.q().$min = first;
+            }
+        }
+    };
+}
+
+node_tree!(NodeLowerRbTree, lower_root, lower_min, lower_links, (f64, HighsInt, f64, i64), |q, n| {
+    let _ = q;
+    (n.lower_bound, n.domchgstack.len() as HighsInt, n.estimate, n.self_index)
+});
+node_tree!(NodeHybridEstimRbTree, hybrid_estim_root, hybrid_estim_min, hybrid_estim_links, (f64, HighsInt, i64), |q, n| {
+    let _ = q;
+    const K_LB_WEIGHT: f64 = 0.5;
+    const K_ESTIM_WEIGHT: f64 = 0.5;
+    (K_LB_WEIGHT * n.lower_bound + K_ESTIM_WEIGHT * n.estimate, -(n.domchgstack.len() as HighsInt), n.self_index)
+});
+node_tree!(SuboptimalNodeRbTree, suboptimal_root, suboptimal_min, lower_links, (f64, i64), |q, n| {
+    let _ = q;
+    (n.lower_bound, n.self_index)
+});
+
+#[inline]
+fn depth_weight(depth: HighsInt) -> f64 {
+    std_ldexp(1.0, 1 - depth)
 }
