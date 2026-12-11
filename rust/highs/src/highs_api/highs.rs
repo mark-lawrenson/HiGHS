@@ -29,6 +29,8 @@ use crate::lp_data::highs_status::*;
 use crate::model::highs_hessian::HighsHessian;
 use crate::model::highs_model::HighsModel;
 use crate::presolve::i_crash::ICrashInfo;
+use crate::presolve::presolve_component::PresolveComponent;
+use crate::simplex::h_ekk::HEkk;
 use crate::util::h_vector::HVector;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
@@ -36,9 +38,10 @@ use crate::util::highs_timer::HighsTimer;
 
 pub use crate::lp_data::highs::{HIGHS_GITHASH, HIGHS_VERSION_MAJOR, HIGHS_VERSION_MINOR, HIGHS_VERSION_PATCH};
 
-/// The members of the C++ `Highs`. Not yet held, because their owners have not
-/// pushed the types: `callback_` (HighsCallback, api-checks), `ekk_instance_`
-/// (HEkk, simplex) and `presolve_` (PresolveComponent, presolve).
+/// The members of the C++ `Highs`. Not yet held, because its owner has not pushed
+/// the type: `callback_` (HighsCallback, api-checks). `ekk_instance_.options_` and
+/// `.timer_` point into this struct; they are set where the C++ sets them, so a
+/// `Highs` must not move while the simplex runs.
 pub struct Highs {
     pub solution_: HighsSolution,
     pub basis_: HighsBasis,
@@ -66,6 +69,7 @@ pub struct Highs {
     pub standard_form_rhs_: Vec<f64>,
     pub standard_form_matrix_: HighsSparseMatrix,
 
+    pub ekk_instance_: HEkk,
     pub presolve_log_: HighsPresolveLog,
     /// SAFETY: the user's profiling object, which the user keeps alive while it is set.
     pub profiling_: *mut HighsProfiling,
@@ -73,6 +77,7 @@ pub struct Highs {
     pub optimize_model_running_: bool,
     pub model_mods_applied_: bool,
     pub debug_optimize_call_num_: HighsInt,
+    pub presolve_: PresolveComponent,
 }
 
 impl Default for Highs {
@@ -115,12 +120,14 @@ impl Highs {
             standard_form_cost_: Vec::new(),
             standard_form_rhs_: Vec::new(),
             standard_form_matrix_: HighsSparseMatrix::default(),
+            ekk_instance_: HEkk::default(),
             presolve_log_: HighsPresolveLog::default(),
             profiling_: std::ptr::null_mut(),
             max_threads_: 0,
             optimize_model_running_: false,
             model_mods_applied_: false,
             debug_optimize_call_num_: 0,
+            presolve_: PresolveComponent::default(),
         }
     }
 
