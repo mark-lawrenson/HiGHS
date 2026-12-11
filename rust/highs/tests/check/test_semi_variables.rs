@@ -1,7 +1,4 @@
 //! Port of `check/TestSemiVariables.cpp`.
-// Off until the types these tests call are pushed: Highs and the HighsLp
-// methods (api). Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::*;
@@ -41,7 +38,7 @@ fn semi_variable_model() {
 
     assert!(highs.run() == HighsStatus::kOk);
     assert!(!highs.get_lp().has_mods());
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
     if DEV_RUN {
         highs.write_solution("", kSolutionStylePretty);
     }
@@ -199,7 +196,7 @@ fn semi_variable_upper_bound() {
     // Problem is unbounded due to infinite upper bound on x0, so
     // modified upper bound is active in solution, and run returns error
     assert!(highs.run() == HighsStatus::kError);
-    assert!(highs.get_model_status() == HighsModelStatus::kSolveError);
+    assert!(*highs.get_model_status() == HighsModelStatus::kSolveError);
 
     let mut lower: f64 = kMaxSemiVariableUpper;
     let mut upper: f64 = INF;
@@ -214,7 +211,7 @@ fn semi_variable_upper_bound() {
     // lower bound is too large to set modified upper bound, so run
     // returns error
     assert!(highs.run() == HighsStatus::kError);
-    assert!(highs.get_model_status() == HighsModelStatus::kSolveError);
+    assert!(*highs.get_model_status() == HighsModelStatus::kSolveError);
 
     lower = 1.0;
     upper = INF;
@@ -234,7 +231,7 @@ fn semi_variable_upper_bound() {
     // of semi-variable should be 1e6, so it is active at the modified upper
     // bound.
     assert!(highs.run() == HighsStatus::kError);
-    assert!(highs.get_model_status() == HighsModelStatus::kSolveError);
+    assert!(*highs.get_model_status() == HighsModelStatus::kSolveError);
 
     let i_row: HighsInt = 0;
     let i_col: HighsInt = 1;
@@ -251,7 +248,7 @@ fn semi_variable_upper_bound() {
     if DEV_RUN {
         highs.write_solution("", 1);
     }
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
 
     Highs::reset_thread_scheduler(true);
 }
@@ -329,7 +326,7 @@ fn semi_variable_inconsistent_bounds() {
     highs.set_option_value("output_flag", DEV_RUN);
     highs.pass_model(lp.clone());
     highs.run();
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
     assert!(highs.get_solution().col_value[0] == 0.0);
     // Ensure that inconsistent bounds with negative lower are still
     // accepted
@@ -337,14 +334,14 @@ fn semi_variable_inconsistent_bounds() {
     lp.col_upper_[0] = -2.0;
     highs.pass_model(lp.clone());
     highs.run();
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
     assert!(highs.get_solution().col_value[0] == 0.0);
     // Ensure that continuous variables with inconsistent bounds yield
     // infeasibility
     highs.set_option_value("solve_relaxation", true);
     highs.pass_model(lp.clone());
     highs.run();
-    assert!(highs.get_model_status() == HighsModelStatus::kInfeasible);
+    assert!(*highs.get_model_status() == HighsModelStatus::kInfeasible);
 
     Highs::reset_thread_scheduler(true);
 }
@@ -414,7 +411,7 @@ fn semi_variable_fixed_write() {
         highs.set_option_value("output_flag", DEV_RUN);
         assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
         assert!(highs.run() == HighsStatus::kOk);
-        assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
         assert!(highs.get_objective_value() == 0.0);
 
         assert!(highs.write_model(&test_file) == HighsStatus::kOk);
@@ -426,7 +423,7 @@ fn semi_variable_fixed_write() {
             assert!(read_lp.col_upper_ == lp.col_upper_);
         }
         assert!(highs.run() == HighsStatus::kOk);
-        assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
         assert!(highs.get_objective_value() == 0.0);
         let _ = std::fs::remove_file(&test_file);
 
@@ -462,7 +459,7 @@ fn t_3015() {
     highs.read_model(&filename);
     let mut status: HighsStatus = highs.run();
     assert!(status == HighsStatus::kError);
-    assert!(highs.get_model_status() == HighsModelStatus::kSolveError);
+    assert!(*highs.get_model_status() == HighsModelStatus::kSolveError);
 
     assert!(highs.set_option_value("mip_feasibility_tolerance", 7e-08) == HighsStatus::kOk);
     status = highs.run();
@@ -471,7 +468,7 @@ fn t_3015() {
     let rel_gap: f64 = abs_gap / optimal_objective_value.abs();
     assert!(rel_gap < 1e-4);
     assert!(status == HighsStatus::kOk);
-    assert!(highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
 
     Highs::reset_thread_scheduler(true);
 }

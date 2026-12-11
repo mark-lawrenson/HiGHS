@@ -1,7 +1,4 @@
 //! Port of `check/TestTspSolver.cpp`.
-// Off until the types these tests call are pushed: Highs and the HighsLp
-// methods (api). Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 
 use highs::highs_api::highs::Highs;
 
