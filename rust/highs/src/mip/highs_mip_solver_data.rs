@@ -30,7 +30,15 @@ use crate::presolve::highs_symmetry::{HighsSymmetries, HighsSymmetryDetection, S
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use std::sync::Arc;
-use crate::util::highs_utils::highs_sparse_transpose;
+use crate::util::highs_utils::{fractionality, highs_sparse_transpose};
+use crate::highs_api::highs::Highs;
+use crate::io::highs_io::{highs_log_dev, highs_log_user};
+use crate::lp_data::h_const::{kCentringStatusSuccess, kHighsOffString, kSubSolverHipoAc, kSubSolverIpxAc, HighsLogType};
+use crate::lp_data::highs_options::{kHipoString, kIpxString};
+use crate::mip::highs_domain::Reason;
+use crate::mip::highs_domain_change::HighsBoundType;
+use crate::pdlp::cupdlp::cupdlp_utils::fmt_g;
+use crate::presolve::highs_symmetry::StabilizerOrbitWorkspace;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -296,24 +304,376 @@ impl HighsMipSolverData {
     }
 
     pub fn solution_row_feasible(&self, solution: &[f64]) -> bool {
-        todo!("HighsMipSolverData::solutionRowFeasible")
+        let ms = self.mipsolver();
+        for i in 0..ms.num_row() {
+            let mut c_double_rowactivity = HighsCDouble::from(0.0);
+
+            let start = self.ar_start_[i as usize];
+            let end = self.ar_start_[i as usize + 1];
+
+            for j in start..end {
+                c_double_rowactivity += HighsCDouble::from(solution[self.ar_index_[j as usize] as usize]) * self.ar_value_[j as usize];
+            }
+
+            let rowactivity = f64::from(c_double_rowactivity);
+            if rowactivity > ms.row_upper(i) + self.feastol {
+                return false;
+            }
+            if rowactivity < ms.row_lower(i) - self.feastol {
+                return false;
+            }
+        }
+        true
     }
     pub fn trivial_heuristics(&mut self) -> HighsModelStatus {
-        todo!("HighsMipSolverData::trivialHeuristics")
+        if !self.continuous_cols.is_empty() {
+            return HighsModelStatus::kNotset;
+        }
+        const NUM_TRY_HEURISTIC: HighsInt = 4;
+        let heuristic_source = [kSolutionSourceTrivialZ, kSolutionSourceTrivialL, kSolutionSourceTrivialU, kSolutionSourceTrivialP];
+
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        let model = ms.model();
+        let mut col_lower = model.col_lower_.clone();
+        let mut col_upper = model.col_upper_.clone();
+        let row_lower = &model.row_lower_;
+        let row_upper = &model.row_upper_;
+        let matrix = &model.a_matrix_;
+        // Determine the following properties, according to which some
+        // trivial heuristics are duplicated or fail immediately
+        let mut all_integer_lower_non_positive = true;
+        let mut all_integer_lower_zero = true;
+        let mut all_integer_lower_finite = true;
+        let mut all_integer_upper_finite = true;
+        for integer_col in 0..self.numintegercols as usize {
+            let i_col = self.integer_cols[integer_col] as usize;
+            // Round bounds in to nearest integer
+            col_lower[i_col] = col_lower[i_col].ceil();
+            col_upper[i_col] = col_upper[i_col].floor();
+            let legal_bounds = col_lower[i_col] <= col_upper[i_col]
+                && col_lower[i_col] < kHighsInf
+                && col_upper[i_col] > -kHighsInf
+                && !col_lower[i_col].is_nan()
+                && !col_upper[i_col].is_nan();
+            if !legal_bounds {
+                debug_assert!(legal_bounds);
+                highs_log_user(
+                    &ms.options().log_options,
+                    HighsLogType::kInfo,
+                    &format!(
+                        "HighsMipSolverData::trivialHeuristics() has detected infeasible/illegal bounds [{}, {}] for column {}: MIP is infeasible\n",
+                        fmt_g(col_lower[i_col], 0, 6),
+                        fmt_g(col_upper[i_col], 0, 6),
+                        i_col
+                    ),
+                );
+                return HighsModelStatus::kInfeasible;
+            }
+            // If bounds are inconsistent then MIP is infeasible
+            if col_lower[i_col] > col_upper[i_col] {
+                return HighsModelStatus::kInfeasible;
+            }
+
+            if col_lower[i_col] > 0.0 {
+                all_integer_lower_non_positive = false;
+            }
+            if col_lower[i_col] != 0.0 {
+                all_integer_lower_zero = false;
+            }
+            if col_lower[i_col] <= -kHighsInf {
+                all_integer_lower_finite = false;
+            }
+            if col_upper[i_col] >= kHighsInf {
+                all_integer_upper_finite = false;
+            }
+            // Only continue if one of the properties still holds
+            if !(all_integer_lower_non_positive || all_integer_lower_zero || all_integer_upper_finite) {
+                break;
+            }
+        }
+        let all_integer_boxed = all_integer_lower_finite && all_integer_upper_finite;
+        let feasibility_tolerance = ms.options().mip_feasibility_tolerance;
+        // Loop through the trivial heuristics
+        let ncol = ms.num_col() as usize;
+        let mut solution = vec![0.0; ncol];
+        for try_heuristic in 0..NUM_TRY_HEURISTIC {
+            if try_heuristic == 0 {
+                // First heuristic is to see whether all-zero for integer
+                // variables is feasible
+                //
+                // If there is a positive lower bound then the heuristic fails
+                if !all_integer_lower_non_positive {
+                    continue;
+                }
+                // Determine whether a zero row activity is feasible
+                let mut heuristic_failed = false;
+                for i_row in 0..ms.num_row() as usize {
+                    if row_lower[i_row] > feasibility_tolerance || row_upper[i_row] < -feasibility_tolerance {
+                        heuristic_failed = true;
+                        break;
+                    }
+                }
+                if heuristic_failed {
+                    continue;
+                }
+                solution = vec![0.0; ncol];
+            } else if try_heuristic == 1 {
+                // Second heuristic is to see whether all-lower for integer
+                // variables (if distinct from all-zero) is feasible
+                if all_integer_lower_zero {
+                    continue;
+                }
+                // Trivially feasible for columns
+                if !self.solution_row_feasible(&col_lower) {
+                    continue;
+                }
+                solution = col_lower.clone();
+            } else if try_heuristic == 2 {
+                // Third heuristic is to see whether all-upper for integer
+                // variables is feasible
+                //
+                // If there is an infinite upper bound then the heuristic fails
+                if !all_integer_upper_finite {
+                    continue;
+                }
+                // Trivially feasible for columns
+                if !self.solution_row_feasible(&col_upper) {
+                    continue;
+                }
+                solution = col_upper.clone();
+            } else if try_heuristic == 3 {
+                // Fourth heuristic is to see whether the "lock point" is feasible
+                if !all_integer_boxed {
+                    continue;
+                }
+                for integer_col in 0..self.numintegercols as usize {
+                    let i_col = self.integer_cols[integer_col] as usize;
+                    let mut num_positive_values: HighsInt = 0;
+                    let mut num_negative_values: HighsInt = 0;
+                    for i_el in matrix.start_[i_col]..matrix.start_[i_col + 1] {
+                        if matrix.value_[i_el as usize] > 0.0 {
+                            num_positive_values += 1;
+                        } else {
+                            num_negative_values += 1;
+                        }
+                    }
+                    solution[i_col] = if num_positive_values > num_negative_values { col_lower[i_col] } else { col_upper[i_col] };
+                }
+                // Trivially feasible for columns
+                if !self.solution_row_feasible(&solution) {
+                    continue;
+                }
+            }
+
+            let mut cdouble_obj = HighsCDouble::from(0.0);
+            for i_col in 0..ms.num_col() {
+                cdouble_obj += HighsCDouble::from(ms.col_cost(i_col)) * solution[i_col as usize];
+            }
+            let obj = f64::from(cdouble_obj);
+            let sol = solution.clone();
+            self.add_incumbent(&sol, obj, heuristic_source[try_heuristic as usize], true, false);
+        }
+        HighsModelStatus::kNotset
     }
 
     pub fn start_analytic_center_computation(&mut self, task_group: &TaskGroup) {
-        todo!("HighsMipSolverData::startAnalyticCenterComputation")
+        let this = SendPtr(self as *mut HighsMipSolverData);
+        task_group.spawn(move || {
+            let this = this;
+            // SAFETY: the task group's sync ends this task before the data is
+            // used again (finishAnalyticCenterComputation).
+            let md = unsafe { &mut *this.0 };
+            let ms = unsafe { &*md.mipsolver };
+            // first check if the analytic centre computation should be
+            // cancelled, e.g. due to early return in the root node evaluation
+            //
+            // Highs instantiation
+            let mut ipm = Highs::new();
+            ipm.set_profiling(ms.profiling_);
+            ipm.set_option_value("output_flag", false);
+            // Don't use presolve - because this can lead to postsolve putting
+            // integer variables onto bounds. This is not just a "less good"
+            // AC. It can have implications leading to erroneous fixing of
+            // variables and a suboptimal solution declared as optimal.
+            ipm.set_option_value("presolve", kHighsOffString);
+            // HiPO does not have centring yet, so use IPX
+            let use_hipo = false;
+            let ipm_solver = if use_hipo { kHipoString } else { kIpxString };
+            ipm.set_option_value("solver", ipm_solver);
+            ipm.set_option_value("ipm_iteration_limit", 200 as HighsInt);
+            ipm.set_option_value("run_crossover", kHighsOffString);
+            ipm.set_option_value("run_centring", true);
+            let mut lpmodel = ms.model().clone();
+            lpmodel.col_cost_ = vec![0.0; lpmodel.num_col_ as usize];
+            lpmodel.integrality_.clear();
+            ipm.pass_model(lpmodel);
+            let profiling_clock = if use_hipo { kSubSolverHipoAc } else { kSubSolverIpxAc };
+            if let Some(p) = ms.profiling() {
+                p.start(profiling_clock, false);
+            }
+            ipm.optimize_lp();
+            if let Some(p) = ms.profiling() {
+                p.stop(profiling_clock);
+            }
+            if ipm.get_solution().col_value.len() as HighsInt != ms.num_col() {
+                return;
+            }
+            md.analytic_center_status = *ipm.get_model_status();
+            // The model status only indicates that the LP is solved, which is
+            // true for any feasible point since the costs are zero. Fixing
+            // variables in finishAnalyticCenterComputation requires the point to
+            // be centred, so only accept an optimal status if centring succeeded
+            if ipm.get_info().centring_status != kCentringStatusSuccess {
+                md.analytic_center_status = HighsModelStatus::kUnknown;
+            }
+            md.analytic_center = ipm.get_solution().col_value.clone();
+        });
     }
     pub fn finish_analytic_center_computation(&mut self, task_group: &TaskGroup) {
-        todo!("HighsMipSolverData::finishAnalyticCenterComputation")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        let profiling_mip = ms.profiling().map_or(false, |p| p.mip_);
+        if profiling_mip {
+            highs_log_user(
+                &ms.options().log_options,
+                HighsLogType::kInfo,
+                &format!("MIP-Timing: {} - starting  analytic centre synch\n", fmt_g(ms.timer_.read(0), 11, 2)),
+            );
+        }
+        task_group.sync();
+        if profiling_mip {
+            highs_log_user(
+                &ms.options().log_options,
+                HighsLogType::kInfo,
+                &format!("MIP-Timing: {} - completed analytic centre synch\n", fmt_g(ms.timer_.read(0), 11, 2)),
+            );
+        }
+        self.analytic_center_computed = true;
+        // Disable fixings if presolve=off as it possible to produce valid
+        // analytic centers close to a bound when adding sets of equalities and
+        // redundant constraints
+        if self.analytic_center_status == HighsModelStatus::kOptimal && ms.options().presolve != kHighsOffString {
+            let model = ms.model();
+            let mut nfixed: HighsInt = 0;
+            let mut nintfixed: HighsInt = 0;
+            for i in 0..ms.num_col() {
+                let iu = i as usize;
+                let dom = &mut self.domains[0];
+                let bound_range = dom.col_upper_[iu] - dom.col_lower_[iu];
+                if bound_range == 0.0 {
+                    continue;
+                }
+
+                let tolerance = (self.feastol / 10.0) * dmin(bound_range, 1.0);
+
+                if self.analytic_center[iu] <= model.col_lower_[iu] + tolerance {
+                    dom.change_bound_col(HighsBoundType::kUpper, i, model.col_lower_[iu], Reason::unspecified());
+                    if dom.infeasible() {
+                        return;
+                    }
+                    nfixed += 1;
+                    if ms.is_col_integer(i) {
+                        nintfixed += 1;
+                    }
+                } else if self.analytic_center[iu] >= model.col_upper_[iu] - tolerance {
+                    dom.change_bound_col(HighsBoundType::kLower, i, model.col_upper_[iu], Reason::unspecified());
+                    if dom.infeasible() {
+                        return;
+                    }
+                    nfixed += 1;
+                    if ms.is_col_integer(i) {
+                        nintfixed += 1;
+                    }
+                }
+            }
+            if nfixed > 0 {
+                highs_log_dev(
+                    &ms.options().log_options,
+                    HighsLogType::kInfo,
+                    &format!("Fixing {} columns ({} integers) sitting at bound at analytic center\n", nfixed, nintfixed),
+                );
+            }
+            self.domains[0].propagate();
+            if self.domains[0].infeasible() {
+                return;
+            }
+        }
     }
 
     pub fn start_symmetry_detection(&mut self, task_group: &TaskGroup, sym_data: &mut Option<Box<SymmetryDetectionData>>) {
-        todo!("HighsMipSolverData::startSymmetryDetection")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        let mut data = Box::new(SymmetryDetectionData::default());
+        data.sym_detection.load_model_as_graph(&self.presolved_model, ms.options().small_matrix_value);
+        self.detect_symmetries = data.sym_detection.initialize_detection();
+
+        if self.detect_symmetries {
+            let p = SendPtr(&mut *data as *mut SymmetryDetectionData);
+            let msp = SendPtr(self.mipsolver);
+            *sym_data = Some(data);
+            task_group.spawn(move || {
+                let (p, msp) = (p, msp);
+                // SAFETY: the box is kept in sym_data until finishSymmetryDetection
+                // syncs the task group.
+                let d = unsafe { &mut *p.0 };
+                let ms = unsafe { &*msp.0 };
+                let start_time = ms.timer_.get_wall_time();
+                d.sym_detection.run(&mut d.symmetries, Some(&ms.timer_), ms.options().time_limit);
+                d.detection_time = ms.timer_.get_wall_time() - start_time;
+            });
+        } else {
+            *sym_data = None;
+        }
     }
     pub fn finish_symmetry_detection(&mut self, task_group: &TaskGroup, sym_data: &mut Option<Box<SymmetryDetectionData>>) {
-        todo!("HighsMipSolverData::finishSymmetryDetection")
+        task_group.sync();
+
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        let data = sym_data.as_mut().expect("symmetry detection data");
+        self.symmetries = std::mem::take(&mut data.symmetries);
+        let symmetry_time = if ms.options().timeless_log { String::new() } else { format!(" {:.1}s", data.detection_time) };
+        let log = &ms.options().log_options;
+        highs_log_user(log, HighsLogType::kInfo, &format!("\nSymmetry detection completed in{}\n", symmetry_time));
+
+        if self.symmetries.num_generators == 0 {
+            self.detect_symmetries = false;
+            highs_log_user(log, HighsLogType::kInfo, "No symmetry present\n\n");
+        } else if self.symmetries.orbitopes.is_empty() {
+            highs_log_user(log, HighsLogType::kInfo, &format!("Found {} generator(s)\n\n", self.symmetries.num_generators));
+        } else if self.symmetries.num_perms != 0 {
+            highs_log_user(
+                log,
+                HighsLogType::kInfo,
+                &format!(
+                    "Found {} generator(s) and {} full orbitope(s) acting on {} columns\n\n",
+                    self.symmetries.num_perms,
+                    self.symmetries.orbitopes.len(),
+                    self.symmetries.column_to_orbitope.size()
+                ),
+            );
+        } else {
+            highs_log_user(
+                log,
+                HighsLogType::kInfo,
+                &format!(
+                    "Found {} full orbitope(s) acting on {} columns\n\n",
+                    self.symmetries.orbitopes.len(),
+                    self.symmetries.column_to_orbitope.size()
+                ),
+            );
+        }
+        *sym_data = None;
+
+        for orbitope in self.symmetries.orbitopes.iter_mut() {
+            orbitope.determine_orbitope_type(&mut self.cliquetable);
+        }
+
+        if self.symmetries.num_perms != 0 {
+            let mut workspace = StabilizerOrbitWorkspace::default();
+            self.global_orbits = Some(self.symmetries.compute_stabilizer_orbits(&self.domains[0], &mut workspace));
+        }
     }
 
     /// `updatePrimalDualIntegral(..., check_bound_change = true, check_prev_data = true)`.
@@ -329,11 +689,70 @@ impl HighsMipSolverData {
         todo!("HighsMipSolverData::updatePrimalDualIntegral")
     }
     pub fn limits_to_gap(&self, use_lower_bound: f64, use_upper_bound: f64, lb: &mut f64, ub: &mut f64) -> f64 {
-        todo!("HighsMipSolverData::limitsToGap")
+        let offset = self.mipsolver().model().offset_;
+        *lb = use_lower_bound + offset;
+        if lb.abs() <= self.epsilon {
+            *lb = 0.0;
+        }
+        *ub = kHighsInf;
+        let mut gap = kHighsInf;
+        if use_upper_bound != kHighsInf {
+            *ub = use_upper_bound + offset;
+            if ub.abs() <= self.epsilon {
+                *ub = 0.0;
+            }
+            *lb = dmin(*ub, *lb);
+            if *ub == 0.0 {
+                gap = if *lb == 0.0 { 0.0 } else { kHighsInf };
+            } else {
+                gap = (*ub - *lb) / ub.abs();
+            }
+        }
+        gap
     }
 
-    pub fn compute_new_upper_limit(&self, upper_bound: f64, mip_abs_gap: f64, mip_rel_gap: f64) -> f64 {
-        todo!("HighsMipSolverData::computeNewUpperLimit")
+    pub fn compute_new_upper_limit(&self, ub: f64, mip_abs_gap: f64, mip_rel_gap: f64) -> f64 {
+        let mut new_upper_limit;
+        let offset = self.mipsolver().model().offset_;
+        let of = &self.objective_function;
+        // With an integral objective, every solution of the current model has an
+        // objective that is a multiple of 1/integralScale(), and the limits below
+        // are the multiples under ub. They assume ub is such a multiple, as it is
+        // for an incumbent found in this model. An incumbent carried over a
+        // restart need not be: presolve can move part of its objective into the
+        // offset, and then rounding ub down to a multiple cuts off solutions
+        // better than it (fix ba29f93).
+        if of.is_integral() && fractionality(of.integral_scale() * ub, None) <= self.feastol * of.integral_scale() {
+            new_upper_limit = (of.integral_scale() * ub - 0.5).floor() / of.integral_scale();
+
+            if mip_rel_gap != 0.0 {
+                new_upper_limit = dmin(
+                    new_upper_limit,
+                    ub - (mip_rel_gap * (ub + offset).abs() * of.integral_scale() - self.epsilon).ceil() / of.integral_scale(),
+                );
+            }
+
+            if mip_abs_gap != 0.0 {
+                new_upper_limit =
+                    dmin(new_upper_limit, ub - (mip_abs_gap * of.integral_scale() - self.epsilon).ceil() / of.integral_scale());
+            }
+
+            // add feasibility tolerance so that the next best integer feasible
+            // solution is definitely included in the remaining search
+            new_upper_limit += self.feastol;
+        } else {
+            new_upper_limit = dmin(ub - self.feastol, ub.next_down());
+
+            if mip_rel_gap != 0.0 {
+                new_upper_limit = dmin(new_upper_limit, ub - mip_rel_gap * (ub + offset).abs());
+            }
+
+            if mip_abs_gap != 0.0 {
+                new_upper_limit = dmin(new_upper_limit, ub - mip_abs_gap);
+            }
+        }
+
+        new_upper_limit
     }
     pub fn more_heuristics_allowed(&self) -> bool {
         todo!("HighsMipSolverData::moreHeuristicsAllowed")
@@ -423,14 +842,109 @@ impl HighsMipSolverData {
         todo!("HighsMipSolverData::performRestart")
     }
     pub fn check_solution(&self, solution: &[f64]) -> bool {
-        todo!("HighsMipSolverData::checkSolution")
+        let ms = self.mipsolver();
+        let model = ms.model();
+        for i in 0..ms.num_col() {
+            let iu = i as usize;
+            if solution[iu] < model.col_lower_[iu] - self.feastol {
+                return false;
+            }
+            if solution[iu] > model.col_upper_[iu] + self.feastol {
+                return false;
+            }
+            if ms.is_col_integer(i) && fractionality(solution[iu], None) > self.feastol {
+                return false;
+            }
+        }
+
+        for i in 0..ms.num_row() {
+            let mut rowactivity = 0.0;
+
+            let start = self.ar_start_[i as usize];
+            let end = self.ar_start_[i as usize + 1];
+
+            for j in start..end {
+                rowactivity += solution[self.ar_index_[j as usize] as usize] * self.ar_value_[j as usize];
+            }
+
+            if rowactivity > ms.row_upper(i) + self.feastol {
+                return false;
+            }
+            if rowactivity < ms.row_lower(i) - self.feastol {
+                return false;
+            }
+        }
+
+        true
     }
     pub fn get_infeasible_rows(&self, solution: &[f64]) -> Vec<(HighsInt, HighsInt, f64)> {
-        todo!("HighsMipSolverData::getInfeasibleRows")
+        let ms = self.mipsolver();
+        let mut infeasible_rows = Vec::new();
+        for i in 0..ms.num_row() {
+            let start = self.ar_start_[i as usize];
+            let end = self.ar_start_[i as usize + 1];
+
+            let mut row_activity_quad = HighsCDouble::from(0.0);
+            for j in start..end {
+                row_activity_quad += HighsCDouble::from(solution[self.ar_index_[j as usize] as usize]) * self.ar_value_[j as usize];
+            }
+
+            let row_activity = f64::from(row_activity_quad);
+            if row_activity > ms.row_upper(i) + self.feastol {
+                let difference = (row_activity - ms.row_upper(i)).abs();
+                infeasible_rows.push((i, 1, difference));
+            }
+            if row_activity < ms.row_lower(i) - self.feastol {
+                let difference = (ms.row_lower(i) - row_activity).abs();
+                infeasible_rows.push((i, -1, difference));
+            }
+        }
+        infeasible_rows
     }
-    /// `trySolution(solution, solution_source = kSolutionSourceNone)`.
     pub fn try_solution(&mut self, solution: &[f64], solution_source: i32) -> bool {
-        todo!("HighsMipSolverData::trySolution")
+        // SAFETY: see the field `mipsolver`.
+        let ms = unsafe { &*self.mipsolver };
+        if solution.len() as HighsInt != ms.num_col() {
+            return false;
+        }
+
+        let mut obj = HighsCDouble::from(0.0);
+        let model = ms.model();
+
+        for i in 0..ms.num_col() {
+            let iu = i as usize;
+            if solution[iu] < model.col_lower_[iu] - self.feastol {
+                return false;
+            }
+            if solution[iu] > model.col_upper_[iu] + self.feastol {
+                return false;
+            }
+            if ms.is_col_integer(i) && fractionality(solution[iu], None) > self.feastol {
+                return false;
+            }
+
+            obj += HighsCDouble::from(ms.col_cost(i)) * solution[iu];
+        }
+
+        for i in 0..ms.num_row() {
+            let mut rowactivity = 0.0;
+
+            let start = self.ar_start_[i as usize];
+            let end = self.ar_start_[i as usize + 1];
+
+            for j in start..end {
+                rowactivity += solution[self.ar_index_[j as usize] as usize] * self.ar_value_[j as usize];
+            }
+
+            if rowactivity > ms.row_upper(i) + self.feastol {
+                return false;
+            }
+            if rowactivity < ms.row_lower(i) - self.feastol {
+                return false;
+            }
+        }
+
+        self.add_incumbent(solution, f64::from(obj), solution_source, true, false)
     }
     pub fn root_separation_round(&mut self, worker: &mut HighsMipWorker, sepa: &mut HighsSeparation, ncuts: &mut HighsInt, status: &mut LpStatus) -> bool {
         todo!("HighsMipSolverData::rootSeparationRound")
@@ -451,9 +965,36 @@ impl HighsMipSolverData {
         todo!("HighsMipSolverData::getSolution")
     }
 
-    /// `solutionSourceToString(solution_source, code = true)`.
     pub fn solution_source_to_string(&self, solution_source: i32, code: bool) -> String {
-        todo!("HighsMipSolverData::solutionSourceToString")
+        let (c, name) = match solution_source {
+            kSolutionSourceNone => (" ", "None"),
+            kSolutionSourceBranching => ("B", "Branching"),
+            kSolutionSourceCentralRounding => ("C", "Central rounding"),
+            kSolutionSourceFeasibilityPump => ("F", "Feasibility pump"),
+            kSolutionSourceHeuristic => ("H", "Heuristic"),
+            kSolutionSourceShifting => ("I", "Shifting"),
+            kSolutionSourceFeasibilityJump => ("J", "Feasibility jump"),
+            kSolutionSourceSubMip => ("L", "Sub-MIP"),
+            kSolutionSourceEmptyMip => ("P", "Empty MIP"),
+            kSolutionSourceRandomizedRounding => ("R", "Randomized rounding"),
+            kSolutionSourceSolveLp => ("S", "Solve LP"),
+            kSolutionSourceEvaluateNode => ("T", "Evaluate node"),
+            kSolutionSourceUnbounded => ("U", "Unbounded"),
+            kSolutionSourceUserSolution => ("X", "User solution"),
+            kSolutionSourceHighsSolution => ("Y", "HiGHS solution"),
+            kSolutionSourceZiRound => ("Z", "ZI Round"),
+            kSolutionSourceTrivialZ => ("z", "Trivial zero"),
+            kSolutionSourceTrivialL => ("l", "Trivial lower"),
+            kSolutionSourceTrivialU => ("u", "Trivial upper"),
+            kSolutionSourceTrivialP => ("p", "Trivial point"),
+            kSolutionSourceCleanup => (" ", ""),
+            _ => {
+                println!("HighsMipSolverData::solutionSourceToString: Unknown source = {}", solution_source);
+                debug_assert!(false);
+                ("*", "None")
+            }
+        };
+        if code { c.to_string() } else { name.to_string() }
     }
     pub fn print_solution_source_key(&self) {
         todo!("HighsMipSolverData::printSolutionSourceKey")
@@ -560,4 +1101,16 @@ impl HighsMipSolverData {
     pub fn report_original_presolved_col(&mut self, original_col: HighsInt, presolved_solution: &[f64]) {
         todo!("HighsMipSolverData::reportOriginalPresolvedCol")
     }
+}
+
+/// A pointer a spawned task may carry: the C++ lambdas of the analytic
+/// centre and symmetry detection capture `this` and `symData`, and the task
+/// group's `sync` ends them before either is touched again.
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+
+/// `std::min` on doubles: `(b < a) ? b : a`.
+#[inline]
+fn dmin(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
 }
