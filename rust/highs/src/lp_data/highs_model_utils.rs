@@ -351,3 +351,9 @@ pub fn highs_status_from_highs_model_status(
 ) -> crate::lp_data::highs_status::HighsStatus {
     todo!()
 }
+
+/// `statusToString(HighsBasisStatus, lower, upper)`. Signature added by
+/// simplex (writeRangingFile); api ports the body.
+pub fn status_to_string(status: HighsBasisStatus, lower: f64, upper: f64) -> String {
+    todo!("statusToString")
+}
