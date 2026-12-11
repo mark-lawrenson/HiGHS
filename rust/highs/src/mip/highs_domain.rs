@@ -492,8 +492,47 @@ pub struct HighsDomain {
 
 impl HighsDomain {
     /// `HighsDomain(HighsMipSolver& mipsolver)`.
-    pub fn new(mipsolver: *mut HighsMipSolver) -> Self {
-        todo!("HighsDomain::HighsDomain")
+    /// Boxed: its propagation objects point back at it.
+    pub fn new(mipsolver: *mut HighsMipSolver) -> Box<Self> {
+        // SAFETY: see the field `mipsolver`.
+        let m = unsafe { &*mipsolver };
+        let ncol = m.num_col() as usize;
+        let mut d = Box::new(HighsDomain {
+            changedcolsflags_: vec![0; ncol],
+            changedcols_: Vec::with_capacity(ncol),
+            prop_row_num_changed_bounds_: Vec::new(),
+            domchgstack_: Vec::new(),
+            domchgreason_: Vec::new(),
+            prevboundval_: Vec::new(),
+            activitymin_: Vec::new(),
+            activitymax_: Vec::new(),
+            activitymininf_: Vec::new(),
+            activitymaxinf_: Vec::new(),
+            capacity_threshold_: Vec::new(),
+            propagateflags_: Vec::new(),
+            propagateinds_: Vec::new(),
+            obj_prop_: ObjectivePropagation::default(),
+            mipsolver,
+            cutpoolpropagation: Vec::new(),
+            conflict_pool_propagation: Vec::new(),
+            dual_fix_probing_propagation: DualFixProbingPropagation::default(),
+            infeasible_: false,
+            infeasible_reason: Reason::unspecified(),
+            // uninitialised in the C++ until markInfeasible
+            infeasible_pos: 0,
+            col_lower_pos_: vec![-1; ncol],
+            col_upper_pos_: vec![-1; ncol],
+            branch_pos_: Vec::new(),
+            redundant_rows_: HighsHashTable::new(),
+            record_redundant_rows_: false,
+            dual_fix_probing_active_: false,
+            col_lower_: m.model().col_lower_.clone(),
+            col_upper_: m.model().col_upper_.clone(),
+        });
+        let p: *mut HighsDomain = &mut *d;
+        d.dual_fix_probing_propagation.domain = p;
+        d.dual_fix_probing_propagation.mipsolver = mipsolver;
+        d
     }
 
     /// The C++ copy constructor: a copy in a box, whose propagation objects
@@ -582,11 +621,17 @@ impl HighsDomain {
     }
 
     pub fn add_cutpool(&mut self, cutpool: &mut HighsCutPool) {
-        todo!("HighsDomain::addCutpool")
+        let cutpoolindex = self.cutpoolpropagation.len() as HighsInt;
+        let p: *mut HighsDomain = self;
+        let prop = CutpoolPropagation::new(cutpoolindex, p, cutpool);
+        self.cutpoolpropagation.push(prop);
     }
 
     pub fn add_conflict_pool(&mut self, conflictPool: &mut HighsConflictPool) {
-        todo!("HighsDomain::addConflictPool")
+        let conflict_pool_index = self.conflict_pool_propagation.len() as HighsInt;
+        let p: *mut HighsDomain = self;
+        let prop = ConflictPoolPropagation::new(conflict_pool_index, p, conflictPool);
+        self.conflict_pool_propagation.push(prop);
     }
 
     /// `clearChangedCols()`.
@@ -931,11 +976,28 @@ impl HighsDomain {
     }
 
     pub fn is_fixing(&self, domchg: &HighsDomainChange) -> bool {
-        todo!("HighsDomain::isFixing")
+        let otherbound = if domchg.boundtype == HighsBoundType::kUpper {
+            self.col_lower_[domchg.column as usize]
+        } else {
+            self.col_upper_[domchg.column as usize]
+        };
+        (domchg.boundval - otherbound).abs() <= self.epsilon()
     }
 
     pub fn flip(&self, domchg: &HighsDomainChange) -> HighsDomainChange {
-        todo!("HighsDomain::flip")
+        if domchg.boundtype == HighsBoundType::kLower {
+            let mut flipped = HighsDomainChange::new(domchg.boundval - self.feastol(), domchg.column, HighsBoundType::kUpper);
+            if self.mipsolver().is_col_integral(domchg.column) {
+                flipped.boundval = flipped.boundval.floor();
+            }
+            flipped
+        } else {
+            let mut flipped = HighsDomainChange::new(domchg.boundval + self.feastol(), domchg.column, HighsBoundType::kLower);
+            if self.mipsolver().is_col_integral(domchg.column) {
+                flipped.boundval = flipped.boundval.ceil();
+            }
+            flipped
+        }
     }
 
     pub fn feastol(&self) -> f64 {
@@ -1059,35 +1121,326 @@ impl Drop for CutpoolPropagation {
 }
 
 impl ConflictPoolPropagation {
+    #[inline]
+    fn dom(&self) -> &HighsDomain {
+        // SAFETY: see the field.
+        unsafe { &*self.domain }
+    }
+    #[inline]
+    fn dom_mut<'a>(&self) -> &'a mut HighsDomain {
+        // SAFETY: see the field; the domain owns this object, as in the C++
+        // where it is reached through the `domain` pointer.
+        unsafe { &mut *self.domain }
+    }
+    #[inline]
+    fn pool<'a>(&self) -> &'a mut HighsConflictPool {
+        // SAFETY: see the field; the pool is a separate object, so its borrow
+        // is not tied to this one.
+        unsafe { &mut *self.conflictpool_ }
+    }
+
+    /// `ConflictPoolPropagation(conflictpoolindex, domain, conflictpool)`:
+    /// boxed and registered with the pool.
     pub fn new(conflictpoolindex: HighsInt, domain: *mut HighsDomain, conflictpool: &mut HighsConflictPool) -> Box<Self> {
-        todo!("HighsDomain::ConflictPoolPropagation::ConflictPoolPropagation")
+        // SAFETY: the domain that is adding this object.
+        let ncol = unsafe { (*domain).mipsolver().num_col() } as usize;
+        let mut p = Box::new(ConflictPoolPropagation {
+            conflictpoolindex,
+            domain,
+            conflictpool_: conflictpool,
+            col_lower_watched_: vec![-1; ncol],
+            col_upper_watched_: vec![-1; ncol],
+            conflict_flag_: Vec::new(),
+            propagate_conflict_inds_: Vec::new(),
+            watched_literals_: Vec::new(),
+        });
+        let ptr: *mut ConflictPoolPropagation = &mut *p;
+        conflictpool.add_propagation_domain(ptr);
+        p
     }
+
+    /// The copy constructor: boxed, pointing at `domain`, registered unless
+    /// the parallel lock is active and the pool is the global one.
     pub fn clone_for(other: &ConflictPoolPropagation, domain: *mut HighsDomain) -> Box<Self> {
-        todo!("HighsDomain::ConflictPoolPropagation::ConflictPoolPropagation(const&)")
+        let mut p = Box::new(ConflictPoolPropagation {
+            conflictpoolindex: other.conflictpoolindex,
+            domain,
+            conflictpool_: other.conflictpool_,
+            col_lower_watched_: other.col_lower_watched_.clone(),
+            col_upper_watched_: other.col_upper_watched_.clone(),
+            conflict_flag_: other.conflict_flag_.clone(),
+            propagate_conflict_inds_: other.propagate_conflict_inds_.clone(),
+            watched_literals_: other.watched_literals_.clone(),
+        });
+        let mipdata = p.dom().mipdata();
+        let global: *const HighsConflictPool = mipdata.get_conflict_pool();
+        if !mipdata.parallel_lock_active() || p.conflictpool_ as *const HighsConflictPool != global {
+            let ptr: *mut ConflictPoolPropagation = &mut *p;
+            p.pool().add_propagation_domain(ptr);
+        }
+        p
     }
-    pub fn link_watched_literal(&mut self, linkPos: HighsInt) {
-        todo!("HighsDomain::ConflictPoolPropagation::linkWatchedLiteral")
+
+    fn watched_head(&mut self, link_pos: HighsInt) -> &mut HighsInt {
+        let d = self.watched_literals_[link_pos as usize].domchg;
+        if d.boundtype == HighsBoundType::kLower {
+            &mut self.col_lower_watched_[d.column as usize]
+        } else {
+            &mut self.col_upper_watched_[d.column as usize]
+        }
     }
-    pub fn unlink_watched_literal(&mut self, linkPos: HighsInt) {
-        todo!("HighsDomain::ConflictPoolPropagation::unlinkWatchedLiteral")
+
+    pub fn link_watched_literal(&mut self, link_pos: HighsInt) {
+        debug_assert!(self.watched_literals_[link_pos as usize].domchg.column != -1);
+        let head = *self.watched_head(link_pos);
+        let lp = link_pos as usize;
+        self.watched_literals_[lp].prev = -1;
+        self.watched_literals_[lp].next = head;
+        if head != -1 {
+            self.watched_literals_[head as usize].prev = link_pos;
+        }
+        *self.watched_head(link_pos) = link_pos;
     }
-    pub fn conflict_added(&mut self, conflict: HighsInt) {
-        todo!("HighsDomain::ConflictPoolPropagation::conflictAdded")
+
+    pub fn unlink_watched_literal(&mut self, link_pos: HighsInt) {
+        let lp = link_pos as usize;
+        if self.watched_literals_[lp].domchg.column == -1 {
+            return;
+        }
+        // the C++ takes a reference to the head before clearing the column
+        let d = self.watched_literals_[lp].domchg;
+        self.watched_literals_[lp].domchg.column = -1;
+        let prev = self.watched_literals_[lp].prev;
+        let next = self.watched_literals_[lp].next;
+        if prev != -1 {
+            self.watched_literals_[prev as usize].next = next;
+        } else if d.boundtype == HighsBoundType::kLower {
+            self.col_lower_watched_[d.column as usize] = next;
+        } else {
+            self.col_upper_watched_[d.column as usize] = next;
+        }
+        if next != -1 {
+            self.watched_literals_[next as usize].prev = prev;
+        }
     }
+
     pub fn conflict_deleted(&mut self, conflict: HighsInt) {
-        todo!("HighsDomain::ConflictPoolPropagation::conflictDeleted")
+        debug_assert!((conflict as usize) < self.conflict_flag_.len());
+        self.conflict_flag_[conflict as usize] |= 8;
+        self.unlink_watched_literal(2 * conflict);
+        self.unlink_watched_literal(2 * conflict + 1);
     }
+
+    fn entry_pos(&self, e: &HighsDomainChange) -> HighsInt {
+        let d = self.dom();
+        if e.boundtype == HighsBoundType::kLower {
+            d.col_lower_pos_[e.column as usize]
+        } else {
+            d.col_upper_pos_[e.column as usize]
+        }
+    }
+
+    pub fn conflict_added(&mut self, conflict: HighsInt) {
+        let pool = self.pool();
+        let (start, end) = pool.get_conflict_ranges()[conflict as usize];
+        let conflict_entries: &Vec<HighsDomainChange> = pool.get_conflict_entry_vector();
+
+        if self.conflict_flag_.len() as HighsInt <= conflict {
+            self.watched_literals_.resize(2 * conflict as usize + 2, WatchedLiteral::default());
+            self.conflict_flag_.resize(conflict as usize + 1, 0);
+        }
+
+        let mut num_watched: HighsInt = 0;
+        for i in start..end {
+            let e = conflict_entries[i as usize];
+            if self.dom().is_active(&e) {
+                continue;
+            }
+            let watch_pos = 2 * conflict + num_watched;
+            self.watched_literals_[watch_pos as usize].domchg = e;
+            self.link_watched_literal(watch_pos);
+            num_watched += 1;
+            if num_watched == 2 {
+                break;
+            }
+        }
+        match num_watched {
+            0 => {
+                let mut latest_active: [(HighsInt, HighsInt); 2] = [(0, 0); 2];
+                let mut num_active: HighsInt = 0;
+                for i in start..end {
+                    let pos = self.entry_pos(&conflict_entries[i as usize]);
+                    match num_active {
+                        0 => {
+                            latest_active[0] = (pos, i);
+                            num_active = 1;
+                        }
+                        1 => {
+                            latest_active[1] = (pos, i);
+                            num_active = 2;
+                            if latest_active[0].0 < latest_active[1].0 {
+                                latest_active.swap(0, 1);
+                            }
+                        }
+                        _ => {
+                            if pos > latest_active[1].0 {
+                                latest_active[1] = (pos, i);
+                                if latest_active[0].0 < latest_active[1].0 {
+                                    latest_active.swap(0, 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                for i in 0..num_active {
+                    let watch_pos = 2 * conflict + i;
+                    self.watched_literals_[watch_pos as usize].domchg = conflict_entries[latest_active[i as usize].1 as usize];
+                    self.link_watched_literal(watch_pos);
+                }
+            }
+            1 => {
+                let mut latest_active: HighsInt = -1;
+                let mut latest_pos: HighsInt = -1;
+                for i in start..end {
+                    let e = &conflict_entries[i as usize];
+                    // the inactive literal is already watched, so only consider
+                    // the active ones
+                    if !self.dom().is_active(e) {
+                        continue;
+                    }
+                    let pos = self.entry_pos(e);
+                    if pos > latest_pos {
+                        latest_active = i;
+                        latest_pos = pos;
+                    }
+                }
+                if latest_active != -1 {
+                    let watch_pos = 2 * conflict + 1;
+                    self.watched_literals_[watch_pos as usize].domchg = conflict_entries[latest_active as usize];
+                    self.link_watched_literal(watch_pos);
+                }
+            }
+            _ => {}
+        }
+
+        let c = conflict as usize;
+        self.conflict_flag_[c] = num_watched as u8 | (self.conflict_flag_[c] & 4);
+        self.mark_propagate_conflict(conflict);
+    }
+
     pub fn mark_propagate_conflict(&mut self, conflict: HighsInt) {
-        todo!("HighsDomain::ConflictPoolPropagation::markPropagateConflict")
+        let c = conflict as usize;
+        if self.conflict_flag_[c] < 2 {
+            self.propagate_conflict_inds_.push(conflict);
+            self.conflict_flag_[c] |= 4;
+        }
     }
+
     pub fn update_activity_lb_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        todo!("HighsDomain::ConflictPoolPropagation::updateActivityLbChange")
+        debug_assert!(!self.dom().infeasible_);
+        let mut i = self.col_lower_watched_[col as usize];
+        while i != -1 {
+            let conflict = i >> 1;
+            let domchg = self.watched_literals_[i as usize].domchg;
+            // uint8_t in the C++: -1 wraps to 255
+            let num_inactive_delta = ((domchg.boundval > newbound) as u8).wrapping_sub((domchg.boundval > oldbound) as u8);
+            if num_inactive_delta != 0 {
+                let c = conflict as usize;
+                self.conflict_flag_[c] = self.conflict_flag_[c].wrapping_add(num_inactive_delta);
+                self.mark_propagate_conflict(conflict);
+            }
+            i = self.watched_literals_[i as usize].next;
+        }
     }
+
     pub fn update_activity_ub_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        todo!("HighsDomain::ConflictPoolPropagation::updateActivityUbChange")
+        debug_assert!(!self.dom().infeasible_);
+        let mut i = self.col_upper_watched_[col as usize];
+        while i != -1 {
+            let conflict = i >> 1;
+            let domchg = self.watched_literals_[i as usize].domchg;
+            let num_inactive_delta = ((domchg.boundval < newbound) as u8).wrapping_sub((domchg.boundval < oldbound) as u8);
+            if num_inactive_delta != 0 {
+                let c = conflict as usize;
+                self.conflict_flag_[c] = self.conflict_flag_[c].wrapping_add(num_inactive_delta);
+                self.mark_propagate_conflict(conflict);
+            }
+            i = self.watched_literals_[i as usize].next;
+        }
     }
+
     pub fn propagate_conflict(&mut self, conflict: HighsInt) {
-        todo!("HighsDomain::ConflictPoolPropagation::propagateConflict")
+        let c = conflict as usize;
+        // remove propagate flag, but keep watched and deleted information
+        self.conflict_flag_[c] &= 3 | 8;
+        // if two inactive literals are watched or conflict has been deleted skip
+        if self.conflict_flag_[c] >= 2 {
+            return;
+        }
+        if self.dom().infeasible_ {
+            return;
+        }
+
+        let pool = self.pool();
+        let entries: &Vec<HighsDomainChange> = pool.get_conflict_entry_vector();
+        let start = pool.get_conflict_ranges()[c].0;
+        if start == -1 {
+            self.unlink_watched_literal(2 * conflict);
+            self.unlink_watched_literal(2 * conflict + 1);
+            return;
+        }
+        let end = pool.get_conflict_ranges()[c].1;
+
+        let mut inactive: [HighsInt; 2] = [0; 2];
+        let mut num_inactive: u8 = 0;
+        for i in start..end {
+            if self.dom().is_active(&entries[i as usize]) {
+                continue;
+            }
+            inactive[num_inactive as usize] = i;
+            num_inactive += 1;
+            if num_inactive == 2 {
+                break;
+            }
+        }
+
+        self.conflict_flag_[c] = num_inactive;
+
+        match num_inactive {
+            0 => {
+                let dom = self.dom_mut();
+                debug_assert!(!dom.infeasible_);
+                dom.mipdata().debug_solution.node_pruned(dom, kHighsInf);
+                dom.infeasible_ = true;
+                dom.infeasible_reason = Reason::cut(dom.cutpoolpropagation.len() as HighsInt + self.conflictpoolindex, conflict);
+                dom.infeasible_pos = dom.domchgstack_.len() as HighsInt;
+                pool.reset_age(conflict);
+            }
+            1 => {
+                let dom = self.dom_mut();
+                let domchg = dom.flip(&entries[inactive[0] as usize]);
+                if !dom.is_active(&domchg) {
+                    let reason = Reason::cut(dom.cutpoolpropagation.len() as HighsInt + self.conflictpoolindex, conflict);
+                    let flipped = dom.flip(&entries[inactive[0] as usize]);
+                    dom.change_bound(flipped, reason);
+                    pool.reset_age(conflict);
+                }
+            }
+            _ => {
+                let w0 = 2 * conflict;
+                if self.watched_literals_[w0 as usize].domchg != entries[inactive[0] as usize] {
+                    self.unlink_watched_literal(w0);
+                    self.watched_literals_[w0 as usize].domchg = entries[inactive[0] as usize];
+                    self.link_watched_literal(w0);
+                }
+                let w1 = 2 * conflict + 1;
+                if self.watched_literals_[w1 as usize].domchg != entries[inactive[1] as usize] {
+                    self.unlink_watched_literal(w1);
+                    self.watched_literals_[w1 as usize].domchg = entries[inactive[1] as usize];
+                    self.link_watched_literal(w1);
+                }
+            }
+        }
     }
 }
 

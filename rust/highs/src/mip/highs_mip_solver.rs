@@ -122,7 +122,12 @@ pub struct HighsMipSolver {
     pub clqtableinit: *const HighsCliqueTable,
     pub implicinit: *const HighsImplications,
 
-    pub mipdata_: Option<Box<HighsMipSolverData>>,
+    /// `std::unique_ptr<HighsMipSolverData>`: a pointer from `Box::into_raw`
+    /// (null when unset), freed in `Drop` and by `set_mipdata`. The C++
+    /// writes to `mipdata_->` through `const HighsMipSolver&` everywhere, so
+    /// `mipdata_ptr` hands out the pointer; a reference taken through it must
+    /// not outlive the next `set_mipdata`.
+    pub mipdata_: *mut HighsMipSolverData,
 
     pub termination_status_: HighsModelStatus,
     pub terminator_: HighsTerminator,
@@ -178,12 +183,31 @@ impl HighsMipSolver {
 
     #[inline]
     pub fn mipdata(&self) -> &HighsMipSolverData {
-        self.mipdata_.as_deref().expect("mipdata_ is set")
+        assert!(!self.mipdata_.is_null(), "mipdata_ is set");
+        // SAFETY: see the field.
+        unsafe { &*self.mipdata_ }
     }
 
     #[inline]
     pub fn mipdata_mut(&mut self) -> &mut HighsMipSolverData {
-        self.mipdata_.as_deref_mut().expect("mipdata_ is set")
+        assert!(!self.mipdata_.is_null(), "mipdata_ is set");
+        // SAFETY: see the field.
+        unsafe { &mut *self.mipdata_ }
+    }
+
+    /// The C++ `mipdata_.get()`: for writes through a shared solver.
+    #[inline]
+    pub fn mipdata_ptr(&self) -> *mut HighsMipSolverData {
+        self.mipdata_
+    }
+
+    /// `mipdata_ = std::unique_ptr(...)`: frees the old data, if any.
+    pub fn set_mipdata(&mut self, mipdata: Option<Box<HighsMipSolverData>>) {
+        let old = std::mem::replace(&mut self.mipdata_, mipdata.map_or(std::ptr::null_mut(), Box::into_raw));
+        if !old.is_null() {
+            // SAFETY: it came from Box::into_raw and nothing else frees it.
+            drop(unsafe { Box::from_raw(old) });
+        }
     }
 
     pub fn run(&mut self) {
@@ -349,4 +373,10 @@ impl HighsMipSolver {
 /// `std::array<char, 128>` holding a C string.
 pub fn get_gap_string(gap_: f64, primal_bound_: f64, options_mip_: &HighsOptions) -> String {
     todo!("getGapString")
+}
+
+impl Drop for HighsMipSolver {
+    fn drop(&mut self) {
+        self.set_mipdata(None);
+    }
 }

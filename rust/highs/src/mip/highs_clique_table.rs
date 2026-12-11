@@ -439,8 +439,9 @@ impl HighsCliqueTable {
         sol: &[f64],
         cutpool: &mut HighsCutPool,
         feastol: f64,
-        randgen: &mut HighsRandom,
-        local_num_neighbourhood_queries: &mut i64,
+        // the C++ passes the table's own randgen and query counter when the
+        // parallel lock is off; that is `None` here, as two `&mut` would alias
+        randgen_and_queries: Option<(&mut HighsRandom, &mut i64)>,
     ) {
         todo!("HighsCliqueTable::separateCliques")
     }

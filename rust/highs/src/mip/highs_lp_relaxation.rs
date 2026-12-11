@@ -4,6 +4,7 @@ use crate::lp_data::h_const::{kHighsIInf, kHighsInf};
 use crate::lp_data::h_struct::{HighsBasis, HighsProfiling, HighsSolution};
 use crate::lp_data::highs_info::HighsInfo;
 use crate::lp_data::highs_lp::HighsLp;
+use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutSet;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_mip_solver::HighsMipSolver;
@@ -153,7 +154,15 @@ impl HighsLpRelaxation {
         todo!("HighsLpRelaxation::resetToGlobalDomain")
     }
 
-    pub fn compute_basic_degenerate_duals(&mut self, threshold: f64, localdom: &mut HighsDomain) {
+    pub fn compute_basic_degenerate_duals(
+        &mut self,
+        threshold: f64,
+        localdom: &mut HighsDomain,
+        globaldom: &mut HighsDomain,
+        conflictpool: &mut HighsConflictPool,
+        pseudocost: &mut HighsPseudocost,
+        getdualproof: bool,
+    ) {
         todo!("HighsLpRelaxation::computeBasicDegenerateDuals")
     }
 
