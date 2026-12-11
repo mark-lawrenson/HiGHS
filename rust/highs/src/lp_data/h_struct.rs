@@ -235,6 +235,27 @@ impl HighsProfiling {
         todo!()
     }
 
+    /// Signature added by mip-cuts (solveSubMip); api ports the body.
+    pub fn my_thread(&mut self) -> HighsInt {
+        todo!()
+    }
+
+    /// Signature added by mip-cuts (solveSubMip); api ports the body.
+    pub fn set_sub_mip(&mut self, submip: bool) {
+        todo!()
+    }
+
+    /// Signature added by mip-cuts (solveSubMip); api ports the body.
+    /// `running(profiling_clock, record_type = kChooseRecord)`.
+    pub fn running(&mut self, profiling_clock: HighsInt, record_type: HighsInt) -> bool {
+        todo!()
+    }
+
+    /// Signature added by mip-cuts (solveSubMip); api ports the body.
+    pub fn solve_call(&mut self, model: &str, submip: bool) {
+        todo!()
+    }
+
     /// Whether profiling_clock is one of the clocks being profiled
     pub fn valid_clock(&self, profiling_clock: HighsInt) -> bool {
         profiling_clock >= 0 && profiling_clock < self.num_profiling_clock_

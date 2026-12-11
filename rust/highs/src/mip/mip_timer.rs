@@ -1,1 +1,86 @@
 //! Port of `highs/mip/MipTimer.h`.
+//!
+//! mip-cuts added the `iClockMip` constants for solveSubMip; the timer
+//! itself is still to be ported.
+
+use crate::lp_data::h_const::kToSubSolver;
+
+// enum iClockMip
+pub const kMipClockTotal: i32 = 0;
+pub const kMipClockPresolve: i32 = kToSubSolver;
+pub const kMipClockSolve: i32 = kMipClockPresolve + 1;
+pub const kMipClockPostsolve: i32 = kMipClockSolve + 1;
+pub const kFromMipClock: i32 = kMipClockPostsolve + 1;
+pub const kMipClockInit: i32 = kFromMipClock;
+pub const kMipClockRunPresolve: i32 = kMipClockInit + 1;
+pub const kMipClockRunSetup: i32 = kMipClockRunPresolve + 1;
+pub const kMipClockFeasibilityJump: i32 = kMipClockRunSetup + 1;
+pub const kMipClockTrivialHeuristics: i32 = kMipClockFeasibilityJump + 1;
+pub const kMipClockEvaluateRootNode: i32 = kMipClockTrivialHeuristics + 1;
+pub const kMipClockPerformAging0: i32 = kMipClockEvaluateRootNode + 1;
+pub const kMipClockSearch: i32 = kMipClockPerformAging0 + 1;
+pub const kMipClockProbingPresolve: i32 = kMipClockSearch + 1;
+pub const kMipClockEnumerationPresolve: i32 = kMipClockProbingPresolve + 1;
+pub const kMipClockPerformAging1: i32 = kMipClockEnumerationPresolve + 1;
+pub const kMipClockDive: i32 = kMipClockPerformAging1 + 1;
+pub const kMipClockOpenNodesToQueue0: i32 = kMipClockDive + 1;
+pub const kMipClockDomainPropagate: i32 = kMipClockOpenNodesToQueue0 + 1;
+pub const kMipClockPruneInfeasibleNodes: i32 = kMipClockDomainPropagate + 1;
+pub const kMipClockUpdateLocalDomain: i32 = kMipClockPruneInfeasibleNodes + 1;
+pub const kMipClockNodeSearch: i32 = kMipClockUpdateLocalDomain + 1;
+pub const kMipClockStartSymmetryDetection: i32 = kMipClockNodeSearch + 1;
+pub const kMipClockStartAnalyticCentreComputation: i32 = kMipClockStartSymmetryDetection + 1;
+pub const kMipClockEvaluateRootLp: i32 = kMipClockStartAnalyticCentreComputation + 1;
+pub const kMipClockSeparateLpCuts: i32 = kMipClockEvaluateRootLp + 1;
+pub const kMipClockRandomizedRounding: i32 = kMipClockSeparateLpCuts + 1;
+pub const kMipClockPerformRestart: i32 = kMipClockRandomizedRounding + 1;
+pub const kMipClockRootSeparation: i32 = kMipClockPerformRestart + 1;
+pub const kMipClockFinishAnalyticCentreComputation: i32 = kMipClockRootSeparation + 1;
+pub const kMipClockRootCentralRounding: i32 = kMipClockFinishAnalyticCentreComputation + 1;
+pub const kMipClockRootSeparationRound0: i32 = kMipClockRootCentralRounding + 1;
+pub const kMipClockRootHeuristicsReducedCost: i32 = kMipClockRootSeparationRound0 + 1;
+pub const kMipClockRootSeparationRound1: i32 = kMipClockRootHeuristicsReducedCost + 1;
+pub const kMipClockRootHeuristicsRens: i32 = kMipClockRootSeparationRound1 + 1;
+pub const kMipClockRootSeparationRound2: i32 = kMipClockRootHeuristicsRens + 1;
+pub const kMipClockRootFeasibilityPump: i32 = kMipClockRootSeparationRound2 + 1;
+pub const kMipClockRootSeparationRound3: i32 = kMipClockRootFeasibilityPump + 1;
+pub const kMipClockEvaluateRootNode0: i32 = kMipClockRootSeparationRound3 + 1;
+pub const kMipClockEvaluateRootNode1: i32 = kMipClockEvaluateRootNode0 + 1;
+pub const kMipClockEvaluateRootNode2: i32 = kMipClockEvaluateRootNode1 + 1;
+pub const kMipClockDiveEvaluateNode: i32 = kMipClockEvaluateRootNode2 + 1;
+pub const kMipClockDivePrimalHeuristics: i32 = kMipClockDiveEvaluateNode + 1;
+pub const kMipClockTheDive: i32 = kMipClockDivePrimalHeuristics + 1;
+pub const kMipClockBacktrackPlunge: i32 = kMipClockTheDive + 1;
+pub const kMipClockPerformAging2: i32 = kMipClockBacktrackPlunge + 1;
+pub const kMipClockDiveRandomizedRounding: i32 = kMipClockPerformAging2 + 1;
+pub const kMipClockDiveRens: i32 = kMipClockDiveRandomizedRounding + 1;
+pub const kMipClockDiveRins: i32 = kMipClockDiveRens + 1;
+pub const kMipClockCurrentNodeToQueue: i32 = kMipClockDiveRins + 1;
+pub const kMipClockSearchBacktrack: i32 = kMipClockCurrentNodeToQueue + 1;
+pub const kMipClockNodePrunedLoop: i32 = kMipClockSearchBacktrack + 1;
+pub const kMipClockOpenNodesToQueue1: i32 = kMipClockNodePrunedLoop + 1;
+pub const kMipClockEvaluateNode1: i32 = kMipClockOpenNodesToQueue1 + 1;
+pub const kMipClockNodeSearchSeparation: i32 = kMipClockEvaluateNode1 + 1;
+pub const kMipClockStoreBasis: i32 = kMipClockNodeSearchSeparation + 1;
+pub const kMipClockRootSeparationRound: i32 = kMipClockStoreBasis + 1;
+pub const kMipClockRootSeparationFinishAnalyticCentreComputation: i32 = kMipClockRootSeparationRound + 1;
+pub const kMipClockRootSeparationCentralRounding: i32 = kMipClockRootSeparationFinishAnalyticCentreComputation + 1;
+pub const kMipClockRootSeparationEvaluateRootLp: i32 = kMipClockRootSeparationCentralRounding + 1;
+pub const kMipClockImplboundSepa: i32 = kMipClockRootSeparationEvaluateRootLp + 1;
+pub const kMipClockCliqueSepa: i32 = kMipClockImplboundSepa + 1;
+pub const kMipClockTableauSepa: i32 = kMipClockCliqueSepa + 1;
+pub const kMipClockPathAggrSepa: i32 = kMipClockTableauSepa + 1;
+pub const kMipClockModKSepa: i32 = kMipClockPathAggrSepa + 1;
+pub const kMipClockMachineSchedSepa: i32 = kMipClockModKSepa + 1;
+pub const kMipClockDuSimplexBasisSolveLp: i32 = kMipClockMachineSchedSepa + 1;
+pub const kMipClockDuSimplexNoBasisSolveLp: i32 = kMipClockDuSimplexBasisSolveLp + 1;
+pub const kMipClockHipoSolveAnalyticCentreLp: i32 = kMipClockDuSimplexNoBasisSolveLp + 1;
+pub const kMipClockIpxSolveAnalyticCentreLp: i32 = kMipClockHipoSolveAnalyticCentreLp + 1;
+pub const kMipClockHipoSolveLp: i32 = kMipClockIpxSolveAnalyticCentreLp + 1;
+pub const kMipClockIpxSolveLp: i32 = kMipClockHipoSolveLp + 1;
+pub const kMipClockPrSimplexBasisSolveLp: i32 = kMipClockIpxSolveLp + 1;
+pub const kMipClockPrSimplexNoBasisSolveLp: i32 = kMipClockPrSimplexBasisSolveLp + 1;
+pub const kMipClockSubMipSolve: i32 = kMipClockPrSimplexNoBasisSolveLp + 1;
+pub const kMipClockProbingImplications: i32 = kMipClockSubMipSolve + 1;
+pub const kLastMipClock: i32 = kMipClockProbingImplications;
+pub const kToMipClock: i32 = kLastMipClock + 1;
