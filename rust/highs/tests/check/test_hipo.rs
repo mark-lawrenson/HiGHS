@@ -1,11 +1,269 @@
 //! Port of `check/TestHipo.cpp`.
+use highs::highs_api::highs::Highs;
 use highs::highs_api::highs_external_api::{HighsExternalApi, highs_extras};
+use highs::lp_data::h_const::*;
+use highs::lp_data::h_struct::HighsSolution;
+use highs::lp_data::highs_lp::HighsLp;
+use highs::lp_data::highs_options::*;
+use highs::lp_data::highs_status::HighsStatus;
+use highs::model::highs_model::HighsModel;
+use highs::util::stringutil::is_substring_case;
 use highs::ipm::hipo::auxiliary::int_config::Int;
 use highs::ipm::hipo::factorhighs::factor_highs::{FHsolver, StopCallback};
 use highs::ipm::hipo::factorhighs::factor_highs_c_api::*;
 use highs::util::highs_int::HighsInt;
 
 const dev_run: bool = false;
+
+fn run_hipo_test(
+    highs: &mut Highs,
+    model: &str,
+    expected_obj: f64,
+    expected_model_status: HighsModelStatus,
+    presolve: &str,
+) {
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("timeless_log", kHighsOnString);
+    highs.set_option_value("presolve", presolve);
+
+    let filename = crate::instance(model);
+    highs.read_model(&filename);
+
+    let status = highs.run();
+    assert!(status == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == expected_model_status);
+
+    if expected_model_status == HighsModelStatus::kOptimal {
+        let actual_obj = highs.get_objective_value();
+        assert!((actual_obj - expected_obj).abs() / expected_obj.abs() < 1e-4);
+    }
+}
+
+fn run_hipo_test_optimal(highs: &mut Highs, model: &str, expected_obj: f64) {
+    run_hipo_test(highs, model, expected_obj, HighsModelStatus::kOptimal, kHighsOnString);
+}
+
+#[test]
+fn test_hipo_afiro() {
+    let mut highs = Highs::default();
+    run_hipo_test_optimal(&mut highs, "afiro.mps", -464.753);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_deterministic() {
+    // Test that hipo finds the exact same solution if run twice
+
+    let model = "80bau3b.mps";
+    let expected_obj = 9.8722e5;
+
+    let mut highs = Highs::default();
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+
+    run_hipo_test_optimal(&mut highs, model, expected_obj);
+    let solution_1: HighsSolution = highs.get_solution().clone();
+    let iter_1 = highs.get_info().ipm_iteration_count;
+
+    run_hipo_test_optimal(&mut highs, model, expected_obj);
+    let solution_2: HighsSolution = highs.get_solution().clone();
+    let iter_2 = highs.get_info().ipm_iteration_count;
+
+    assert!(iter_1 == iter_2);
+    assert!(solution_1.value_valid == solution_2.value_valid);
+    assert!(solution_1.dual_valid == solution_2.dual_valid);
+    assert!(solution_1.col_value == solution_2.col_value);
+    assert!(solution_1.row_value == solution_2.row_value);
+    assert!(solution_1.col_dual == solution_2.col_dual);
+    assert!(solution_1.row_dual == solution_2.row_dual);
+}
+
+#[test]
+fn test_hipo_options() {
+    // test all combinations of options for hipo
+
+    let model = "adlittle.mps";
+    let expected_obj = 2.2549e5;
+    let mut highs = Highs::default();
+
+    let orders = [kHighsChooseString, kHipoMetisString, kHipoAmdString, kHipoRcmString];
+    let systems = [kHighsChooseString, kHipoNormalEqString, kHipoAugmentedString];
+    let parallels = [kHighsOnString, kHighsOffString, kHighsChooseString];
+    let partypes = [kHipoTreeString, kHipoNodeString, kHipoBothString];
+
+    for order in orders {
+        highs.set_option_value(kHipoOrderingString, order);
+        for system in systems {
+            highs.set_option_value(kHipoSystemString, system);
+            for parallel in parallels {
+                highs.set_option_value(kParallelString, parallel);
+                for partype in partypes {
+                    highs.set_option_value(kHipoParallelString, partype);
+                    run_hipo_test_optimal(&mut highs, model, expected_obj);
+                }
+            }
+        }
+    }
+
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_qp() {
+    let mut highs = Highs::default();
+    run_hipo_test_optimal(&mut highs, "qptestnw.lp", -6.4500);
+    run_hipo_test_optimal(&mut highs, "qjh.lp", -5.2500);
+    run_hipo_test_optimal(&mut highs, "primal1.mps", -3.501296e-2);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_infeas() {
+    let expected_status = HighsModelStatus::kInfeasible;
+    let mut highs = Highs::default();
+    run_hipo_test(&mut highs, "bgetam.mps", 0.0, expected_status, "off");
+    run_hipo_test(&mut highs, "forest6.mps", 0.0, expected_status, "off");
+    run_hipo_test(&mut highs, "klein1.mps", 0.0, expected_status, "off");
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_freevar() {
+    let expected_status = HighsModelStatus::kOptimal;
+    let mut highs = Highs::default();
+    run_hipo_test(&mut highs, "perold.mps", -9.381e3, expected_status, "on");
+    run_hipo_test(&mut highs, "perold.mps", -9.381e3, expected_status, "off");
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn issue_3369() {
+    // min   x
+    // s.t.  x >= 1
+    //       . <= 5 (empty row)
+
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 1;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![1.0];
+    lp.col_lower_ = vec![-kHighsInf];
+    lp.col_upper_ = vec![kHighsInf];
+    lp.row_lower_ = vec![1.0, -kHighsInf];
+    lp.row_upper_ = vec![kHighsInf, 5.0];
+    lp.a_matrix_.start_ = vec![0, 1];
+    lp.a_matrix_.index_ = vec![0];
+    lp.a_matrix_.value_ = vec![1.0];
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+
+    let mut h = Highs::default();
+    h.set_option_value("output_flag", dev_run);
+    assert!(h.pass_model(lp) == HighsStatus::kOk);
+    h.set_option_value("solver", "hipo");
+    h.set_option_value("run_crossover", "off");
+    h.set_option_value("presolve", "off");
+    let status = h.run();
+    assert!(status == HighsStatus::kOk);
+    assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
+
+    // hipo used to fail after many iterations and restart with ipx because the
+    // slack of the empty row was set incorrectly in the post-processing.
+    assert!(h.get_info().ipm_iteration_count < 10);
+}
+
+#[test]
+fn issue_3749() {
+    // max x0 + x1 - x0^2 - x1^2 - x0 x1
+    // s.t. x0 + x1 <= 10, 0 <= x <= 10
+    // optimum 1/3 at (1/3, 1/3)
+    let mut model1 = HighsModel::default();
+    model1.lp_.num_col_ = 2;
+    model1.lp_.num_row_ = 1;
+    model1.lp_.col_cost_ = vec![1.0, 1.0];
+    model1.lp_.col_lower_ = vec![0.0, 0.0];
+    model1.lp_.col_upper_ = vec![10.0, 10.0];
+    model1.lp_.row_lower_ = vec![-kHighsInf];
+    model1.lp_.row_upper_ = vec![10.0];
+    model1.lp_.a_matrix_.start_ = vec![0, 1, 2];
+    model1.lp_.a_matrix_.index_ = vec![0, 0];
+    model1.lp_.a_matrix_.value_ = vec![1.0, 1.0];
+    model1.hessian_.dim_ = 2;
+    model1.hessian_.format_ = HessianFormat::kTriangular;
+    model1.hessian_.start_ = vec![0, 2, 3];
+    model1.hessian_.index_ = vec![0, 1, 1];
+    model1.hessian_.value_ = vec![-2.0, -1.0, -2.0];
+
+    // max x0 + 2 x1 - 0.5 x2 + 0.5 x'Qx, Q = [-2 -1 0; -1 -3 1; 0 1 -2]
+    // s.t. x0 + x1 + x2 <= 3, 0 <= x0, x1 <= 10, x2 = 2
+    // optimum -2.5 at (0, 1, 2)
+    let mut model2 = HighsModel::default();
+    model2.lp_.num_col_ = 3;
+    model2.lp_.num_row_ = 1;
+    model2.lp_.col_cost_ = vec![1.0, 2.0, -0.5];
+    model2.lp_.col_lower_ = vec![0.0, 0.0, 2.0];
+    model2.lp_.col_upper_ = vec![10.0, 10.0, 2.0];
+    model2.lp_.row_lower_ = vec![-kHighsInf];
+    model2.lp_.row_upper_ = vec![3.0];
+    model2.lp_.a_matrix_.start_ = vec![0, 1, 2, 3];
+    model2.lp_.a_matrix_.index_ = vec![0, 0, 0];
+    model2.lp_.a_matrix_.value_ = vec![1.0, 1.0, 1.0];
+    model2.hessian_.dim_ = 3;
+    model2.hessian_.format_ = HessianFormat::kTriangular;
+    model2.hessian_.start_ = vec![0, 2, 4, 5];
+    model2.hessian_.index_ = vec![0, 1, 1, 2, 2];
+    model2.hessian_.value_ = vec![-2.0, -1.0, -3.0, 1.0, -2.0];
+
+    let tests: Vec<(HighsModel, f64)> = vec![(model1, 1.0 / 3.0), (model2, -2.5)];
+    let tol = 1e-6;
+
+    let solve = |model: &HighsModel, solution: &mut HighsSolution, obj: &mut f64, iter: &mut HighsInt| {
+        let mut h = Highs::default();
+        h.set_option_value("output_flag", dev_run);
+        h.set_option_value("solver", kHipoString);
+        h.set_option_value("presolve", kHighsOffString);
+        h.set_option_value("time_limit", 5);
+        assert!(h.pass_model(model.clone()) == HighsStatus::kOk);
+        assert!(h.run() == HighsStatus::kOk);
+        assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
+        *solution = h.get_solution().clone();
+        *obj = h.get_objective_value();
+        *iter = h.get_info().ipm_iteration_count;
+        Highs::reset_thread_scheduler(true);
+    };
+
+    for test in &tests {
+        let mut max_model = test.0.clone();
+        max_model.lp_.sense_ = ObjSense::kMaximize;
+
+        let mut min_model = test.0.clone();
+        min_model.lp_.sense_ = ObjSense::kMinimize;
+        for val in min_model.lp_.col_cost_.iter_mut() {
+            *val = -*val;
+        }
+        for val in min_model.hessian_.value_.iter_mut() {
+            *val = -*val;
+        }
+
+        let (mut max_sol, mut min_sol) = (HighsSolution::default(), HighsSolution::default());
+        let (mut max_obj, mut min_obj) = (0.0, 0.0);
+        let (mut max_iter, mut min_iter): (HighsInt, HighsInt) = (0, 0);
+        solve(&max_model, &mut max_sol, &mut max_obj, &mut max_iter);
+        solve(&min_model, &mut min_sol, &mut min_obj, &mut min_iter);
+
+        assert!((max_obj - test.1).abs() < tol);
+        assert!((max_obj + min_obj).abs() < tol);
+        assert!(max_iter == min_iter);
+
+        // primal values coincide, duals have opposite sign
+        for i in 0..max_model.lp_.num_col_ as usize {
+            assert!((max_sol.col_value[i] - min_sol.col_value[i]).abs() < tol);
+            assert!((max_sol.col_dual[i] + min_sol.col_dual[i]).abs() < tol);
+        }
+        for i in 0..max_model.lp_.num_row_ as usize {
+            assert!((max_sol.row_value[i] - min_sol.row_value[i]).abs() < tol);
+            assert!((max_sol.row_dual[i] + min_sol.row_dual[i]).abs() < tol);
+        }
+    }
+}
 
 // A stop callback that returns nonzero stops the METIS and AMD orderings,
 // which then fail. HiPO uses this for its time limit. The matrix is a grid
@@ -134,4 +392,42 @@ fn test_hipo_linear_solver() {
     factor_highs_symbolic_destroy(S);
     factor_highs_destroy(FH);
     factor_highs_terminate();
+}
+
+#[test]
+fn test_hipo_serial_blas() {
+    // Test that HiPO forces OpenBLAS to run in serial, unless
+    // hipo_serial_blas is false
+    if !HighsExternalApi::is_available::<highs_extras::blas>()
+        || !is_substring_case(Some(highs_extras::blas::get_info().unwrap().provider), Some("openblas"))
+    {
+        return;
+    }
+
+    let initial_threads = highs_extras::blas::openblas_set_num_threads(0);
+
+    let mut highs = Highs::default();
+    let mut hipo_serial_blas = false;
+    highs.get_option_value("hipo_serial_blas", &mut hipo_serial_blas);
+    assert!(hipo_serial_blas);
+
+    // By default, HiPO sets the number of OpenBLAS threads to 1
+    let multiple_threads = highs_extras::blas::openblas_set_num_threads(2);
+    run_hipo_test_optimal(&mut highs, "afiro.mps", -464.753);
+    assert!(highs_extras::blas::openblas_set_num_threads(0) == 1);
+
+    // OpenBLAS may be limited to a single thread, in which case the opt-out
+    // cannot be observed
+    if multiple_threads > 1 {
+        // With hipo_serial_blas false, HiPO leaves the number of threads
+        // unchanged
+        assert!(highs_extras::blas::openblas_set_num_threads(2) == multiple_threads);
+        highs.set_option_value("hipo_serial_blas", false);
+        highs.clear_solver();
+        run_hipo_test_optimal(&mut highs, "afiro.mps", -464.753);
+        assert!(highs_extras::blas::openblas_set_num_threads(0) == multiple_threads);
+    }
+
+    highs_extras::blas::openblas_set_num_threads(initial_threads);
+    Highs::reset_thread_scheduler(true);
 }
