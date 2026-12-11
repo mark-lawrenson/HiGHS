@@ -150,6 +150,7 @@ void HFactor::addRows(const HighsSparseMatrix* ar_matrix) {
   this->l_pivot_lookup.resize(new_num_row);
   for (HighsInt iRow = num_row; iRow < new_num_row; iRow++)
     l_pivot_lookup[l_pivot_index[iRow]] = iRow;
+  buildLrPivot();
   // Now update the U matrix with identity rows and columns
   // Allocate space for U factor
   //  reportLu(kReportLuJustL);

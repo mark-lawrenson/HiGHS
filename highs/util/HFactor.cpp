@@ -1558,6 +1558,17 @@ void HFactor::buildMarkSingC() {
                        basic_index);
 }
 
+void HFactor::buildLrPivot() {
+  const HighsInt num_entries = lr_index.size();
+  lr_pivot.resize(num_entries);
+  for (HighsInt k = 0; k < num_entries; k++) {
+    // A pivot without entries is stored as ~pivot, so that the search of
+    // btranL finishes it without reading lr_start
+    const HighsInt i = l_pivot_lookup[lr_index[k]];
+    lr_pivot[k] = lr_start[i] == lr_start[i + 1] ? ~i : i;
+  }
+}
+
 void HFactor::buildFinish() {
   // Must only be called in the case where there are at least as many basic
   // variables as rows
@@ -1593,6 +1604,7 @@ void HFactor::buildFinish() {
       lr_value[i_put] = l_value[k];
     }
   }
+  buildLrPivot();
 
   // U pointer
   u_start.push_back(0);
@@ -1757,19 +1769,20 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
   const double current_density = 1.0 * rhs.count * inv_num_row;
   const bool sparse_solve = rhs.count < 0 || current_density > kHyperCancel ||
                             expected_density > kHyperBtranL;
-  if (sparse_solve) {
-    factor_timer.start(FactorBtranLowerSps, factor_timer_clock_pointer);
-    // Alias to RHS
-    HighsInt* rhs_index = rhs.index.data();
-    double* rhs_array = rhs.array.data();
-    // Alias to factor L
-    const HighsInt* lr_start = this->lr_start.data();
+  const HighsInt use_clock =
+      sparse_solve ? FactorBtranLowerSps : FactorBtranLowerHyper;
+  factor_timer.start(use_clock, factor_timer_clock_pointer);
+  // Alias to RHS
+  HighsInt* rhs_index = rhs.index.data();
+  double* rhs_array = rhs.array.data();
+  // Alias to factor L
+  const HighsInt* lr_start = this->lr_start.data();
+  const double* lr_value = this->lr_value.data();
+  // Local accumulation of RHS count
+  HighsInt rhs_count = 0;
+  if (rhs.count < 0) {
     const HighsInt* lr_index = this->lr_index.data();
-    const double* lr_value = this->lr_value.data();
-    // Local accumulation of RHS count
-    HighsInt rhs_count = 0;
-    // Transform
-    auto pivot = [&](const HighsInt i) {
+    for (HighsInt i = num_row - 1; i >= 0; i--) {
       HighsInt pivotRow = l_pivot_index[i];
       const double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
@@ -1781,32 +1794,95 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
           rhs_array[lr_index[k]] -= pivot_multiplier * lr_value[k];
       } else
         rhs_array[pivotRow] = 0;
-    };
-    // Visit only the pivots the solve can reach if they are few, in the
-    // same decreasing order
-    const HighsInt num_reached =
-        rhs.count < 0 ? -1
-                      : reachedPivots(num_row, l_pivot_lookup.data(), lr_start,
-                                      &lr_start[1], lr_index, rhs,
-                                      kReachedPivotsLimit * num_row);
-    if (num_reached >= 0) {
-      const HighsInt* reached = &rhs.iwork[num_row];
-      for (HighsInt i = num_reached - 1; i >= 0; i--) pivot(reached[i]);
-    } else {
-      for (HighsInt i = num_row - 1; i >= 0; i--) pivot(i);
     }
-    // Save the count
-    rhs.count = rhs_count;
-    factor_timer.stop(FactorBtranLowerSps, factor_timer_clock_pointer);
   } else {
-    // Hyper-sparse solve
-    factor_timer.start(FactorBtranLowerHyper, factor_timer_clock_pointer);
-    const HighsInt* lr_index = this->lr_index.data();
-    const double* lr_value = this->lr_value.data();
-    solveHyper(num_row, l_pivot_lookup.data(), l_pivot_index.data(), 0,
-               lr_start.data(), &lr_start[1], &lr_index[0], &lr_value[0], &rhs);
-    factor_timer.stop(FactorBtranLowerHyper, factor_timer_clock_pointer);
+    // Solve with the values in the order of the pivots: w[i] is the value
+    // of the row of pivot i, and lr_pivot has the entries of L as pivots,
+    // so that neither solve looks up a pivot or a row on the way. Each
+    // pivot gets the operations of the solve in row space in the same
+    // order, so values and indices are as before. A pivot is final when
+    // the solve comes to it, since L only updates the pivots before it.
+    if ((HighsInt)rhs.dwork.size() < num_row) rhs.dwork.assign(num_row, 0);
+    double* w = rhs.dwork.data();
+    const HighsInt* lr_pivot = this->lr_pivot.data();
+    auto pivot = [&](const HighsInt i) {
+      const double pivot_multiplier = w[i];
+      if (pivot_multiplier == 0) return;
+      w[i] = 0;
+      if (fabs(pivot_multiplier) > kHighsTiny) {
+        const HighsInt pivotRow = l_pivot_index[i];
+        rhs_index[rhs_count++] = pivotRow;
+        rhs_array[pivotRow] = pivot_multiplier;
+        const HighsInt start = lr_start[i];
+        const HighsInt end = lr_start[i + 1];
+        for (HighsInt k = start; k < end; k++) {
+          const HighsInt e = lr_pivot[k];
+          w[e < 0 ? ~e : e] -= pivot_multiplier * lr_value[k];
+        }
+      }
+    };
+    // Move the values to w
+    HighsInt top = -1;
+    for (HighsInt k = 0; k < rhs.count; k++) {
+      const HighsInt iRow = rhs_index[k];
+      const double value = rhs_array[iRow];
+      if (value == 0) continue;
+      rhs_array[iRow] = 0;
+      const HighsInt i = l_pivot_lookup[iRow];
+      w[i] = value;
+      top = std::max(top, i);
+    }
+    if (sparse_solve) {
+      // No pivot after the last nonzero is reached
+      for (HighsInt i = top; i >= 0; i--) pivot(i);
+    } else {
+      // The depth-first search of solveHyper, on pivots
+      HighsBool* list_mark = rhs.cwork.data();
+      HighsInt* list_index = rhs.iwork.data();
+      HighsInt* list_stack = &rhs.iwork[num_row];
+      HighsInt list_count = 0;
+      for (HighsInt iX = 0; iX < rhs.count; iX++) {
+        HighsInt Hi = l_pivot_lookup[rhs_index[iX]];
+        if (list_mark[Hi]) continue;
+        list_mark[Hi] = true;
+        HighsInt Hk = lr_start[Hi];
+        HighsInt n_stack = -1;
+        for (;;) {
+          HighsInt end = lr_start[Hi + 1];
+          while (Hk < end) {
+            const HighsInt e = lr_pivot[Hk++];
+            const HighsInt Hi_sub = e < 0 ? ~e : e;
+            if (list_mark[Hi_sub]) continue;
+            list_mark[Hi_sub] = true;
+            if (e < 0) {
+              // A child without entries is finished as soon as it is reached
+              list_index[list_count++] = Hi_sub;
+              continue;
+            }
+            const HighsInt sub_start = lr_start[Hi_sub];
+            const HighsInt sub_end = lr_start[Hi_sub + 1];
+            list_stack[++n_stack] = Hi;
+            list_stack[++n_stack] = Hk;
+            Hi = Hi_sub;
+            Hk = sub_start;
+            end = sub_end;
+          }
+          list_index[list_count++] = Hi;
+          if (n_stack == -1) break;
+          Hk = list_stack[n_stack--];
+          Hi = list_stack[n_stack--];
+        }
+      }
+      for (HighsInt iList = list_count - 1; iList >= 0; iList--) {
+        const HighsInt i = list_index[iList];
+        list_mark[i] = false;
+        pivot(i);
+      }
+    }
   }
+  // Save the count
+  rhs.count = rhs_count;
+  factor_timer.stop(use_clock, factor_timer_clock_pointer);
 
   if (update_method == kUpdateMethodApf) {
     factor_timer.start(FactorBtranLowerAPF, factor_timer_clock_pointer);
@@ -2755,6 +2831,7 @@ void HFactor::setInvert(const InvertibleRepresentation& invert) {
   this->pf_value = invert.pf_value;
   this->pf_pivot_index = invert.pf_pivot_index;
   this->pf_pivot_value = invert.pf_pivot_value;
+  buildLrPivot();
 }
 
 void InvertibleRepresentation::clear() {

@@ -433,6 +433,8 @@ class HFactor {
   vector<HighsInt> lr_start;
   vector<HighsInt> lr_index;
   vector<double> lr_value;
+  // The entries of lr_index as the pivots of their rows
+  vector<HighsInt> lr_pivot;
 
   // Factor U
   vector<HighsInt> u_pivot_lookup;
@@ -468,6 +470,7 @@ class HFactor {
   void buildReportRankDeficiency();
   void buildMarkSingC();
   void buildFinish();
+  void buildLrPivot();
   void zeroCol(const HighsInt iCol, const double pivot_multiplier);
   void luClear();
   // Rebuild using refactor information

@@ -47,6 +47,7 @@ class HVectorBase {
   // For update
   vector<HighsBool> cwork;  //!< Working buffer for UPDATE
   vector<HighsInt> iwork;   //!< integer working buffer for UPDATE
+  vector<double> dwork;     //!< Zero between uses, sized by its users
   HVectorBase<Real>* next;  //!< Allows vectors to be linked for PAMI
 
   /*
