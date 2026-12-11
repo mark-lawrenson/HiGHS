@@ -250,3 +250,15 @@ pub fn is_basis_consistent(lp: &crate::lp_data::highs_lp::HighsLp, basis: &Highs
 pub fn is_basis_right_size(lp: &crate::lp_data::highs_lp::HighsLp, basis: &HighsBasis) -> bool {
     basis.col_status.len() == lp.num_col_ as usize && basis.row_status.len() == lp.num_row_ as usize
 }
+
+/// Signature added by simplex (solveLpSimplex); api ports the body.
+pub fn reset_model_status_and_highs_info(
+    solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
+) {
+    todo!()
+}
+
+/// Signature added by simplex (solveLpSimplex); api ports the body.
+pub fn refine_basis(lp: &crate::lp_data::highs_lp::HighsLp, solution: &HighsSolution, basis: &mut HighsBasis) {
+    todo!()
+}

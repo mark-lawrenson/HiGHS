@@ -225,6 +225,12 @@ impl Default for HighsProfiling {
 }
 
 impl HighsProfiling {
+    /// Signature added by simplex (solveLpSimplex); api ports the body.
+    /// `getHighsProfilingRecord(record_type = kChooseRecord)`.
+    pub fn get_highs_profiling_record(&mut self, record_type: HighsInt) -> &mut HighsProfilingRecord {
+        todo!()
+    }
+
     /// Signature added by mip-cuts (HighsSeparator::run); api ports the body.
     pub fn start(&mut self, profiling_clock: HighsInt, restart: bool) {
         todo!()

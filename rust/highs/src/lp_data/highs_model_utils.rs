@@ -293,3 +293,10 @@ pub fn normalise_names_for(
 pub fn util_presolve_rule_type_to_string(rule_type: crate::util::highs_int::HighsInt) -> String {
     todo!("utilPresolveRuleTypeToString")
 }
+
+/// Signature added by simplex (solveLpSimplex); api ports the body.
+pub fn highs_status_from_highs_model_status(
+    model_status: crate::lp_data::h_const::HighsModelStatus,
+) -> crate::lp_data::highs_status::HighsStatus {
+    todo!()
+}
