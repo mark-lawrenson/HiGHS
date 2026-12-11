@@ -1,1 +1,42 @@
-//! Port of `highs/ipm/hipo/factorhighs/Timing.h`.
+//! Port of `highs/ipm/hipo/factorhighs/Timing.h`. HIPO_TIMING_LEVEL is 0, so
+//! the HIPO_CLOCK macros expand to nothing and are not ported.
+pub type TimeItems = i32;
+pub const kTimeAnalyse: TimeItems = 0;
+pub const kTimeAnalyseTree: TimeItems = 1;
+pub const kTimeAnalyseCount: TimeItems = 2;
+pub const kTimeAnalysePattern: TimeItems = 3;
+pub const kTimeAnalyseSn: TimeItems = 4;
+pub const kTimeAnalyseReorder: TimeItems = 5;
+pub const kTimeAnalyseRelInd: TimeItems = 6;
+pub const kTimeFactorise: TimeItems = 7;
+pub const kTimeFactorisePrepare: TimeItems = 8;
+pub const kTimeFactoriseAssembleOriginal: TimeItems = 9;
+pub const kTimeFactoriseAssembleChildrenFrontal: TimeItems = 10;
+pub const kTimeFactoriseAssembleChildrenClique: TimeItems = 11;
+pub const kTimeFactoriseDenseFact: TimeItems = 12;
+pub const kTimeDenseFact_main: TimeItems = 13;
+pub const kTimeDenseFact_schur: TimeItems = 14;
+pub const kTimeDenseFact_kernel: TimeItems = 15;
+pub const kTimeDenseFact_convert: TimeItems = 16;
+pub const kTimeDenseFact_pivoting: TimeItems = 17;
+pub const kTimeFactoriseTerminate: TimeItems = 18;
+pub const kTimeSolve: TimeItems = 19;
+pub const kTimeSolvePrepare: TimeItems = 20;
+pub const kTimeSolveSolve: TimeItems = 21;
+pub const kTimeSolveSolve_dense: TimeItems = 22;
+pub const kTimeSolveSolve_sparse: TimeItems = 23;
+pub const kTimeSolveSolve_swap: TimeItems = 24;
+pub const kTimeBlasStart: TimeItems = 25;
+pub const kTimeBlas_copy: TimeItems = kTimeBlasStart;
+pub const kTimeBlas_axpy: TimeItems = 26;
+pub const kTimeBlas_scal: TimeItems = 27;
+pub const kTimeBlas_swap: TimeItems = 28;
+pub const kTimeBlas_gemv: TimeItems = 29;
+pub const kTimeBlas_trsv: TimeItems = 30;
+pub const kTimeBlas_tpsv: TimeItems = 31;
+pub const kTimeBlas_ger: TimeItems = 32;
+pub const kTimeBlas_trsm: TimeItems = 33;
+pub const kTimeBlas_syrk: TimeItems = 34;
+pub const kTimeBlas_gemm: TimeItems = 35;
+pub const kTimeBlasEnd: TimeItems = kTimeBlas_gemm;
+pub const kTimeSize: TimeItems = 36;
