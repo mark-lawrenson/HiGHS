@@ -301,3 +301,257 @@ pub(crate) fn f64_min(a: f64, b: f64) -> f64 {
 }
 
 use std::io::Write as _;
+
+// The methods of HEkk that face the factorisation, ported by the factor
+// thread with simplex's agreement (see the coordinator).
+mod nla_facing {
+    use super::*;
+    use crate::io::highs_io::{c_format_g, highs_log_user};
+    use crate::lp_data::h_struct::HighsBasis;
+    use crate::lp_data::highs_status::HighsStatus;
+
+    impl HEkk {
+        pub fn set_nla_pointers_for_lp_and_scale(&mut self, lp: &HighsLp) {
+            debug_assert!(self.status_.has_nla);
+            self.simplex_nla_.set_lp_and_scale_pointers(lp);
+        }
+
+        pub fn btran(&mut self, rhs: &mut HVector, expected_density: f64) {
+            debug_assert!(self.status_.has_nla);
+            self.simplex_nla_.btran(rhs, expected_density, None);
+        }
+
+        pub fn ftran(&mut self, rhs: &mut HVector, expected_density: f64) {
+            debug_assert!(self.status_.has_nla);
+            self.simplex_nla_.ftran(rhs, expected_density, None);
+        }
+
+        pub fn get_highs_basis(&self, use_lp: &HighsLp) -> HighsBasis {
+            let num_col = use_lp.num_col_;
+            let num_row = use_lp.num_row_;
+            let mut highs_basis = HighsBasis::default();
+            highs_basis.col_status.resize(num_col as usize, HighsBasisStatus::default());
+            highs_basis.row_status.resize(num_row as usize, HighsBasisStatus::default());
+            debug_assert!(self.status_.has_basis);
+            highs_basis.valid = false;
+            let sense = self.lp_.sense_ as HighsInt as f64;
+            for i_col in 0..num_col as usize {
+                let i_var = i_col;
+                let lower = use_lp.col_lower_[i_col];
+                let upper = use_lp.col_upper_[i_col];
+                let mut basis_status = HighsBasisStatus::kNonbasic;
+                if self.basis_.nonbasicFlag_[i_var] == 0 {
+                    basis_status = HighsBasisStatus::kBasic;
+                } else if self.basis_.nonbasicMove_[i_var] == kNonbasicMoveUp {
+                    basis_status = HighsBasisStatus::kLower;
+                } else if self.basis_.nonbasicMove_[i_var] == kNonbasicMoveDn {
+                    basis_status = HighsBasisStatus::kUpper;
+                } else if self.basis_.nonbasicMove_[i_var] == kNonbasicMoveZe {
+                    if lower == upper {
+                        let dual = sense * self.info_.workDual_[i_col];
+                        basis_status = if dual >= 0.0 { HighsBasisStatus::kLower } else { HighsBasisStatus::kUpper };
+                    } else {
+                        basis_status = HighsBasisStatus::kZero;
+                    }
+                }
+                highs_basis.col_status[i_col] = basis_status;
+            }
+            for i_row in 0..num_row as usize {
+                let i_var = num_col as usize + i_row;
+                let lower = use_lp.row_lower_[i_row];
+                let upper = use_lp.row_upper_[i_row];
+                let mut basis_status = HighsBasisStatus::kNonbasic;
+                if self.basis_.nonbasicFlag_[i_var] == 0 {
+                    basis_status = HighsBasisStatus::kBasic;
+                } else if self.basis_.nonbasicMove_[i_var] == kNonbasicMoveUp {
+                    basis_status = HighsBasisStatus::kUpper;
+                } else if self.basis_.nonbasicMove_[i_var] == kNonbasicMoveDn {
+                    basis_status = HighsBasisStatus::kLower;
+                } else if self.basis_.nonbasicMove_[i_var] == kNonbasicMoveZe {
+                    if lower == upper {
+                        let dual = sense * self.info_.workDual_[i_var];
+                        basis_status = if dual >= 0.0 { HighsBasisStatus::kLower } else { HighsBasisStatus::kUpper };
+                    } else {
+                        basis_status = HighsBasisStatus::kZero;
+                    }
+                }
+                highs_basis.row_status[i_row] = basis_status;
+            }
+            highs_basis.valid = true;
+            highs_basis.alien = false;
+            highs_basis.useful = true;
+            highs_basis.was_alien = false;
+            // The tick count can exceed the range of HighsInt
+            highs_basis.debug_id =
+                f64_min(self.build_synthetic_tick_ + self.total_synthetic_tick_, kHighsIInf as f64) as HighsInt;
+            highs_basis.debug_update_count = self.info_.update_count;
+            highs_basis.debug_origin_name = self.basis_.debug_origin_name.clone();
+            highs_basis
+        }
+
+        pub fn compute_basis_condition(&self, lp: &HighsLp, exact: bool, report: bool) -> f64 {
+            let solver_num_row = lp.num_row_;
+            let solver_num_col = lp.num_col_;
+            let n = solver_num_row as usize;
+            let mut row_ep = HVector::default();
+            row_ep.setup(solver_num_row);
+
+            let a_start = &lp.a_matrix_.start_;
+            let a_value = &lp.a_matrix_.value_;
+            let mut exact_norm_b_inv = 0.0;
+            if exact {
+                // Compute the exact norm of B^{-1}
+                for r_n in 0..solver_num_row {
+                    row_ep.clear();
+                    row_ep.index[row_ep.count as usize] = r_n;
+                    row_ep.array[r_n as usize] = 1.0;
+                    row_ep.count += 1;
+                    row_ep.pack_flag = false;
+                    self.simplex_nla_.ftran(&mut row_ep, 0.1, None);
+                    debug_assert!(row_ep.count <= solver_num_row);
+                    let mut c_norm = 0.0;
+                    for i_x in 0..row_ep.count as usize {
+                        c_norm += row_ep.array[row_ep.index[i_x] as usize].abs();
+                    }
+                    exact_norm_b_inv = f64_max(c_norm, exact_norm_b_inv);
+                }
+            }
+            // Compute the Hager condition number estimate for the basis matrix
+            let expected_density = 1.0;
+            let mut bs_cond_x = vec![0.0; n];
+            let mut bs_cond_y = vec![0.0; n];
+            let mut bs_cond_z = vec![0.0; n];
+            let mut bs_cond_w = vec![0.0; n];
+            let mu = 1.0 / solver_num_row as f64;
+            let mut norm_b_inv = 0.0;
+            for r_n in 0..n {
+                bs_cond_x[r_n] = mu;
+            }
+            row_ep.clear();
+            for r_n in 0..n {
+                let value = bs_cond_x[r_n];
+                if value != 0.0 {
+                    row_ep.index[row_ep.count as usize] = r_n as HighsInt;
+                    row_ep.array[r_n] = value;
+                    row_ep.count += 1;
+                }
+            }
+            for _ps_n in 1..=5 {
+                row_ep.pack_flag = false;
+                self.simplex_nla_.ftran(&mut row_ep, expected_density, None);
+                // zeta = sign(y);
+                for r_n in 0..n {
+                    bs_cond_y[r_n] = row_ep.array[r_n];
+                    bs_cond_w[r_n] = if bs_cond_y[r_n] > 0.0 {
+                        1.0
+                    } else if bs_cond_y[r_n] < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                }
+                // z=A'\zeta;
+                row_ep.clear();
+                for r_n in 0..n {
+                    let value = bs_cond_w[r_n];
+                    if value != 0.0 {
+                        row_ep.index[row_ep.count as usize] = r_n as HighsInt;
+                        row_ep.array[r_n] = value;
+                        row_ep.count += 1;
+                    }
+                }
+                row_ep.pack_flag = false;
+                self.simplex_nla_.btran(&mut row_ep, expected_density, None);
+                let mut norm_z = 0.0;
+                let mut ztx = 0.0;
+                norm_b_inv = 0.0;
+                let mut argmax_z: HighsInt = -1;
+                for r_n in 0..n {
+                    bs_cond_z[r_n] = row_ep.array[r_n];
+                    let abs_z_v = bs_cond_z[r_n].abs();
+                    if abs_z_v > norm_z {
+                        norm_z = abs_z_v;
+                        argmax_z = r_n as HighsInt;
+                    }
+                    ztx += bs_cond_z[r_n] * bs_cond_x[r_n];
+                    norm_b_inv += bs_cond_y[r_n].abs();
+                }
+                if norm_z <= ztx {
+                    break;
+                }
+                // x = zeros(n,1); x(fd_i) = 1;
+                for r_n in 0..n {
+                    bs_cond_x[r_n] = 0.0;
+                }
+                row_ep.clear();
+                row_ep.count = 1;
+                row_ep.index[0] = argmax_z;
+                row_ep.array[argmax_z as usize] = 1.0;
+                bs_cond_x[argmax_z as usize] = 1.0;
+            }
+            let mut norm_b = 0.0;
+            for r_n in 0..n {
+                let vr_n = self.basis_.basicIndex_[r_n];
+                let mut c_norm = 0.0;
+                if vr_n < solver_num_col {
+                    for el_n in a_start[vr_n as usize]..a_start[vr_n as usize + 1] {
+                        c_norm += a_value[el_n as usize].abs();
+                    }
+                } else {
+                    c_norm += 1.0;
+                }
+                norm_b = f64_max(c_norm, norm_b);
+            }
+            let cond_b = norm_b_inv * norm_b;
+            let exact_cond_b = exact_norm_b_inv * norm_b;
+            if exact {
+                debug_assert!(exact_norm_b_inv > 0.0);
+                if report {
+                    highs_log_user(
+                        &self.options().log_options,
+                        HighsLogType::kInfo,
+                        &format!(
+                            "HEkk::computeBasisCondition: grep_kappa model,||B||_1,approx ||B^{{-1}}||_1,approx_kappa,||B^{{-1}}||_1,kappa = ,{},{},{},{},{},{}\n",
+                            lp.model_name_,
+                            c_format_g(norm_b, 6),
+                            c_format_g(norm_b_inv, 6),
+                            c_format_g(cond_b, 6),
+                            c_format_g(exact_norm_b_inv, 6),
+                            c_format_g(exact_cond_b, 6)
+                        ),
+                    );
+                }
+                return exact_cond_b;
+            }
+            cond_b
+        }
+
+        pub fn put_iterate(&mut self) {
+            debug_assert!(self.status_.has_invert);
+            self.simplex_nla_.put_invert();
+            self.simplex_nla_.simplex_iterate_.basis_ = self.basis_.clone();
+            if self.status_.has_dual_steepest_edge_weights {
+                // Copy the dual edge weights
+                self.simplex_nla_.simplex_iterate_.dual_edge_weight_ = self.dual_edge_weight_.clone();
+            } else {
+                // Clear to indicate no weights
+                self.simplex_nla_.simplex_iterate_.dual_edge_weight_.clear();
+            }
+        }
+
+        pub fn get_iterate(&mut self) -> HighsStatus {
+            if !self.simplex_nla_.simplex_iterate_.valid_ {
+                return HighsStatus::kError;
+            }
+            self.simplex_nla_.get_invert();
+            self.basis_ = self.simplex_nla_.simplex_iterate_.basis_.clone();
+            if !self.simplex_nla_.simplex_iterate_.dual_edge_weight_.is_empty() {
+                self.dual_edge_weight_ = self.simplex_nla_.simplex_iterate_.dual_edge_weight_.clone();
+            } else {
+                self.status_.has_dual_steepest_edge_weights = false;
+            }
+            self.status_.has_invert = true;
+            HighsStatus::kOk
+        }
+    }
+}
