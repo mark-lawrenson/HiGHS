@@ -521,6 +521,44 @@ void HighsCliqueTable::queryNeighbourhood(
 
   if (numCliques(v) == 0) return;
 
+  // When the cliques of v have few entries compared to the candidates, mark
+  // their members once and look each candidate up, instead of intersecting
+  // the clique sets of v and each candidate. A candidate shares a clique with
+  // v exactly when it is marked and is not on the column of v. The result
+  // and the count of queries are those of querying every candidate.
+  HighsInt numCliqueEntries = 0;
+  HighsInt numSizeTwoCliques = numcliquesvar[v.index()];
+  const HighsInt maxCliqueEntries = 8 * N;
+  if (!invertedHashList[v.index()].for_each([&](HighsInt cliqueid) {
+        numCliqueEntries += cliques[cliqueid].end - cliques[cliqueid].start;
+        --numSizeTwoCliques;
+        return numCliqueEntries > maxCliqueEntries;
+      }) &&
+      numCliqueEntries + 2 * numSizeTwoCliques <= maxCliqueEntries) {
+    static thread_local std::vector<uint32_t> mark;
+    static thread_local uint32_t stamp = 0;
+    if (mark.size() < invertedHashList.size())
+      mark.resize(invertedHashList.size(), 0);
+    if (++stamp == 0) {
+      std::fill(mark.begin(), mark.end(), 0);
+      stamp = 1;
+    }
+    auto markMembers = [&](HighsInt cliqueid) {
+      for (HighsInt i = cliques[cliqueid].start; i != cliques[cliqueid].end;
+           ++i)
+        mark[cliqueentries[i].index()] = stamp;
+    };
+    invertedHashList[v.index()].for_each(markMembers);
+    invertedHashListSizeTwo[v.index()].for_each(markMembers);
+
+    for (HighsInt i = 0; i < N; ++i) {
+      if (q[i].col == v.col) continue;
+      ++numQueries;
+      if (mark[q[i].index()] == stamp) neighbourhoodInds.push_back(i);
+    }
+    return;
+  }
+
   if (!allowParallel ||
       numEntries - sizeTwoCliques.size() * 2 < minEntriesForParallelism) {
     for (HighsInt i = 0; i < N; ++i) {
@@ -1337,10 +1375,46 @@ void HighsCliqueTable::extractCliquesFromCut(const HighsMipSolver& mipsolver,
   // constraints on the non-binary variable for each binary variable in the
   // constraint:
   if (nbin < len) {
+    // A bound on column j is implied for binary i only if the implied
+    // activity is below |a_j| (u_j - l_j + 1 if j is integral, else + 0):
+    // otherwise the implied bound is no tighter than the current one, even
+    // before rounding. Pairs that miss this by far more than rounding error
+    // are skipped without computing the implied bound.
+    std::vector<double> threshold(len - nbin);
+    std::vector<double> scale(len - nbin);
+    double maxThreshold = -kHighsInf;
+    double maxScale = 0.0;
+    for (HighsInt j = nbin; j != len; ++j) {
+      HighsInt col = inds[perm[j]];
+      double absval = std::abs(vals[perm[j]]);
+      double lb = globaldom.col_lower_[col];
+      double ub = globaldom.col_upper_[col];
+      double t = absval == 0.0 ? kHighsInf
+                               : absval * (ub - lb +
+                                           (mipsolver.isColIntegral(col) ? 1.0
+                                                                         : 0.0));
+      double s = absval * (std::abs(lb) + std::abs(ub) + 1.0);
+      if (!(t < kHighsInf) || !(s < kHighsInf)) {
+        t = kHighsInf;
+        s = 0.0;
+      }
+      threshold[j - nbin] = t;
+      scale[j - nbin] = s;
+      maxThreshold = std::max(maxThreshold, t);
+      maxScale = std::max(maxScale, s);
+    }
+    auto missesThreshold = [](double activity, double t, double s) {
+      return activity >= t + 1e-9 * (std::abs(activity) + s);
+    };
+
     for (HighsInt i = 0; i != nbin; ++i) {
       HighsInt bincol = inds[perm[i]];
       HighsCDouble impliedActivity = rhs - minact - std::abs(vals[perm[i]]);
+      const double activity = static_cast<double>(impliedActivity);
+      if (missesThreshold(activity, maxThreshold, maxScale)) continue;
       for (HighsInt j = nbin; j != len; ++j) {
+        if (missesThreshold(activity, threshold[j - nbin], scale[j - nbin]))
+          continue;
         HighsInt col = inds[perm[j]];
         if (globaldom.isFixed(col)) continue;
 
