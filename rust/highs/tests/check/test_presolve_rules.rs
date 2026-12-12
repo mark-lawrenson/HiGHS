@@ -713,6 +713,41 @@ fn run_mip_presolve(lp: &HighsLp, rule_test: Option<HighsInt>) -> (Highs, Box<Hi
 }
 
 #[test]
+fn scale_integer_equation_before_root_lp() {
+    // Two enlight9 equations followed by a singleton to stop the first row pass.
+    let mut lp = mip_lp(
+        ObjSense::kMinimize,
+        &[1., 1., 1., 1., 0., 0.],
+        &[0.; 6],
+        &[1., 1., 1., 1., 2., 2.],
+        &[I; 6],
+        &[-0.25, -8., 0.],
+        &[-0.25, -8., 1.],
+        &[0, 2, 4, 6, 7, 8, 9],
+        &[0, 2, 0, 1, 0, 1, 1, 0, 1],
+        &[-0.25, 1., -0.25, -8., -0.25, -8., -8., 0.5, 16.],
+    );
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", false);
+    highs.set_option_value("presolve_reduction_limit", 1);
+    assert_eq!(highs.pass_model(lp.clone()), HighsStatus::kOk);
+    assert_eq!(highs.presolve(), HighsStatus::kOk);
+    let reduced = highs.get_presolved_lp();
+    assert_eq!(reduced.a_matrix_.value_, [-1., -1., -1., -1., -1., -1., 2., 2.]);
+    assert_eq!(reduced.row_lower_, [-1., -1.]);
+    assert_eq!(reduced.row_upper_, reduced.row_lower_);
+    HighsTaskExecutor::shutdown(true);
+
+    // The same left side cannot attain a half-integer after scaling.
+    lp.row_lower_[0] = -0.125;
+    lp.row_upper_[0] = -0.125;
+    assert_eq!(highs.pass_model(lp), HighsStatus::kOk);
+    assert_eq!(highs.presolve(), HighsStatus::kOk);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kInfeasible);
+    HighsTaskExecutor::shutdown(true);
+}
+
+#[test]
 fn test_clique_extract_origin() {
     // normaliseCliqueRows flips >= rows to <= form so that extractCliques
     // recognises them as set packing constraints with a row origin.
