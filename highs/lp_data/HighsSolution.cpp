@@ -28,6 +28,16 @@ const uint8_t kHighsSolutionUp = 1;
 
 const bool printf_kkt = false;  // true;  //
 
+// A value can be close to both bounds. Prefer the lower one.
+static uint8_t getAtStatus(const double lower, const double upper,
+                           const double value, const double tolerance) {
+  double residual = std::fabs(lower - value);
+  if (residual * residual <= tolerance) return kHighsSolutionLo;
+  residual = std::fabs(value - upper);
+  if (residual * residual <= tolerance) return kHighsSolutionUp;
+  return kHighsSolutionNo;
+}
+
 // getKktFailures determines at least the KKT data in HighsInfo, and
 // possibly data in HighsPrimalDualErrors for solution logging when
 // solving LPs.
@@ -342,35 +352,26 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
         if (have_dual_solution) dual = solution.row_dual[iRow];
         integrality = HighsVarType::kContinuous;
       }
-      // Flip dual according to lp.sense_
-      dual *= (HighsInt)lp.sense_;
-      // Get the primal and dual infeasibility for this variable, and
-      //
-      // at_status: Indicates whether the variable is close to its
-      // lower bound, upper bound or not at all. Use this as a proxy
-      // for being non-basic, so the active bound contributes to
-      // active_bound_norm for calculating relative primal measures.
-      //
-      // mid_status: Indicates whether a variable with meaningful
-      // bound interval length is below the midpoint of its bound
-      // interval, or above the midpoint. The midpoint is infinite for
-      // one-sided variables. For free variables, fixed variables, or
-      // variables with small positive bound interval lengths,
-      // mid_status is returned as kHighsSolutionNo.
-      getVariableKktFailures(
-          primal_feasibility_tolerance, dual_feasibility_tolerance,
-          mip_feasibility_tolerance, lower, upper, value, dual, integrality,
-          primal_infeasibility, dual_infeasibility, semi_infeasibility,
-          at_status, mid_status);
       if (pass == 0) {
         // If the primal value is close to a bound then include the bound
         // in the active bound norm
+        at_status =
+            getAtStatus(lower, upper, value, primal_feasibility_tolerance);
         if (at_status == kHighsSolutionLo) {
           active_bound_norm = std::max(std::fabs(lower), active_bound_norm);
         } else if (at_status == kHighsSolutionUp) {
           active_bound_norm = std::max(std::fabs(upper), active_bound_norm);
         }
       } else {
+        // Flip dual according to lp.sense_
+        dual *= (HighsInt)lp.sense_;
+        // mid_status indicates which side of the midpoint the value is on,
+        // or kHighsSolutionNo for free, fixed or very short intervals.
+        getVariableKktFailures(
+            primal_feasibility_tolerance, dual_feasibility_tolerance,
+            mip_feasibility_tolerance, lower, upper, value, dual, integrality,
+            primal_infeasibility, dual_infeasibility, semi_infeasibility,
+            at_status, mid_status);
         if (primal_infeasibility > 0) {
           // Accumulate primal infeasibilities
           if (primal_infeasibility > primal_feasibility_tolerance)
@@ -645,17 +646,7 @@ void getVariableKktFailures(const double primal_feasibility_tolerance,
   primal_infeasibility = infeasibility_residual.second;
   semi_infeasibility = 0;
   // Determine whether this value is close to a bound
-  at_status = kHighsSolutionNo;
-  double bound_residual = std::fabs(lower - value);
-  if (bound_residual * bound_residual <= primal_feasibility_tolerance) {
-    // Close to lower bound
-    at_status = kHighsSolutionLo;
-  } else {
-    // Not close to lower bound: maybe close to upper bound
-    bound_residual = std::fabs(value - upper);
-    if (bound_residual * bound_residual <= primal_feasibility_tolerance)
-      at_status = kHighsSolutionUp;
-  }
+  at_status = getAtStatus(lower, upper, value, primal_feasibility_tolerance);
   // Look for dual sign errors that exceed the tolerance. For boxed
   // variables the test is discontinuous at the midpoint, but any
   // meaningful dual value on a meaningful interval will show up as a
