@@ -1,8 +1,7 @@
 //! Port of `highs/io/HMpsFF.cpp`, `highs/io/HMpsFF.h`: the free format MPS reader.
-//!
-//! Not ported: reading gzipped files (`ZLIB_FOUND`).
 
 use std::collections::HashMap;
+use std::io::Read;
 
 use crate::io::highs_io::{c_format_g, highs_log_dev, highs_log_user, HighsLogOptions};
 use crate::lp_data::h_const::{
@@ -514,8 +513,12 @@ impl HMpsFF {
         let mut keyword = Parsekey::kNone;
 
         self.log_dev(HighsLogType::kInfo, &format!("readMPS: Trying to open file {}\n", filename));
-        match std::fs::read(filename) {
-            Ok(bytes) => {
+        match crate::io::filereader::open_input(filename) {
+            Ok(mut input) => {
+                let mut bytes = Vec::new();
+                if input.read_to_end(&mut bytes).is_err() {
+                    return FreeFormatParserReturnCode::kParserError;
+                }
                 let mut f = MpsLines::from_bytes(&bytes);
                 self.start_time = get_wall_time();
                 self.num_row = 0;

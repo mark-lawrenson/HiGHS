@@ -102,3 +102,25 @@ impl Filereader for FilereaderMps {
         write_model_as_mps(options, filename, model, options.mps_parser_type_free)
     }
 }
+
+#[test]
+fn compressed_mps_readers() {
+    use crate::highs_api::highs::Highs;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let path = format!("compressed-{}.mps.gz", std::process::id());
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(b"NAME          TEST\nROWS\n N  COST\n L  R1\nCOLUMNS\n    X1        COST      -3             R1        2\nRHS\n    RHS1      R1        8\nENDATA\n").unwrap();
+    std::fs::write(&path, gzip.finish().unwrap()).unwrap();
+    for free in [true, false] {
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", false);
+        assert_eq!(h.set_option_value("mps_parser_type_free", free), HighsStatus::kOk);
+        assert_eq!(h.read_model(&path), HighsStatus::kOk);
+        assert_eq!(h.get_lp().col_cost_, [-3.0]);
+        assert_eq!(h.get_lp().a_matrix_.value_, [2.0]);
+        assert_eq!(h.get_lp().row_upper_, [8.0]);
+    }
+    std::fs::remove_file(path).unwrap();
+}

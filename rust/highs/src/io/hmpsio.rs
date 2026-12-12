@@ -69,7 +69,7 @@ pub fn read_mps(
     *obj_sense = ObjSense::kMinimize;
     objective_name.clear();
     a_start.clear();
-    let Ok(file) = std::fs::File::open(filename) else {
+    let Ok(file) = crate::io::filereader::open_input(filename) else {
         return FilereaderRetcode::kFileNotFound;
     };
     // Fixed-format identifiers are eight bytes, including embedded and padding spaces.
