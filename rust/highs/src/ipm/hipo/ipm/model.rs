@@ -1,7 +1,9 @@
 //! Port of `highs/ipm/hipo/ipm/Model.cpp`, `highs/ipm/hipo/ipm/Model.h`.
 use super::super::auxiliary::{int_config::*, vector_operations::inf_norm};
 use super::{parameters::*, pre_process::Preprocessor, status::*};
+use crate::ipm::{ipx::lp_solver::LpSolver, ipx_wrapper::fill_in_ipx_data};
 use crate::lp_data::h_const::{HessianFormat, ObjSense};
+use crate::lp_data::highs_lp::HighsLp;
 use crate::model::{highs_hessian::HighsHessian, highs_hessian_utils::complete_hessian};
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 
@@ -63,7 +65,43 @@ impl Model {
         self.upper_[i].is_finite()
     }
 
-    // Called after fill_in_ipx_data has populated the linear part.
+    fn fill_linear_part(&mut self, lp: &HighsLp) {
+        fill_in_ipx_data(
+            lp,
+            &mut self.n_,
+            &mut self.m_,
+            &mut self.offset_,
+            &mut self.c_,
+            &mut self.lower_,
+            &mut self.upper_,
+            &mut self.a_.start_,
+            &mut self.a_.index_,
+            &mut self.a_.value_,
+            &mut self.b_,
+            &mut self.constraints_,
+        );
+    }
+    pub fn init(&mut self, lp: &HighsLp, q: &HighsHessian) -> Int {
+        self.fill_linear_part(lp);
+        self.init_data(lp.sense_, q)
+    }
+    pub fn load_into_ipx(lp: &HighsLp, lps: &mut LpSolver) -> Int {
+        let mut m = Model::default();
+        m.fill_linear_part(lp);
+        lps.load_model(
+            m.n_,
+            m.offset_,
+            &m.c_,
+            &m.lower_,
+            &m.upper_,
+            m.m_,
+            &m.a_.start_,
+            &m.a_.index_,
+            &m.a_.value_,
+            &m.b_,
+            &m.constraints_,
+        )
+    }
     pub fn init_data(&mut self, sense: ObjSense, q: &HighsHessian) -> Int {
         self.rhs_orig_.clone_from(&self.b_);
         self.constraints_orig_.clone_from(&self.constraints_);
