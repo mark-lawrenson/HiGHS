@@ -32,6 +32,12 @@ Match within each file, ignoring punctuation and case. `2913` and `3015` become
 two under `#if 0` and two pairs of alternative definitions. Preprocess before
 counting. This is a case inventory, not proof that every assertion is equivalent.
 
+## Two cases on `master` are beyond the pin
+
+`master` at `e6a8d86c3` adds `TestCheckSolution.cpp` `raw-tiny-primal` (API)
+and `TestHighsGFkSolve.cpp` `GFkSolve-solvable` (MIP cuts). Both are assigned.
+Neither counts toward the 556 cases at `d8141faf0`.
+
 ## Only two C++ cases have no Rust test
 
 Both builds register all 78 `TestMipSolver`, 31 `TestFilereader` and 17
