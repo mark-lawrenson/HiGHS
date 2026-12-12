@@ -1,20 +1,32 @@
 # Coverage of the fork's `check/` suite
 
-At Rust `e1be1fab4`, **524 of 556 distinct Catch2 cases** at `PORT_BASE`
-`d8141faf0` have a test in the Linux `check` binary. The 525th Rust test is
-`test_highs_parallel::one_thread_runs_tasks_serially_newest_first`, a Rust-only
-scheduler check. No test is `#[ignore]`d. A failing test still counts as present.
+At Rust `a9f0d7be5`, the two Linux `check` configurations together register
+**526 distinct Rust tests covering 525 of 556 Catch2 cases** at `PORT_BASE`
+`d8141faf0`. Both include one Rust-only scheduler check,
+`test_highs_parallel::one_thread_runs_tasks_serially_newest_first`. No test is
+`#[ignore]`d. A failing test still counts as present.
+
+| Rust run | Registered | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 525 | 470 | 55 | 0 |
+| `--features hipo` | 526 | 471 | 55 | 0 |
+
+The same 55 tests failed in both runs. The only additional registration,
+`test_presolve::hipo_ipx_pdlp_no_crossover`, passed. A different solver branch
+within a shared test does not add a case. The 11 dedicated HiPO tests and the LP
+and MIP solver option checks use built-in HiPO in both configurations.
 
 | C++ configuration | Cases | In Rust `check` | Absent |
 | --- | ---: | ---: | ---: |
 | Linux, CPU PDLP, no HiPO or shared extras | 543 | 513 | 30 |
 | Additional `TestHipo.cpp` cases | 11 | 11 | 0 |
-| Additional HiPO presolve case | 1 | 0 | 1 |
+| Additional HiPO presolve case | 1 | 1 | 0 |
 | Additional shared extras case | 1 | 0 | 1 |
-| All configurations, counting each case once | 556 | 524 | 32 |
+| All configurations, counting each case once | 556 | 525 | 31 |
 
-To recount, compare `cargo nextest list --release --test check --run-ignored all
---message-format oneline` with `TEST_CASE` names in `check/Test*.cpp` at the pin.
+To recount, run `cargo nextest list --release --test check --run-ignored all
+--message-format oneline` with and without `--features hipo`. Compare the union
+of the names with `TEST_CASE` names in `check/Test*.cpp` at the pin.
 Match within each file, ignoring punctuation and case. `2913` and `3015` become
 `test_2913` and `t_3015`. The 571 source occurrences include 11 commented cases,
 two under `#if 0` and two pairs of alternative definitions. Preprocess before
@@ -33,24 +45,23 @@ The eight MIP cases are `MIP-equality-clique-fixing`, `MIP-equality-clique-fixin
 `dual-fix-probing-nonzero-cost`, `dual-fix-probing-tentative-global-fix`,
 `dual-fix-probing-tentative-clique-complement` and `dual-fix-probing-tentative-clique-equivalence`.
 
-## Three more cases do not run in Rust
+## Two more cases do not run in Rust
 
 | Case | Reason |
 | --- | --- |
-| `TestPresolve.cpp` `hipo-ipx-pdlp-no-crossover` | The body exists behind `cfg(feature = "hipo")`, but `highs/Cargo.toml` declares no such feature. The 11 dedicated HiPO tests run independently of this guard. |
 | `TestHighsExternalDeps.cpp` `HighsExternalDeps-reload` | It loads a shared extras library with `dlopen`. Rust builds the extras in. |
 | `TestThrow.cpp` `ThrowCatch` | It only catches `std::invalid_argument`, `std::logic_error` and `std::bad_alloc` by type and as `std::exception`. It calls no HiGHS code. |
 
 ## Registered cases can cover only part of the C++ test
 
-These are included in the 524. Do not subtract them again.
+These are included in the 525 matched cases. Do not subtract them again.
 
 | Cases | Difference or condition |
 | --- | --- |
 | `TestBasisSolves.cpp` `basis-solves` | Nine null-pointer `REQUIRE`s have no equivalent with non-null Rust slices. |
 | `TestRunData.cpp` `highs-timer-monotonic` | Rust uses `Instant` in place of the C++ `wall_clock::is_steady` assertion. The clock-index and solve checks remain. |
-| `TestPresolve.cpp`, `TestQpSolver.cpp`, `TestQpOracle.cpp` | The undeclared `hipo` feature also excludes HiPO from the solver lists. This affects 11 presolve tests using the postsolve and crossover helpers, 14 QP solver tests using `solvers()`, and `hessian-oracle-primal1`. `test-qp-terminations` has a separate guarded HiPO block. |
-| `TestCrossover.cpp` `issue-3459`, `TestSpecialLps.cpp` `LP-425` | The Rust tests hard-code the non-HiPO branch. Conversely, `TestLpSolvers.cpp` and `TestMipSolver.cpp` select the HiPO build's expectations. |
+| `TestPresolve.cpp`, `TestQpSolver.cpp`, `TestQpOracle.cpp` | `--features hipo` adds HiPO to solver lists used by 11 presolve tests, 14 QP solver tests and `hessian-oracle-primal1`. It also compiles the HiPO block in `test-qp-terminations`, but the test fails in the LP reader before reaching it at this revision. |
+| `TestCrossover.cpp` `issue-3459`, `TestSpecialLps.cpp` `LP-425` | `--features hipo` selects the C++ HiPO branches. The default run selects the alternatives. |
 | `TestHighsParallel.cpp` `AffinityReducedCoreCount` | Linux only, returns early without `taskset`. The Windows implementation is the other definition of this case. |
 | `TestPdlp.cpp` `pdlp-distillation-lp` | Rust covers the CPU definition. The alternative needs CUDA. |
 | `TestHighsVersion.cpp` `sizeof-highs-int`, `TestMipSolver.cpp` `MIP-integrality` | Rust uses 32-bit `HighsInt`, so the `HIGHSINT64` branches do not run. |
