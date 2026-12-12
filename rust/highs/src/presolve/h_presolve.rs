@@ -1290,6 +1290,84 @@ impl HPresolve {
             self.unlink(p);
         }
     }
+    fn scale_integer_equation(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
+        use crate::util::highs_integers::HighsIntegers;
+        use crate::util::highs_utils::fractionality;
+
+        let mut positions = self.get_row_positions(r);
+        let mut values = Vec::with_capacity(positions.len());
+        for &p in &positions {
+            if self.model().integrality_[self.a_col[p] as usize] == HighsVarType::kContinuous {
+                return Result::kOk;
+            }
+            values.push(self.a_value[p]);
+        }
+        // SAFETY: the MIP solver and its options outlive row presolve.
+        let small = unsafe { (*self.options).small_matrix_value };
+        let mut scale = HighsIntegers::integral_scale(&values, small, small);
+        if scale == 0. || scale > 1e3 {
+            return Result::kOk;
+        }
+        let rhs = self.model().row_upper_[r] * scale;
+        if fractionality(rhs, None) > self.primal_feastol {
+            return Result::kPrimalInfeasible;
+        }
+        let rhs = rhs.round();
+
+        // If just one coefficient breaks the common divisor of the others,
+        // its variable has a fixed residue modulo that divisor.
+        let mut candidate = None;
+        let mut d = 0;
+        for (i, &value) in values.iter().enumerate() {
+            let gcd = HighsIntegers::gcd((scale * value).round().abs() as i64, d);
+            if gcd == 1 {
+                if candidate.is_some() {
+                    candidate = None;
+                    break;
+                }
+                candidate = Some(i);
+            } else {
+                d = gcd;
+            }
+        }
+        if let Some(i) = candidate {
+            let col = self.a_col[positions[i]];
+            let c = col as usize;
+            let divisor = d as f64;
+            // SAFETY: the solver owns its data throughout this MIP pass.
+            let epsilon = unsafe { (*self.mipsolver).mipdata().epsilon };
+            if fractionality(rhs / divisor, None) <= epsilon {
+                checked!(self.transform_column(stack, c, divisor, 0.));
+            } else {
+                let a = HighsIntegers::mod_i64((scale * values[i]).round() as i64, d);
+                let inverse = HighsIntegers::modular_inverse(a, d);
+                let b = HighsIntegers::mod_f64(inverse as f64 * rhs, divisor);
+                let lower = ((self.model().col_lower_[c] - b) / divisor - self.primal_feastol).ceil();
+                let upper = ((self.model().col_upper_[c] - b) / divisor + self.primal_feastol).floor();
+                if lower == upper {
+                    let fixed = lower * divisor + b;
+                    checked!(self.change_col_bound(c, fixed, true));
+                    checked!(self.change_col_bound(c, fixed, false));
+                    stack.removed_fixed_col(
+                        col,
+                        fixed,
+                        self.model().col_cost_[c],
+                        self.get_column_vector(c).map(|nz| (nz.index(), nz.value())),
+                    );
+                    checked!(self.remove_fixed_col(c, fixed));
+                    positions.remove(i);
+                } else {
+                    checked!(self.transform_column(stack, c, divisor, b));
+                }
+            }
+            scale /= divisor;
+        }
+        if scale != 1. {
+            self.scale_stored_row(r, positions, scale, true);
+        }
+        Result::kOk
+    }
+
     pub(super) fn row_presolve(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
         let row = r as HighsInt;
         let lo = self.implied_row_bounds.get_sum_lower(row, 0.0);
@@ -1437,8 +1515,12 @@ impl HPresolve {
         if self.rowsize[r] == 2 && lower == upper && self.allow_rule_[kPresolveRuleDoubletonEquation as usize] {
             return self.doubleton_eq(stack, r, kind);
         }
-        if !self.mipsolver.is_null() && lower != upper {
-            checked!(self.tighten_mip_row(stack, r));
+        if !self.mipsolver.is_null() {
+            if lower == upper {
+                checked!(self.scale_integer_equation(stack, r));
+            } else {
+                checked!(self.tighten_mip_row(stack, r));
+            }
             if self.row_deleted[r] {
                 return Result::kOk;
             }
