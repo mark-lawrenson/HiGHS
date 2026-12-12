@@ -27,14 +27,14 @@ impl HPresolve {
         (lower, upper)
     }
 
-    pub(super) fn aggregation_side(&self, r: usize, c: usize, (lower, upper): (f64, f64)) -> Option<(f64, RowType)> {
+    pub(super) fn aggregation_side(&self, r: usize, c: usize, (lower, upper): (f64, f64)) -> Option<RowType> {
         let lp = self.model();
         if lower < lp.col_lower_[c] - self.primal_feastol || upper > lp.col_upper_[c] + self.primal_feastol {
             return None;
         }
         let (lo, hi) = (lp.row_lower_[r], lp.row_upper_[r]);
         if lo == hi {
-            return Some((hi, RowType::kEq));
+            return Some(RowType::kEq);
         }
         // Original row dual bounds are zero or infinite. A residual side is
         // finite precisely when all its infinite contributions are at the pivot.
@@ -78,9 +78,9 @@ impl HPresolve {
         if dual.abs() * kHighsTiny > tol {
             None
         } else if lower_finite && hi != kHighsInf && dual <= tol {
-            Some((hi, RowType::kLeq))
+            Some(RowType::kLeq)
         } else if upper_finite && lo != -kHighsInf && dual >= -tol {
-            Some((lo, RowType::kGeq))
+            Some(RowType::kGeq)
         } else {
             None
         }
@@ -92,7 +92,7 @@ impl HPresolve {
         let options = unsafe { &*self.options };
         let mut opportunities = Vec::new();
         for c in 0..self.colsize.len() {
-            if self.col_deleted[c] || self.model().integrality_[c] == HighsVarType::kInteger {
+            if self.col_deleted[c] {
                 continue;
             }
             let bounds = self.implied_bounds(stack, c);
@@ -120,13 +120,20 @@ impl HPresolve {
             if self.row_deleted[r] || self.col_deleted[c] {
                 continue;
             }
-            let Some((rhs, kind)) = self.aggregation_side(r, c, self.implied_bounds(stack, c)) else {
+            let Some(kind) = self.aggregation_side(r, c, self.implied_bounds(stack, c)) else {
                 continue;
             };
             let positions = self.get_row_positions(r);
             let Some(&pivot) = positions.iter().find(|&&p| self.a_col[p] as usize == c) else {
                 continue;
             };
+            if self.model().integrality_[c] == HighsVarType::kInteger {
+                match self.is_implied_integral(c) {
+                    Err(status) => return status,
+                    Ok(false) => continue,
+                    Ok(true) => (),
+                }
+            }
             if self.rowsize[r] != 2 && self.colsize[c] != 2 {
                 let row_max = positions.iter().fold(0.0_f64, |m, &p| m.max(self.a_value[p].abs()));
                 let col_max = self.get_column_vector(c).fold(0.0_f64, |m, nz| m.max(nz.value().abs()));
@@ -157,7 +164,7 @@ impl HPresolve {
                 }
                 failures = 0;
             }
-            self.substitute_free_col(stack, r, c, rhs, kind);
+            self.substitute_free_col(stack, r, c, kind);
             let result = self.remove_row_singletons(stack);
             if result != Result::kOk {
                 return result;
@@ -171,14 +178,13 @@ impl HPresolve {
         Result::kOk
     }
 
-    pub(super) fn substitute_free_col(
-        &mut self,
-        stack: &mut HighsPostsolveStack,
-        r: usize,
-        c: usize,
-        rhs: f64,
-        kind: RowType,
-    ) {
+    pub(super) fn substitute_free_col(&mut self, stack: &mut HighsPostsolveStack, r: usize, c: usize, kind: RowType) {
+        // The integrality check may have rounded the selected side.
+        let rhs = if kind == RowType::kLeq {
+            self.model().row_upper_[r]
+        } else {
+            self.model().row_lower_[r]
+        };
         let positions = self.get_row_positions(r);
         let cost = self.model().col_cost_[c];
         stack.free_col_substitution(

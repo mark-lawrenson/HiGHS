@@ -1433,6 +1433,9 @@ impl HPresolve {
                 self.col_presolve(stack, c)
             };
         }
+        if !self.mipsolver.is_null() {
+            checked!(self.convert_implied_integer(stack, c));
+        }
         if self.allow_rule_[kPresolveRuleDualFixing as usize] {
             checked!(self.dual_fixing(stack, c));
             if self.col_deleted[c] {
@@ -1447,13 +1450,17 @@ impl HPresolve {
                 return Result::kOk;
             }
         }
-        if self.model().integrality_[c] == HighsVarType::kInteger {
-            return Result::kOk;
-        }
         if self.allow_rule_[kPresolveRuleFreeColSubstitution as usize] {
-            if let Some((rhs, kind)) = self.aggregation_side(r, c, self.implied_bounds(stack, c)) {
+            if let Some(kind) = self.aggregation_side(r, c, self.implied_bounds(stack, c)) {
+                if self.model().integrality_[c] == HighsVarType::kInteger {
+                    match self.is_implied_integral(c) {
+                        Err(status) => return status,
+                        Ok(false) => return Result::kOk,
+                        Ok(true) => (),
+                    }
+                }
                 let on = self.start_rule(kPresolveRuleFreeColSubstitution);
-                self.substitute_free_col(stack, r, c, rhs, kind);
+                self.substitute_free_col(stack, r, c, kind);
                 self.stop_rule(kPresolveRuleFreeColSubstitution, on);
                 return self.check_limits(stack);
             }
@@ -1485,6 +1492,20 @@ impl HPresolve {
             return self.singleton_col(stack, c);
         }
         if self.colsize[c] != 0 {
+            if !self.mipsolver.is_null() {
+                checked!(self.convert_implied_integer(stack, c));
+                let (lo, hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
+                if self.model().integrality_[c] != HighsVarType::kContinuous
+                    && lo != 0.
+                    && hi - lo > 0.5
+                    && hi - lo < 1.5
+                {
+                    let (scale, constant) = if hi.abs() > lo.abs() { (1., lo) } else { (-1., hi) };
+                    if constant.abs() < 1000.5 {
+                        checked!(self.transform_column(stack, c, scale, constant));
+                    }
+                }
+            }
             if self.allow_rule_[kPresolveRuleDualFixing as usize] {
                 checked!(self.dual_fixing(stack, c));
             }
