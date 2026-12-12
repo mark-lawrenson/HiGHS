@@ -6,6 +6,10 @@
 //! The recorded outputs of g++ on tie-heavy inputs are the unit tests at the
 //! end of this file.
 
+#[path = "std_algo_unordered_map.rs"]
+mod unordered_map;
+pub use unordered_map::UnorderedMap;
+
 // ---------------------------------------------------------------------------
 // Heap internals used by sort, nth_element and partial_sort
 // (std::__adjust_heap, std::__push_heap, std::__make_heap, std::__pop_heap).
