@@ -455,6 +455,12 @@ class HFactor {
   vector<HighsInt> u_pivot_index;
   vector<double> u_pivot_value;
 
+  // Live rows in the leading run of empty U columns with unit diagonal.
+  HighsInt u_unit_end = 0;
+  vector<HighsInt> u_unit_rows;
+  void buildUnitRows();
+  void voidPivot(HighsInt i);
+
   HighsInt u_merit_x;  // Only in PF and MPF
   HighsInt u_total_x;  // Only in PF and MPF
   vector<HighsInt> u_start;
