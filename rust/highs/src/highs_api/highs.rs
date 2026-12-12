@@ -1282,7 +1282,146 @@ impl Highs {
     }
 
     pub fn get_standard_form_lp(&mut self, num_col: &mut HighsInt, num_row: &mut HighsInt, num_nz: &mut HighsInt, offset: &mut f64, cost: Option<&mut [f64]>, rhs: Option<&mut [f64]>, start: Option<&mut [HighsInt]>, index: Option<&mut [HighsInt]>, value: Option<&mut [f64]>) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if !self.standard_form_valid_ {
+            let status = self.form_standard_form_lp();
+            debug_assert_eq!(status, HighsStatus::kOk);
+            if status != HighsStatus::kOk { return status; }
+        }
+        let matrix = &self.standard_form_matrix_;
+        let cols = self.standard_form_cost_.len();
+        let rows = self.standard_form_rhs_.len();
+        *num_col = cols as HighsInt;
+        *num_row = rows as HighsInt;
+        *num_nz = matrix.start_[cols];
+        *offset = self.standard_form_offset_;
+        let nnz = *num_nz as usize;
+        if let Some(cost) = cost { cost[..cols].copy_from_slice(&self.standard_form_cost_); }
+        if let Some(start) = start { start[..=cols].copy_from_slice(&matrix.start_[..=cols]); }
+        if let Some(index) = index { index[..nnz].copy_from_slice(&matrix.index_[..nnz]); }
+        if let Some(value) = value { value[..nnz].copy_from_slice(&matrix.value_[..nnz]); }
+        if let Some(rhs) = rhs { rhs[..rows].copy_from_slice(&self.standard_form_rhs_); }
+        HighsStatus::kOk
+    }
+
+    fn form_standard_form_lp(&mut self) -> HighsStatus {
+        self.clear_standard_form_lp();
+        let lp = &mut self.model_.lp_;
+        lp.a_matrix_.ensure_rowwise();
+        let sense = lp.sense_ as HighsInt as f64;
+        self.standard_form_offset_ = sense * lp.offset_;
+        let costs = &mut self.standard_form_cost_;
+        let rhs = &mut self.standard_form_rhs_;
+        let matrix = &mut self.standard_form_matrix_;
+        costs.extend(lp.col_cost_[..lp.num_col_ as usize].iter().map(|&c| sense * c));
+        matrix.format_ = MatrixFormat::kRowwise;
+        matrix.num_col_ = lp.num_col_;
+        let width = lp.num_col_.max(2) as usize;
+        let mut row = HighsSparseMatrix::default();
+        row.ensure_rowwise();
+        row.num_row_ = 1;
+        row.num_col_ = lp.num_col_;
+        row.index_.resize(width, 0);
+        row.value_.resize(width, 0.0);
+        row.start_.resize(2, 0);
+        let (mut free_row, mut lower_row, mut upper_row, mut boxed_row, mut fixed_row) = (0, 0, 0, 0, 0);
+        let (mut free_col, mut lower_col, mut upper_col, mut boxed_col, mut fixed_col) = (0, 0, 0, 0, 0);
+        // Signed one-based row numbers give the location and sign of each slack.
+        let mut slack_ix = Vec::new();
+        for i in 0..lp.num_row_ as usize {
+            let lower = lp.row_lower_[i];
+            let upper = lp.row_upper_[i];
+            if lower <= -kHighsInf && upper >= kHighsInf {
+                debug_assert!(false, "free row in standard form");
+                free_row += 1;
+                continue;
+            }
+            lp.a_matrix_.get_row(i as HighsInt, &mut row.start_[1], &mut row.index_, &mut row.value_);
+            if lower == upper {
+                fixed_row += 1;
+                matrix.add_rows(&row, None);
+                rhs.push(upper);
+                continue;
+            }
+            if lower <= -kHighsInf {
+                upper_row += 1;
+            } else if upper >= kHighsInf {
+                lower_row += 1;
+            } else {
+                boxed_row += 1;
+            }
+            if lower > -kHighsInf {
+                slack_ix.push(-(rhs.len() as HighsInt + 1));
+                matrix.add_rows(&row, None);
+                rhs.push(lower);
+            }
+            if upper < kHighsInf {
+                slack_ix.push(rhs.len() as HighsInt + 1);
+                matrix.add_rows(&row, None);
+                rhs.push(upper);
+            }
+        }
+        // Add upper bound equations before shifting the column lower bounds.
+        for i in 0..lp.num_col_ as usize {
+            if lp.col_lower_[i] > -kHighsInf && lp.col_upper_[i] < kHighsInf {
+                costs.push(0.0);
+                matrix.num_col_ += 1;
+                row.num_col_ += 1;
+                row.index_[0] = i as HighsInt;
+                row.index_[1] = matrix.num_col_ - 1;
+                row.value_[..2].fill(1.0);
+                row.start_[1] = 2;
+                matrix.add_rows(&row, None);
+                rhs.push(lp.col_upper_[i]);
+            }
+        }
+        lp.a_matrix_.ensure_colwise();
+        matrix.ensure_colwise();
+        for i in 0..lp.num_col_ as usize {
+            let cost = sense * lp.col_cost_[i];
+            let lower = lp.col_lower_[i];
+            let upper = lp.col_upper_[i];
+            let entries = matrix.start_[i] as usize..matrix.start_[i + 1] as usize;
+            if lower > -kHighsInf {
+                if upper >= kHighsInf { lower_col += 1; }
+                else if lower == upper { fixed_col += 1; }
+                else { boxed_col += 1; }
+                if lower != 0.0 {
+                    self.standard_form_offset_ += cost * lower;
+                    for el in entries {
+                        rhs[matrix.index_[el] as usize] -= matrix.value_[el] * lower;
+                    }
+                }
+            } else if upper < kHighsInf {
+                upper_col += 1;
+                self.standard_form_offset_ += cost * upper;
+                costs[i] = -cost;
+                for el in entries {
+                    rhs[matrix.index_[el] as usize] -= matrix.value_[el] * upper;
+                    matrix.value_[el] = -matrix.value_[el];
+                }
+            } else {
+                free_col += 1;
+                costs.push(-cost);
+                for el in entries {
+                    matrix.index_.push(matrix.index_[el]);
+                    matrix.value_.push(-matrix.value_[el]);
+                }
+                matrix.start_.push(matrix.index_.len() as HighsInt);
+            }
+        }
+        for ix in slack_ix {
+            costs.push(0.0);
+            matrix.index_.push(ix.abs() - 1);
+            matrix.value_.push(ix.signum() as f64);
+            matrix.start_.push(matrix.index_.len() as HighsInt);
+        }
+        matrix.num_col_ = costs.len() as HighsInt;
+        matrix.num_row_ = rhs.len() as HighsInt;
+        self.standard_form_valid_ = true;
+        highs_log_user(&self.options_.log_options, HighsLogType::kInfo, &format!(
+            "Standard form LP obtained for LP with (free / lower / upper / boxed / fixed) variables ({free_col} / {lower_col} / {upper_col} / {boxed_col} / {fixed_col}) and constraints ({free_row} / {lower_row} / {upper_row} / {boxed_row} / {fixed_row}) \n"));
+        HighsStatus::kOk
     }
 
     pub fn get_presolved_lp(&self) -> &HighsLp {
@@ -1599,7 +1738,12 @@ impl Highs {
     }
 
     pub fn get_dual_objective_value(&self, dual_objective_value: &mut f64) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if crate::lp_data::highs_solution::compute_dual_objective_value(&self.model_, &self.solution_, dual_objective_value) {
+            HighsStatus::kOk
+        } else {
+            HighsStatus::kError
+        }
     }
 
     pub fn has_invert(&self) -> bool {
@@ -4196,11 +4340,14 @@ impl Highs {
     }
 
     pub fn get_simplex_stats(&self) -> &HighsSimplexStats {
-        todo!()
+        self.ekk_instance_.get_simplex_stats()
     }
 
     pub fn report_simplex_stats(&self, file: &mut HighsOutput) {
-        todo!()
+        match file {
+            HighsOutput::Stdout => self.ekk_instance_.report_simplex_stats(&mut std::io::stdout(), ""),
+            HighsOutput::File(writer) => self.ekk_instance_.report_simplex_stats(*writer, ""),
+        }
     }
 
     pub fn put_iterate(&mut self) -> HighsStatus {
@@ -4554,7 +4701,8 @@ impl Highs {
     }
 
     pub fn get_simplex_iteration_count(&mut self) -> HighsInt {
-        todo!()
+        self.deprecation_message("getSimplexIterationCount", "None");
+        self.info_.simplex_iteration_count
     }
 
     pub fn set_highs_logfile(&mut self, logfile: &mut HighsOutput) -> HighsStatus {
@@ -4586,7 +4734,12 @@ impl Highs {
     }
 
     pub fn deprecation_message(&self, method_name: &str, alt_method_name: &str) {
-        todo!()
+        let message = if alt_method_name == "None" {
+            format!("Method {method_name} is deprecated: no alternative method\n")
+        } else {
+            format!("Method {method_name} is deprecated: alternative method is {alt_method_name}\n")
+        };
+        highs_log_user(&self.options_.log_options, HighsLogType::kWarning, &message);
     }
 
     pub fn get_hot_start(&self) -> &HotStart {
