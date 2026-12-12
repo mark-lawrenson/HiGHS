@@ -28,6 +28,36 @@ const INF: f64 = kHighsInf;
 const HIPO: bool = true;
 
 #[test]
+fn integer_knapsack_after_root_cuts() {
+    // Enumerating the 768 assignments gives a unique optimum at weight 47.
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 7;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![-10., -16., 7., -11., 10., -17., -15.];
+    lp.col_lower_ = vec![0., 0., -2., 0., -1., 0., 0.];
+    lp.col_upper_ = vec![3., 3., 0., 1., 0., 1., 1.];
+    lp.integrality_ = vec![HighsVarType::kInteger; 7];
+    lp.row_lower_ = vec![-INF];
+    lp.row_upper_ = vec![47.];
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.num_col_ = 7;
+    lp.a_matrix_.num_row_ = 1;
+    lp.a_matrix_.start_ = (0..=7).collect();
+    lp.a_matrix_.index_ = vec![0; 7];
+    lp.a_matrix_.value_ = vec![9., 13., -6., 10., -10., 17., 15.];
+    let mut highs = Highs::new();
+    highs.set_option_value("output_flag", DEV_RUN);
+    highs.set_option_value("presolve", "off");
+    highs.set_option_value("mip_heuristic_run_feasibility_jump", false);
+    assert_eq!(highs.pass_model(lp), HighsStatus::kOk);
+    assert_eq!(highs.run(), HighsStatus::kOk);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(highs.get_objective_value(), -56.);
+    assert_eq!(highs.get_solution().col_value, [1., 2., -2., 0., 0., 0., 0.]);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn mip_distillation() {
     let mut highs = Highs::new();
     if !DEV_RUN {
