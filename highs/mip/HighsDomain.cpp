@@ -326,9 +326,10 @@ void HighsDomain::ConflictPoolPropagation::updateActivityUbChange(
 void HighsDomain::ConflictPoolPropagation::propagateConflict(
     HighsInt conflict) {
   // remove propagate flag, but keep watched and deleted information
-  conflictFlag_[conflict] &= (3 | 8);
+  uint8_t& flag = conflictFlag_[conflict];
+  flag &= (3 | 8);
   // if two inactive literals are watched or conflict has been deleted skip
-  if (conflictFlag_[conflict] >= 2) return;
+  if (flag >= 2) return;
 
   if (domain->infeasible_) return;
 
@@ -342,57 +343,52 @@ void HighsDomain::ConflictPoolPropagation::propagateConflict(
   }
   HighsInt end = conflictpool_->getConflictRanges()[conflict].second;
 
-  WatchedLiteral* watched = watchedLiterals_.data() + 2 * conflict;
-
-  std::array<HighsInt, 2> inactive;
-  uint8_t numInactive = 0;
-  for (HighsInt i = start; i != end; ++i) {
-    if (domain->isActive(entries[i])) continue;
-
-    inactive[numInactive++] = i;
-    if (numInactive == 2) break;
+  // Keep the first two inactive literals in pool order, even when one of
+  // the old watches is still inactive.
+  const HighsDomainChange* stop = entries.data() + end;
+  auto nextInactive = [this, stop](const HighsDomainChange* entry) {
+    while (entry != stop && domain->isActive(*entry)) ++entry;
+    return entry;
+  };
+  const auto* first = nextInactive(entries.data() + start);
+  if (first == stop) {
+    flag = 0;
+    assert(!domain->infeasible_);
+    domain->mipsolver->mipdata_->debugSolution.nodePruned(*domain);
+    domain->infeasible_ = true;
+    domain->infeasible_reason = Reason::cut(
+        domain->cutpoolpropagation.size() + conflictpoolindex, conflict);
+    domain->infeasible_pos = domain->domchgstack_.size();
+    conflictpool_->resetAge(conflict);
+    return;
   }
 
-  conflictFlag_[conflict] = numInactive;
-
-  switch (numInactive) {
-    case 0:
-      assert(!domain->infeasible_);
-      domain->mipsolver->mipdata_->debugSolution.nodePruned(*domain);
-      domain->infeasible_ = true;
-      domain->infeasible_reason = Reason::cut(
-          domain->cutpoolpropagation.size() + conflictpoolindex, conflict);
-      domain->infeasible_pos = domain->domchgstack_.size();
+  const auto* second = nextInactive(first + 1);
+  if (second == stop) {
+    flag = 1;
+    HighsDomainChange domchg = domain->flip(*first);
+    if (!domain->isActive(domchg)) {
+      domain->changeBound(
+          domchg,
+          Reason::cut(domain->cutpoolpropagation.size() + conflictpoolindex,
+                      conflict));
       conflictpool_->resetAge(conflict);
-      // printf("conflict propagation found infeasibility\n");
-      break;
-    case 1: {
-      HighsDomainChange domchg = domain->flip(entries[inactive[0]]);
-      if (!domain->isActive(domchg)) {
-        domain->changeBound(
-            domain->flip(entries[inactive[0]]),
-            Reason::cut(domain->cutpoolpropagation.size() + conflictpoolindex,
-                        conflict));
-        conflictpool_->resetAge(conflict);
-      }
-      // printf("conflict propagation found bound change\n");
-      break;
     }
-    case 2: {
-      if (watched[0].domchg != entries[inactive[0]]) {
-        unlinkWatchedLiteral(2 * conflict);
-        watched[0].domchg = entries[inactive[0]];
-        linkWatchedLiteral(2 * conflict);
-      }
+    return;
+  }
 
-      if (watched[1].domchg != entries[inactive[1]]) {
-        unlinkWatchedLiteral(2 * conflict + 1);
-        watched[1].domchg = entries[inactive[1]];
-        linkWatchedLiteral(2 * conflict + 1);
-      }
+  flag = 2;
+  WatchedLiteral* watched = watchedLiterals_.data() + 2 * conflict;
+  if (watched[0].domchg != *first) {
+    unlinkWatchedLiteral(2 * conflict);
+    watched[0].domchg = *first;
+    linkWatchedLiteral(2 * conflict);
+  }
 
-      return;
-    }
+  if (watched[1].domchg != *second) {
+    unlinkWatchedLiteral(2 * conflict + 1);
+    watched[1].domchg = *second;
+    linkWatchedLiteral(2 * conflict + 1);
   }
 }
 
@@ -2678,8 +2674,8 @@ bool HighsDomain::propagate() {
       while (!conflictprop.propagateConflictInds_.empty()) {
         propagateinds.swap(conflictprop.propagateConflictInds_);
 
-        // the flag, range and first literals of a conflict are mostly not
-        // in cache: fetch them a few conflicts ahead
+        // Fetch the flag, range, watches and first two cache lines of
+        // literals a few conflicts ahead. The first literal need not be aligned.
         const HighsInt numConflicts =
             static_cast<HighsInt>(propagateinds.size());
         for (HighsInt k = 0; k != numConflicts; ++k) {
@@ -2688,13 +2684,19 @@ bool HighsDomain::propagate() {
             HighsInt ahead = propagateinds[k + 16];
             __builtin_prefetch(conflictRanges.data() + ahead);
             __builtin_prefetch(conflictprop.conflictFlag_.data() + ahead);
+            __builtin_prefetch(conflictprop.watchedLiterals_.data() + 2 * ahead);
           }
           if (k + 8 < numConflicts) {
-            HighsInt start = conflictRanges[propagateinds[k + 8]].first;
-            if (start >= 0)
-              __builtin_prefetch(
+            auto range = conflictRanges[propagateinds[k + 8]];
+            if (range.first >= 0) {
+              const auto* first =
                   conflictprop.conflictpool_->getConflictEntryVector().data() +
-                  start);
+                  range.first;
+              __builtin_prefetch(first);
+              constexpr HighsInt stride = 64 / sizeof(HighsDomainChange);
+              __builtin_prefetch(
+                  first + std::min(stride, range.second - range.first));
+            }
           }
 #endif
           conflictprop.propagateConflict(propagateinds[k]);
