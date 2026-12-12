@@ -1987,14 +1987,368 @@ impl HighsMipSolverData {
 
         self.add_incumbent(solution, f64::from(obj), solution_source, true, false)
     }
+
     pub fn root_separation_round(&mut self, worker: &mut HighsMipWorker, sepa: &mut HighsSeparation, ncuts: &mut HighsInt, status: &mut LpStatus) -> bool {
-        todo!("HighsMipSolverData::rootSeparationRound")
+        let before = self.get_lp().get_num_lp_iterations();
+        *ncuts = sepa.separation_round(self.get_domain_mut(), status);
+        let iters = self.get_lp().get_num_lp_iterations() - before;
+        self.avgrootlpiters = self.get_lp().get_avg_solve_iters();
+        self.total_lp_iterations += iters;
+        self.sepa_lp_iterations += iters;
+
+        *status = self.evaluate_root_lp(worker);
+        if *status == LpStatus::kInfeasible { return true; }
+
+        // SAFETY: the solver owns this data for the duration of the solve.
+        let ms = unsafe { &mut *self.mipsolver };
+        if ms.submip || self.incumbent.is_empty() {
+            let solvals = &self.lps[0].get_solution().col_value;
+            self.heuristics.randomized_rounding(worker, solvals);
+            if ms.options().mip_heuristic_run_shifting {
+                self.heuristics.shifting(worker, solvals);
+            }
+            self.heuristics.flush_statistics(ms, worker);
+            *status = self.evaluate_root_lp(worker);
+            if *status == LpStatus::kInfeasible { return true; }
+        }
+        false
     }
+
+    fn prune_root(&mut self) {
+        self.pruned_treeweight = 1.0.into();
+        self.num_nodes += 1;
+        self.num_leaves += 1;
+    }
+
     pub fn evaluate_root_lp(&mut self, worker: &mut HighsMipWorker) -> LpStatus {
-        todo!("HighsMipSolverData::evaluateRootLp")
+        // SAFETY: the solver owns this data for the duration of the solve.
+        let ms = unsafe { &mut *self.mipsolver };
+        loop {
+            self.get_domain_mut().propagate();
+            if let Some(orbits) = &self.global_orbits {
+                if !self.domains[0].infeasible() {
+                    orbits.orbital_fixing(&mut self.domains[0]);
+                }
+            }
+            if self.get_domain().infeasible() {
+                self.update_lower_bound(kHighsInf.min(self.upper_bound), true, true);
+                self.prune_root();
+                return LpStatus::kInfeasible;
+            }
+
+            let bounds_changed = !self.get_domain().get_changed_cols().is_empty();
+            if bounds_changed {
+                self.remove_fixed_indices();
+                self.lps[0].flush_domain(&mut self.domains[0], false);
+            }
+            let solved = bounds_changed || *self.get_lp().get_lp_solver().get_model_status() == HighsModelStatus::kNotset;
+            let status = if solved {
+                let before = self.get_lp().get_num_lp_iterations();
+                let status = self.lps[0].resolve_lp(Some(&mut self.domains[0]));
+                self.total_lp_iterations += self.get_lp().get_num_lp_iterations() - before;
+                self.avgrootlpiters = self.get_lp().get_avg_solve_iters();
+                if status == LpStatus::kUnbounded {
+                    ms.modelstatus_ = if ms.solution_.is_empty() {
+                        HighsModelStatus::kUnboundedOrInfeasible
+                    } else {
+                        HighsModelStatus::kUnbounded
+                    };
+                    self.prune_root();
+                    return status;
+                }
+                if status == LpStatus::kOptimal && self.get_lp().get_fractional_integers().is_empty()
+                    && self.add_incumbent(&self.get_lp().get_solution().col_value.clone(), self.get_lp().get_objective(), kSolutionSourceEvaluateNode, true, false)
+                {
+                    ms.modelstatus_ = HighsModelStatus::kOptimal;
+                    self.update_lower_bound(self.upper_bound, true, true);
+                    self.prune_root();
+                    return LpStatus::kInfeasible;
+                }
+                if status == LpStatus::kOptimal && ms.options().mip_heuristic_run_zi_round {
+                    self.heuristics.zi_round(worker, &self.lps[0].get_solution().col_value);
+                }
+                status
+            } else {
+                self.get_lp().get_status()
+            };
+            if status == LpStatus::kInfeasible {
+                self.update_lower_bound(kHighsInf.min(self.upper_bound), true, true);
+                self.prune_root();
+                return status;
+            }
+            if HighsLpRelaxation::unscaled_dual_feasible(self.get_lp().get_status()) {
+                let objective = self.get_lp().get_objective();
+                self.update_lower_bound(objective.max(self.lower_bound), true, true);
+                if solved {
+                    self.redcostfixing.add_root_redcost(ms, &self.lps[0].get_solution().col_dual, objective);
+                    if self.upper_limit != kHighsInf {
+                        self.redcostfixing.propagate_root_redcost(ms);
+                    }
+                }
+            }
+            if self.lower_bound > self.optimality_limit {
+                self.prune_root();
+                return LpStatus::kInfeasible;
+            }
+            if self.get_domain().get_changed_cols().is_empty() { return status; }
+        }
     }
+
+    // Global bound changes after a heuristic warrant one extra separation round.
+    fn reevaluate_root(&mut self, worker: &mut HighsMipWorker, sepa: &mut HighsSeparation, rounds: &mut HighsInt, status: &mut LpStatus) -> bool {
+        let separate = !self.get_domain().get_changed_cols().is_empty();
+        *status = self.evaluate_root_lp(worker);
+        if *status == LpStatus::kInfeasible { return true; }
+        if separate && HighsLpRelaxation::scaled_optimal(*status) {
+            if self.root_separation_round(worker, sepa, &mut 0, status) { return true; }
+            *rounds += 1;
+            self.print_display_line(kSolutionSourceNone);
+        }
+        false
+    }
+
     pub fn evaluate_root_node(&mut self, worker: &mut HighsMipWorker) {
-        todo!("HighsMipSolverData::evaluateRootNode")
+        use crate::lp_data::h_const::{kHighsOnString, kCallbackMipGetCutPool};
+        use crate::lp_data::highs_callback::*;
+        use crate::mip::highs_cut_pool::HighsCutSet;
+
+        // SAFETY: the solver owns this data for the duration of the solve.
+        let ms = unsafe { &mut *self.mipsolver };
+        let compute_centre = ms.options().mip_find_analytic_centre;
+        let mut max_rounds = if ms.submip { 5 } else { kHighsIInf };
+        if self.num_restarts == 0 {
+            max_rounds = max_rounds.min((2.0 * (self.max_tree_size_log2 as f64).sqrt()) as HighsInt);
+        }
+        let mut sym_data = None;
+        let tg = TaskGroup::new();
+        loop {
+            if self.detect_symmetries { self.start_symmetry_detection(&tg, &mut sym_data); }
+            if compute_centre && !self.analytic_center_computed { self.start_analytic_center_computation(&tg); }
+            self.get_lp_mut().set_iteration_limit(kHighsIInf);
+            self.get_lp_mut().load_model();
+            self.get_domain_mut().clear_changed_cols();
+            self.lps[0].set_objective_limit(self.upper_limit);
+            self.update_lower_bound(self.lower_bound.max(self.get_domain().get_objective_lower_bound()), true, true);
+            self.print_display_line(kSolutionSourceNone);
+            if !ms.submip {
+                self.query_external_solution(ms.solution_objective_, kExternalMipSolutionQueryOriginEvaluateRootNode0);
+            }
+            let lp = self.lps[0].get_lp_solver_mut();
+            if self.firstrootbasis.valid {
+                lp.set_basis(&self.firstrootbasis, "HighsMipSolverData::evaluateRootNode");
+            } else {
+                lp.set_option_value("presolve", if ms.options().mip_root_presolve_only { kHighsOffString } else { kHighsOnString });
+            }
+            if ms.options().highs_debug_level != 0 { lp.set_option_value("output_flag", ms.options().output_flag); }
+            let mut status = self.evaluate_root_lp(worker);
+            if self.num_restarts == 0 { self.firstrootlpiters = self.total_lp_iterations; }
+            let lp = self.get_lp_mut().get_lp_solver_mut();
+            lp.set_option_value("output_flag", false);
+            lp.set_option_value("presolve", kHighsOffString);
+            lp.set_option_value("parallel", kHighsOffString);
+            if matches!(status, LpStatus::kInfeasible | LpStatus::kUnbounded) { return; }
+
+            self.firstlpsol = self.get_lp().get_solution().col_value.clone();
+            self.firstlpsolobj = self.get_lp().get_objective();
+            self.rootlpsolobj = self.firstlpsolobj;
+            let basis = self.get_lp().get_lp_solver().get_basis();
+            if basis.valid && self.get_lp().num_rows() == ms.num_row() {
+                self.firstrootbasis = basis.clone();
+            } else {
+                // The basis must fit the original rows even after a restart with cuts.
+                self.firstrootbasis.col_status = vec![HighsBasisStatus::kNonbasic; ms.num_col() as usize];
+                self.firstrootbasis.row_status = vec![HighsBasisStatus::kBasic; ms.num_row() as usize];
+                self.firstrootbasis.valid = true;
+                self.firstrootbasis.useful = true;
+            }
+            if self.get_cut_pool().get_num_cuts() != 0 {
+                debug_assert_ne!(self.num_restarts, 0);
+                let mut cuts = HighsCutSet::default();
+                self.get_cut_pool_mut().separate_lp_cuts_after_restart(&mut cuts);
+                self.get_lp_mut().add_cuts(&mut cuts);
+                status = self.evaluate_root_lp(worker);
+                self.get_lp_mut().remove_obsolete_rows(true);
+                if status == LpStatus::kInfeasible { return; }
+            }
+            self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));
+            self.last_disptime = -kHighsInf;
+            self.disptime = 0.0;
+            if ms.options().mip_heuristic_run_zi_round { self.heuristics.zi_round(worker, &self.firstlpsol); }
+            self.heuristics.randomized_rounding(worker, &self.firstlpsol);
+            if ms.options().mip_heuristic_run_shifting { self.heuristics.shifting(worker, &self.firstlpsol); }
+            self.heuristics.flush_statistics(ms, worker);
+            status = self.evaluate_root_lp(worker);
+            if status == LpStatus::kInfeasible { return; }
+
+            self.rootlpsolobj = self.firstlpsolobj;
+            self.remove_fixed_indices();
+            let restart_allowed = ms.options().mip_allow_restart && ms.options().presolve != kHighsOffString;
+            if restart_allowed && self.percentage_inactive_integers() >= 10.0 {
+                tg.cancel();
+                tg.task_wait();
+                self.perform_restart();
+                self.num_restarts_root += 1;
+                if ms.modelstatus_ == HighsModelStatus::kNotset { continue; }
+                return;
+            }
+
+            let mut avgdirection = vec![0.0; ms.num_col() as usize];
+            let mut curdirection = vec![0.0; ms.num_col() as usize];
+            let mut stall = 0;
+            let mut smoothprogress = 0.0;
+            let mut rounds = 0;
+            let mut sepa = HighsSeparation::new(worker);
+            sepa.set_lp_relaxation(self.get_lp_mut());
+            while HighsLpRelaxation::scaled_optimal(status) && !self.get_lp().get_fractional_integers().is_empty() && stall < 3 {
+                self.print_display_line(kSolutionSourceNone);
+                if self.check_limits(0) { return; }
+                if rounds == max_rounds { break; }
+                self.remove_fixed_indices();
+                if !ms.submip && ms.options().presolve != kHighsOffString && self.percentage_inactive_integers() >= 10.0 {
+                    stall = -1;
+                    break;
+                }
+                rounds += 1;
+                let mut ncuts = 0;
+                if self.root_separation_round(worker, &mut sepa, &mut ncuts, &mut status) { return; }
+                if rounds >= 5 && !ms.submip && !self.analytic_center_computed && compute_centre {
+                    if self.check_limits(0) { return; }
+                    self.finish_analytic_center_computation(&tg);
+                    self.heuristics.central_rounding(worker);
+                    self.heuristics.flush_statistics(ms, worker);
+                    if self.check_limits(0) { return; }
+                    status = self.evaluate_root_lp(worker);
+                    if status == LpStatus::kInfeasible { return; }
+                }
+                let mut sqrnorm = HighsCDouble::from(0.0);
+                let solvals = &self.get_lp().get_solution().col_value;
+                for i in 0..curdirection.len() {
+                    curdirection[i] = self.firstlpsol[i] - solvals[i];
+                    sqrnorm += curdirection[i] * curdirection[i];
+                }
+                let scale = f64::from(1.0 / sqrnorm.sqrt());
+                sqrnorm = 0.0.into();
+                let mut dotproduct = HighsCDouble::from(0.0);
+                for i in 0..curdirection.len() {
+                    avgdirection[i] = (scale * curdirection[i] - avgdirection[i]) / rounds as f64;
+                    sqrnorm += avgdirection[i] * avgdirection[i];
+                    dotproduct += avgdirection[i] * curdirection[i];
+                }
+                let progress = f64::from(dotproduct / sqrnorm.sqrt());
+                if rounds == 1 {
+                    smoothprogress = progress;
+                } else {
+                    let alpha = 1.0 / 3.0;
+                    let nextprogress = (1.0 - alpha) * smoothprogress + alpha * progress;
+                    let objective = self.get_lp().get_objective();
+                    if nextprogress < smoothprogress * 1.01 && (objective - self.firstlpsolobj <= (self.rootlpsolobj - self.firstlpsolobj) * 1.001
+                        || objective - self.rootlpsolobj < 0.0001 * self.feastol) {
+                        stall += 1;
+                    } else {
+                        stall = 0;
+                    }
+                    smoothprogress = nextprogress;
+                }
+                self.rootlpsolobj = self.get_lp().get_objective();
+                self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));
+                if ncuts == 0 { break; }
+                if !ms.submip {
+                    self.query_external_solution(ms.solution_objective_, kExternalMipSolutionQueryOriginEvaluateRootNode1);
+                }
+            }
+            self.get_lp_mut().set_iteration_limit(kHighsIInf);
+            status = self.evaluate_root_lp(worker);
+            if status == LpStatus::kInfeasible { return; }
+            self.rootlpsol = self.get_lp().get_solution().col_value.clone();
+            self.rootlpsolobj = self.get_lp().get_objective();
+            self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));
+            if ms.options().mip_heuristic_run_zi_round {
+                self.heuristics.zi_round(worker, &self.firstlpsol);
+                self.heuristics.flush_statistics(ms, worker);
+            }
+            if ms.options().mip_heuristic_run_shifting {
+                self.heuristics.shifting(worker, &self.rootlpsol);
+                self.heuristics.flush_statistics(ms, worker);
+            }
+            if !self.analytic_center_computed && compute_centre {
+                if self.check_limits(0) { return; }
+                self.finish_analytic_center_computation(&tg);
+                self.heuristics.central_rounding(worker);
+                self.heuristics.flush_statistics(ms, worker);
+                if self.check_limits(0) || self.reevaluate_root(worker, &mut sepa, &mut rounds, &mut status) { return; }
+            }
+            self.print_display_line(kSolutionSourceNone);
+            if !ms.submip {
+                self.query_external_solution(ms.solution_objective_, kExternalMipSolutionQueryOriginEvaluateRootNode2);
+                if ms.callback().user_callback.is_some() && ms.callback().callback_active(kCallbackMipGetCutPool) {
+                    ms.callback_get_cut_pool();
+                }
+            }
+            if self.check_limits(0) { return; }
+            'heuristics: {
+                if self.rootlpsol.is_empty() || (self.upper_limit != kHighsInf && !self.more_heuristics_allowed()) { break 'heuristics; }
+                if ms.options().mip_heuristic_run_root_reduced_cost {
+                    self.heuristics.root_reduced_cost(worker);
+                    self.heuristics.flush_statistics(ms, worker);
+                }
+                if self.check_limits(0) || self.reevaluate_root(worker, &mut sepa, &mut rounds, &mut status) { return; }
+                if self.upper_limit != kHighsInf && !self.more_heuristics_allowed() { break 'heuristics; }
+                if self.check_limits(0) { return; }
+                if ms.options().mip_heuristic_run_rens {
+                    self.heuristics.RENS(worker, &self.rootlpsol);
+                    self.heuristics.flush_statistics(ms, worker);
+                }
+                let before = rounds;
+                if self.check_limits(0) || self.reevaluate_root(worker, &mut sepa, &mut rounds, &mut status) { return; }
+                if rounds != before && !ms.submip {
+                    self.query_external_solution(ms.solution_objective_, kExternalMipSolutionQueryOriginEvaluateRootNode3);
+                }
+                if self.upper_limit != kHighsInf || ms.submip { break 'heuristics; }
+                if self.check_limits(0) { return; }
+                self.heuristics.feasibility_pump(worker);
+                self.heuristics.flush_statistics(ms, worker);
+                if self.check_limits(0) || self.evaluate_root_lp(worker) == LpStatus::kInfeasible { return; }
+            }
+            if self.lower_bound > self.upper_limit {
+                ms.modelstatus_ = HighsModelStatus::kOptimal;
+                self.prune_root();
+                return;
+            }
+            if self.reevaluate_root(worker, &mut sepa, &mut rounds, &mut status) { return; }
+            if !ms.submip {
+                self.query_external_solution(ms.solution_objective_, kExternalMipSolutionQueryOriginEvaluateRootNode4);
+            }
+            self.remove_fixed_indices();
+            if self.get_lp().get_lp_solver().get_basis().valid { self.get_lp_mut().remove_obsolete_rows(true); }
+            self.rootlpsolobj = self.get_lp().get_objective();
+            self.print_display_line(kSolutionSourceNone);
+            if self.lower_bound <= self.upper_limit {
+                if !ms.submip && restart_allowed {
+                    if !self.analytic_center_computed && compute_centre { self.finish_analytic_center_computation(&tg); }
+                    let rate = self.percentage_inactive_integers();
+                    if rate >= 2.5 || (rate > 0.0 && self.num_restarts == 0) {
+                        tg.cancel();
+                        if stall != -1 { max_rounds = max_rounds.min(rounds); }
+                        tg.task_wait();
+                        self.perform_restart();
+                        if ms.terminate() { return; }
+                        self.num_restarts_root += 1;
+                        if ms.modelstatus_ == HighsModelStatus::kNotset { continue; }
+                        return;
+                    }
+                }
+                if self.detect_symmetries {
+                    self.finish_symmetry_detection(&tg, &mut sym_data);
+                    status = self.evaluate_root_lp(worker);
+                    if status == LpStatus::kInfeasible { return; }
+                }
+                let estimate = if HighsLpRelaxation::scaled_optimal(status) {
+                    self.get_lp().compute_best_estimate(worker.get_pseudocost())
+                } else { self.lower_bound };
+                self.nodequeue.emplace_node(Vec::new(), Vec::new(), self.lower_bound, estimate, 1);
+            }
+            return;
+        }
     }
 
     pub fn add_incumbent(&mut self, sol: &[f64], mut solobj: f64, solution_source: i32, print_display_line: bool, is_user_solution: bool) -> bool {
