@@ -2046,7 +2046,14 @@ impl Highs {
     }
 
     pub fn get_objective_bound_scaling(&mut self, suggested_objective_scale: &mut HighsInt, suggested_bound_scale: &mut HighsInt) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut data = HighsUserScaleData::default();
+        crate::lp_data::highs_lp_utils::initialise_user_scale_data(&self.options_, &mut data);
+        self.model_.lp_.a_matrix_.ensure_colwise();
+        crate::lp_data::highs_solve::assess_excessive_objective_bound_scaling(&self.options_, &self.model_, &mut data);
+        *suggested_objective_scale = data.suggested_user_objective_scale;
+        *suggested_bound_scale = data.suggested_user_bound_scale;
+        HighsStatus::kOk
     }
 
     pub fn get_iis(&mut self, iis: &mut HighsIis) -> HighsStatus {
