@@ -411,15 +411,16 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
 
     // Substitutions can introduce integers with a simple bound left over
     // from another row. Keep stacked bounds and variable bounds intact.
-    const bool integral = lprelaxation.isColIntegral(col);
-    BoundType& type = boundTypes[col];
+    BoundType type = boundTypes[col];
     if (type == BoundType::kUnused ||
-        (!enforceSameBds && integral &&
-         (type == BoundType::kSimpleLb || type == BoundType::kSimpleUb))) {
+        (!enforceSameBds &&
+         (type == BoundType::kSimpleLb || type == BoundType::kSimpleUb) &&
+         lprelaxation.isColIntegral(col))) {
       bool useLower = preferPositive
                           ? (lb != -kHighsInf && vals[j] > 0) || ub == kHighsInf
                           : lbDist[col] < ubDist[col];
       type = useLower ? BoundType::kSimpleLb : BoundType::kSimpleUb;
+      boundTypes[col] = type;
     }
 
     switch (type) {
@@ -453,7 +454,8 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     }
 
     // check if all integer-constrained variables have positive coefficients
-    if (integral) integersPositive = integersPositive && vals[j] > 0;
+    if (integersPositive && !(vals[j] > 0) && lprelaxation.isColIntegral(col))
+      integersPositive = false;
   }
 
   rhs = double(tmpRhs);
