@@ -310,6 +310,22 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
 
   const HighsInt* basicIndex = lpsolver.getBasicVariablesArray();
 
+  // Look for a limiting column before forming the full tableau row. Prefer
+  // nonbasic columns with small reduced costs, shared across the ratio tests.
+  const auto& matrix = lp.a_matrix_;
+  constexpr HighsInt maxProbes = 32;
+  HighsInt probes[maxProbes];
+  HighsInt numProbes = 0;
+  // Amortize the scan over several tests, and only probe wide rows.
+  if (k >= 8 && matrix.isColwise() && matrix.numNz() / num_row >= maxProbes) {
+    for (HighsInt col = 0; col < num_col && numProbes < maxProbes; ++col) {
+      if (basis.col_status[col] != HighsBasisStatus::kBasic &&
+          lp.col_lower_[col] != lp.col_upper_[col] &&
+          std::abs(solution.col_dual[col]) < threshold)
+        probes[numProbes++] = col;
+    }
+  }
+
   for (HighsInt row = 0; k > 0; row++) {
     HighsInt var = basicIndex[row];
     if (var >= num_col) continue;
@@ -344,6 +360,47 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
 
     if (degenerateColDual < threshold) continue;
 
+    const double eps = mipsolver.mipdata_->epsilon;
+    const double tol = mipsolver.mipdata_->feastol;
+    auto ratio = [&](HighsInt col, double val) -> double {
+      if (col == var || lp.col_lower_[col] == lp.col_upper_[col])
+        return kHighsInf;
+      if ((val > eps && solution.col_value[col] - lp.col_lower_[col] > tol) ||
+          (val < -eps && lp.col_upper_[col] - solution.col_value[col] > tol))
+        return -solution.col_dual[col] / val;
+      return kHighsInf;
+    };
+
+    // The column product is only a hint. Confirm it with the same rows,
+    // accumulation order and compensated arithmetic as the full product.
+    if (row_ep.count >= 8) {
+      for (HighsInt j = 0; j < numProbes; ++j) {
+        const HighsInt col = probes[j];
+        if (matrix.start_[col + 1] - matrix.start_[col] > row_ep.count)
+          continue;
+        double sum = 0;
+        for (HighsInt p = matrix.start_[col]; p < matrix.start_[col + 1]; ++p)
+          sum += row_ep.array[matrix.index_[p]] * matrix.value_[p];
+        if (!(ratio(col, sign * sum) < threshold)) continue;
+
+        row_ap.clear();
+        for (HighsInt i = 0; i < row_ep.count; ++i) {
+          HighsInt r = row_ep.index[i];
+          HighsInt len;
+          const HighsInt* inds;
+          const double* vals;
+          getRow(r, len, inds, vals);
+          const auto pos = std::find(inds, inds + len, col);
+          if (pos != inds + len)
+            row_ap.add(col, row_ep.array[r] * vals[pos - inds]);
+        }
+        degenerateColDual =
+            std::min(degenerateColDual, ratio(col, sign * row_ap.getValue(col)));
+        break;
+      }
+      if (degenerateColDual < threshold) continue;
+    }
+
     row_ap.clear();
     for (HighsInt i = 0; i < row_ep.count; ++i) {
       HighsInt iRow = row_ep.index[i];
@@ -357,30 +414,13 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
         row_ap.add(inds[j], row_ep.array[iRow] * vals[j]);
     }
 
-    double eps = mipsolver.mipdata_->epsilon;
     row_ap.cleanup(
         [eps](HighsInt, double val) { return std::fabs(val) <= eps; });
 
     for (HighsInt iCol : row_ap.nonzeroinds) {
-      if (iCol == var) continue;
-
-      const double lb = lp.col_lower_[iCol];
-      const double ub = lp.col_upper_[iCol];
-      if (lb == ub) continue;
-      const double dual = solution.col_dual[iCol];
-
-      double val = sign * row_ap.getValue(iCol);
-      if (val > mipsolver.mipdata_->epsilon) {
-        if (solution.col_value[iCol] - lb > mipsolver.mipdata_->feastol) {
-          degenerateColDual = std::min(degenerateColDual, -dual / val);
-          if (degenerateColDual < threshold) break;
-        }
-      } else if (val < -mipsolver.mipdata_->epsilon) {
-        if (ub - solution.col_value[iCol] > mipsolver.mipdata_->feastol) {
-          degenerateColDual = std::min(degenerateColDual, -dual / val);
-          if (degenerateColDual < threshold) break;
-        }
-      }
+      degenerateColDual = std::min(degenerateColDual,
+                                  ratio(iCol, sign * row_ap.getValue(iCol)));
+      if (degenerateColDual < threshold) break;
     }
 
     if (degenerateColDual < threshold) continue;
