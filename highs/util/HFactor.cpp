@@ -1629,6 +1629,29 @@ void HFactor::buildMarkSingC() {
                        basic_index);
 }
 
+void HFactor::buildUnitRows() {
+  u_unit_rows.clear();
+  u_unit_end = 0;
+  while (u_unit_end < (HighsInt)u_pivot_index.size() &&
+         u_start[u_unit_end] == u_last_p[u_unit_end] &&
+         u_pivot_value[u_unit_end] == 1) {
+    const HighsInt row = u_pivot_index[u_unit_end++];
+    if (row >= 0) u_unit_rows.push_back(row);
+  }
+}
+
+void HFactor::voidPivot(HighsInt i) {
+  if (i < u_unit_end) {
+    auto pos = std::lower_bound(u_unit_rows.begin(), u_unit_rows.end(), i,
+                                [&](HighsInt row, HighsInt pivot) {
+                                  return u_pivot_lookup[row] < pivot;
+                                });
+    assert(pos != u_unit_rows.end() && *pos == u_pivot_index[i]);
+    u_unit_rows.erase(pos);
+  }
+  u_pivot_index[i] = -1;
+}
+
 void HFactor::buildFinish() {
   // Must only be called in the case where there are at least as many basic
   // variables as rows
@@ -1669,6 +1692,7 @@ void HFactor::buildFinish() {
   u_start.push_back(0);
   u_last_p.assign(&u_start[1], &u_start[num_row + 1]);
   u_start.resize(num_row);
+  buildUnitRows();
 
   // UR space
   HighsInt u_countX = u_index.size();
@@ -1948,7 +1972,18 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
     const HighsInt* u_pivot_index = this->u_pivot_index.data();
     const double* u_pivot_value = this->u_pivot_value.data();
     const HighsInt num_row = this->num_row;
-    for (HighsInt i_logic = u_pivot_count - 1; i_logic >= 0; i_logic--) {
+    const HighsInt unit_end = u_unit_end;
+    auto storeEmpty = [&](HighsInt row, double value, double quotient) {
+      // The quotient, or +0 when the value is zero
+      const HighsInt nonzero = fabs(value) > kHighsTiny;
+      uint64_t bits;
+      std::memcpy(&bits, &quotient, sizeof(bits));
+      bits &= -static_cast<uint64_t>(nonzero);
+      std::memcpy(&rhs_array[row], &bits, sizeof(bits));
+      rhs_index[rhs_count] = row;
+      rhs_count += nonzero;
+    };
+    for (HighsInt i_logic = u_pivot_count - 1; i_logic >= unit_end; i_logic--) {
       const HighsInt pivotRow = u_pivot_index[i_logic];
       // Skip void
       if (pivotRow == -1) continue;
@@ -1967,16 +2002,14 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
         } else
           rhs_array[pivotRow] = 0;
       } else {
-        // The quotient, or +0 when the value is zero
-        const HighsInt nonzero = fabs(value) > kHighsTiny;
-        const double quotient = value / u_pivot_value[i_logic];
-        uint64_t bits;
-        std::memcpy(&bits, &quotient, sizeof(bits));
-        bits &= -static_cast<uint64_t>(nonzero);
-        std::memcpy(&rhs_array[pivotRow], &bits, sizeof(bits));
-        rhs_index[rhs_count] = pivotRow;
-        rhs_count += nonzero;
+        storeEmpty(pivotRow, value, value / u_pivot_value[i_logic]);
       }
+    }
+    // The remaining pivots have no entries to subtract and divide by one.
+    for (auto it = u_unit_rows.rbegin(); it != u_unit_rows.rend(); ++it) {
+      const HighsInt row = *it;
+      const double value = rhs_array[row];
+      storeEmpty(row, value, value);
     }
     // Save the count
     rhs.count = rhs_count;
@@ -2558,8 +2591,8 @@ void HFactor::updateCFT(HVector* aq, HVector* ep, HighsInt* iRow
     ur_lastp.push_back(ur_start[cLogic]);
     ur_space.push_back(ur_space[cLogic] + ur_lastp[cLogic] - ur_start[cLogic]);
 
+    voidPivot(cLogic);
     u_pivot_lookup[cIndex] = u_pivot_index.size();
-    u_pivot_index[cLogic] = -1;
     u_pivot_index.push_back(cIndex);
     u_pivot_value.push_back(t_pivot[cp]);
   }
@@ -2583,7 +2616,7 @@ void HFactor::updateFT(HVector* aq, HVector* ep, HighsInt iRow
   HighsInt p_logic = u_pivot_lookup[iRow];
   double pivot = u_pivot_value[p_logic];
   double alpha = aq->array[iRow];
-  u_pivot_index[p_logic] = -1;
+  voidPivot(p_logic);
 
   // Delete pivotal row from U
   for (HighsInt k = ur_start[p_logic]; k < ur_lastp[p_logic]; k++) {
@@ -2832,6 +2865,7 @@ void HFactor::setInvert(const InvertibleRepresentation& invert) {
   this->u_last_p = invert.u_last_p;
   this->u_index = invert.u_index;
   this->u_value = invert.u_value;
+  buildUnitRows();
 
   this->ur_start = invert.ur_start;
   this->ur_lastp = invert.ur_lastp;
