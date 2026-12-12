@@ -81,10 +81,18 @@ impl HighsModel {
         self.hessian_.clear();
     }
     pub fn objective_value(&self, solution: &[f64]) -> f64 {
-        todo!()
+        self.hessian_.objective_value(solution) + self.lp_.objective_value(solution)
     }
     pub fn objective_gradient(&self, solution: &[f64], gradient: &mut Vec<f64>) {
-        todo!()
+        if self.is_qp() {
+            self.hessian_.product(solution, gradient);
+        } else {
+            gradient.clear();
+            gradient.resize(self.lp_.num_col_ as usize, 0.0);
+        }
+        for i_col in 0..self.lp_.num_col_ as usize {
+            gradient[i_col] += self.lp_.col_cost_[i_col];
+        }
     }
     pub fn flip_objective_and_sense(&mut self) {
         self.lp_.flip_objective_and_sense();

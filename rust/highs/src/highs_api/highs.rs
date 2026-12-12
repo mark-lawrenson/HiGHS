@@ -5450,8 +5450,15 @@ impl Highs {
     }
 
     pub fn call_solve_qp(&mut self, message: &str) -> HighsStatus {
-        let _ = message;
-        todo!()
+        debug_assert!(self.model_.lp_.a_matrix_.is_colwise());
+        let mut solver_object = crate::lp_data::highs_qp_solver_object::HighsQpSolverObject::new(
+            &mut self.model_, &mut self.basis_, &mut self.solution_, &mut self.info_,
+            &mut self.callback_, &mut self.options_, &mut self.timer_,
+        );
+        solver_object.set_profiling(self.profiling_);
+        let status = crate::lp_data::highs_solve::solve_qp(&mut solver_object, message);
+        self.model_status_ = solver_object.model_status_;
+        status
     }
 
     pub fn complete_solution_from_discrete_assignment(&mut self) -> HighsStatus {

@@ -115,3 +115,9 @@ pub fn solve_lp_hipo(
 ) -> crate::lp_data::highs_status::HighsStatus {
     todo!()
 }
+
+pub fn solve_qp_hipo(
+    solver_object: &mut crate::lp_data::highs_qp_solver_object::HighsQpSolverObject,
+) -> crate::lp_data::highs_status::HighsStatus {
+    todo!()
+}

@@ -855,6 +855,79 @@ pub fn assess_excessive_objective_bound_scaling(
     }
 }
 
+pub fn solve_qp(
+    solver_object: &mut crate::lp_data::highs_qp_solver_object::HighsQpSolverObject,
+    _message: &str,
+) -> HighsStatus {
+    use crate::highs_api::highs_external_api::{HighsExternalApi, highs_extras};
+    // SAFETY: Highs owns the model and options throughout this synchronous solve.
+    let model = unsafe { &mut *solver_object.model_ };
+    let options = unsafe { &*solver_object.options_ };
+    debug_assert!(model.lp_.a_matrix_.is_colwise());
+    let hessian = &mut model.hessian_;
+    let dim = if hessian.dim_ > 0 {
+        debug_assert!(hessian.format_ == HessianFormat::kTriangular && !hessian.is_oracle());
+        hessian.dim_
+    } else {
+        debug_assert!(hessian.is_oracle() && hessian.oracle_.is_valid());
+        hessian.oracle_.dim_
+    };
+    if dim != model.lp_.num_col_ {
+        crate::io::highs_io::highs_log_dev(&options.log_options, HighsLogType::kError,
+            &format!("Hessian dimension = {dim} is incompatible with matrix dimension = {}\n", model.lp_.num_col_));
+        solver_object.model_status_ = HighsModelStatus::kModelError;
+        // SAFETY: the solution is a distinct Highs member, as above.
+        let solution = unsafe { &mut *solver_object.solution_ };
+        solution.value_valid = false;
+        solution.dual_valid = false;
+        return HighsStatus::kError;
+    }
+    let hipo = (options.solver == kHipoString || options.solver == kIpmString)
+        && HighsExternalApi::is_available::<highs_extras::hipo>();
+    let oracle_call = if hipo && hessian.is_oracle() {
+        hessian.form_from_oracle();
+        hessian.oracle_.call_.take()
+    } else {
+        None
+    };
+    let (clock, name) = if hipo { (kSubSolverHipo, "HiPO(QP)") } else { (kSubSolverQpAsm, "active set QP solver") };
+    let profiling = solver_object.profiling_;
+    let log_options = options.log_options.clone();
+    let mut model_status = solver_object.model_status_;
+    // SAFETY: the calling Highs keeps its profiling object alive until solve_qp returns.
+    if !profiling.is_null() {
+        unsafe { (*profiling).start(clock, false) };
+    }
+    let status = solve_catch_call(&log_options, name, &mut model_status, || {
+        if hipo {
+            crate::ipm::ipx_wrapper::solve_qp_hipo(solver_object)
+        } else {
+            crate::qpsolver::qp_asm_wrapper::solve_qp_asm(solver_object)
+        }
+    });
+    if !profiling.is_null() {
+        unsafe { (*profiling).stop(clock) };
+    }
+    // SAFETY: reborrow the disjoint Highs members after the solver released them.
+    let model = unsafe { &mut *solver_object.model_ };
+    if hipo {
+        model.hessian_.oracle_.call_ = oracle_call;
+    }
+    if status == HighsStatus::kError {
+        return status;
+    }
+    let options = unsafe { &*solver_object.options_ };
+    let solution = unsafe { &*solver_object.solution_ };
+    let info = unsafe { &mut *solver_object.highs_info_ };
+    info.objective_function_value = model.objective_value(&solution.col_value);
+    crate::lp_data::highs_solution::get_qp_kkt_failures(options, model, solution, info);
+    info.valid = true;
+    if solver_object.model_status_ == HighsModelStatus::kOptimal {
+        return check_optimality("QP", options, info, &mut solver_object.model_status_);
+    }
+    status
+}
+
 pub fn check_optimality(
     solver_type: &str,
     options: &HighsOptions,
