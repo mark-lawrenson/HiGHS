@@ -7,6 +7,87 @@ use crate::lp_data::highs_info::HighsInfo;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::model::highs_model::HighsModel;
 
+#[cfg(test)]
+mod glpsol_tests {
+    use super::*;
+
+    // Fork master: maximize 2x+y with x+y <= 3.5, 0.5 <= x <= 1 and y >= 0.
+    fn output(mip: bool, style: HighsInt, location: HighsInt) -> String {
+        use HighsBasisStatus::{kBasic, kUpper};
+        let mut model = HighsModel::default();
+        let lp = &mut model.lp_;
+        lp.model_name_ = if mip { "glpmip" } else { "glp" }.into();
+        lp.objective_name_ = "profit".into();
+        lp.cost_row_location_ = 1;
+        lp.sense_ = ObjSense::kMaximize;
+        lp.num_row_ = 2;
+        lp.num_col_ = 2;
+        lp.row_names_ = vec!["capacity_limit".into(), "minimum".into()];
+        lp.col_names_ = vec!["x".into(), "y".into()];
+        lp.col_cost_ = vec![2., 1.];
+        lp.col_lower_ = vec![0., 0.];
+        lp.col_upper_ = vec![1., kHighsInf];
+        lp.row_lower_ = vec![-kHighsInf, 0.5];
+        lp.row_upper_ = vec![3.5, kHighsInf];
+        lp.a_matrix_.num_col_ = 2;
+        lp.a_matrix_.num_row_ = 2;
+        lp.a_matrix_.start_ = vec![0, 2, 3];
+        lp.a_matrix_.index_ = vec![0, 1, 0];
+        lp.a_matrix_.value_ = vec![1.; 3];
+        if mip { lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kContinuous]; }
+        let mut basis = HighsBasis::default();
+        let mut solution = HighsSolution::default();
+        let mut info = HighsInfo::default();
+        info.valid = true;
+        info.objective_function_value = 4.5;
+        info.primal_solution_status = kSolutionStatusFeasible;
+        solution.value_valid = true;
+        solution.col_value = vec![1., 2.5];
+        solution.row_value = vec![3.5, 1.];
+        if !mip {
+            info.dual_solution_status = kSolutionStatusFeasible;
+            solution.dual_valid = true;
+            solution.col_dual = vec![1., 0.];
+            solution.row_dual = vec![1., 0.];
+            basis.valid = true;
+            basis.col_status = vec![kUpper, kBasic];
+            basis.row_status = vec![kUpper, kBasic];
+        }
+        let mut options = HighsOptions::default();
+        options.glpsol_cost_row_location = location;
+        let mut bytes = vec![];
+        write_solution_file(&mut HighsOutput::File(&mut bytes), &options, &model, &basis, &solution, &info,
+                            HighsModelStatus::kOptimal, style);
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn glpsol_lp() {
+        assert_eq!(output(false, kSolutionStyleGlpsolRaw, 0), concat!(
+            "c Problem:    glp\nc Rows:       3\nc Columns:    2\nc Non-zeros:  5\nc Status:     OPTIMAL\n",
+            "c Objective:  profit = 4.5 (MAXimum)\nc\ns bas 3 2 f f 4.5\n",
+            "i 1 u 3.5 1\ni 2 b 4.5 0\ni 3 b 1 0\nj 1 u 1 1\nj 2 b 2.5 0\ne o f\n"));
+        let pretty = output(false, kSolutionStyleGlpsolPretty, 0);
+        assert!(pretty.contains("     1 capacity_limit\n                    NU           3.5                         3.5             1 \n"));
+        assert!(pretty.contains("KKT.DE: max.abs.err = 0.00e+00 on column 0\n"));
+        assert!(pretty.ends_with("        High quality\n\nEnd of output\n"));
+        let none = output(false, kSolutionStyleGlpsolRaw, -1);
+        assert!(none.contains("c Non-zeros:  3\n"));
+        assert!(none.contains("s bas 2 2 f f 4.5\ni 1 u 3.5 1\ni 2 b 1 0\nj 1"));
+    }
+
+    #[test]
+    fn glpsol_mip() {
+        let raw = output(true, kSolutionStyleGlpsolRaw, -2);
+        assert!(raw.ends_with("s mip 3 2 o 4.5\ni 1 3.5\ni 2 1\ni 3 4.5\nj 1 1\nj 2 2.5\ne o f\n"));
+        let pretty = output(true, kSolutionStyleGlpsolPretty, 0);
+        assert!(pretty.contains("Columns:    2 (1 integer, 1 binary)\nNon-zeros:  5\nStatus:     INTEGER OPTIMAL\n"));
+        assert!(pretty.contains("     1 x            *              1             0             1 \n"));
+        assert!(pretty.contains("Integer feasibility conditions:\n\nKKT.PE:"));
+        assert!(!pretty.contains("KKT.DE"));
+    }
+}
+
 pub fn write_solution_file(
     file: &mut HighsOutput, options: &HighsOptions, model: &HighsModel, basis: &HighsBasis,
     solution: &HighsSolution, info: &HighsInfo, model_status: HighsModelStatus, style: HighsInt,
@@ -67,7 +148,7 @@ pub fn write_solution_file(
             crate::io::highs_io::highs_log_user(&options.log_options, HighsLogType::kError, "Cannot write QP solution in Glpsol format\n");
             return;
         }
-        todo!("writeGlpsolSolution")
+        write_glpsol_solution(file, options, lp, basis, solution, model_status, info, style == kSolutionStyleGlpsolRaw);
     } else {
         let sparse = style == kSolutionStyleSparse;
         let partial = style == kSolutionStylePartial;
@@ -107,6 +188,179 @@ pub fn write_solution_file(
             }
         }
     }
+}
+
+fn glpsol_name(id: HighsInt, name: &str) -> String {
+    if name.len() <= 12 {
+        format!("{id:6} {name}{:width$} ", "", width = 12 - name.len())
+    } else {
+        format!("{id:6} {name}\n{:20}", "")
+    }
+}
+
+fn write_glpsol_solution(
+    file: &mut HighsOutput, options: &HighsOptions, lp: &crate::lp_data::highs_lp::HighsLp, basis: &HighsBasis,
+    solution: &HighsSolution, model_status: HighsModelStatus, info: &HighsInfo, raw: bool,
+) {
+    use crate::io::highs_io::highs_log_user;
+    use crate::lp_data::highs_solution::{HighsPrimalDualErrors, get_lp_kkt_failures};
+    use HighsBasisStatus::*;
+    use HighsModelStatus::*;
+    let mut print = |s: &str| highs_fprintf_string(Some(file), &options.log_options, s);
+    let number = |x| highs_double_to_string(x, kHighsSolutionValueToStringTolerance);
+    let cost_nz = lp.col_cost_.iter().filter(|&&x| x != 0.).count() as HighsInt;
+    let artificial = lp.objective_name_ == "R0000000";
+    if artificial {
+        highs_log_user(&options.log_options, HighsLogType::kWarning,
+            "The cost row name of \"R0000000\" is assumed to be artificial and will not be reported in the Glpsol solution file\n");
+    }
+    let cost_row = match options.glpsol_cost_row_location {
+        n if n <= kGlpsolCostRowLocationLast || n > lp.num_row_ => lp.num_row_ + 1,
+        kGlpsolCostRowLocationNone => 0,
+        kGlpsolCostRowLocationNoneIfEmpty if artificial && cost_nz == 0 => 0,
+        kGlpsolCostRowLocationNoneIfEmpty if lp.cost_row_location_ >= 0 => lp.cost_row_location_ + 1,
+        kGlpsolCostRowLocationNoneIfEmpty => {
+            highs_log_user(&options.log_options, HighsLogType::kWarning,
+                "The cost row for the Glpsol solution file is reported last since there is no indication of where it should be\n");
+            lp.num_row_ + 1
+        }
+        n => n,
+    };
+    let rows = lp.num_row_ + HighsInt::from(cost_row > 0);
+    let nz = lp.num_nz() + if cost_row > 0 { cost_nz } else { 0 };
+    let mut integers = 0;
+    let mut binaries = 0;
+    if lp.integrality_.len() == lp.num_col_ as usize {
+        for (i, &kind) in lp.integrality_.iter().enumerate() {
+            if kind != HighsVarType::kContinuous {
+                integers += 1;
+                if lp.col_lower_[i] == 0. && lp.col_upper_[i] == 1. { binaries += 1; }
+            }
+        }
+    }
+    let mip = integers > 0;
+    let prefix = if raw { "c " } else { "" };
+    let counts = if !raw && mip { format!(" ({integers} integer, {binaries} binary)") } else { String::new() };
+    let (status, code) = match model_status {
+        kOptimal if mip => ("INTEGER OPTIMAL", 'o'),
+        kOptimal => ("OPTIMAL", '?'),
+        kInfeasible if mip => ("INTEGER EMPTY", 'n'),
+        kInfeasible => ("INFEASIBLE (FINAL)", '?'),
+        kUnbounded => ("UNBOUNDED", 'u'),
+        _ if info.primal_solution_status == kSolutionStatusFeasible =>
+            (if mip { "INTEGER NON-OPTIMAL" } else { "FEASIBLE" }, 'f'),
+        _ => ("UNDEFINED", 'u'),
+    };
+    print(&format!("{prefix}Problem:    {}\n", lp.model_name_));
+    print(&format!("{prefix}Rows:       {rows}\n"));
+    print(&format!("{prefix}Columns:    {}{counts}\n", lp.num_col_));
+    print(&format!("{prefix}Non-zeros:  {nz}\n"));
+    print(&format!("{prefix}Status:     {status}\n"));
+    if !info.valid { return; }
+    let objective = if cost_nz > 0 { info.objective_function_value } else { 0. };
+    let label = if cost_nz > 0 && !lp.objective_name_.is_empty() { format!("{} = ", lp.objective_name_) } else { String::new() };
+    let sense = if lp.sense_ == ObjSense::kMinimize { "MINimum" } else { "MAXimum" };
+    print(&format!("{prefix}Objective:  {label}{} ({sense})\n", c_format_g(objective, 10)));
+    if raw {
+        print("c\n");
+        let flag = |s| match s {
+            kSolutionStatusNone => 'u', kSolutionStatusInfeasible => 'i', kSolutionStatusFeasible => 'f', _ => '?',
+        };
+        let kind = if mip { "mip" } else { "bas" };
+        let flags = if mip { code.to_string() } else { format!("{} {}", flag(info.primal_solution_status), flag(info.dual_solution_status)) };
+        print(&format!("s {kind} {rows} {} {flags} {}\n", lp.num_col_, number(objective)));
+    } else {
+        print("\n");
+    }
+    if !solution.value_valid { return; }
+    for (tag, title, count, names, lower, upper, primal, dual, statuses) in [
+        ('i', "  Row name   ", rows, &lp.row_names_, &lp.row_lower_, &lp.row_upper_, &solution.row_value, &solution.row_dual, &basis.row_status),
+        ('j', "Column name  ", lp.num_col_, &lp.col_names_, &lp.col_lower_, &lp.col_upper_, &solution.col_value, &solution.col_dual, &basis.col_status),
+    ] {
+        if !raw {
+            let st = if basis.valid { "St" } else { "  " };
+            let line = if basis.valid { "--" } else { "  " };
+            let marginal = if solution.dual_valid { "    Marginal" } else { "" };
+            let dash = if solution.dual_valid { " -------------" } else { "" };
+            print(&format!("   No. {title}{st}   Activity     Lower bound   Upper bound{marginal}\n"));
+            print(&format!("------ ------------ {line} ------------- ------------- -------------{dash}\n"));
+        }
+        for id in 1..=count {
+            if tag == 'i' && id == cost_row {
+                let value = info.objective_function_value;
+                if raw {
+                    let x = highs_double_to_string(value, kGlpsolSolutionValueToStringTolerance);
+                    print(&format!("i {id} {}{x}{}\n", if mip { "" } else { "b " }, if mip { "" } else { " 0" }));
+                } else {
+                    print(&format!("{}{} {:>13} {:28}\n", glpsol_name(id, &lp.objective_name_),
+                        if mip { "  " } else { "B " }, c_format_g(value, 6), ""));
+                }
+                continue;
+            }
+            let i = (id - 1 - HighsInt::from(tag == 'i' && cost_row > 0 && id > cost_row)) as usize;
+            let (lo, hi, x) = (lower[i], upper[i], primal[i]);
+            if raw && mip {
+                print(&format!("{tag} {id} {}\n", number(x)));
+                continue;
+            }
+            let (st, short) = if basis.valid {
+                match statuses[i] {
+                    kBasic => ("B ", "b"),
+                    kLower | kUpper if lo == hi => ("NS", "s"),
+                    kLower => ("NL", "l"), kUpper => ("NU", "u"), kZero => ("NF", "f"), kNonbasic => ("??", "?"),
+                }
+            } else if tag == 'j' && mip && lp.integrality_[i] != HighsVarType::kContinuous {
+                ("* ", "")
+            } else { ("  ", "") };
+            if raw {
+                let y = if solution.dual_valid { number(dual[i]) } else { String::new() };
+                print(&format!("{tag} {id} {short} {} {y}\n", number(x)));
+            } else {
+                let activity = c_format_g(if x.abs() <= 1e-9 { 0. } else { x }, 6);
+                let lb = if lo > -kHighsInf { c_format_g(lo, 6) } else { String::new() };
+                let ub = if lo == hi { "=".into() } else if hi < kHighsInf { c_format_g(hi, 6) } else { String::new() };
+                let mut line = format!("{}{st} {activity:>13} {lb:>13} {ub:>13} ", glpsol_name(id, &names[i]));
+                if solution.dual_valid && basis.valid && statuses[i] != kBasic {
+                    if dual[i].abs() <= 1e-9 { line += "        < eps"; }
+                    else { line += &format!("{:>13} ", c_format_g(dual[i], 6)); }
+                }
+                print(&(line + "\n"));
+            }
+        }
+        if !raw { print("\n"); }
+    }
+    if raw {
+        print("e o f\n");
+        return;
+    }
+    let mut errors = HighsPrimalDualErrors::default();
+    get_lp_kkt_failures(options, lp, solution, basis, &mut HighsInfo::default(), Some(&mut errors), true);
+    print(if mip { "Integer feasibility conditions:\n\n" } else { "Karush-Kuhn-Tucker optimality conditions:\n\n" });
+    for (key, error, failure) in [
+        ("PE", errors.glpsol_max_primal_residual, "PRIMAL SOLUTION IS WRONG"),
+        ("PB", errors.glpsol_max_primal_infeasibility, "PRIMAL SOLUTION IS INFEASIBLE"),
+        ("DE", errors.glpsol_max_dual_residual, "DUAL SOLUTION IS WRONG"),
+        ("DB", errors.glpsol_max_dual_infeasibility, "DUAL SOLUTION IS INFEASIBLE"),
+    ] {
+        if key == "DE" && !solution.dual_valid { break; }
+        for (label, value, index) in [
+            (format!("KKT.{key}: max.abs.err"), error.absolute_value, error.absolute_index),
+            ("        max.rel.err".into(), error.relative_value, error.relative_index),
+        ] {
+            let id = if value == 0. || (key == "PE" && error.absolute_value == 0.) { 0 } else { index + 1 };
+            let (kind, id) = match key {
+                "PE" => ("row", id), "DE" => ("column", id),
+                _ if id > lp.num_col_ => ("row", id - lp.num_col_),
+                _ if id > 0 => ("column", id), _ => ("row", 0),
+            };
+            print(&format!("{label} = {} on {kind} {id}\n", crate::ipm::ipx::control::sci2(value)));
+        }
+        let quality = if error.relative_value <= 1e-9 { "High quality" }
+            else if error.relative_value <= 1e-6 { "Medium quality" }
+            else if error.relative_value <= 1e-3 { "Low quality" } else { failure };
+        print(&format!("        {quality}\n\n"));
+    }
+    print("End of output\n");
 }
 
 pub fn util_basis_status_to_string(basis_status: HighsBasisStatus) -> StatusString {
