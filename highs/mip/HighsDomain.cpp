@@ -46,6 +46,10 @@ static HighsCDouble activityContributionMax(double coef, const double& lb,
 static inline HighsCDouble computeDelta(double val, double oldbound,
                                         double newbound, double inf,
                                         HighsInt& numinfs) {
+  // Fixing or releasing a binary variable contributes the coefficient exactly.
+  if (oldbound == 0.0 && newbound == 1.0) return val;
+  if (oldbound == 1.0 && newbound == 0.0) return -val;
+
   if (oldbound == inf) {
     --numinfs;
     return static_cast<HighsCDouble>(newbound) * val;
