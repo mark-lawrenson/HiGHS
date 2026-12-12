@@ -43,7 +43,7 @@ use crate::lp_data::highs_lp_utils::{
 };
 use crate::model::highs_hessian_utils::complete_hessian;
 use crate::simplex::simplex_const::{
-    kIllegalMoveValue, kNonbasicFlagFalse, kNonbasicFlagTrue, kNonbasicMoveDn, kNonbasicMoveUp, kNonbasicMoveZe, LpAction,
+    kIllegalMoveValue, kNoRayIndex, kNonbasicFlagFalse, kNonbasicFlagTrue, kNonbasicMoveDn, kNonbasicMoveUp, kNonbasicMoveZe, LpAction,
 };
 use crate::util::highs_sort::{increasing_set_ok, sort_set_data};
 use crate::util::highs_utils::{
@@ -1232,23 +1232,232 @@ impl Highs {
     }
 
     pub fn get_dual_ray(&mut self, has_dual_ray: &mut bool, dual_ray_value: Option<&mut [f64]>) -> HighsStatus {
-        todo!()
+        self.log_header();
+        *has_dual_ray = false;
+        self.get_dual_ray_interface(has_dual_ray, dual_ray_value)
     }
 
     pub fn get_dual_ray_sparse(&mut self, has_dual_ray: &mut bool, row_ep_buffer: &mut HVector) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let ekk = &mut self.ekk_instance_;
+        *has_dual_ray = ekk.dual_ray_record_.index != kNoRayIndex;
+        if *has_dual_ray {
+            ekk.set_nla_pointers_for_lp_and_scale(&self.model_.lp_);
+            row_ep_buffer.clear();
+            row_ep_buffer.count = 1;
+            row_ep_buffer.pack_flag = true;
+            let row = ekk.dual_ray_record_.index;
+            row_ep_buffer.index[0] = row;
+            row_ep_buffer.array[row as usize] = ekk.dual_ray_record_.sign as f64;
+            ekk.btran(row_ep_buffer, ekk.info_.row_ep_density);
+        }
+        HighsStatus::kOk
     }
 
     pub fn get_dual_unboundedness_direction(&mut self, has_dual_unboundedness_direction: &mut bool, dual_unboundedness_direction_value: Option<&mut [f64]>) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let Some(value) = dual_unboundedness_direction_value else {
+            return self.get_dual_ray(has_dual_unboundedness_direction, None);
+        };
+        let mut ray = vec![0.0; self.model_.lp_.num_row_ as usize];
+        let status = self.get_dual_ray(has_dual_unboundedness_direction, Some(&mut ray));
+        if status != HighsStatus::kOk || !*has_dual_unboundedness_direction {
+            return HighsStatus::kError;
+        }
+        let mut direction = Vec::new();
+        self.model_.lp_.a_matrix_.product_transpose_quad(&mut direction, &ray, 0);
+        value[..direction.len()].copy_from_slice(&direction);
+        HighsStatus::kOk
     }
 
     pub fn get_primal_ray(&mut self, has_primal_ray: &mut bool, primal_ray_value: Option<&mut [f64]>) -> HighsStatus {
-        todo!()
+        self.log_header();
+        *has_primal_ray = false;
+        self.get_primal_ray_interface(has_primal_ray, primal_ray_value)
     }
 
     pub fn get_ranging(&mut self, ranging: &mut HighsRanging) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut profiling = HighsProfiling::default();
+        let already_profiling = !self.profiling_.is_null();
+        if !already_profiling {
+            self.initialize_single_threaded_profiling(&mut profiling);
+        }
+        let status = self.get_ranging_interface();
+        if !already_profiling {
+            self.clear_profiling();
+        }
+        ranging.clone_from(&self.ranging_);
+        status
+    }
+
+    fn get_ranging_interface(&mut self) -> HighsStatus {
+        let mut solver_object = crate::lp_data::highs_lp_solver_object::HighsLpSolverObject::new(
+            &mut self.model_.lp_, &mut self.basis_, &mut self.solution_, &mut self.info_,
+            &mut self.ekk_instance_, &mut self.callback_, &mut self.options_, &mut self.timer_,
+        );
+        solver_object.set_profiling(self.profiling_);
+        solver_object.model_status_ = self.model_status_;
+        crate::lp_data::highs_ranging::get_ranging_data(&mut self.ranging_, &mut solver_object)
+    }
+
+    fn solve_ray_lp(&mut self) -> HighsStatus {
+        let options = &mut self.options_;
+        let relaxation = std::mem::replace(&mut options.solve_relaxation, true);
+        let presolve = std::mem::replace(&mut options.presolve, kHighsOffString.into());
+        let solver = std::mem::replace(&mut options.solver, kSimplexString.into());
+        let allow = std::mem::replace(&mut options.allow_unbounded_or_infeasible, false);
+        let status = self.run();
+        self.options_.allow_unbounded_or_infeasible = allow;
+        self.options_.solver = solver;
+        self.options_.presolve = presolve;
+        self.options_.solve_relaxation = relaxation;
+        status
+    }
+
+    fn get_dual_ray_interface(&mut self, has_dual_ray: &mut bool, dual_ray_value: Option<&mut [f64]>) -> HighsStatus {
+        let num_row = self.model_.lp_.num_row_ as usize;
+        if num_row == 0 {
+            return HighsStatus::kOk;
+        }
+        debug_assert!(!self.model_.lp_.is_moved_);
+        *has_dual_ray = self.ekk_instance_.dual_ray_record_.index != kNoRayIndex;
+        let Some(value) = dual_ray_value else { return HighsStatus::kOk };
+        let mut status = HighsStatus::kOk;
+        let solve_feasibility_problem = !*has_dual_ray || !self.ekk_instance_.status_.has_invert;
+        if solve_feasibility_problem {
+            if self.model_status_ == HighsModelStatus::kOptimal {
+                highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Model status is optimal, so no dual ray is available\n");
+                return status;
+            }
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Solving LP to try to compute dual ray\n");
+            let col_cost = self.model_.lp_.col_cost_.clone();
+            let hessian = self.model_.is_qp().then(|| self.model_.hessian_.clone());
+            let num_col = self.model_.lp_.num_col_;
+            // Changing costs clears both rays, but the primal ray still applies to the original LP.
+            let primal = self.ekk_instance_.primal_ray_record_.get_ray_record();
+            let change = self.change_cols_cost_by_range(0, num_col - 1, &vec![0.0; num_col as usize]);
+            debug_assert_eq!(change, HighsStatus::kOk);
+            self.ekk_instance_.primal_ray_record_.set_ray_record(&primal);
+            if hessian.is_some() {
+                self.pass_hessian(HighsHessian::default());
+            }
+            status = self.solve_ray_lp();
+            self.model_.lp_.col_cost_ = col_cost;
+            if let Some(hessian) = hessian {
+                self.model_.hessian_ = hessian;
+            }
+            *has_dual_ray = self.ekk_instance_.dual_ray_record_.index != kNoRayIndex;
+            debug_assert!(self.ekk_instance_.status_.has_invert);
+        }
+        let record = &self.ekk_instance_.dual_ray_record_;
+        if !*has_dual_ray {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "No dual ray found\n");
+            status = HighsStatus::kOk;
+        } else if !record.value.is_empty() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Copying known dual ray\n");
+            value[..num_row].copy_from_slice(&record.value[..num_row]);
+        } else if self.ekk_instance_.status_.has_invert {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Solving linear system to compute dual ray\n");
+            let mut rhs = vec![0.0; num_row];
+            rhs[record.index as usize] = record.sign as f64;
+            self.basis_solve_interface(&rhs, value, None, None, true);
+            self.ekk_instance_.dual_ray_record_.value = value[..num_row].to_vec();
+        } else {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "No LP invertible representation to compute dual ray\n");
+            status = HighsStatus::kError;
+        }
+        if solve_feasibility_problem {
+            // The relaxation can be feasible even for an infeasible MIP (#2415).
+            self.info_.primal_solution_status = kSolutionStatusNone;
+            self.info_.dual_solution_status = kSolutionStatusNone;
+            self.info_.objective_function_value = 0.0;
+            self.info_.invalidate_dual_kkt();
+            if *has_dual_ray {
+                debug_assert!(self.info_.num_primal_infeasibilities > 0 || self.info_.num_semi_infeasibilities > 0);
+                debug_assert_eq!(self.model_status_, HighsModelStatus::kInfeasible);
+            } else {
+                self.info_.invalidate_primal_kkt();
+                self.model_status_ = HighsModelStatus::kNotset;
+            }
+        }
+        status
+    }
+
+    fn get_primal_ray_interface(&mut self, has_primal_ray: &mut bool, primal_ray_value: Option<&mut [f64]>) -> HighsStatus {
+        let num_row = self.model_.lp_.num_row_ as usize;
+        let num_col = self.model_.lp_.num_col_ as usize;
+        if num_row == 0 {
+            return HighsStatus::kOk;
+        }
+        if self.model_.is_qp() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Cannot find primal ray for unbounded QP\n");
+            return HighsStatus::kError;
+        }
+        debug_assert!(!self.model_.lp_.is_moved_);
+        *has_primal_ray = self.ekk_instance_.primal_ray_record_.index != kNoRayIndex;
+        let Some(value) = primal_ray_value else { return HighsStatus::kOk };
+        let mut status = HighsStatus::kOk;
+        let solve_unboundedness_problem = !*has_primal_ray || !self.ekk_instance_.status_.has_invert;
+        if solve_unboundedness_problem {
+            if self.model_status_ == HighsModelStatus::kOptimal {
+                highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Model status is optimal, so no primal ray is available\n");
+                return status;
+            }
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Solving LP to try to compute primal ray\n");
+            status = self.solve_ray_lp();
+            *has_primal_ray = self.ekk_instance_.primal_ray_record_.index != kNoRayIndex;
+            debug_assert!(self.ekk_instance_.status_.has_invert);
+        }
+        let record = &self.ekk_instance_.primal_ray_record_;
+        if !*has_primal_ray {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "No primal ray found\n");
+            status = HighsStatus::kOk;
+        } else if !record.value.is_empty() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Copying known primal ray\n");
+            value[..num_col].copy_from_slice(&record.value[..num_col]);
+            return status;
+        } else if self.ekk_instance_.status_.has_invert {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Solving linear system to compute primal ray\n");
+            let col = record.index as usize;
+            let sign = record.sign as f64;
+            debug_assert_eq!(self.ekk_instance_.basis_.nonbasicFlag_[col], kNonbasicFlagTrue);
+            let mut column = vec![0.0; num_row];
+            let mut rhs = vec![0.0; num_row];
+            self.model_.lp_.ensure_colwise();
+            if col < num_col {
+                let a = &self.model_.lp_.a_matrix_;
+                for el in a.start_[col] as usize..a.start_[col + 1] as usize {
+                    rhs[a.index_[el] as usize] = sign * a.value_[el];
+                }
+            } else {
+                rhs[col - num_col] = sign;
+            }
+            self.basis_solve_interface(&rhs, &mut column, None, None, false);
+            value[..num_col].fill(0.0);
+            for row in 0..num_row {
+                let basic = self.ekk_instance_.basis_.basicIndex_[row] as usize;
+                if basic < num_col {
+                    value[basic] = column[row];
+                }
+            }
+            if col < num_col {
+                value[col] = -sign;
+            }
+            self.ekk_instance_.primal_ray_record_.value = value[..num_col].to_vec();
+        }
+        if solve_unboundedness_problem {
+            let is_mip = self.model_.is_mip();
+            if is_mip {
+                self.info_.dual_solution_status = kSolutionStatusNone;
+                self.info_.invalidate_dual_kkt();
+            }
+            if *has_primal_ray {
+                debug_assert!(is_mip || self.info_.num_dual_infeasibilities > 0);
+                debug_assert_eq!(self.model_status_, HighsModelStatus::kUnbounded);
+            }
+        }
+        status
     }
 
     pub fn feasibility_relaxation(&mut self, global_lower_penalty: f64, global_upper_penalty: f64, global_rhs_penalty: f64, local_lower_penalty: Option<&[f64]>, local_upper_penalty: Option<&[f64]>, local_rhs_penalty: Option<&[f64]>) -> HighsStatus {

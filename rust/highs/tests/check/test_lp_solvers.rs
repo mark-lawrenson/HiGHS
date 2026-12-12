@@ -12,8 +12,8 @@ use highs::util::highs_int::HighsInt;
 
 const dev_run: bool = false;
 
-/// `#ifdef HIPO`: the default C++ build (the oracle) has HIPO off.
-const use_hipo: bool = false;
+/// `#ifdef HIPO`: the Rust build includes HiPO and its extras.
+const use_hipo: bool = true;
 
 fn file_exists(file_name: &str) -> bool {
     std::fs::File::open(file_name).is_ok()
