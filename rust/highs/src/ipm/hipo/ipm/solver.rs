@@ -343,4 +343,181 @@ impl<'a> Solver<'a> {
             self.it_.data.back().omega = 0.;
         }
     }
+
+    fn step_to_boundary(
+        &self,
+        x: &[f64],
+        dx: &[f64],
+        cor: Option<&[f64]>,
+        weight: f64,
+        lo: bool,
+    ) -> (f64, Int) {
+        let damp = 1. - 1e3 * f64::EPSILON;
+        let (mut alpha, mut block) = (1., -1);
+        for i in 0..self.n_ {
+            if (lo && self.model_.has_lb(i)) || (!lo && self.model_.has_ub(i)) {
+                let c = cor.map_or(0., |v| v[i] * weight);
+                if x[i] + alpha * (dx[i] + c) < 0. {
+                    alpha = -(x[i] * damp) / (dx[i] + c);
+                    block = i as Int;
+                }
+            }
+        }
+        (alpha, block)
+    }
+    fn boundaries(&self, c: Option<&NewtonDir>, w: f64) -> [(f64, Int); 4] {
+        let p = &self.it_.point;
+        let d = &self.it_.delta;
+        [
+            self.step_to_boundary(&p.xl, &d.xl, c.map(|v| v.xl.as_slice()), w, true),
+            self.step_to_boundary(&p.xu, &d.xu, c.map(|v| v.xu.as_slice()), w, false),
+            self.step_to_boundary(&p.zl, &d.zl, c.map(|v| v.zl.as_slice()), w, true),
+            self.step_to_boundary(&p.zu, &d.zu, c.map(|v| v.zu.as_slice()), w, false),
+        ]
+    }
+    fn steps_to_boundary(&self, c: Option<&NewtonDir>, w: f64) -> (f64, f64) {
+        let [xl, xu, zl, zu] = self.boundaries(c, w);
+        (xl.0.min(xu.0).min(1.), zl.0.min(zu.0).min(1.))
+    }
+    fn step_sizes(&mut self) {
+        let p = &self.it_.point;
+        let d = &self.it_.delta;
+        let gamma_f = 0.9;
+        let gamma_a = 1. / (1. - gamma_f);
+        let [xl, xu, zl, zu] = self.boundaries(None, 0.);
+        let max_p = xl.0.min(xu.0);
+        let max_d = zl.0.min(zu.0);
+        let mut mu_full = 0.;
+        let mut num_finite = 0;
+        for i in 0..self.n_ {
+            if self.model_.has_lb(i) {
+                mu_full += (p.xl[i] + max_p * d.xl[i]) * (p.zl[i] + max_d * d.zl[i]);
+                num_finite += 1;
+            }
+            if self.model_.has_ub(i) {
+                mu_full += (p.xu[i] + max_p * d.xu[i]) * (p.zu[i] + max_d * d.zu[i]);
+                num_finite += 1;
+            }
+        }
+        mu_full /= num_finite as f64;
+        mu_full /= gamma_a;
+        let mut ap = 1.;
+        if max_p < 1. {
+            let (block, x, dx, z, dz) = if xl.0 <= xu.0 {
+                (xl.1, &p.xl, &d.xl, &p.zl, &d.zl)
+            } else {
+                (xu.1, &p.xu, &d.xu, &p.zu, &d.zu)
+            };
+            let i = block as usize;
+            let temp = mu_full / (z[i] + max_d * dz[i]);
+            ap = ((temp - x[i]) / dx[i]).max(gamma_f * max_p).min(1.);
+        }
+        let mut ad = 1.;
+        if max_d < 1. {
+            let (block, x, dx, z, dz) = if zl.0 <= zu.0 {
+                (zl.1, &p.xl, &d.xl, &p.zl, &d.zl)
+            } else {
+                (zu.1, &p.xu, &d.xu, &p.zu, &d.zu)
+            };
+            let i = block as usize;
+            let temp = mu_full / (x[i] + max_p * dx[i]);
+            ad = ((temp - z[i]) / dz[i]).max(gamma_f * max_d).min(1.);
+        }
+        self.alpha_primal_ = ap.min(1. - 1e-4);
+        self.alpha_dual_ = ad.min(1. - 1e-4);
+    }
+    fn residuals_mcc(&mut self, sigma: f64) {
+        self.it_.res.clear();
+        let (ap, ad) = self.steps_to_boundary(None, 0.);
+        let ap = 1_f64.max(ap + kMccIncreaseAlpha);
+        let ad = 1_f64.max(ad + kMccIncreaseAlpha);
+        let it = &mut self.it_;
+        let p = &it.point;
+        let d = &it.delta;
+        let mu = it.mu;
+        let correction = |prod: f64| {
+            if prod < sigma * mu * kGammaCorrector {
+                sigma * mu * kGammaCorrector - prod
+            } else if prod > sigma * mu / kGammaCorrector {
+                (sigma * mu / kGammaCorrector - prod).max(-sigma * mu / kGammaCorrector)
+            } else {
+                0.
+            }
+        };
+        for i in 0..self.n_ {
+            if self.model_.has_lb(i) {
+                it.res.r5[i] += correction((p.xl[i] + ap * d.xl[i]) * (p.zl[i] + ad * d.zl[i]));
+            }
+            if self.model_.has_ub(i) {
+                it.res.r6[i] += correction((p.xu[i] + ap * d.xu[i]) * (p.zu[i] + ad * d.zu[i]));
+            }
+        }
+    }
+    fn best_weight(&self, c: &NewtonDir, mut w: f64) -> (f64, f64, f64, f64) {
+        let (mut wp, mut wd, mut ap, mut ad) = (w, w, 0., 0.);
+        let step = (1. - w) / 8.;
+        while w <= 1. {
+            let (a, b) = self.steps_to_boundary(Some(c), w);
+            if a > ap {
+                ap = a;
+                wp = w;
+            }
+            if b > ad {
+                ad = b;
+                wd = w;
+            }
+            if step == 0. {
+                break;
+            }
+            w += step;
+        }
+        (wp, wd, ap, ad)
+    }
+    fn centrality_correctors(&mut self) -> bool {
+        let a = self.alpha_primal_.min(self.alpha_dual_);
+        let sigma = if a > 0.5 || self.iter_ == 1 {
+            0.01
+        } else if a > 0.2 {
+            0.1
+        } else if a > 0.1 {
+            0.25
+        } else if a > 0.05 {
+            0.5
+        } else {
+            0.9
+        };
+        self.it_.data.back().sigma = sigma;
+        let (mut old_p, mut old_d) = self.steps_to_boundary(None, 0.);
+        let mut cor = 0;
+        while cor < self.info_.correctors {
+            self.residuals_mcc(sigma);
+            let Some(c) = self.solve_newton_system() else {
+                return true;
+            };
+            let (wp, wd, ap, ad) = self.best_weight(&c, old_p * old_d);
+            let increase = kMccIncreaseAlpha * kMccIncreaseMin;
+            if ap < old_p + increase && ad < old_d + increase {
+                break;
+            }
+            let d = &mut self.it_.delta;
+            if ap >= old_p + increase {
+                vector_add(&mut d.x, 1., &c.x, wp);
+                vector_add(&mut d.xl, 1., &c.xl, wp);
+                vector_add(&mut d.xu, 1., &c.xu, wp);
+                old_p = ap;
+            }
+            if ad >= old_d + increase {
+                vector_add(&mut d.y, 1., &c.y, wd);
+                vector_add(&mut d.zl, 1., &c.zl, wd);
+                vector_add(&mut d.zu, 1., &c.zu, wd);
+                old_d = ad;
+            }
+            cor += 1;
+            if ap > 0.95 && ad > 0.95 {
+                break;
+            }
+        }
+        self.it_.data.back().correctors = cor;
+        false
+    }
 }
