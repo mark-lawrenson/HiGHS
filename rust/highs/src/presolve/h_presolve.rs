@@ -1068,29 +1068,9 @@ impl HPresolve {
         if options.presolve == kHighsOffString {
             return self.scale_mip(stack);
         }
-        if options.presolve_rule_test == kPresolveRuleAggregator {
-            return self.aggregator(stack);
-        }
-        if options.presolve_rule_test == kPresolveRuleParallelRowsAndCols {
-            return self.detect_parallel_rows_and_cols(stack);
-        }
-        if options.presolve_rule_test == kPresolveRuleColStuffing {
-            for c in 0..self.colsize.len() {
-                checked!(self.singleton_col_stuffing(stack, c));
-            }
-            return self.row_presolve(stack, 0);
-        }
-        if matches!(
-            options.presolve_rule_test,
-            kPresolveRuleProbing | kPresolveRuleEnumeration
-        ) {
-            return self.run_probing(stack, options.presolve_rule_test == kPresolveRuleEnumeration);
-        }
-        if options.presolve_rule_test == kPresolveRuleFourierMotzkin {
-            return self.fourier_motzkin(stack);
-        }
         if options.presolve_rule_test != 0 {
-            return Result::kOk;
+            checked!(self.presolve_rule_test(stack, options.presolve_rule_test));
+            return self.scale_mip(stack);
         }
         for r in 0..self.rowsize.len() {
             if self.row_deleted[r] {
@@ -1171,6 +1151,9 @@ impl HPresolve {
                 }
             }
             if try_probing && self.allow_rule_[kPresolveRuleProbing as usize] {
+                for c in 0..self.colsize.len() {
+                    checked!(self.convert_implied_integer(c));
+                }
                 let size = self.problem_size();
                 checked!(self.run_probing(stack, false));
                 let reduction = self.problem_size_reduction(size);
