@@ -57,7 +57,261 @@ pub fn read_mps(
     warning_issued: &mut bool,
     keep_n_rows: HighsInt,
 ) -> FilereaderRetcode {
-    todo!()
+    use crate::lp_data::highs_options::{kKeepNRowsDeleteEntries, kKeepNRowsDeleteRows};
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader};
+    *warning_issued = false;
+    *num_row = 0;
+    *num_col = 0;
+    *q_dim = 0;
+    *cost_row_location = -1;
+    *obj_offset = 0.0;
+    *obj_sense = ObjSense::kMinimize;
+    objective_name.clear();
+    a_start.clear();
+    let Ok(file) = std::fs::File::open(filename) else {
+        return FilereaderRetcode::kFileNotFound;
+    };
+    // Fixed-format identifiers are eight bytes, including embedded and padding spaces.
+    let mut rows = BTreeMap::<[u8; 8], usize>::new();
+    let mut cols = BTreeMap::<[u8; 8], usize>::new();
+    let mut row_type = Vec::new();
+    let mut rhs = Vec::new();
+    let mut ranges = Vec::new();
+    let mut objective = None;
+    let mut last = None;
+    let mut integer = HighsVarType::kContinuous;
+    let mut previous_col = None;
+    let mut diagonal = false;
+    let mut section = "";
+    let mut endata = false;
+    row_names.clear();
+    col_names.clear();
+    for line in BufReader::new(file).split(b'\n') {
+        let Ok(line) = line else {
+            return failure_in_section(log_options, section);
+        };
+        for chunk in line.chunks(127) {
+            let text = chunk.trim_ascii_end();
+            if text.len() <= 1 || text[0] == b'*' {
+                continue;
+            }
+            if text[0] != b' ' {
+                if section == "OBJSENSE" {
+                    return failure_in_section(log_options, section);
+                }
+                section = match text[0] {
+                    b'N' if section.is_empty() => "NAME",
+                    b'O' if section == "NAME" => "OBJSENSE",
+                    b'R' if section == "NAME" => "ROWS",
+                    b'C' if section == "ROWS" => "COLUMNS",
+                    b'R' if text.starts_with(b"RHS") => "RHS",
+                    b'R' => "RANGES",
+                    b'B' => "BOUNDS",
+                    b'Q' => {
+                        *warning_issued = true;
+                        highs_log_user(
+                            log_options,
+                            HighsLogType::kWarning,
+                            "Quadratic section: under development. Assumes QUADOBJ/QSECTION section\n",
+                        );
+                        *q_dim = *num_col;
+                        q_start.clear();
+                        "QUADOBJ/QSECTION"
+                    }
+                    b'E' => {
+                        endata = true;
+                        break;
+                    }
+                    _ => return failure_in_section(log_options, section),
+                };
+                continue;
+            }
+            let mut padded = [b' '; 128];
+            padded[..text.len()].copy_from_slice(text);
+            if section == "OBJSENSE" {
+                *obj_sense = match &padded[2..5] {
+                    b"MAX" => ObjSense::kMaximize,
+                    b"MIN" => ObjSense::kMinimize,
+                    _ => return failure_in_section(log_options, section),
+                };
+                section = "NAME";
+                continue;
+            }
+            if &padded[14..21] == b"'MARKER" {
+                match padded[22..].trim_ascii() {
+                    b"'INTORG'" => integer = HighsVarType::kInteger,
+                    b"'INTEND'" => integer = HighsVarType::kContinuous,
+                    _ => {}
+                }
+                continue;
+            }
+            let flag = if padded[2] == b' ' { padded[1] } else { padded[2] };
+            let name: [u8; 8] = padded[4..12].try_into().unwrap();
+            for (field, number) in [(14, 24), (39, 49)] {
+                if field == 39 && text.len() <= 39 {
+                    break;
+                }
+                let key: [u8; 8] = padded[field..field + 8].try_into().unwrap();
+                let value = crate::util::highs_utils::atof(&String::from_utf8_lossy(&padded[number..]));
+                match section {
+                    "ROWS" => {
+                        if flag == b'N' && (objective.is_none() || keep_n_rows == kKeepNRowsDeleteRows) {
+                            if objective.is_none() {
+                                objective = Some(name);
+                                *objective_name = String::from_utf8_lossy(name.trim_ascii()).into_owned();
+                                *cost_row_location = *num_row;
+                            }
+                        } else {
+                            if mx_num_row > 0 && *num_row >= mx_num_row {
+                                return failure_in_section(log_options, section);
+                            }
+                            rows.insert(name, *num_row as usize);
+                            *num_row += 1;
+                            row_type.push(flag);
+                            row_names.push(String::from_utf8_lossy(name.trim_ascii()).into_owned());
+                            rhs.push(0.0);
+                            ranges.push(None);
+                        }
+                    }
+                    "COLUMNS" => {
+                        if last != Some(name) {
+                            if mx_num_col > 0 && *num_col >= mx_num_col {
+                                return failure_in_section(log_options, section);
+                            }
+                            last = Some(name);
+                            cols.insert(name, *num_col as usize);
+                            *num_col += 1;
+                            col_cost.push(0.0);
+                            a_start.push(a_index.len() as HighsInt);
+                            integer_column.push(integer);
+                            col_names.push(String::from_utf8_lossy(name.trim_ascii()).into_owned());
+                            col_lower.push(0.0);
+                            col_upper.push(kHighsInf);
+                        }
+                        if Some(key) == objective {
+                            *col_cost.last_mut().unwrap() = value;
+                        } else if value == 0.0 {
+                            return failure_in_section(log_options, section);
+                        } else if let Some(&row) = rows.get(&key) {
+                            if row_type[row] != b'N' || keep_n_rows != kKeepNRowsDeleteEntries {
+                                a_index.push(row as HighsInt);
+                                a_value.push(value);
+                            }
+                        } else {
+                            *warning_issued = true;
+                        }
+                    }
+                    "RHS" => {
+                        if Some(key) == objective {
+                            *obj_offset = -value;
+                        } else if let Some(&row) = rows.get(&key) {
+                            rhs[row] = value;
+                        } else {
+                            *warning_issued = true;
+                        }
+                    }
+                    "RANGES" => {
+                        if let Some(&row) = rows.get(&key) {
+                            let upper = row_type[row] == b'L' || (row_type[row] == b'E' && value < 0.0);
+                            ranges[row] = Some(if upper {
+                                (rhs[row] - value.abs(), rhs[row])
+                            } else {
+                                (rhs[row], rhs[row] + value.abs())
+                            });
+                            row_type[row] = b'X';
+                        } else {
+                            *warning_issued = true;
+                        }
+                    }
+                    "BOUNDS" => {
+                        let Some(&col) = cols.get(&key) else {
+                            *warning_issued = true;
+                            continue;
+                        };
+                        match flag {
+                            b'O' => col_lower[col] = value,
+                            b'I' => col_lower[col] = -kHighsInf,
+                            b'L' => col_upper[col] = kHighsInf,
+                            b'X' => {
+                                col_lower[col] = value;
+                                col_upper[col] = value;
+                            }
+                            b'R' => {
+                                col_lower[col] = -kHighsInf;
+                                col_upper[col] = kHighsInf;
+                            }
+                            b'P' => {
+                                col_upper[col] = value;
+                                if col_lower[col] == 0.0 && value < 0.0 {
+                                    col_lower[col] = -kHighsInf;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "QUADOBJ/QSECTION" => {
+                        let (Some(&col), Some(&row)) = (cols.get(&name), cols.get(&key)) else {
+                            return failure_in_section(log_options, section);
+                        };
+                        if previous_col != Some(col) {
+                            if previous_col.is_some_and(|prev| col < prev || !diagonal) {
+                                return failure_in_section(log_options, section);
+                            }
+                            q_start.resize(col + 1, q_index.len() as HighsInt);
+                            previous_col = Some(col);
+                            diagonal = false;
+                        }
+                        if row < col {
+                            return failure_in_section(log_options, section);
+                        }
+                        if row == col {
+                            diagonal = true;
+                        }
+                        if value != 0.0 {
+                            q_index.push(row as HighsInt);
+                            q_value.push(value);
+                        }
+                    }
+                    _ => return failure_in_section(log_options, section),
+                }
+            }
+        }
+        if endata {
+            break;
+        }
+    }
+    a_start.push(a_index.len() as HighsInt);
+    for (i, &kind) in row_type.iter().enumerate() {
+        let (lo, up) = ranges[i].unwrap_or_else(|| match kind {
+            b'L' => (-kHighsInf, rhs[i]),
+            b'G' => (rhs[i], kHighsInf),
+            b'E' => (rhs[i], rhs[i]),
+            b'N' => (-kHighsInf, kHighsInf),
+            _ => (0.0, 0.0),
+        });
+        row_lower.push(lo);
+        row_upper.push(up);
+    }
+    if *q_dim > 0 {
+        q_start.resize(*q_dim as usize + 1, q_index.len() as HighsInt);
+    }
+    let mut has_integer = false;
+    for (i, &kind) in integer_column.iter().enumerate() {
+        if kind == HighsVarType::kInteger {
+            has_integer = true;
+            if col_upper[i] >= kHighsInf {
+                col_upper[i] = 1.0;
+            }
+        }
+    }
+    if !has_integer {
+        integer_column.clear();
+    }
+    if !endata {
+        return failure_in_section(log_options, section);
+    }
+    FilereaderRetcode::kOk
 }
 
 #[allow(clippy::too_many_arguments)]
