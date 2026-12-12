@@ -2816,7 +2816,32 @@ pub fn report_presolve_reductions(
     lp: &HighsLp,
     presolved_lp: &HighsLp,
 ) {
-    todo!()
+    use HighsPresolveStatus::*;
+    let num_nz_from = lp.num_nz();
+    let (rows, cols, nz, message) = match presolve_status {
+        kNotPresolved | kInfeasible | kUnboundedOrInfeasible => return,
+        kNotReduced => (lp.num_row_, lp.num_col_, num_nz_from, "- Not reduced"),
+        kReduced | kTimeout => (
+            presolved_lp.num_row_,
+            presolved_lp.num_col_,
+            presolved_lp.num_nz(),
+            if presolve_status == kTimeout { "- Timeout" } else { "" },
+        ),
+        kReducedToEmpty => (0, 0, 0, "- Reduced to empty"),
+        _ => {
+            debug_assert!(matches!(presolve_status, kOutOfMemory | kException | kMatrixValueError));
+            return;
+        }
+    };
+    let sign = if nz > num_nz_from { '+' } else { '-' };
+    highs_log_user(
+        log_options,
+        HighsLogType::kInfo,
+        &format!(
+            "Presolve reductions: rows {rows}(-{}); columns {cols}(-{}); nonzeros {nz}({sign}{}) {message}\n",
+            lp.num_row_ - rows, lp.num_col_ - cols, (num_nz_from - nz).abs()
+        ),
+    );
 }
 
 pub fn is_less_infeasible_dse_candidate(log_options: &HighsLogOptions, lp: &HighsLp) -> bool {
