@@ -63,6 +63,12 @@ class HighsCDouble {
 
   HighsCDouble(double val) : hi(val), lo(0.0) {}
 
+  static HighsCDouble product(double a, double b) {
+    HighsCDouble res;
+    two_product(res.hi, res.lo, a, b);
+    return res;
+  }
+
   explicit operator double() const { return hi + lo; }
 
   HighsCDouble& operator+=(double v) {
@@ -176,9 +182,7 @@ class HighsCDouble {
   }
 
   HighsCDouble operator*(double v) const {
-    HighsCDouble res;
-
-    two_product(res.hi, res.lo, hi, v);
+    HighsCDouble res = product(hi, v);
     res += lo * v;
 
     return res;

@@ -837,29 +837,36 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
 
   return true;
 #else
-  std::vector<double> row_dual = lpsolver.getSolution().row_dual;
-
+  const auto& solution = lpsolver.getSolution();
+  const double* row_dual = solution.row_dual.data();
+  std::vector<double> filtered;
   const HighsLp& lp = lpsolver.getLp();
 
   assert(std::isfinite(upperbound));
   HighsCDouble upper = upperbound;
 
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
-    // @FlipRowDual row_dual[i] < 0 became row_dual[i] > 0
-    if (row_dual[i] > 0) {
-      if (lp.row_lower_[i] != -kHighsInf)
-        // @FlipRowDual += became -=
-        upper -= static_cast<HighsCDouble>(row_dual[i]) * lp.row_lower_[i];
-      else
-        row_dual[i] = 0;
-      // @FlipRowDual row_dual[i] > 0 became row_dual[i] < 0
-    } else if (row_dual[i] < 0) {
-      if (lp.row_upper_[i] != kHighsInf)
-        // @FlipRowDual += became -=
-        upper -= static_cast<HighsCDouble>(row_dual[i]) * lp.row_upper_[i];
-      else
-        row_dual[i] = 0;
+    const double dual = row_dual[i];
+    if (dual > 0) {
+      if (lp.row_lower_[i] != -kHighsInf) {
+        upper -= HighsCDouble::product(dual, lp.row_lower_[i]);
+        continue;
+      }
+    } else if (dual < 0) {
+      if (lp.row_upper_[i] != kHighsInf) {
+        upper -= HighsCDouble::product(dual, lp.row_upper_[i]);
+        continue;
+      }
+    } else {
+      continue;
     }
+
+    // Only copy the duals if a multiplier uses an infinite row side.
+    if (filtered.empty()) {
+      filtered = solution.row_dual;
+      row_dual = filtered.data();
+    }
+    filtered[i] = 0;
   }
 
   inds.clear();
@@ -874,9 +881,8 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
 
     for (HighsInt j = start; j != end; ++j) {
       if (row_dual[lp.a_matrix_.index_[j]] == 0) continue;
-      // @FlipRowDual += became -=
-      exactVal -= static_cast<HighsCDouble>(lp.a_matrix_.value_[j]) *
-                  row_dual[lp.a_matrix_.index_[j]];
+      exactVal -= HighsCDouble::product(lp.a_matrix_.value_[j],
+                                        row_dual[lp.a_matrix_.index_[j]]);
     }
 
     double val = static_cast<double>(exactVal);
