@@ -985,6 +985,12 @@ impl HPresolve {
         if options.presolve_rule_test == kPresolveRuleParallelRowsAndCols {
             return self.detect_parallel_rows_and_cols(stack);
         }
+        if options.presolve_rule_test == kPresolveRuleColStuffing {
+            for c in 0..self.colsize.len() {
+                checked!(self.singleton_col_stuffing(stack, c));
+            }
+            return self.row_presolve(stack, 0);
+        }
         if options.presolve_rule_test != 0 {
             todo!("presolveRuleTest");
         }
@@ -1349,6 +1355,14 @@ impl HPresolve {
         }
         if self.allow_rule_[kPresolveRuleDualFixing as usize] {
             checked!(self.dual_fixing(stack, c));
+            if self.col_deleted[c] {
+                return Result::kOk;
+            }
+        }
+        if self.allow_rule_[kPresolveRuleColStuffing as usize] {
+            let on = self.start_rule(kPresolveRuleColStuffing);
+            checked!(self.singleton_col_stuffing(stack, c));
+            self.stop_rule(kPresolveRuleColStuffing, on);
             if self.col_deleted[c] {
                 return Result::kOk;
             }
