@@ -88,6 +88,56 @@ mod glpsol_tests {
     }
 }
 
+#[test]
+fn primal_column_precision() {
+    let mut model = HighsModel::default();
+    model.lp_.num_col_ = 3;
+    model.lp_.col_names_ = vec!["x".into(), "z".into(), "y".into()];
+    model.lp_.col_cost_ = vec![0.; 3];
+    let mut solution = HighsSolution::default();
+    solution.value_valid = true;
+    solution.col_value = vec![8e-6 / 3.2e8, -0., -1.0000000000000002];
+    let mut info = HighsInfo::default();
+    info.primal_solution_status = kSolutionStatusFeasible;
+    for (style, expected) in [
+        (kSolutionStyleSparse, "# Columns -2 sparse\nx 2.4999999999999998e-14 0\ny -1.0000000000000002 2\n"),
+        (kSolutionStylePartial, "# Columns -2 partial\nx 2.4999999999999998e-14 0\ny -1.0000000000000002 2\n"),
+        (kSolutionStyleRaw, "# Columns 3\nx 2.4999999999999998e-14\nz 0\ny -1.0000000000000002\n# Rows 0\n"),
+    ] {
+        let mut bytes = vec![];
+        write_solution_file(&mut HighsOutput::File(&mut bytes), &HighsOptions::default(), &model,
+                            &HighsBasis::default(), &solution, &info, HighsModelStatus::kOptimal, style);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+pub fn write_primal_solution(
+    mut print: impl FnMut(&str), lp: &crate::lp_data::highs_lp::HighsLp, primal: &[f64], sparse: bool, partial: bool,
+) {
+    debug_assert!(!(sparse && partial));
+    let values = &primal[..lp.num_col_ as usize];
+    let compact = sparse || partial;
+    if compact {
+        let count = values.iter().filter(|&&v| v != 0.0).count() as HighsInt;
+        print(&format!("# Columns {} {}\n", -count, if sparse { kHighsSparseString } else { kHighsPartialString }));
+    } else {
+        print(&format!("# Columns {}\n", lp.num_col_));
+    }
+    for (i, &value) in values.iter().enumerate() {
+        if compact && value == 0.0 { continue; }
+        let name = if lp.col_names_.is_empty() { "NoName" } else { &lp.col_names_[i] };
+        // Large row coefficients can amplify even tiny changes in column values.
+        if compact {
+            print(&format!("{name} {} {i}\n", c_format_g(value, 17)));
+        } else if value == 0.0 {
+            print(&format!("{name} 0\n"));
+        } else {
+            print(&format!("{name} {}\n", c_format_g(value, 17)));
+        }
+    }
+}
+
 pub fn write_solution_file(
     file: &mut HighsOutput, options: &HighsOptions, model: &HighsModel, basis: &HighsBasis,
     solution: &HighsSolution, info: &HighsInfo, model_status: HighsModelStatus, style: HighsInt,
@@ -169,22 +219,15 @@ pub fn write_solution_file(
                 if mip_gap {
                     print(&format!("Objective_bound {}\nMIP_rel_gap {}\n", number(info.mip_dual_bound), number(info.mip_gap)));
                 }
+                write_primal_solution(&mut print, lp, &solution.col_value, sparse, partial);
+                if sparse || partial { return; }
             }
-            for (title, names, _, _, x, y, _) in parts {
+            for (title, names, _, _, x, y, _) in parts.into_iter().skip(usize::from(primal)) {
                 let values = if primal { x } else { y };
-                let compact = primal && (sparse || partial);
-                if compact {
-                    let count = values[..names.len()].iter().filter(|&&v| v != 0.0).count() as HighsInt;
-                    print(&format!("# Columns {} {}\n", -count, if sparse { kHighsSparseString } else { kHighsPartialString }));
-                } else {
-                    print(&format!("# {title} {}\n", names.len()));
-                }
+                print(&format!("# {title} {}\n", names.len()));
                 for (i, name) in names.iter().enumerate() {
-                    if compact && values[i] == 0.0 { continue; }
-                    let index = if compact { format!(" {i}") } else { String::new() };
-                    print(&format!("{name} {}{index}\n", number(values[i])));
+                    print(&format!("{name} {}\n", number(values[i])));
                 }
-                if compact { return; }
             }
         }
     }
