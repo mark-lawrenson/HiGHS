@@ -1116,11 +1116,14 @@ impl HPresolve {
         }
         positions
     }
-    pub(super) fn remove_row(&mut self, r: usize) {
+    fn mark_row_deleted(&mut self, r: usize) {
         self.equations.remove(&(self.rowsize[r], r));
         self.changed_row_flag[r] = true;
         self.row_deleted[r] = true;
         self.num_deleted_rows += 1;
+    }
+    pub(super) fn remove_row(&mut self, r: usize) {
+        self.mark_row_deleted(r);
         for p in self.get_row_positions(r) {
             self.unlink(p);
         }
@@ -1237,6 +1240,64 @@ impl HPresolve {
         }
         if self.rowsize[r] == 2 && lower == upper && self.allow_rule_[kPresolveRuleDoubletonEquation as usize] {
             return self.doubleton_eq(stack, r, RowType::kEq);
+        }
+        if self.allow_rule_[kPresolveRuleForcingRow as usize] {
+            let positions = self.get_row_positions(r);
+            let (mut min, mut max) = (kHighsInf, -kHighsInf);
+            for &p in &positions {
+                let val = self.a_value[p].abs();
+                min = min.min(val);
+                max = max.max(val);
+            }
+            let dynamism = HighsCDouble::from(max) / HighsCDouble::from(min);
+            let tol = (self.primal_feastol / dynamism).to_f64().max(f64::EPSILON);
+            for (dir, side, bound, kind) in [
+                (
+                    1.,
+                    lower,
+                    self.implied_row_bounds.get_sum_upper_orig(row, 0.),
+                    RowType::kGeq,
+                ),
+                (
+                    -1.,
+                    upper,
+                    self.implied_row_bounds.get_sum_lower_orig(row, 0.),
+                    RowType::kLeq,
+                ),
+            ] {
+                if dir * side == -kHighsInf
+                    || dir * bound == kHighsInf
+                    || (HighsCDouble::from(side) - HighsCDouble::from(bound)).abs() > tol
+                {
+                    continue;
+                }
+                if !positions.iter().all(|&p| {
+                    let c = self.a_col[p] as usize;
+                    if dir * self.a_value[p] > 0. {
+                        self.model().col_upper_[c] <= self.impl_col_upper[c]
+                    } else {
+                        self.model().col_lower_[c] >= self.impl_col_lower[c]
+                    }
+                }) {
+                    continue;
+                }
+                let on = self.start_rule(kPresolveRuleForcingRow);
+                stack.forcing_row(
+                    row,
+                    positions.iter().map(|&p| (self.a_col[p], self.a_value[p])),
+                    side,
+                    kind,
+                );
+                // Keep the entries for fixed-column postsolve but don't queue this row as a singleton.
+                self.mark_row_deleted(r);
+                for p in positions {
+                    checked!(self.fix_col_to_bound(stack, self.a_col[p] as usize, dir * self.a_value[p] < 0.));
+                }
+                stack.redundant_row(row);
+                checked!(self.remove_row_singletons(stack));
+                self.stop_rule(kPresolveRuleForcingRow, on);
+                return self.check_limits(stack);
+            }
         }
         if !self.mipsolver.is_null() {
             let cut = stack.is_cut_row(row);
