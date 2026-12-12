@@ -1730,3 +1730,140 @@ pub fn report_kkt_failures(lp: &HighsLp, options: &HighsOptions, info: &HighsInf
     }
     has_kkt_failures
 }
+
+use crate::ipm::ipx_solution::IpxSolution;
+use crate::lp_data::highs_status::HighsStatus;
+
+// IPX omits free rows, so only those models need the row activities.
+fn ipx_row_activities(lp: &HighsLp, num_row: HighsInt, x: &[f64]) -> Vec<f64> {
+    if num_row == lp.num_row_ {
+        return vec![];
+    }
+    let mut activity = vec![0.; lp.num_row_ as usize];
+    let a = &lp.a_matrix_;
+    for col in 0..lp.num_col_ as usize {
+        for el in a.start_[col] as usize..a.start_[col + 1] as usize {
+            activity[a.index_[el] as usize] += x[col] * a.value_[el];
+        }
+    }
+    activity
+}
+
+fn finish_ipx_solution(lp: &HighsLp, solution: &mut HighsSolution) {
+    if lp.sense_ == ObjSense::kMaximize {
+        for dual in solution.col_dual.iter_mut().chain(&mut solution.row_dual) {
+            *dual *= -1.;
+        }
+    }
+    solution.value_valid = true;
+    solution.dual_valid = true;
+}
+
+pub fn ipx_solution_to_highs_solution(
+    _options: &HighsOptions, lp: &HighsLp, rhs: &[f64], constraint_type: &[u8],
+    ipx_num_col: HighsInt, ipx_num_row: HighsInt, x: &[f64], slack_vars: &[f64],
+    y: &[f64], zl: &[f64], zu: &[f64], solution: &mut HighsSolution,
+) -> HighsStatus {
+    let (n, m) = (lp.num_col_ as usize, lp.num_row_ as usize);
+    let activity = ipx_row_activities(lp, ipx_num_row, x);
+    solution.col_value = x[..n].to_vec();
+    solution.col_dual = (0..n).map(|j| zl[j] - zu[j]).collect();
+    solution.row_value.resize(m, 0.);
+    solution.row_dual.resize(m, 0.);
+    let (mut i, mut slack) = (0, n);
+    for row in 0..m {
+        let (l, u) = (lp.row_lower_[row], lp.row_upper_[row]);
+        if l <= -kHighsInf && u >= kHighsInf {
+            solution.row_value[row] = activity[row];
+            solution.row_dual[row] = 0.;
+            continue;
+        }
+        if l > -kHighsInf && u < kHighsInf && l < u {
+            debug_assert_eq!(constraint_type[i], b'=');
+            solution.row_value[row] = x[slack];
+            solution.row_dual[row] = zl[slack] - zu[slack];
+            slack += 1;
+        } else {
+            solution.row_value[row] = rhs[i] - slack_vars[i];
+            solution.row_dual[row] = y[i];
+        }
+        i += 1;
+    }
+    debug_assert_eq!(i, ipx_num_row as usize);
+    debug_assert_eq!(slack, ipx_num_col as usize);
+    finish_ipx_solution(lp, solution);
+    HighsStatus::kOk
+}
+
+pub fn ipx_basic_solution_to_highs_basic_solution(
+    log_options: &crate::io::highs_io::HighsLogOptions, lp: &HighsLp, rhs: &[f64],
+    constraint_type: &[u8], ipx: &IpxSolution, basis: &mut HighsBasis, solution: &mut HighsSolution,
+) -> HighsStatus {
+    use HighsBasisStatus::*;
+    let (n, m) = (lp.num_col_ as usize, lp.num_row_ as usize);
+    let activity = ipx_row_activities(lp, ipx.num_row, &ipx.ipx_col_value);
+    solution.col_value = ipx.ipx_col_value[..n].to_vec();
+    solution.col_dual.resize(n, 0.);
+    solution.row_value.resize(m, 0.);
+    solution.row_dual.resize(m, 0.);
+    basis.col_status.resize(n, kBasic);
+    basis.row_status.resize(m, kBasic);
+    let unrecognised = |kind| {
+        highs_log_user(log_options, HighsLogType::kError, &format!("Unrecognised ipx_{kind}_status value from IPX\n"));
+        HighsStatus::kError
+    };
+    for col in 0..n {
+        basis.col_status[col] = match ipx.ipx_col_status[col] {
+            0 => kBasic,
+            -1 => kLower,
+            -2 => kUpper,
+            -3 => kZero,
+            _ => return unrecognised("col"),
+        };
+        solution.col_dual[col] = if basis.col_status[col] == kBasic { 0. } else { ipx.ipx_col_dual[col] };
+    }
+    let (mut i, mut slack) = (0, n);
+    for row in 0..m {
+        let (l, u) = (lp.row_lower_[row], lp.row_upper_[row]);
+        if l <= -kHighsInf && u >= kHighsInf {
+            basis.row_status[row] = kBasic;
+            solution.row_value[row] = activity[row];
+            solution.row_dual[row] = 0.;
+            continue;
+        }
+        let basic = ipx.ipx_row_status[i] == 0;
+        let dual;
+        if l > -kHighsInf && u < kHighsInf && l < u {
+            solution.row_value[row] = ipx.ipx_col_value[slack];
+            dual = ipx.ipx_col_dual[slack];
+            basis.row_status[row] = match ipx.ipx_col_status[slack] {
+                _ if basic => kBasic,
+                0 => kBasic,
+                -1 => kLower,
+                -2 => kUpper,
+                _ => return unrecognised("row"),
+            };
+            slack += 1;
+        } else {
+            solution.row_value[row] = rhs[i] - ipx.ipx_row_value[i];
+            dual = ipx.ipx_row_dual[i];
+            basis.row_status[row] = match constraint_type[i] {
+                _ if basic => kBasic,
+                b'>' => kLower,
+                b'<' => kUpper,
+                b'=' if dual >= 0. => kLower,
+                b'=' => kUpper,
+                _ => return unrecognised("row"),
+            };
+        }
+        solution.row_dual[row] = if basis.row_status[row] == kBasic { 0. } else { dual };
+        i += 1;
+    }
+    debug_assert_eq!(basis.col_status.iter().chain(&basis.row_status).filter(|&&s| s == kBasic).count(), m);
+    debug_assert_eq!(i, ipx.num_row as usize);
+    debug_assert_eq!(slack, ipx.num_col as usize);
+    finish_ipx_solution(lp, solution);
+    basis.valid = true;
+    basis.useful = true;
+    HighsStatus::kOk
+}
