@@ -185,19 +185,22 @@ run on an orb while it times.
 
 ## Who owns what
 
-Each area is one child thread on its own orb; message an owner directly with
-`send_thread_message` and its thread ID. The coordinator is
+The active areas are API, LP files, factor, presolve, MIP core, MIP tests,
+MIP cuts and integration. Other rows identify archived work; send follow-ups
+for those areas to the coordinator:
 https://ampcode.com/threads/T-01a261bb-fbf7-71f2-b763-e10664ff191f.
 
 | Area | Thread | C++ it ports | Tests it ports first |
 | --- | --- | --- | --- |
 | util | T-01a268a6-6551-72aa-aa6b-548fbbc54914 | `highs/util` except HFactor*, HVector*, HighsSolverSelect*; `highs/parallel`; `extern/pdqsort`; `util::std_algo` | HighsCDouble, HighsHash, HighsRbTree, Sort, HSet, HighsSparseMatrix, SparseGraphUtils, HighsIntegers, HighsParallel |
-| api | T-01a268a6-12dc-72d1-add0-9ae94fd5c6bb | `highs/Highs.h`, `lp_data/` Highs, HighsLp, HighsOptions, HighsInfo, HighsStatus, HConst, HStruct, HighsSolve, HighsInterface, HighsModelUtils, HighsSolution, HighsDebug, HighsDeprecated, HighsAnalysis; `highs/model`; `highs/io` | Filereader, LpFileFormat, Options, Info, IO, HighsModel, HighsHessian, HighsVersion, Logging, Setup, Throw, Names, ModelProperties, LpOrientation |
+| api | T-01a268a6-12dc-72d1-add0-9ae94fd5c6bb | `highs/Highs.h`, `lp_data/` Highs, HighsLp, HighsOptions, HighsInfo, HighsStatus, HConst, HStruct, HighsSolve, HighsInterface, HighsModelUtils, HighsSolution, HighsDebug, HighsDeprecated, HighsAnalysis; `highs/model`; other `highs/io` | Filereader except LP cases, Options, Info, IO, HighsModel, HighsHessian, HighsVersion, Logging, Setup, Throw, Names, ModelProperties, LpOrientation |
+| LP files | T-01a26c3e-974c-7102-92a4-1ae78587dfff | LP reader, writer and gzip | LpFileFormat and LP cases in Filereader |
 | api-checks | T-01a268a6-5b85-701a-8850-8d2ff7ba4b46 | `lp_data/` HighsLpUtils, HighsIis, HighsCallback*, HighsRunData, HighsSolutionDebug, HighsInfoDebug; `util/HighsSolverSelect*` | LpValidation, CheckSolution, RunData, UserScale, MultiObjective, Callbacks, Iis, SolverSelect |
-| factor | T-01a268a6-4252-7772-8857-03ce67e68100 | `util/HFactor*`, `util/HVector*`, `simplex/HSimplexNla*`, primal and parallel dual simplex | Factor, BasisSolves |
+| factor | T-01a26c3e-ae93-7281-af30-653b1d305540 | `util/HFactor*`, `util/HVector*`, `simplex/HSimplexNla*`, primal and parallel dual simplex | Factor, BasisSolves |
 | simplex | T-01a268a6-4ab1-775f-96b6-c85db7d387ee | the rest of `highs/simplex`, `lp_data/HighsRanging` | Ekk, Basis, AlienBasis, Rays, Ranging, SpecialLps, LpSolvers, Dualize |
 | presolve | T-01a268a6-013f-749e-b2d6-0ec689bfd924 | `highs/presolve` (with HighsSymmetry and ICrash) | Presolve, PresolveRules, ICrash, Symmetry |
-| mip-core | T-01a268a5-f1b4-76f7-92b4-8823649497bf | `highs/mip`: MipSolverData, root evaluation, runMipPresolve, MipWorker, Search, NodeQueue, Domain, DomainChange, Pseudocost, ConflictPool, CutPool, RedcostFixing, ObjectiveFunction, DebugSol, DynamicRowMatrix, CliqueTable | MipSolver, SemiVariables, TspSolver |
+| mip-core | T-01a26c3e-a6ad-73de-b936-591ba06b25fd | `highs/mip`: MipSolverData, root evaluation, runMipPresolve, MipWorker, Search, NodeQueue, Domain, DomainChange, Pseudocost, ConflictPool, CutPool, RedcostFixing, ObjectiveFunction, DebugSol, DynamicRowMatrix, CliqueTable | Numerical regressions, SemiVariables, TspSolver |
+| MIP tests | T-01a26c3e-b76b-7435-9fb1-aca188c4b92b | `check/TestMipSolver.cpp` | MipSolver |
 | mip-cuts | T-01a268a6-0950-7227-906f-18dd25641a9e | `highs/mip`: MipSolver driver, LpRelaxation, Implications, CutGeneration, Separation, Separator, Modk, Path, Tableau, MachineSched separators, TransformedLp, LpAggregator, GFkSolve, PrimalHeuristics, FeasibilityJump | HighsGFkSolve, LpModification |
 | ipx | T-01a268a6-a18a-7137-9b46-4b6aee23fb82 | `ipm/ipx`, `ipm/basiclu`, `ipm/IpxWrapper` | Ipx, Ipm, Crossover |
 | hipo | T-01a268a6-b16d-742b-b52e-94187e284ab5 | `ipm/hipo`, `extern/amd`, `extern/metis`, `extern/rcm`, `extern/qdldl`, `extern/blas` | Hipo, HighsExternalDeps |
