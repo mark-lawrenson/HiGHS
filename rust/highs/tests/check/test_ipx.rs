@@ -1,7 +1,4 @@
 //! Port of `check/TestIpx.cpp`: IPX from its own interface, on afiro.
-// Off until ipx's LpSolver is ported (the scheduler, HighsCallback and
-// Highs::reset_thread_scheduler are in). Remove this line then.
-#![cfg(any())]
 
 use highs::highs_api::highs::Highs;
 use highs::ipm::ipx::ipx_internal::Info;
