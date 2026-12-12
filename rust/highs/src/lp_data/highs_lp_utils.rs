@@ -2213,7 +2213,214 @@ pub fn read_solution_file(
     solution: &mut HighsSolution,
     style: HighsInt,
 ) -> HighsStatus {
-    todo!()
+    let log = &options.log_options;
+    if !matches!(style, kSolutionStyleRaw | kSolutionStyleSparse | kSolutionStylePartial) {
+        highs_log_user(log, HighsLogType::kError, &format!("readSolutionFile: Cannot read file of style {style}\n"));
+        return HighsStatus::kError;
+    }
+    let Ok(text) = std::fs::read_to_string(filename) else {
+        highs_log_user(log, HighsLogType::kError, &format!("readSolutionFile: Cannot open readable file \"{filename}\"\n"));
+        return HighsStatus::kError;
+    };
+    // Commit both objects together, and only on kOk (readSolutionFileReturn).
+    let mut read_solution = solution.clone();
+    let mut read_basis = basis.clone();
+    read_solution.clear();
+    read_basis.clear();
+    let nc = lp.num_col_ as usize;
+    let nr = lp.num_row_ as usize;
+    read_solution.col_value.resize(nc, 0.0);
+    read_solution.row_value.resize(nr, 0.0);
+    read_solution.col_dual.resize(nc, 0.0);
+    read_solution.row_dual.resize(nr, 0.0);
+    read_basis.col_status.resize(nc, HighsBasisStatus::kLower);
+    read_basis.row_status.resize(nr, HighsBasisStatus::kLower);
+    let status = read_solution_stream(&text, log, lp, &mut read_solution, &mut read_basis, style);
+    if status == HighsStatus::kOk {
+        *solution = read_solution;
+        *basis = read_basis;
+    }
+    status
+}
+
+// Like operator>>, leave the delimiter for the following ignore/getline.
+fn solution_token<'a>(input: &mut &'a str) -> Option<&'a str> {
+    let rest = input.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let token = rest.split_ascii_whitespace().next()?;
+    *input = &rest[token.len()..];
+    Some(token)
+}
+
+fn ignore_solution_line(input: &mut &str) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    let end = input.find('\n').map_or(input.len(), |i| i + 1).min(kMaxLineLength as usize);
+    *input = &input[input.ceil_char_boundary(end)..];
+    true
+}
+
+fn solution_header(input: &mut &str, section: &str) -> Option<HighsInt> {
+    if solution_token(input)? != "#" || solution_token(input)? != section {
+        return None;
+    }
+    solution_token(input)?.parse().ok()
+}
+
+fn solution_pair<'a>(input: &mut &'a str) -> Option<(&'a str, f64)> {
+    let name = solution_token(input)?;
+    let value = solution_token(input)?.parse().ok()?;
+    Some((name, value))
+}
+
+fn read_solution_stream(
+    mut input: &str,
+    log: &HighsLogOptions,
+    lp: &mut HighsLp,
+    solution: &mut HighsSolution,
+    basis: &mut HighsBasis,
+    style: HighsInt,
+) -> HighsStatus {
+    use HighsStatus::*;
+    let error = |message: &str| {
+        highs_log_user(log, HighsLogType::kError, &format!("readSolutionFile: {message}\n"));
+        kError
+    };
+    let Some(section) = solution_token(&mut input) else { return kError };
+    ignore_solution_line(&mut input);
+    let miplib = section == "=obj=";
+    let col_names = lp.col_names_.len() == lp.num_col_ as usize;
+    let row_names = lp.row_names_.len() == lp.num_row_ as usize;
+    if miplib && !col_names {
+        return error("Cannot read a MIPLIB solution file without column names in the model");
+    }
+    if col_names && lp.col_hash_.size() == 0 {
+        lp.col_hash_.form(&lp.col_names_);
+    }
+    if row_names && lp.row_hash_.size() == 0 {
+        lp.row_hash_.form(&lp.row_names_);
+    }
+    let mut num_col = 0;
+    let mut sparse = false;
+    let mut partial = false;
+    if !miplib {
+        for _ in 0..3 {
+            if !ignore_solution_line(&mut input) { return kError; }
+        }
+        match solution_token(&mut input) {
+            None => return kError,
+            Some("None") => return kWarning,
+            _ => (),
+        }
+        if !ignore_solution_line(&mut input) || !ignore_solution_line(&mut input) { return kError; }
+        loop {
+            let (line, rest) = input.split_once('\n').unwrap_or((input, ""));
+            input = rest;
+            let mut header = line;
+            if let Some(count) = solution_header(&mut header, "Columns") {
+                partial = count <= 0 && solution_token(&mut header).is_some_and(|q| q.eq_ignore_ascii_case(kHighsPartialString));
+                sparse = count <= 0 && !partial;
+                debug_assert!(style != kSolutionStyleSparse || sparse);
+                debug_assert!(style != kSolutionStylePartial || partial);
+                let Some(n) = count.checked_abs() else { return kError };
+                num_col = n;
+                if n > lp.num_col_ || (count > 0 && count != lp.num_col_) {
+                    return error(&format!("Solution file is for {n} columns, not {}", lp.num_col_));
+                }
+                break;
+            }
+            if !matches!(line.split_ascii_whitespace().next(), Some("Objective_bound" | "MIP_rel_gap")) {
+                return error(&format!("Error reading line \"{line}\""));
+            }
+        }
+    }
+    if partial {
+        solution.col_value.fill(kHighsUndefined);
+    }
+    let mut ix = 0;
+    while miplib || ix < num_col {
+        let mut col = ix;
+        let (name, value) = if sparse || partial {
+            let (line, rest) = input.split_once('\n').unwrap_or((input, ""));
+            input = rest;
+            let mut fields = line;
+            let Some(pair) = solution_pair(&mut fields) else {
+                return error(&format!("Error reading column section line \"{line}\""));
+            };
+            col = match solution_token(&mut fields) {
+                Some(index) => match index.parse() { Ok(i) => i, Err(_) => return kError },
+                None => -1,
+            };
+            if !col_names && col < 0 {
+                return error(&format!("Error reading sparse/partial column value line \"{line}\": column index is undefined and model has no column names so name \"{}\" cannot be used to assign the value", pair.0));
+            }
+            pair
+        } else if let Some(pair) = solution_pair(&mut input) {
+            pair
+        } else if miplib {
+            break;
+        } else {
+            return error("Error reading column value line");
+        };
+        if col_names && (lp.num_col_ == 0 || get_index_from_name(log, "readSolutionFile", true, name, &mut lp.col_hash_, &mut col, &lp.col_names_) != kOk) {
+            return kError;
+        }
+        let Some(slot) = solution.col_value.get_mut(col as usize) else { return kError };
+        *slot = value;
+        ix += 1;
+    }
+    solution.value_valid = true;
+    if miplib || sparse || partial {
+        return calculate_row_values_quad_solution(lp, solution, -1);
+    }
+    let Some(num_row) = solution_header(&mut input, "Rows") else {
+        return calculate_row_values_quad_solution(lp, solution, -1);
+    };
+    for mut row in 0..num_row {
+        let Some((name, value)) = solution_pair(&mut input) else { return error("Error reading row value line") };
+        if num_row == lp.num_row_ {
+            if row_names && get_index_from_name(log, "readSolutionFile", false, name, &mut lp.row_hash_, &mut row, &lp.row_names_) != kOk {
+                return kError;
+            }
+            solution.row_value[row as usize] = value;
+        }
+    }
+    if num_row != lp.num_row_ {
+        highs_log_user(log, HighsLogType::kWarning, &format!("readSolutionFile: Solution file is for {num_row} rows, not {}: row values ignored\n", lp.num_row_));
+        if calculate_row_values_quad_solution(lp, solution, -1) != kOk { return kError; }
+    }
+    for _ in 0..3 {
+        if !ignore_solution_line(&mut input) { return kOk; }
+    }
+    let Some(keyword) = solution_token(&mut input) else { return kError };
+    if keyword != "None" {
+        if !ignore_solution_line(&mut input) { return kError; }
+        for is_col in [true, false] {
+            let section = if is_col { "Columns" } else { "Rows" };
+            let Some(count) = solution_header(&mut input, section) else {
+                error(&format!("Error reading {section} dual header"));
+                return kOk;
+            };
+            // The C++ row loop uses the primal row count, not the dual header.
+            let (n, named, hash, names, dual) = if is_col {
+                (count, col_names, &mut lp.col_hash_, &lp.col_names_, &mut solution.col_dual)
+            } else {
+                (num_row, row_names, &mut lp.row_hash_, &lp.row_names_, &mut solution.row_dual)
+            };
+            for mut i in 0..n {
+                let Some((name, value)) = solution_pair(&mut input) else { return error("Error reading dual line") };
+                if named && (names.is_empty() || get_index_from_name(log, "readSolutionFile", is_col, name, hash, &mut i, names) != kOk) {
+                    return kError;
+                }
+                let Some(slot) = dual.get_mut(i as usize) else { return kError };
+                *slot = value;
+            }
+        }
+    }
+    for _ in 0..3 {
+        if !ignore_solution_line(&mut input) { return kOk; }
+    }
+    read_basis_stream(log, lp, basis, input)
 }
 
 pub fn assess_col_primal_solution(
