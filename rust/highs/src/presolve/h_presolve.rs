@@ -323,7 +323,7 @@ impl HPresolve {
         self.freeslots.push(p);
     }
 
-    fn mark_changed_row(&mut self, r: usize) {
+    pub(super) fn mark_changed_row(&mut self, r: usize) {
         self.single_equation_checked[r] = false;
         if !self.changed_row_flag[r] {
             self.changed_row_indices.push(r as HighsInt);
@@ -979,6 +979,12 @@ impl HPresolve {
         if options.presolve == kHighsOffString {
             return self.scale_mip(stack);
         }
+        if options.presolve_rule_test == kPresolveRuleAggregator {
+            return self.aggregator(stack);
+        }
+        if options.presolve_rule_test == kPresolveRuleParallelRowsAndCols {
+            return self.detect_parallel_rows_and_cols(stack);
+        }
         if options.presolve_rule_test != 0 {
             todo!("presolveRuleTest");
         }
@@ -997,11 +1003,31 @@ impl HPresolve {
             self.changed_col_flag[c] = false;
         }
         checked!(self.check_limits(stack));
-        checked!(self.fast_presolve_loop(stack));
+        let mut parallel_calls = 0;
+        loop {
+            checked!(self.fast_presolve_loop(stack));
+            if self.num_deleted_rows == self.model().num_row_ || self.num_deleted_cols == self.model().num_col_ {
+                break;
+            }
+            let before = self.num_deleted_cols;
+            if self.allow_rule_[kPresolveRuleAggregator as usize] {
+                checked!(self.aggregator(stack));
+                if self.num_deleted_cols != before {
+                    continue;
+                }
+            }
+            if self.allow_rule_[kPresolveRuleParallelRowsAndCols as usize] && parallel_calls < 5 {
+                checked!(self.detect_parallel_rows_and_cols(stack));
+                parallel_calls += 1;
+            }
+            if self.num_deleted_cols == before {
+                break;
+            }
+        }
         self.scale_mip(stack)
     }
 
-    fn remove_row_singletons(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+    pub(super) fn remove_row_singletons(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let mut i = 0;
         while i < self.singleton_rows.len() {
             let r = self.singleton_rows[i] as usize;
@@ -1093,7 +1119,7 @@ impl HPresolve {
             self.unlink(p);
         }
     }
-    fn row_presolve(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
+    pub(super) fn row_presolve(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
         let row = r as HighsInt;
         let lo = self.implied_row_bounds.get_sum_lower(row, 0.0);
         let hi = self.implied_row_bounds.get_sum_upper(row, 0.0);
@@ -1231,7 +1257,7 @@ impl HPresolve {
         self.check_limits(stack)
     }
 
-    fn col_bounds_from_row(&self, p: usize) -> (f64, f64) {
+    pub(super) fn col_bounds_from_row(&self, p: usize) -> (f64, f64) {
         let (row, col, val) = (self.a_row[p], self.a_col[p], self.a_value[p]);
         let mut lo = -kHighsInf;
         let mut hi = kHighsInf;
@@ -1312,8 +1338,7 @@ impl HPresolve {
 
     fn singleton_col(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
         let p = self.colhead[c] as usize;
-        let (row, val) = (self.a_row[p], self.a_value[p]);
-        let r = row as usize;
+        let r = self.a_row[p] as usize;
         if self.rowsize[r] == 1 {
             checked!(self.row_presolve(stack, r));
             return if self.col_deleted[c] {
@@ -1331,33 +1356,8 @@ impl HPresolve {
         if self.model().integrality_[c] == HighsVarType::kInteger {
             return Result::kOk;
         }
-        let lp = self.model();
-        let (lower, upper) = (lp.row_lower_[r], lp.row_upper_[r]);
-        let (lo, hi) = if self.mipsolver.is_null() || !stack.is_cut_row(row) {
-            self.col_bounds_from_row(p)
-        } else {
-            (-kHighsInf, kHighsInf)
-        };
-        if self.allow_rule_[kPresolveRuleFreeColSubstitution as usize]
-            && lo >= lp.col_lower_[c] - self.primal_feastol
-            && hi <= lp.col_upper_[c] + self.primal_feastol
-        {
-            // With a single coefficient the residual dual activity is zero.
-            let dual = (HighsCDouble::from(lp.col_cost_[c]) / val).to_f64();
-            // SAFETY: options remain live throughout presolve.
-            let tol = unsafe { (*self.options).dual_feasibility_tolerance };
-            let side = if lower == upper {
-                Some((upper, RowType::kEq))
-            } else if dual.abs() * kHighsTiny > tol {
-                None
-            } else if upper != kHighsInf && dual <= tol {
-                Some((upper, RowType::kLeq))
-            } else if lower != -kHighsInf && dual >= -tol {
-                Some((lower, RowType::kGeq))
-            } else {
-                None
-            };
-            if let Some((rhs, kind)) = side {
+        if self.allow_rule_[kPresolveRuleFreeColSubstitution as usize] {
+            if let Some((rhs, kind)) = self.aggregation_side(r, c, self.implied_bounds(stack, c)) {
                 let on = self.start_rule(kPresolveRuleFreeColSubstitution);
                 self.substitute_free_col(stack, r, c, rhs, kind);
                 self.stop_rule(kPresolveRuleFreeColSubstitution, on);
@@ -1370,7 +1370,7 @@ impl HPresolve {
         Result::kOk
     }
 
-    fn col_presolve(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
+    pub(super) fn col_presolve(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
         let col = c as HighsInt;
         let (lo, hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
         let mut cost = self.model().col_cost_[c];
