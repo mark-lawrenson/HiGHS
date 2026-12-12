@@ -330,7 +330,7 @@ impl HPresolve {
             self.changed_row_flag[r] = true;
         }
     }
-    fn add_to_matrix(&mut self, row: HighsInt, col: HighsInt, val: f64) {
+    pub(super) fn add_to_matrix(&mut self, row: HighsInt, col: HighsInt, val: f64) {
         let (r, c) = (row as usize, col as usize);
         let root = highs_splay(&col, self.rowroot[r], &mut self.ar_left, &mut self.ar_right, |i| {
             self.a_col[i as usize]
@@ -727,9 +727,6 @@ impl HPresolve {
                 | HighsPresolveStatus::kMatrixValueError
         )
     }
-    pub fn normalise_clique_rows(&mut self, stack: &mut HighsPostsolveStack) -> Result {
-        todo!()
-    }
     pub fn presolve_test_substitute(
         &mut self,
         stack: &mut HighsPostsolveStack,
@@ -860,25 +857,10 @@ impl HPresolve {
             if scale == 1.0 {
                 continue;
             }
-            // SAFETY: LP and options outlive the matrix being scaled.
-            let (lp, small) = unsafe { (&mut *self.model, (*self.options).small_matrix_value) };
-            if lp.row_upper_[r] == kHighsInf {
+            if self.model().row_upper_[r] == kHighsInf {
                 scale = -scale;
             }
-            lp.row_upper_[r] *= scale;
-            lp.row_lower_[r] *= scale;
-            for &p in &positions {
-                self.a_value[p] *= scale;
-            }
-            self.implied_row_bounds.sum_scaled(r as HighsInt, scale);
-            if scale < 0.0 {
-                std::mem::swap(&mut lp.row_lower_[r], &mut lp.row_upper_[r]);
-            }
-            for p in positions {
-                if self.a_value[p].abs() <= small {
-                    self.unlink(p);
-                }
-            }
+            self.scale_stored_row(r, positions, scale, false);
         }
         for c in 0..self.colsize.len() {
             if self.col_deleted[c] || self.colsize[c] < 1 || self.model().integrality_[c] != HighsVarType::kContinuous {
@@ -891,6 +873,29 @@ impl HPresolve {
             }
         }
         Result::kOk
+    }
+
+    pub(super) fn scale_stored_row(&mut self, r: usize, positions: Vec<usize>, scale: f64, integral: bool) {
+        // SAFETY: LP and options outlive the matrix being scaled.
+        let (lp, small) = unsafe { (&mut *self.model, (*self.options).small_matrix_value) };
+        lp.row_upper_[r] *= scale;
+        lp.row_lower_[r] *= scale;
+        for &p in &positions {
+            self.a_value[p] *= scale;
+        }
+        self.implied_row_bounds.sum_scaled(r as HighsInt, scale);
+        if scale < 0.0 {
+            std::mem::swap(&mut lp.row_lower_[r], &mut lp.row_upper_[r]);
+        }
+        for p in positions {
+            if self.a_value[p].abs() <= small {
+                self.unlink(p);
+            }
+        }
+        if integral {
+            lp.row_upper_[r] = (lp.row_upper_[r] + self.primal_feastol).floor();
+            lp.row_lower_[r] = (lp.row_lower_[r] - self.primal_feastol).ceil();
+        }
     }
 
     pub(super) fn check_limits(&self, stack: &HighsPostsolveStack) -> Result {
