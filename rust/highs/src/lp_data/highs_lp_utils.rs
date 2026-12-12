@@ -59,6 +59,8 @@ pub fn assess_lp(lp: &mut HighsLp, options: &HighsOptions) -> HighsStatus {
         return HighsStatus::kError;
     }
     let mut return_status = lp.trim_dimensions(log_options);
+    let col_names = (!lp.col_names_.is_empty()).then_some(lp.col_names_.as_slice());
+    let row_names = (!lp.row_names_.is_empty()).then_some(lp.row_names_.as_slice());
 
     let mut call_status;
     if lp.num_col_ != 0 {
@@ -92,7 +94,7 @@ pub fn assess_lp(lp: &mut HighsLp, options: &HighsOptions) -> HighsStatus {
             &mut lp.col_upper_,
             options.infinite_bound,
             integrality,
-            Some(&lp.col_names_[..]),
+            col_names,
         );
         return_status = interpret_call_status(log_options, call_status, return_status, "assessBounds");
         if return_status == HighsStatus::kError {
@@ -115,7 +117,7 @@ pub fn assess_lp(lp: &mut HighsLp, options: &HighsOptions) -> HighsStatus {
             &mut lp.row_upper_,
             options.infinite_bound,
             None,
-            Some(&lp.row_names_[..]),
+            row_names,
         );
         return_status = interpret_call_status(log_options, call_status, return_status, "assessBounds");
         if return_status == HighsStatus::kError {
@@ -138,8 +140,8 @@ pub fn assess_lp(lp: &mut HighsLp, options: &HighsOptions) -> HighsStatus {
         options.small_matrix_value,
         options.large_matrix_value,
         sum_duplicates,
-        Some(&lp.col_names_[..]),
-        Some(&lp.row_names_[..]),
+        col_names,
+        row_names,
     );
     return_status = interpret_call_status(log_options, call_status, return_status, "assessMatrix");
     if return_status == HighsStatus::kError {
