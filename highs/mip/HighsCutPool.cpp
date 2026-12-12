@@ -18,18 +18,6 @@
 #include "util/HighsCDouble.h"
 #include "util/HighsHash.h"
 
-static uint64_t compute_cut_hash(const HighsInt* Rindex, const double* Rvalue,
-                                 double maxabscoef, const HighsInt Rlen) {
-  std::vector<uint32_t> valueHashCodes(Rlen);
-
-  double scale = 1.0 / maxabscoef;
-  for (HighsInt i = 0; i < Rlen; ++i)
-    valueHashCodes[i] = HighsHashHelpers::double_hash_code(scale * Rvalue[i]);
-
-  return HighsHashHelpers::vector_hash(Rindex, Rlen) ^
-         (HighsHashHelpers::vector_hash(valueHashCodes.data(), Rlen) >> 32);
-}
-
 #if 0
 static void printCut(const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen,
                      double rhs) {
@@ -277,9 +265,6 @@ void HighsCutPool::separate(const std::vector<double>& sol,
       if (thread_safe) continue;
       ++ages_[i];
       if (ages_[i] >= agelim) {
-        uint64_t h = compute_cut_hash(&ARindex[start], &ARvalue[start],
-                                      maxabscoef_[i], end - start);
-
         for (HighsDomain::CutpoolPropagation* propagationdomain :
              propagationDomains)
           propagationdomain->cutDeleted(i);
@@ -294,7 +279,7 @@ void HighsCutPool::separate(const std::vector<double>& sol,
         rhs_[i] = kHighsInf;
         ageResetWhileLocked_[i].store(0, std::memory_order_relaxed);
         hasSynced_[i] = false;
-        auto range = hashToCutMap.equal_range(h);
+        auto range = hashToCutMap.equal_range(cutHashes_[i]);
 
         for (auto it = range.first; it != range.second; ++it) {
           if (it->second == i) {
@@ -522,11 +507,15 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
       sortBuffer.begin(), sortBuffer.end(),
       [](const std::pair<HighsInt, double>& a,
          const std::pair<HighsInt, double>& b) { return a.first < b.first; });
+  valueHashCodes.resize(Rlen);
+  double scale = 1.0 / maxabscoef;
   for (HighsInt i = 0; i != Rlen; ++i) {
     Rindex[i] = sortBuffer[i].first;
     Rvalue[i] = sortBuffer[i].second;
+    valueHashCodes[i] = HighsHashHelpers::double_hash_code(scale * Rvalue[i]);
   }
-  uint64_t h = compute_cut_hash(Rindex, Rvalue, maxabscoef, Rlen);
+  uint64_t h = HighsHashHelpers::vector_hash(Rindex, Rlen) ^
+               (HighsHashHelpers::vector_hash(valueHashCodes.data(), Rlen) >> 32);
   double normalization = 1.0 / double(sqrt(norm));
 
   // Warning: This global duplicate check assumes the global pool doesn't
@@ -607,6 +596,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     rownormalization_.resize(rowindex + 1);
     maxabscoef_.resize(rowindex + 1);
     rowintegral.resize(rowindex + 1);
+    cutHashes_.resize(rowindex + 1);
   }
 
   // set the right hand side and reset the age
@@ -622,6 +612,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
 
   rownormalization_[rowindex] = normalization;
   maxabscoef_[rowindex] = maxabscoef;
+  cutHashes_[rowindex] = h;
 
   // printf("density: %.2f%%\n", 100.0 * Rlen / (double)matrix_.numCols());
   for (HighsDomain::CutpoolPropagation* propagationdomain : propagationDomains)
