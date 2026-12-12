@@ -29,7 +29,8 @@ area_of() {
 
 out=target/progress.txt
 mkdir -p target
-cargo nextest run --release --test check --no-fail-fast --run-ignored all --color never 2>&1 |
+# The final summary would print each failed test a second time.
+cargo nextest run --release --test check --no-fail-fast --run-ignored all --color never --final-status-level none 2>&1 |
     grep -E '^ +(PASS|FAIL|SIGSEGV|SIGABRT|SIGKILL|SIGILL|SIGBUS|TIMEOUT|ABORT|LEAK)' |
     sed -E 's/^ +([A-Z]+) +\[[^]]*\] +(\([^)]*\) +)?[^ ]+ +([^ ]+).*/\1 \3/' | sort -k2 >"$out"
 cargo nextest list --release --test check --run-ignored all --color never --message-format oneline 2>/dev/null |
