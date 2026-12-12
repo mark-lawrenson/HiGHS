@@ -75,12 +75,199 @@ impl crate::lp_data::h_struct::HighsProfiling {
 use crate::highs_api::highs::Highs;
 use crate::io::highs_io::{c_format_g, highs_int_to_plural, highs_log_dev, highs_log_user};
 use crate::lp_data::h_const::*;
-use crate::lp_data::h_struct::{HighsBasis, HighsUserScaleData};
+use crate::lp_data::h_struct::{HighsBasis, HighsIllConditioning, HighsIllConditioningRecord, HighsUserScaleData};
 use crate::lp_data::highs_iis::*;
 use crate::lp_data::highs_status::HighsStatus;
 use crate::util::highs_int::HighsInt;
 
 impl Highs {
+    pub(crate) fn compute_ill_conditioning(&mut self, ill: &mut HighsIllConditioning, constraint: bool,
+                                          method: HighsInt, bound: f64) -> HighsStatus {
+        ill.record.clear();
+        let mut conditioning = Highs::new();
+        conditioning.set_option_value("output_flag", false);
+        let mut basic = Vec::new();
+        self.form_ill_conditioning_lp(&mut conditioning.model_.lp_, &mut basic, constraint, method, bound);
+        let status = conditioning.run();
+        let model_status = conditioning.model_status_;
+        let view = if constraint { "Constraint" } else { "Column" };
+        let log = |s: &str| highs_log_user(&self.options_.log_options, HighsLogType::kInfo, s);
+        if status != HighsStatus::kOk || (method == 0 && model_status != HighsModelStatus::kOptimal)
+            || (method == 1 && !matches!(model_status, HighsModelStatus::kOptimal | HighsModelStatus::kInfeasible)) {
+            log(&format!("\n{view} view ill-conditioning analysis has failed\n"));
+            return HighsStatus::kError;
+        }
+        if method == 1 && model_status == HighsModelStatus::kInfeasible {
+            log(&format!("\n{view} view ill-conditioning bound of {} is insufficient for analysis: try {}\n",
+                c_format_g(bound, 6), c_format_g(10. * bound, 6)));
+            return HighsStatus::kOk;
+        }
+        let lp = &self.model_.lp_;
+        let y = &conditioning.solution_.col_value[..lp.num_row_ as usize];
+        let norm: f64 = y.iter().map(|v| v.abs()).sum();
+        debug_assert!(norm > 0.);
+        let measure = if method == 0 { conditioning.info_.objective_function_value }
+            else { conditioning.solution_.row_value[conditioning.get_num_row() as usize - 1] } / norm;
+        log(&format!("\n{view} view ill-conditioning analysis: 1-norm distance of basis matrix from singularity is estimated to be {}\n",
+            c_format_g(measure, 6)));
+        let mut abs_list = Vec::new();
+        for (i, v) in y.iter().enumerate() {
+            let abs_multiplier = v.abs() / norm;
+            if abs_multiplier > 1e-6 { abs_list.push((abs_multiplier, i)); }
+        }
+        crate::util::std_algo::sort(&mut abs_list);
+        for &(_, i) in abs_list.iter().rev() {
+            ill.record.push(HighsIllConditioningRecord { index: i as HighsInt, multiplier: y[i] / norm });
+        }
+        let row_name = |r: usize| if lp.row_names_.len() == lp.num_row_ as usize { lp.row_names_[r].clone() } else { format!("R{r}") };
+        let col_name = |c: usize| if lp.col_names_.len() == lp.num_col_ as usize { lp.col_names_[c].clone() } else { format!("C{c}") };
+        let coefficient = |v: f64, first: bool| {
+            if v.abs() < 1e-8 { return "+ 0".to_string(); }
+            let sign = match (v < 0., first) { (true, true) => "-", (true, false) => "- ", (false, true) => "", (false, false) => "+ " };
+            if (v.abs() - 1.).abs() < 1e-8 { sign.to_string() } else { format!("{sign}{} ", c_format_g(v.abs(), 6)) }
+        };
+        let matrix = &lp.a_matrix_;
+        let mut index = vec![0; lp.num_col_ as usize];
+        let mut value = vec![0.; index.len()];
+        for record in &ill.record {
+            let r = record.index as usize;
+            let mut line = format!("(Mu={})", c_format_g(record.multiplier, 6));
+            if constraint {
+                let mut nz = 0;
+                matrix.get_row(record.index, &mut nz, &mut index, &mut value);
+                line += &format!("{}: ", row_name(r));
+                let (lo, hi) = (lp.row_lower_[r], lp.row_upper_[r]);
+                if lo > -kHighsInf && lo != hi { line += &format!("{} <= ", c_format_g(lo, 6)); }
+                for k in 0..nz as usize {
+                    line += &coefficient(value[k], k == 0);
+                    line += &format!("{} ", col_name(index[k] as usize));
+                    if line.len() > 72 && k + 1 < nz as usize {
+                        log(&format!("{line}\n"));
+                        line = "  ".into();
+                    }
+                }
+                if hi < kHighsInf {
+                    line += if lo == hi { "= " } else { "<= " };
+                    line += &c_format_g(hi, 6);
+                }
+            } else if basic[r] < lp.num_col_ {
+                let c = basic[r] as usize;
+                line += &format!("{}: ", col_name(c));
+                let start = matrix.start_[c] as usize;
+                let end = matrix.start_[c + 1] as usize;
+                for k in start..end {
+                    if k > start && line != "  " { line += " | "; }
+                    line += &coefficient(matrix.value_[k], true);
+                    line += &row_name(matrix.index_[k] as usize);
+                    if line.len() > 72 && k + 1 < end {
+                        log(&format!("{line} | \n"));
+                        line = "  ".into();
+                    }
+                }
+            } else {
+                line += &format!("Slack_{}: ", row_name((basic[r] - lp.num_col_) as usize));
+            }
+            log(&format!("{line}\n"));
+        }
+        HighsStatus::kOk
+    }
+
+    // formIllConditioningLp0 and formIllConditioningLp1 share the basis block.
+    fn form_ill_conditioning_lp(&mut self, lp: &mut crate::lp_data::highs_lp::HighsLp, basic: &mut Vec<HighsInt>,
+                                constraint: bool, method: HighsInt, bound: f64) {
+        let original = &mut self.model_.lp_;
+        let n = original.num_row_;
+        let normalization = if method == 0 { n } else { 3 * n };
+        lp.row_lower_ = vec![0.; normalization as usize];
+        lp.row_lower_.push(1.);
+        lp.row_upper_ = lp.row_lower_.clone();
+        if method != 0 {
+            debug_assert!(bound > 0.);
+            lp.row_lower_.push(-kHighsInf);
+            lp.row_upper_.push(bound);
+        }
+        let a = &mut original.a_matrix_;
+        a.ensure_colwise();
+        let m = &mut lp.a_matrix_;
+        for col in 0..original.num_col_ + n {
+            if col < original.num_col_ {
+                let c = col as usize;
+                if self.basis_.col_status[c] != HighsBasisStatus::kBasic { continue; }
+                let range = a.start_[c] as usize..a.start_[c + 1] as usize;
+                m.index_.extend_from_slice(&a.index_[range.clone()]);
+                m.value_.extend_from_slice(&a.value_[range]);
+            } else {
+                let row = col - original.num_col_;
+                if self.basis_.row_status[row as usize] != HighsBasisStatus::kBasic { continue; }
+                m.index_.push(row);
+                m.value_.push(-1.);
+            }
+            let k = basic.len() as HighsInt;
+            basic.push(col);
+            if method != 0 { lp.col_names_.push(format!("y_{k}")); }
+            lp.col_cost_.push(0.);
+            lp.col_lower_.push(-kHighsInf);
+            lp.col_upper_.push(kHighsInf);
+            if !constraint {
+                if method != 0 {
+                    m.index_.push(n + k);
+                    m.value_.push(1.);
+                }
+                m.index_.push(normalization);
+                m.value_.push(1.);
+            }
+            m.start_.push(m.index_.len() as HighsInt);
+        }
+        debug_assert_eq!(basic.len(), n as usize);
+        if constraint {
+            if method != 0 {
+                for i in 0..n {
+                    m.index_.push(i);
+                    m.value_.push(1.);
+                    m.start_.push(m.index_.len() as HighsInt);
+                }
+                m.start_.resize(3 * n as usize + 1, m.index_.len() as HighsInt);
+            }
+            m.index_.extend(0..n);
+            m.value_.resize(m.index_.len(), 1.);
+            m.start_.push(m.index_.len() as HighsInt);
+            m.num_row_ = n;
+            m.num_col_ = normalization + 1;
+            m.ensure_rowwise();
+            m.format_ = MatrixFormat::kColwise;
+        }
+        if method != 0 {
+            for (offset, names) in [(n, ["u", "w"]), (0, ["s", "t"])] {
+                for i in 0..n {
+                    for (name, sign) in names.into_iter().zip([-1., 1.]) {
+                        lp.col_names_.push(format!("{name}_{i}"));
+                        lp.col_cost_.push(0.);
+                        lp.col_lower_.push(0.);
+                        lp.col_upper_.push(kHighsInf);
+                        m.index_.extend([offset + i, if offset == n { 2 * n + i } else { 3 * n + 1 }]);
+                        m.value_.extend([sign, 1.]);
+                        m.start_.push(m.index_.len() as HighsInt);
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            for (name, sign) in [("IfsPlus", -1.), ("IfsMinus", 1.)] {
+                if method != 0 { lp.col_names_.push(format!("{name}_{i}")); }
+                lp.col_cost_.push(1.);
+                lp.col_lower_.push(0.);
+                lp.col_upper_.push(kHighsInf);
+                m.index_.push(if method == 0 { i } else { 2 * n + i });
+                m.value_.push(if method == 0 { -sign } else { sign });
+                m.start_.push(m.index_.len() as HighsInt);
+            }
+        }
+        lp.num_col_ = lp.col_cost_.len() as HighsInt;
+        lp.num_row_ = lp.row_lower_.len() as HighsInt;
+        m.num_col_ = lp.num_col_;
+        m.num_row_ = lp.num_row_;
+    }
+
     pub(crate) fn get_iis_interface(&mut self) -> HighsStatus {
         use HighsModelStatus::*;
         let lp = &self.model_.lp_;

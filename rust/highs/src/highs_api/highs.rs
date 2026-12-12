@@ -2132,7 +2132,13 @@ impl Highs {
     }
 
     pub fn get_ill_conditioning(&mut self, ill_conditioning: &mut HighsIllConditioning, constraint: bool, method: HighsInt, ill_conditioning_bound: f64) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if !self.basis_.valid {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                "Cannot get ill-conditioning without a valid basis\n");
+            return HighsStatus::kError;
+        }
+        self.compute_ill_conditioning(ill_conditioning, constraint, method, ill_conditioning_bound)
     }
 
     pub fn get_objective_bound_scaling(&mut self, suggested_objective_scale: &mut HighsInt, suggested_bound_scale: &mut HighsInt) -> HighsStatus {
@@ -4763,7 +4769,11 @@ impl Highs {
     }
 
     pub fn initialize_extras(directory: &str, search_if_empty: bool) -> HighsStatus {
-        todo!()
+        if crate::highs_api::highs_external_api::HighsExternalApi::try_load(directory, search_if_empty) {
+            HighsStatus::kOk
+        } else {
+            HighsStatus::kError
+        }
     }
 
     pub fn initialize_profiling(&mut self, profiling: *mut HighsProfiling) {
