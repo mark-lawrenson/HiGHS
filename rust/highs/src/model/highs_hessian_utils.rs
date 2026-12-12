@@ -9,6 +9,10 @@ use crate::util::highs_int::HighsInt;
 use crate::util::highs_matrix_utils::assess_matrix;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 
+pub fn extract_triangular_hessian(options: &HighsOptions, hessian: &mut HighsHessian) -> HighsStatus {
+    todo!()
+}
+
 /// `assessHessian`
 pub fn assess_hessian(hessian: &mut HighsHessian, options: &HighsOptions, col_names: Option<&[String]>) -> HighsStatus {
     if hessian.is_oracle() {
