@@ -38,8 +38,8 @@ macro_rules! checked {
 #[derive(Default)]
 pub struct HPresolve {
     // SAFETY: the caller owns these objects and keeps them in place from set_input through run.
-    model: *mut HighsLp,
-    options: *const HighsOptions,
+    pub(super) model: *mut HighsLp,
+    pub(super) options: *const HighsOptions,
     timer: *mut HighsTimer,
     mipsolver: *mut HighsMipSolver,
     pub presolve_clique_table: HPresolveCliqueTable,
@@ -280,7 +280,7 @@ impl HPresolve {
             .add(self.a_row[p], self.a_col[p], self.a_value[p]);
     }
 
-    fn unlink(&mut self, p: usize) {
+    pub(super) fn unlink(&mut self, p: usize) {
         let (r, c) = (self.a_row[p] as usize, self.a_col[p] as usize);
         let (next, prev) = (self.a_next[p], self.a_prev[p]);
         if next != -1 {
@@ -885,7 +885,7 @@ impl HPresolve {
         Result::kOk
     }
 
-    fn check_limits(&self, stack: &HighsPostsolveStack) -> Result {
+    pub(super) fn check_limits(&self, stack: &HighsPostsolveStack) -> Result {
         let n = stack.num_reductions();
         // SAFETY: options and timer belong to the caller of run.
         let limit = unsafe { (*self.options).time_limit };
@@ -899,7 +899,7 @@ impl HPresolve {
         }
     }
 
-    fn start_rule(&mut self, rule: HighsInt) -> bool {
+    pub(super) fn start_rule(&mut self, rule: HighsInt) -> bool {
         let on = self.analysis_.logging_on_;
         if on {
             self.analysis_
@@ -907,7 +907,7 @@ impl HPresolve {
         }
         on
     }
-    fn stop_rule(&mut self, rule: HighsInt, on: bool) {
+    pub(super) fn stop_rule(&mut self, rule: HighsInt, on: bool) {
         self.analysis_.logging_on_ = on;
         if on {
             self.analysis_
@@ -1054,10 +1054,10 @@ impl HPresolve {
         Result::kOk
     }
 
-    fn get_column_vector(&self, c: usize) -> HighsTripletListSlice {
+    pub(super) fn get_column_vector(&self, c: usize) -> HighsTripletListSlice {
         HighsTripletListSlice::new(&self.a_row, &self.a_value, &self.a_next, self.colhead[c])
     }
-    fn get_row_positions(&self, r: usize) -> Vec<usize> {
+    pub(super) fn get_row_positions(&self, r: usize) -> Vec<usize> {
         let mut it = HighsTripletTreeSliceInOrder::new(
             &self.a_col,
             &self.a_value,
@@ -1071,7 +1071,7 @@ impl HPresolve {
         }
         positions
     }
-    fn remove_row(&mut self, r: usize) {
+    pub(super) fn remove_row(&mut self, r: usize) {
         self.equations.remove(&(self.rowsize[r], r));
         self.changed_row_flag[r] = true;
         self.row_deleted[r] = true;
@@ -1239,6 +1239,86 @@ impl HPresolve {
         Result::kOk
     }
 
+    fn singleton_col(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
+        let p = self.colhead[c] as usize;
+        let (row, col, val) = (self.a_row[p], c as HighsInt, self.a_value[p]);
+        let r = row as usize;
+        if self.rowsize[r] == 1 {
+            checked!(self.row_presolve(stack, r));
+            return if self.col_deleted[c] {
+                Result::kOk
+            } else {
+                self.col_presolve(stack, c)
+            };
+        }
+        if self.model().integrality_[c] == HighsVarType::kInteger {
+            return Result::kOk;
+        }
+        let lp = self.model();
+        let (lower, upper) = (lp.row_lower_[r], lp.row_upper_[r]);
+        let mut lo = -kHighsInf;
+        let mut hi = kHighsInf;
+        if self.mipsolver.is_null() || !stack.is_cut_row(row) {
+            for dir in [1., -1.] {
+                let (side, residual) = if dir > 0. {
+                    (
+                        upper,
+                        self.implied_row_bounds
+                            .get_residual_sum_lower_orig(row, col, val, -1, 0., 0.),
+                    )
+                } else {
+                    (
+                        lower,
+                        self.implied_row_bounds
+                            .get_residual_sum_upper_orig(row, col, val, -1, 0., 0.),
+                    )
+                };
+                if dir * side == kHighsInf || dir * residual <= -kHighsInf {
+                    continue;
+                }
+                let bound = ((HighsCDouble::from(side) - residual) / val).to_f64();
+                if bound.abs() * kHighsTiny > self.primal_feastol {
+                    continue;
+                }
+                if dir * val > 0. {
+                    hi = bound;
+                } else {
+                    lo = bound;
+                }
+            }
+        }
+        if self.allow_rule_[kPresolveRuleFreeColSubstitution as usize]
+            && lo >= lp.col_lower_[c] - self.primal_feastol
+            && hi <= lp.col_upper_[c] + self.primal_feastol
+        {
+            // With a single coefficient the residual dual activity is zero.
+            let dual = (HighsCDouble::from(lp.col_cost_[c]) / val).to_f64();
+            // SAFETY: options remain live throughout presolve.
+            let tol = unsafe { (*self.options).dual_feasibility_tolerance };
+            let side = if lower == upper {
+                Some((upper, RowType::kEq))
+            } else if dual.abs() * kHighsTiny > tol {
+                None
+            } else if upper != kHighsInf && dual <= tol {
+                Some((upper, RowType::kLeq))
+            } else if lower != -kHighsInf && dual >= -tol {
+                Some((lower, RowType::kGeq))
+            } else {
+                None
+            };
+            if let Some((rhs, kind)) = side {
+                let on = self.start_rule(kPresolveRuleFreeColSubstitution);
+                self.substitute_free_col(stack, r, c, rhs, kind);
+                self.stop_rule(kPresolveRuleFreeColSubstitution, on);
+                return self.check_limits(stack);
+            }
+        }
+        if self.allow_rule_[kPresolveRuleZeroCostSingleton as usize] {
+            return self.zero_cost_singleton(stack, c);
+        }
+        Result::kOk
+    }
+
     fn col_presolve(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
         let col = c as HighsInt;
         let (lo, hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
@@ -1255,6 +1335,9 @@ impl HPresolve {
             checked!(self.remove_fixed_col(c, lo));
             self.stop_rule(kPresolveRuleFixedCol, on);
             return self.check_limits(stack);
+        }
+        if self.colsize[c] == 1 {
+            return self.singleton_col(stack, c);
         }
         if self.colsize[c] != 0 {
             return Result::kOk;
@@ -1286,7 +1369,7 @@ impl HPresolve {
         self.check_limits(stack)
     }
 
-    fn mark_col_deleted(&mut self, c: usize) {
+    pub(super) fn mark_col_deleted(&mut self, c: usize) {
         self.changed_col_flag[c] = true;
         self.col_deleted[c] = true;
         self.num_deleted_cols += 1;
