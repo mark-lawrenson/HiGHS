@@ -314,6 +314,224 @@ pub fn analyse_vector_values_int(
 ) {
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct HighsValueDistribution {
+    pub distribution_name_: String,
+    pub value_name_: String,
+    pub num_count_: HighsInt,
+    pub num_zero_: HighsInt,
+    pub num_one_: HighsInt,
+    pub min_value_: f64,
+    pub max_value_: f64,
+    pub limit_: Vec<f64>,
+    pub count_: Vec<HighsInt>,
+    pub sum_count_: HighsInt,
+}
+
+pub fn initialise_value_distribution(
+    distribution_name: &str, value_name: &str, min: f64, max: f64, base: f64, d: &mut HighsValueDistribution,
+) -> bool {
+    debug_assert!(min > 0.0 && max > 0.0 && base > 1.0);
+    d.distribution_name_ = distribution_name.into();
+    d.value_name_ = value_name.into();
+    if min <= 0.0 || max < min || (min != max && base <= 0.0) {
+        return false;
+    }
+    let n = if min == max { 1 } else { ((max / min).ln() / base.ln() + 1.0) as usize };
+    d.count_ = vec![0; n + 1];
+    d.limit_ = vec![min; n];
+    for i in 1..n {
+        d.limit_[i] = base * d.limit_[i - 1];
+    }
+    d.num_count_ = n as HighsInt;
+    d.num_zero_ = 0;
+    d.num_one_ = 0;
+    d.min_value_ = crate::lp_data::h_const::kHighsInf;
+    d.max_value_ = 0.0;
+    d.sum_count_ = 0;
+    true
+}
+
+pub fn update_value_distribution(value: f64, d: &mut HighsValueDistribution) -> bool {
+    if d.num_count_ < 0 {
+        return false;
+    }
+    d.sum_count_ += 1;
+    let v = value.abs();
+    d.min_value_ = if d.min_value_ < v { d.min_value_ } else { v };
+    d.max_value_ = if v < d.max_value_ { d.max_value_ } else { v };
+    if v == 0.0 {
+        d.num_zero_ += 1;
+    } else if v == 1.0 {
+        d.num_one_ += 1;
+    } else {
+        let i = d.limit_.iter().position(|&limit| v < limit).unwrap_or(d.num_count_ as usize);
+        d.count_[i] += 1;
+    }
+    true
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HighsScatterData {
+    pub max_num_point_: HighsInt,
+    pub num_point_: HighsInt,
+    pub last_point_: HighsInt,
+    pub value0_: Vec<f64>,
+    pub value1_: Vec<f64>,
+    pub have_regression_coeff_: bool,
+    pub linear_coeff0_: f64,
+    pub linear_coeff1_: f64,
+    pub linear_regression_error_: f64,
+    pub log_coeff0_: f64,
+    pub log_coeff1_: f64,
+    pub log_regression_error_: f64,
+    pub num_error_comparison_: HighsInt,
+    pub num_awful_linear_: HighsInt,
+    pub num_awful_log_: HighsInt,
+    pub num_bad_linear_: HighsInt,
+    pub num_bad_log_: HighsInt,
+    pub num_fair_linear_: HighsInt,
+    pub num_fair_log_: HighsInt,
+    pub num_better_linear_: HighsInt,
+    pub num_better_log_: HighsInt,
+}
+
+pub fn initialise_scatter_data(max_num_point: HighsInt, d: &mut HighsScatterData) -> bool {
+    if max_num_point < 1 {
+        return false;
+    }
+    d.max_num_point_ = max_num_point;
+    d.num_point_ = 0;
+    d.last_point_ = -1;
+    d.value0_.resize(max_num_point as usize, 0.0);
+    d.value1_.resize(max_num_point as usize, 0.0);
+    d.have_regression_coeff_ = false;
+    d.num_error_comparison_ = 0;
+    d.num_awful_linear_ = 0;
+    d.num_awful_log_ = 0;
+    d.num_bad_linear_ = 0;
+    d.num_bad_log_ = 0;
+    d.num_fair_linear_ = 0;
+    d.num_fair_log_ = 0;
+    d.num_better_linear_ = 0;
+    d.num_better_log_ = 0;
+    true
+}
+
+pub fn update_scatter_data(value0: f64, value1: f64, d: &mut HighsScatterData) -> bool {
+    if value0 <= 0.0 || value1 <= 0.0 {
+        return false;
+    }
+    d.num_point_ += 1;
+    d.last_point_ += 1;
+    if d.last_point_ == d.max_num_point_ {
+        d.last_point_ = 0;
+    }
+    d.value0_[d.last_point_ as usize] = value0;
+    d.value1_[d.last_point_ as usize] = value1;
+    true
+}
+
+pub fn regress_scatter_data(d: &mut HighsScatterData) -> bool {
+    if d.num_point_ < 5 {
+        return true;
+    }
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+    let (mut lx, mut ly, mut lxx, mut lxy) = (0.0, 0.0, 0.0, 0.0);
+    let n = d.num_point_.min(d.max_num_point_) as usize;
+    let last = d.last_point_ as usize;
+    // The C++ sums the newest point first, then wraps around the buffer.
+    for i in (last..n).chain(0..last) {
+        let x = d.value0_[i];
+        let y = d.value1_[i];
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+        let log_x = x.ln();
+        let log_y = y.ln();
+        lx += log_x;
+        ly += log_y;
+        lxx += log_x * log_x;
+        lxy += log_x * log_y;
+    }
+    let n = n as f64;
+    let det = n * sxx - sx * sx;
+    if det.abs() < 1e-8 {
+        return true;
+    }
+    d.linear_coeff0_ = (sxx * sy - sx * sxy) / det;
+    d.linear_coeff1_ = (-sx * sy + n * sxy) / det;
+    let det = n * lxx - lx * lx;
+    if det.abs() < 1e-8 {
+        return true;
+    }
+    d.log_coeff0_ = ((lxx * ly - lx * lxy) / det).exp();
+    d.log_coeff1_ = (-lx * ly + n * lxy) / det;
+    d.have_regression_coeff_ = true;
+    if d.num_point_ < d.max_num_point_ {
+        return true;
+    }
+    d.num_error_comparison_ += 1;
+    compute_scatter_data_regression_error(d, false);
+    let linear = d.linear_regression_error_;
+    let log = d.log_regression_error_;
+    d.num_awful_linear_ += (linear > 2.0) as HighsInt;
+    d.num_awful_log_ += (log > 2.0) as HighsInt;
+    d.num_bad_linear_ += (linear > 0.2) as HighsInt;
+    d.num_bad_log_ += (log > 0.2) as HighsInt;
+    d.num_fair_linear_ += (linear > 0.02) as HighsInt;
+    d.num_fair_log_ += (log > 0.02) as HighsInt;
+    d.num_better_linear_ += (linear < log) as HighsInt;
+    d.num_better_log_ += (linear > log) as HighsInt;
+    true
+}
+
+pub fn predict_from_scatter_data(d: &HighsScatterData, x: f64, prediction: &mut f64, log_regression: bool) -> bool {
+    if !d.have_regression_coeff_ {
+        return false;
+    }
+    *prediction = if log_regression {
+        d.log_coeff0_ * x.powf(d.log_coeff1_)
+    } else {
+        d.linear_coeff0_ + d.linear_coeff1_ * x
+    };
+    true
+}
+
+pub fn compute_scatter_data_regression_error(d: &mut HighsScatterData, print: bool) -> bool {
+    use crate::io::highs_io::c_format_g;
+    if !d.have_regression_coeff_ || d.num_point_ < d.max_num_point_ {
+        return false;
+    }
+    for (name, log) in [("Log", true), ("Linear", false)] {
+        let mut sum = 0.0;
+        if print {
+            println!("{name} regression\nPoint     Value0     Value1 PredValue1      Error");
+        }
+        for i in 0..d.max_num_point_ as usize {
+            let x = d.value0_[i];
+            let y = d.value1_[i];
+            let mut prediction = 0.0;
+            predict_from_scatter_data(d, x, &mut prediction, log);
+            let error = (prediction - y).abs();
+            if print {
+                println!("{i:5} {:>10} {:>10} {:>10} {:>10}", c_format_g(x, 4), c_format_g(y, 4), c_format_g(prediction, 4), c_format_g(error, 4));
+            }
+            sum += error;
+        }
+        if print {
+            println!("{:>49}", c_format_g(sum, 4));
+        }
+        if log {
+            d.log_regression_error_ = sum;
+        } else {
+            d.linear_regression_error_ = sum;
+        }
+    }
+    true
+}
+
 pub fn double_percentage(of: HighsInt, in_: HighsInt) -> f64 {
     ((100.0 * of as f64) / in_ as f64)
 }
