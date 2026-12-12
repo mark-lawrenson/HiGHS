@@ -15,6 +15,27 @@ void runWriteReadCheckSolution(Highs& highs, const std::string& test_name,
 
 void runSetLpSolution(const std::string model);
 
+TEST_CASE("raw-tiny-primal", "[highs_check_solution]") {
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  const HighsInt col = 0;
+  const double coefficient = 3.2e8;
+  REQUIRE(h.addVar(0, kHighsInf) == HighsStatus::kOk);
+  REQUIRE(h.addRow(8e-6, 8e-6, 1, &col, &coefficient) == HighsStatus::kOk);
+  h.passColName(0, "x");
+  h.passRowName(0, "row");
+  REQUIRE(h.run() == HighsStatus::kOk);
+  const double x = h.getSolution().col_value[0];
+  REQUIRE(coefficient * x == Approx(8e-6));
+
+  const std::string file = "raw-tiny-primal.sol";
+  REQUIRE(h.writeSolution(file, kSolutionStyleRaw) == HighsStatus::kOk);
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  REQUIRE(h.readSolution(file) == HighsStatus::kOk);
+  std::remove(file.c_str());
+  REQUIRE(h.getSolution().col_value[0] == x);
+}
+
 TEST_CASE("check-solution", "[highs_check_solution]") {
   std::string test_name = Catch::getResultCapture().getCurrentTestName();
   std::string model = "";

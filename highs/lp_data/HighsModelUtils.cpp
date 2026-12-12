@@ -249,18 +249,18 @@ void writePrimalSolution(FILE* file, const HighsLogOptions& log_options,
                             sparse_or_partial_string.c_str());
   highsFprintfString(file, log_options, ss.str());
   for (HighsInt ix = 0; ix < lp.num_col_; ix++) {
-    if (sparse_or_partial && !primal_solution[ix]) continue;
-    auto val_string = highsDoubleToString(primal_solution[ix],
-                                          kHighsSolutionValueToStringTolerance);
+    const double value = primal_solution[ix];
+    if (sparse_or_partial && !value) continue;
     // Don't invent names locally: if none exist, then indicate this -
     // so that the (sparse/partial) solution line format remains "name
     // value (index)"
-    const std::string name = have_col_names ? lp.col_names_[ix] : "NoName";
-    ss.str(std::string());
-    ss << highsFormatToString("%-s %s", name.c_str(), val_string.data());
-    if (sparse_or_partial) ss << highsFormatToString(" %d", int(ix));
-    ss << "\n";
-    highsFprintfString(file, log_options, ss.str());
+    std::string line = have_col_names ? lp.col_names_[ix] : "NoName";
+    // Large row coefficients can amplify even tiny changes in column values.
+    if (sparse_or_partial)
+      line += highsFormatToString(" %.17g %d\n", value, int(ix));
+    else
+      line += value ? highsFormatToString(" %.17g\n", value) : " 0\n";
+    highsFprintfString(file, log_options, line);
   }
   fflush(file);
 }
