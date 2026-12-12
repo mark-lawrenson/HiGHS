@@ -5,6 +5,7 @@ use highs::highs_api::highs::Highs;
 use highs::io::highs_io::{highs_log_user, highs_print_string_as_heading, HighsLogOptions};
 use highs::lp_data::h_const::*;
 use highs::lp_data::h_struct::{HighsObjectiveSolution, HighsSolution};
+use highs::lp_data::highs_callback::HighsCallback;
 use highs::lp_data::highs_lp::HighsLp;
 use highs::lp_data::highs_lp_utils::highs_var_type_to_string;
 use highs::lp_data::highs_options::{
@@ -12,8 +13,12 @@ use highs::lp_data::highs_options::{
     kPresolveString, kSimplexString,
 };
 use highs::lp_data::highs_status::HighsStatus;
+use highs::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
 use highs::mip::highs_conflict_pool::HighsConflictPool;
+use highs::mip::highs_domain::Reason;
 use highs::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
+use highs::mip::highs_mip_solver::HighsMipSolver;
+use highs::mip::highs_mip_solver_data::HighsMipSolverData;
 use highs::util::highs_int::HighsInt;
 
 const DEV_RUN: bool = false;
@@ -1881,9 +1886,87 @@ fn issue_3118a() {
     Highs::reset_thread_scheduler(true);
 }
 
-// MIP-equality-clique-fixing: ported by mip-core by hand
-// MIP-equality-clique-fixing-to-zero: ported by mip-core by hand
-// MIP-clique-table-duplicate-size-two-cliques: ported by mip-core by hand
+// Keep the callback, options and original LP alive while the solver points at them.
+fn with_mip_solver<T>(lp: HighsLp, test: impl FnOnce(&mut HighsMipSolver) -> T) -> T {
+    let mut highs = Highs::new();
+    highs.set_option_value("output_flag", DEV_RUN);
+    highs.pass_model(lp.clone());
+    let mut callback = HighsCallback::new(&mut highs);
+    let solution = HighsSolution::default();
+    let mut solver = Box::new(HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &solution, false, 0));
+    let data = HighsMipSolverData::new(&mut *solver);
+    solver.set_mipdata(Some(data));
+    solver.mipdata_mut().feastol = 1e-6;
+    test(&mut solver)
+}
+
+fn equality_clique_fixing(val: HighsInt) {
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 5;
+    lp.num_row_ = 0;
+    lp.col_cost_ = vec![0.0; 5];
+    lp.col_lower_ = vec![0.0; 5];
+    lp.col_upper_ = vec![1.0; 5];
+    lp.integrality_ = vec![HighsVarType::kInteger; 5];
+    lp.a_matrix_.start_ = vec![0; 6];
+
+    with_mip_solver(lp, |solver| {
+        let data = solver.mipdata_mut();
+        data.setup_domain_propagation();
+        let domain = &mut data.domains[0];
+        let clique = [0, 1, 2, 3, 4].map(|col| CliqueVar::new(col, val));
+        data.cliquetable.do_add_clique(&clique, true, kHighsIInf);
+        // Removing the clique must first fix its last active variable.
+        for i in 0..4 {
+            domain.fix_col(i, (1 - val) as f64, Reason::unspecified());
+            data.cliquetable.vertex_infeasible(domain, i, val);
+        }
+        assert!(domain.is_fixed(4));
+        if val == 1 {
+            assert_eq!(domain.col_lower_[4], 1.0);
+        } else {
+            assert_eq!(domain.col_upper_[4], 0.0);
+        }
+        Highs::reset_thread_scheduler(true);
+    });
+}
+
+#[test]
+fn mip_equality_clique_fixing() {
+    equality_clique_fixing(1);
+}
+
+#[test]
+fn mip_equality_clique_fixing_to_zero() {
+    equality_clique_fixing(0);
+}
+
+#[test]
+fn mip_clique_table_duplicate_size_two_cliques() {
+    let edge = [CliqueVar::new(0, 1), CliqueVar::new(1, 1)];
+    let other_edge = [CliqueVar::new(0, 1), CliqueVar::new(2, 1)];
+
+    // Remove the last copy first, then the first copy first on a fresh table.
+    let mut table = HighsCliqueTable::new(3);
+    table.do_add_clique(&edge, false, kHighsIInf);
+    table.do_add_clique(&edge, false, kHighsIInf);
+    assert_eq!(table.num_cliques(), 2);
+    table.remove_clique(1, true);
+    assert!(table.have_common_clique(edge[0], edge[1]));
+    table.remove_clique(0, true);
+    assert!(!table.have_common_clique(edge[0], edge[1]));
+
+    let mut table = HighsCliqueTable::new(3);
+    table.do_add_clique(&edge, false, kHighsIInf);
+    table.do_add_clique(&other_edge, false, kHighsIInf);
+    table.do_add_clique(&edge, false, kHighsIInf);
+    table.remove_clique(0, true);
+    assert!(table.have_common_clique(edge[0], edge[1]));
+    assert!(table.have_common_clique(other_edge[0], other_edge[1]));
+    table.remove_clique(2, true);
+    assert!(!table.have_common_clique(edge[0], edge[1]));
+    assert!(table.have_common_clique(other_edge[0], other_edge[1]));
+}
 
 #[test]
 fn issue_3170() {
@@ -1953,7 +2036,61 @@ fn issue_2900() {
     solve(&mut highs, kHighsOnString, require_model_status, optimal_objective, -1.0);
 }
 
-// redcost-fixing-large-bounds: ported by mip-core by hand
+#[test]
+fn redcost_fixing_large_bounds() {
+    let get_lurking_bounds = |lower, upper, redcost| {
+        let mut lp = HighsLp::default();
+        lp.num_col_ = 1;
+        lp.num_row_ = 0;
+        lp.sense_ = ObjSense::kMinimize;
+        lp.offset_ = 0.0;
+        lp.col_cost_ = vec![redcost];
+        lp.col_lower_ = vec![lower];
+        lp.col_upper_ = vec![upper];
+        lp.integrality_ = vec![HighsVarType::kInteger];
+        lp.a_matrix_.format_ = MatrixFormat::kColwise;
+        lp.a_matrix_.start_ = vec![0, 0];
+        with_mip_solver(lp, |solver| {
+            let data = solver.mipdata_mut();
+            data.lower_bound = 0.0;
+            data.setup_domain_propagation();
+            data.integral_cols.push(0);
+            let mut fixing = std::mem::take(&mut data.redcostfixing);
+            fixing.add_root_redcost(solver, &[redcost], 0.0);
+            fixing.get_lurking_bounds(solver, solver.mipdata().get_domain())
+        })
+    };
+
+    let bounds = get_lurking_bounds(0.0, 10.0, 1.0);
+    assert!(!bounds.is_empty());
+    for (_, change) in bounds {
+        assert_eq!(change.boundtype, HighsBoundType::kUpper);
+        assert!(change.boundval >= 0.0);
+        assert!(change.boundval <= 9.0);
+    }
+    let bounds = get_lurking_bounds(-10.0, 0.0, -1.0);
+    assert!(!bounds.is_empty());
+    for (_, change) in bounds {
+        assert_eq!(change.boundtype, HighsBoundType::kLower);
+        assert!(change.boundval >= -9.0);
+        assert!(change.boundval <= 0.0);
+    }
+
+    // An out-of-range opposite bound acts like infinity. The starting bound must fit.
+    assert!(!get_lurking_bounds(0.0, 1e19, 1.0).is_empty());
+    assert!(!get_lurking_bounds(-1e19, 0.0, -1.0).is_empty());
+    assert!(get_lurking_bounds(1e16, 1e19, 1.0).is_empty());
+    assert!(get_lurking_bounds(-1e19, -1e16, -1.0).is_empty());
+    assert!(get_lurking_bounds(-INF, 0.0, 1.0).is_empty());
+    assert!(get_lurking_bounds(0.0, INF, -1.0).is_empty());
+
+    for (_, change) in get_lurking_bounds((kHighsIInf - 10) as f64, 1e19, 1.0) {
+        assert!(change.boundval <= kHighsIInf as f64);
+    }
+    for (_, change) in get_lurking_bounds(-1e19, -((kHighsIInf - 10) as f64), -1.0) {
+        assert!(change.boundval >= -(kHighsIInf as f64));
+    }
+}
 
 #[test]
 fn pr_3261() {
@@ -2004,10 +2141,113 @@ fn pr_3260() {
     solve(&mut highs, kHighsOnString, require_model_status, optimal_objective, -1.0);
 }
 
-// dual-fix-probing-nonzero-cost: ported by mip-core by hand
-// dual-fix-probing-tentative-global-fix: ported by mip-core by hand
-// dual-fix-probing-tentative-clique-complement: ported by mip-core by hand
-// dual-fix-probing-tentative-clique-equivalence: ported by mip-core by hand
+fn dual_fix_probing(mut lp: HighsLp, check: impl FnOnce(&HighsMipSolverData, HighsInt)) {
+    lp.num_col_ = lp.col_cost_.len() as HighsInt;
+    lp.num_row_ = lp.row_lower_.len() as HighsInt;
+    lp.sense_ = ObjSense::kMinimize;
+    lp.col_lower_ = vec![0.0; lp.col_cost_.len()];
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.num_col_ = lp.num_col_;
+    lp.a_matrix_.num_row_ = lp.num_row_;
+    with_mip_solver(lp, |solver| {
+        let data = solver.mipdata_mut();
+        data.setup_domain_propagation();
+        let domain = data.get_domain_mut();
+        domain.get_dual_fix_probing_propagation().recompute_locks();
+        domain.set_dual_fix_probing_active(true);
+        let mut num_bound_chgs = 0;
+        data.implications.run_probing(0, &mut num_bound_chgs);
+        let domain = data.get_domain_mut();
+        domain.set_dual_fix_probing_active(false);
+        domain.propagate();
+        assert!(!domain.infeasible());
+        check(data, num_bound_chgs);
+        Highs::reset_thread_scheduler(true);
+    });
+}
+
+#[test]
+fn dual_fix_probing_nonzero_cost() {
+    // x=1 removes both lower locks on y, so its cost fixes y=0. x=0 forces y=2.
+    let mut lp = HighsLp::default();
+    lp.col_cost_ = vec![0.0, 1.0];
+    lp.col_upper_ = vec![1.0, 10.0];
+    lp.row_lower_ = vec![1.0, 2.0, -INF];
+    lp.row_upper_ = vec![INF, INF, 2.0];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kContinuous];
+    lp.a_matrix_.start_ = vec![0, 3, 6];
+    lp.a_matrix_.index_ = vec![0, 1, 2, 0, 1, 2];
+    lp.a_matrix_.value_ = vec![1.0, 2.0, -2.0, 1.0, 1.0, 1.0];
+    dual_fix_probing(lp, |data, num_bound_chgs| {
+        assert!(num_bound_chgs > 0);
+        let substitutions = &data.implications.substitutions;
+        assert_eq!(substitutions.len(), 1);
+        assert_eq!(substitutions[0].substcol, 1);
+        assert_eq!(substitutions[0].staycol, 0);
+        assert_eq!(substitutions[0].offset, 2.0);
+        assert_eq!(substitutions[0].scale, -2.0);
+    });
+}
+
+#[test]
+fn dual_fix_probing_tentative_global_fix() {
+    // Both x + k + z <= 1 and -x + k + z <= 0 force k=0 in their respective probes.
+    let mut lp = HighsLp::default();
+    lp.col_cost_ = vec![0.0; 3];
+    lp.col_upper_ = vec![1.0; 3];
+    lp.row_lower_ = vec![-INF, -INF];
+    lp.row_upper_ = vec![1.0, 0.0];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kInteger, HighsVarType::kContinuous];
+    lp.a_matrix_.start_ = vec![0, 2, 4, 6];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1, 0, 1];
+    lp.a_matrix_.value_ = vec![1.0, -1.0, 1.0, 1.0, 1.0, 1.0];
+    dual_fix_probing(lp, |data, _| {
+        let domain = data.get_domain();
+        assert!(domain.is_fixed(1));
+        assert_eq!(domain.col_lower_[1], 0.0);
+        assert_eq!(domain.col_upper_[1], 0.0);
+    });
+}
+
+fn tentative_clique_lp() -> HighsLp {
+    let mut lp = HighsLp::default();
+    lp.col_cost_ = vec![0.0; 3];
+    lp.col_upper_ = vec![1.0, 1.0, 10.0];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kInteger, HighsVarType::kContinuous];
+    lp.a_matrix_.start_ = vec![0, 1, 3, 4];
+    lp.a_matrix_.index_ = vec![0, 0, 1, 1];
+    lp
+}
+
+#[test]
+fn dual_fix_probing_tentative_clique_complement() {
+    // x + k <= 1, k + y >= 0.5: the x=0 probe removes the upper lock on k.
+    let mut lp = tentative_clique_lp();
+    lp.row_lower_ = vec![-INF, 0.5];
+    lp.row_upper_ = vec![1.0, INF];
+    lp.a_matrix_.value_ = vec![1.0; 4];
+    dual_fix_probing(lp, |data, _| {
+        let subst = data.cliquetable.get_substitution(1).expect("k = 1 - x");
+        assert_eq!(subst.substcol, 1);
+        assert_eq!(subst.replace.col(), 0);
+        assert_eq!(subst.replace.val(), 0);
+    });
+}
+
+#[test]
+fn dual_fix_probing_tentative_clique_equivalence() {
+    // -x + k >= 0, k + y <= 10.5: the x=0 probe removes the lower lock on k.
+    let mut lp = tentative_clique_lp();
+    lp.row_lower_ = vec![0.0, -INF];
+    lp.row_upper_ = vec![INF, 10.5];
+    lp.a_matrix_.value_ = vec![-1.0, 1.0, 1.0, 1.0];
+    dual_fix_probing(lp, |data, _| {
+        let subst = data.cliquetable.get_substitution(1).expect("k = x");
+        assert_eq!(subst.substcol, 1);
+        assert_eq!(subst.replace.col(), 0);
+        assert_eq!(subst.replace.val(), 1);
+    });
+}
 
 #[test]
 fn presolve_free_integer_column() {
