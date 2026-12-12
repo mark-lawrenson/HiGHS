@@ -12,6 +12,33 @@ pub struct HighsModel {
     pub hessian_: HighsHessian,
 }
 
+#[test]
+fn model_equality_ignores_only_names_when_requested() {
+    let mut model = HighsModel::new();
+    let lp = &mut model.lp_;
+    lp.num_col_ = 1;
+    lp.col_cost_ = vec![3.];
+    lp.col_lower_ = vec![0.];
+    lp.col_upper_ = vec![4.];
+    lp.a_matrix_.num_col_ = 1;
+    lp.a_matrix_.start_ = vec![0, 0];
+    model.hessian_.dim_ = 1;
+    model.hessian_.start_ = vec![0, 1];
+    model.hessian_.index_ = vec![0];
+    model.hessian_.value_ = vec![2.];
+
+    let mut other = model.clone();
+    other.lp_.col_names_ = vec!["x".into()];
+    assert!(model.equal_but_for_names(&other));
+    assert_ne!(model, other);
+    other.lp_.col_upper_[0] = 5.;
+    assert!(!model.equal_but_for_names(&other));
+    other = model.clone();
+    other.hessian_.value_[0] = 7.;
+    assert!(!model.equal_but_for_names(&other));
+    assert_ne!(model, other);
+}
+
 /// `passModel(HighsLp)` is `passModel(HighsModel)` with an empty Hessian.
 impl From<HighsLp> for HighsModel {
     fn from(lp: HighsLp) -> Self {
@@ -21,7 +48,7 @@ impl From<HighsLp> for HighsModel {
 
 impl PartialEq for HighsModel {
     fn eq(&self, model: &HighsModel) -> bool {
-        self.lp_ == model.lp_ && self.hessian_ == model.hessian_
+        self.equal_but_for_names(model) && self.lp_.equal_names(&model.lp_)
     }
 }
 
@@ -30,7 +57,7 @@ impl HighsModel {
         Self::default()
     }
     pub fn equal_but_for_names(&self, model: &HighsModel) -> bool {
-        todo!()
+        self.lp_.equal_but_for_names(&model.lp_) && self.hessian_ == model.hessian_
     }
     pub fn is_qp(&self) -> bool {
         self.hessian_.dim_ != 0 || self.hessian_.is_oracle()
