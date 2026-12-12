@@ -85,13 +85,14 @@ void HVectorBase<Real>::tight() {
    * Zero values in Vector.array that do not exceed kHighsTiny in
    * magnitude, maintaining index if it is well defined
    */
-  HighsInt totalCount = 0;
+  const HighsInt workCount = count;
   using std::abs;
-  if (count < 0) {
+  if (workCount < 0) {
     for (auto& val : array)
       if (abs(val) < kHighsTiny) val = 0;
   } else {
-    for (HighsInt i = 0; i < count; i++) {
+    HighsInt totalCount = 0;
+    for (HighsInt i = 0; i < workCount; i++) {
       const HighsInt my_index = index[i];
       const Real& value = array[my_index];
       if (abs(value) >= kHighsTiny) {
@@ -112,13 +113,14 @@ void HVectorBase<Real>::pack() {
    */
   if (!packFlag) return;
   packFlag = false;
-  packCount = 0;
-  for (HighsInt i = 0; i < count; i++) {
+  const HighsInt workCount = count;
+  HighsInt i = 0;
+  for (; i < workCount; i++) {
     const HighsInt ipack = index[i];
-    packIndex[packCount] = ipack;
-    packValue[packCount] = array[ipack];
-    packCount++;
+    packIndex[i] = ipack;
+    packValue[i] = array[ipack];
   }
+  packCount = i;
 }
 
 // Write the indices of the nonzeros of values[0..dim) to indices in
