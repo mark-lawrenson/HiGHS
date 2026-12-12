@@ -974,12 +974,20 @@ impl HPresolve {
         }
     }
 
-    pub(super) fn check_limits(&self, stack: &HighsPostsolveStack) -> Result {
-        let n = stack.num_reductions();
+    pub(super) fn check_time_limit(&self) -> Result {
         // SAFETY: options and timer belong to the caller of run.
         let limit = unsafe { (*self.options).time_limit };
-        if n & 1023 == 0 && limit < kHighsInf && unsafe { (*self.timer).read(0) } >= limit {
-            return Result::kStopped;
+        if limit < kHighsInf && !self.timer.is_null() && unsafe { (*self.timer).read(0) } >= limit {
+            Result::kStopped
+        } else {
+            Result::kOk
+        }
+    }
+
+    pub(super) fn check_limits(&self, stack: &HighsPostsolveStack) -> Result {
+        let n = stack.num_reductions();
+        if n & 1023 == 0 {
+            checked!(self.check_time_limit());
         }
         if n >= self.reduction_limit {
             Result::kStopped
@@ -1127,6 +1135,10 @@ impl HPresolve {
                 if before != (self.num_deleted_rows, self.num_deleted_cols) {
                     continue;
                 }
+            }
+            checked!(self.fast_presolve_loop(stack));
+            if !self.mipsolver.is_null() {
+                checked!(self.strengthen_inequalities(stack));
             }
             checked!(self.fast_presolve_loop(stack));
             break;
