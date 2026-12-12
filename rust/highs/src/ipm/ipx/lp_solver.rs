@@ -37,6 +37,9 @@ impl LpSolver {
     pub fn set_callback(&mut self, c: *mut HighsCallback) {
         self.control_.set_callback(c)
     }
+    pub fn set_timer_offset(&mut self, offset: f64) {
+        self.control_.set_timer_offset(offset);
+    }
     pub fn get_info(&self) -> Info {
         self.info_
     }
@@ -181,7 +184,179 @@ impl LpSolver {
         err
     }
     pub fn solve(&mut self) -> Int {
-        todo!()
+        if self.model_.empty() {
+            self.info_.status = IPX_STATUS_no_model;
+            return self.info_.status;
+        }
+        self.clear_solution();
+        self.control_.reset_timer();
+        self.control_.open_logfile();
+        self.control_.h_log("IPX version 1.0\n");
+        let pt = self.iterate_.insert(Iterate::new(&self.model_));
+        pt.set_feasibility_tol(self.control_.ipm_feasibility_tol());
+        pt.set_optimality_tol(self.control_.ipm_optimality_tol());
+        if self.control_.run_crossover() != 0 {
+            pt.set_start_crossover_tol(self.control_.start_crossover_tol());
+        }
+        self.run_ipm();
+        let pt = self.iterate_.as_mut().unwrap();
+        pt.postprocess();
+        pt.evaluate_postsolved(&mut self.info_);
+        let i = &mut self.info_;
+        let c = &self.control_;
+        if i.status_ipm == IPX_STATUS_optimal
+            && (i.rel_objgap.abs() > c.ipm_optimality_tol()
+                || i.rel_presidual > c.ipm_feasibility_tol()
+                || i.rel_dresidual > c.ipm_feasibility_tol())
+        {
+            i.status_ipm = IPX_STATUS_imprecise;
+        }
+        if i.centring_tried != 0 {
+            i.status_ipm = if i.centring_success != 0 {
+                IPX_STATUS_optimal
+            } else {
+                IPX_STATUS_imprecise
+            };
+        }
+        let run = (i.status_ipm == IPX_STATUS_optimal && c.run_crossover() == 1)
+            || (i.status_ipm == IPX_STATUS_imprecise && matches!(c.run_crossover(), 1 | -1));
+        if run {
+            let size = pt.x().len();
+            self.x_crossover_.resize(size, 0.);
+            self.y_crossover_.resize(pt.y().len(), 0.);
+            self.z_crossover_.resize(size, 0.);
+            pt.drop_to_complementarity(
+                &mut self.x_crossover_,
+                &mut self.y_crossover_,
+                &mut self.z_crossover_,
+            );
+            self.crossover_weights_ = (0..size as Int).map(|j| pt.scaling_factor(j)).collect();
+            self.run_crossover();
+        }
+        let i = &mut self.info_;
+        if let Some(b) = &self.basis_ {
+            i.ftran_sparse = b.frac_ftran_sparse();
+            i.btran_sparse = b.frac_btran_sparse();
+            i.time_lu_invert = b.time_factorize();
+            i.time_lu_update = b.time_update();
+            i.time_ftran = b.time_ftran();
+            i.time_btran = b.time_btran();
+            i.mean_fill = b.mean_fill();
+            i.max_fill = b.max_fill();
+        }
+        let status = if run {
+            i.status_crossover
+        } else {
+            i.status_ipm
+        };
+        i.status = if matches!(
+            status,
+            IPX_STATUS_optimal
+                | IPX_STATUS_imprecise
+                | IPX_STATUS_primal_infeas
+                | IPX_STATUS_dual_infeas
+        ) {
+            IPX_STATUS_solved
+        } else {
+            IPX_STATUS_stopped
+        };
+        i.time_total = self.control_.elapsed();
+        self.control_.close_logfile();
+        if self.control_.report_basis_data() {
+            if let Some(b) = &self.basis_ {
+                b.report_basis_data();
+            }
+        }
+        i.status
+    }
+    fn run_ipm(&mut self) {
+        use super::{
+            ipm::{IPM, check_error},
+            kkt_solver_basis::KKTSolverBasis,
+            kkt_solver_diag::KKTSolverDiag,
+            starting_basis::starting_basis,
+        };
+        let c = &self.control_;
+        let model = &self.model_;
+        let i = &mut self.info_;
+        let pt = self.iterate_.as_mut().unwrap();
+        let mut ipm = IPM {
+            control: c,
+            best_complementarity: 0.,
+        };
+        if !self.x_start_.is_empty() {
+            pt.initialize(
+                &self.x_start_,
+                &self.xl_start_,
+                &self.xu_start_,
+                &self.y_start_,
+                &self.zl_start_,
+                &self.zu_start_,
+            );
+        } else {
+            let t = Timer::default();
+            ipm.starting_point(&mut KKTSolverDiag::new(c, model), pt, i);
+            i.time_ipm1 += t.elapsed();
+            if i.status_ipm != IPX_STATUS_not_run {
+                return;
+            }
+            let t = Timer::default();
+            let mut kkt = KKTSolverDiag::new(c, model);
+            let limit = if c.switchiter() < 0 {
+                kkt.maxiter_ = (10 + model.rows() / 20).min(500);
+                c.ipm_maxiter()
+            } else {
+                c.switchiter().min(c.ipm_maxiter())
+            };
+            ipm.driver(&mut kkt, pt, i, limit);
+            match i.status_ipm {
+                IPX_STATUS_optimal | IPX_STATUS_no_progress => i.status_ipm = IPX_STATUS_not_run,
+                IPX_STATUS_failed => {
+                    i.status_ipm = IPX_STATUS_not_run;
+                    i.errflag = 0;
+                }
+                IPX_STATUS_iter_limit if i.iter < c.ipm_maxiter() => {
+                    i.status_ipm = IPX_STATUS_not_run
+                }
+                _ => {}
+            }
+            i.time_ipm1 += t.elapsed();
+            if i.status_ipm != IPX_STATUS_not_run {
+                return;
+            }
+        }
+        if c.stop_at_switch() < 0 {
+            i.status_ipm = IPX_STATUS_debug;
+            return;
+        }
+        let basis = self.basis_.insert(Basis::new(c, model));
+        starting_basis(pt, basis, i);
+        if i.errflag != 0 {
+            return check_error(i);
+        }
+        if model.dualized() {
+            std::mem::swap(&mut i.dependent_rows, &mut i.dependent_cols);
+            std::mem::swap(&mut i.rows_inconsistent, &mut i.cols_inconsistent);
+        }
+        if c.stop_at_switch() > 0 {
+            i.status_ipm = IPX_STATUS_debug;
+            return;
+        }
+        if i.rows_inconsistent != 0 {
+            i.status_ipm = IPX_STATUS_primal_infeas;
+            return;
+        }
+        if i.cols_inconsistent != 0 {
+            i.status_ipm = IPX_STATUS_dual_infeas;
+            return;
+        }
+        if i.centring_tried != 0 {
+            return;
+        }
+        let mut kkt = KKTSolverBasis::new(c, basis);
+        let t = Timer::default();
+        ipm.driver(&mut kkt, pt, i, c.ipm_maxiter());
+        i.time_ipm2 = t.elapsed();
     }
     pub fn crossover_from_starting_point(
         &mut self,
