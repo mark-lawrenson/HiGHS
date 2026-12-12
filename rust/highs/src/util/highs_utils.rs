@@ -291,8 +291,82 @@ pub fn highs_relative_difference(v0: f64, v1: f64) -> f64 {
     (v0 - v1).abs() / v0.max(v1.max(1.0))
 }
 
-/// `analyseVectorValues` for doubles. It only reports, so it is a no-op until
-/// a test reads its output (see PORTING.md on analysis code).
+#[test]
+fn vector_analysis_matches_cpp_dev_log() {
+    use std::sync::{Arc, Mutex};
+    let output = Arc::new(Mutex::new(String::new()));
+    let sink = output.clone();
+    let options = HighsLogOptions {
+        output_flag: true,
+        log_dev_level: 1,
+        user_callback_active: true,
+        user_callback: Some(Arc::new(move |_, s, _| sink.lock().unwrap().push_str(s))),
+        ..Default::default()
+    };
+    let log = Some(&options);
+    analyse_vector_values(log, "empty", 0, &[], true, "");
+    let delta = [0., -0.02, 0.5, -1., 10., 1000., 1e23, -kHighsInf, kHighsInf];
+    analyse_vector_values(log, "Delta duals", 9, &delta, false, "");
+    analyse_vector_values(log, "v", 4, &[2., -1., 1., 2.], true, "demo");
+    analyse_vector_values_int(log, "i", 4, &[3, -2, 0, 3], "");
+    // Recorded from both overloads of HighsUtils.cpp, including the repeated
+    // message and literal double percent sign in the nonzero summary.
+    assert_eq!(*output.lock().unwrap(), "Delta duals of dimension 9Delta duals with 8 nonzeros (88%%): values in [0.02, inf]
+           1 values are -Inf
+           1 values are +Inf
+           1 values satisfy 10^( 20) <= v < Inf
+           1 values satisfy 10^(  2) <= v < 10^(  3)
+           1 values satisfy 10^(  0) <= v < 10^(  1)
+           2 values satisfy 10^( -1) <= v < 10^(  0)
+           1 values satisfy 10^( -2) <= v < 10^( -1)
+           1 values are zero
+v of dimension 4: values in [1, 2]
+           4 values satisfy 10^( -1) <= v < 10^(  0)
+           Value distribution:
+            Value        Count
+                1            1 ( 25%)
+               -1            1 ( 25%)
+                2            2 ( 50%)
+grep_value_distrib,demo,3,,1,-1,2
+i of dimension 4 with 3 nonzeros ( 75%) in [-2, 3]
+           Value distribution:
+            Value        Count
+               -2            1 ( 25%)
+                0            1 ( 25%)
+                3            2 ( 50%)
+");
+}
+
+fn count_value<T: PartialEq>(values: &mut Vec<(T, HighsInt)>, v: T, excess: &mut bool) {
+    if let Some((_, count)) = values.iter_mut().find(|(value, _)| *value == v) {
+        *count += 1;
+    } else if values.len() < 10 {
+        values.push((v, 1));
+    } else {
+        *excess = true;
+    }
+}
+
+fn report_values<T: Copy>(
+    log: impl Fn(&str),
+    dim: HighsInt,
+    values: &[(T, HighsInt)],
+    excess: bool,
+    format_value: impl Fn(T) -> String,
+) {
+    log("           Value distribution:");
+    if excess {
+        log(&format!(" More than {} different values", values.len()));
+    }
+    log("\n            Value        Count\n");
+    for &(v, count) in values {
+        if count == 0 { continue; }
+        let pct = (100.0 * count as f64 / dim as f64 + 0.5) as HighsInt;
+        log(&format!("     {:>12} {count:12} ({pct:3}%)\n", format_value(v)));
+    }
+}
+
+/// `analyseVectorValues` for doubles, including the C++ log-bin labels.
 pub fn analyse_vector_values(
     log_options: Option<&HighsLogOptions>,
     message: &str,
@@ -301,17 +375,91 @@ pub fn analyse_vector_values(
     analyse_value_list: bool,
     model_name: &str,
 ) {
+    use crate::io::highs_io::{c_format_g, highs_report_dev_info};
     debug_assert!(vec_dim as usize == vec.len());
+    if vec_dim == 0 { return; }
+    let log = |line: &str| highs_report_dev_info(log_options, line);
+    let (mut nz, mut pos_inf, mut neg_inf) = (0, 0, 0);
+    let mut bins = [0; 41];
+    let mut values = vec![(1., 0), (-1., 0)];
+    let mut excess = false;
+    let (mut min_abs, mut max_abs) = (kHighsInf, 0.0_f64);
+    for &v in &vec[..vec_dim as usize] {
+        let a = v.abs();
+        if a != 0.0 {
+            if !(min_abs < a) { min_abs = a; }
+            if !(max_abs > a) { max_abs = a; }
+        }
+        if a > 0.0 {
+            nz += 1;
+            if highs_is_infinity(-v) {
+                neg_inf += 1;
+            } else if highs_is_infinity(v) {
+                pos_inf += 1;
+            } else {
+                // C++ truncates towards zero, rather than flooring the logarithm.
+                let exponent = match a {
+                    1.0 => 0,
+                    10.0 => 1,
+                    100.0 => 2,
+                    1000.0 => 3,
+                    _ => (a.ln() / 10.0_f64.ln()) as HighsInt,
+                };
+                bins[(20 + exponent.clamp(-20, 20)) as usize] += 1;
+            }
+        }
+        if analyse_value_list { count_value(&mut values, v, &mut excess); }
+    }
+    if nz == 0 { min_abs = 0.; }
+    let mut heading = format!("{message} of dimension {vec_dim}");
+    if nz < vec_dim {
+        let pct = (100.0 * nz as f64 / vec_dim as f64) as HighsInt;
+        heading.push_str(&format!("{message} with {nz} nonzeros ({pct}%%)"));
+    }
+    log(&format!("{heading}: values in [{}, {}]\n", c_format_g(min_abs, 2), c_format_g(max_abs, 2)));
+    if neg_inf > 0 { log(&format!("{neg_inf:12} values are -Inf\n")); }
+    if pos_inf > 0 { log(&format!("{pos_inf:12} values are +Inf\n")); }
+    if bins[40] > 0 { log(&format!("{:12} values satisfy 10^( 20) <= v < Inf\n", bins[40])); }
+    for k in (-20..20).rev() {
+        let count = bins[(20 + k) as usize];
+        if count > 0 {
+            log(&format!("{count:12} values satisfy 10^({:3}) <= v < 10^({k:3})\n", k - 1));
+        }
+    }
+    if nz < vec_dim { log(&format!("{:12} values are zero\n", vec_dim - nz)); }
+    if analyse_value_list {
+        report_values(log, vec_dim, &values, excess, |v| c_format_g(v, 6));
+        log(&format!("grep_value_distrib,{model_name},{}", values.len()));
+        log(",");
+        if excess { log("!"); }
+        for (v, _) in values { log(&format!(",{}", c_format_g(v, 6))); }
+        log("\n");
+    }
 }
 
-/// `analyseVectorValues` for integers: a no-op, as above.
+/// `analyseVectorValues` for integers reports the first ten distinct values in sorted order.
 pub fn analyse_vector_values_int(
     log_options: Option<&HighsLogOptions>,
     message: &str,
     vec_dim: HighsInt,
     vec: &[HighsInt],
-    model_name: &str,
+    _model_name: &str,
 ) {
+    if vec_dim == 0 { return; }
+    let log = |line: &str| crate::io::highs_io::highs_report_dev_info(log_options, line);
+    let mut values = Vec::new();
+    let mut excess = false;
+    let (mut min, mut max, mut nz) = (crate::lp_data::h_const::kHighsIInf, 0, 0_i32);
+    for &v in &vec[..vec_dim as usize] {
+        min = min.min(v);
+        max = max.max(v);
+        if v != 0 { nz += 1; }
+        count_value(&mut values, v, &mut excess);
+    }
+    crate::util::std_algo::sort(&mut values);
+    let pct = nz.wrapping_mul(100) / vec_dim;
+    log(&format!("{message} of dimension {vec_dim} with {nz} nonzeros ({pct:3}%) in [{min}, {max}]\n"));
+    report_values(log, vec_dim, &values, excess, |v| v.to_string());
 }
 
 #[derive(Clone, Debug, Default)]
