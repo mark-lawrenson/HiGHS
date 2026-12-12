@@ -1744,6 +1744,12 @@ impl HPresolve {
                 self.col_presolve(stack, c)
             };
         }
+        if self.allow_rule_[kPresolveRuleDominatedCol as usize] {
+            checked!(self.detect_dominated_col(stack, c, false));
+            if self.col_deleted[c] {
+                return Result::kOk;
+            }
+        }
         if !self.mipsolver.is_null() {
             checked!(self.convert_implied_integer(c));
         }
@@ -1805,6 +1811,12 @@ impl HPresolve {
             return self.singleton_col(stack, c);
         }
         if self.colsize[c] != 0 {
+            if self.allow_rule_[kPresolveRuleDominatedCol as usize] {
+                checked!(self.detect_dominated_col(stack, c, true));
+                if self.col_deleted[c] {
+                    return Result::kOk;
+                }
+            }
             if !self.mipsolver.is_null() {
                 checked!(self.convert_implied_integer(c));
                 let (lo, hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
