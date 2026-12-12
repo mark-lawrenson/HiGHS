@@ -1,17 +1,18 @@
 # Coverage of the fork's `check/` suite
 
-At Rust `1d09c4409`, the two Linux `check` configurations together register
-**555 distinct Rust tests covering 554 of 556 Catch2 cases** at `PORT_BASE`
-`d8141faf0`. Both include one Rust-only scheduler check,
-`test_highs_parallel::one_thread_runs_tasks_serially_newest_first`. No test is
-`#[ignore]`d. A failing test still counts as present.
+At Rust `11185ffd8`, the two Linux `check` configurations together register
+**556 distinct Rust tests covering 554 of 556 Catch2 cases** at `PORT_BASE`
+`d8141faf0`. Both include two Rust-only checks:
+`test_highs_parallel::one_thread_runs_tasks_serially_newest_first` and
+`test_mip_solver::integer_knapsack_after_root_cuts`. No test is `#[ignore]`d.
+A failing test still counts as present.
 
 | Rust run | Registered | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: | ---: |
-| Default | 554 | 479 | 75 | 0 |
-| `--features hipo` | 555 | 480 | 75 | 0 |
+| Default | 555 | 540 | 15 | 0 |
+| `--features hipo` | 556 | 541 | 15 | 0 |
 
-The same 75 tests failed in both runs. The only additional registration,
+The same 15 tests failed in both runs. The only additional registration,
 `test_presolve::hipo_ipx_pdlp_no_crossover`, passed. A different solver branch
 within a shared test does not add a case. The 11 dedicated HiPO tests and the LP
 and MIP solver option checks use built-in HiPO in both configurations.
@@ -34,9 +35,10 @@ counting. This is a case inventory, not proof that every assertion is equivalent
 
 ## Two cases on `master` are beyond the pin
 
-`master` at `e6a8d86c3` adds `TestCheckSolution.cpp` `raw-tiny-primal` (API)
-and `TestHighsGFkSolve.cpp` `GFkSolve-solvable` (MIP cuts). Both are assigned.
-Neither counts toward the 556 cases at `d8141faf0`.
+`master` at `e6a8d86c3` adds `TestCheckSolution.cpp` `raw-tiny-primal` (API,
+ported in `9f66034f6`) and `TestHighsGFkSolve.cpp` `GFkSolve-solvable` (MIP cuts,
+ported in `2aae0a2cb`). Both landed after the Rust runs above. Neither counts
+toward the 556 cases at `d8141faf0`.
 
 ## Only two C++ cases have no Rust test
 
@@ -56,7 +58,7 @@ These are included in the 554 matched cases. Do not subtract them again.
 | --- | --- |
 | `TestBasisSolves.cpp` `basis-solves` | Nine null-pointer `REQUIRE`s have no equivalent with non-null Rust slices. |
 | `TestRunData.cpp` `highs-timer-monotonic` | Rust uses `Instant` in place of the C++ `wall_clock::is_steady` assertion. The clock-index and solve checks remain. |
-| `TestPresolve.cpp`, `TestQpSolver.cpp`, `TestQpOracle.cpp` | `--features hipo` adds HiPO to solver lists used by 11 presolve tests, 14 QP solver tests and `hessian-oracle-primal1`. It also compiles the HiPO block in `test-qp-terminations`, but the test fails in the LP reader before reaching it at this revision. |
+| `TestPresolve.cpp`, `TestQpSolver.cpp`, `TestQpOracle.cpp` | `--features hipo` adds HiPO to solver lists used by 11 presolve tests, 14 QP solver tests and `hessian-oracle-primal1`. It also enables the HiPO block in `test-qp-terminations`. |
 | `TestCrossover.cpp` `issue-3459`, `TestSpecialLps.cpp` `LP-425` | `--features hipo` selects the C++ HiPO branches. The default run selects the alternatives. |
 | `TestHighsParallel.cpp` `AffinityReducedCoreCount` | Linux only, returns early without `taskset`. The Windows implementation is the other definition of this case. |
 | `TestPdlp.cpp` `pdlp-distillation-lp` | Rust covers the CPU definition. The alternative needs CUDA. |
@@ -84,7 +86,8 @@ These are included in the 554 matched cases. Do not subtract them again.
 `check/CMakeLists.txt` also drives the C++ CLI. On Linux x86-64 with `FAST_BUILD`,
 all tests and exact iterations enabled, it defines 193 instance runs: 20 LPs and
 10 MIPs at five settings each, 10 MIPs at three solver-selection strategies and
-13 PDLP runs without presolve. They are not Rust `check` registrations.
+13 PDLP runs without presolve. All 193 passed at `11185ffd8`. These runs are
+separate from the Rust `check` registrations.
 
 Run `tools/cli.sh` from `rust/` to exercise these same registrations against
 the release `highs-rs`. It requires CMake and Ninja. CMake generates the commands,
