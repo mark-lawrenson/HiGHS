@@ -1086,8 +1086,11 @@ impl HPresolve {
         ) {
             return self.run_probing(stack, options.presolve_rule_test == kPresolveRuleEnumeration);
         }
+        if options.presolve_rule_test == kPresolveRuleFourierMotzkin {
+            return self.fourier_motzkin(stack);
+        }
         if options.presolve_rule_test != 0 {
-            todo!("presolveRuleTest");
+            return Result::kOk;
         }
         for r in 0..self.rowsize.len() {
             if self.row_deleted[r] {
@@ -1106,25 +1109,29 @@ impl HPresolve {
         checked!(self.check_limits(stack));
         let mut parallel_calls = 0;
         let mut try_probing = !self.mipsolver.is_null();
+        let mut try_fm = !self.mipsolver.is_null();
         let mut try_sparsify = !self.may_require_basis_postsolve_;
         loop {
             checked!(self.fast_presolve_loop(stack));
             if self.num_deleted_rows == self.model().num_row_ || self.num_deleted_cols == self.model().num_col_ {
                 break;
             }
+            let size = self.problem_size();
             if !self.mipsolver.is_null() {
                 checked!(self.apply_conflict_graph_substitutions(stack, false));
             }
-            let before = self.num_deleted_cols;
-            let before_rows = self.num_deleted_rows;
+            if try_fm && self.allow_rule_[kPresolveRuleFourierMotzkin as usize] {
+                checked!(self.fourier_motzkin(stack));
+                try_fm = false;
+            }
+            if self.num_deleted_rows == self.model().num_row_ || self.num_deleted_cols == self.model().num_col_ {
+                break;
+            }
             if self.allow_rule_[kPresolveRuleAggregator as usize] {
                 checked!(self.aggregator(stack));
-                let rows =
-                    100. * (self.num_deleted_rows - before_rows) as f64 / (self.model().num_row_ - before_rows) as f64;
-                let cols = 100. * (self.num_deleted_cols - before) as f64 / (self.model().num_col_ - before) as f64;
-                if rows.max(cols) > 0.05 {
-                    continue;
-                }
+            }
+            if self.problem_size_reduction(size) > 0.05 {
+                continue;
             }
             if try_sparsify && self.allow_rule_[kPresolveRuleSparsify as usize] {
                 let nz = self.a_value.len() - self.freeslots.len();
