@@ -99,7 +99,70 @@ pub fn assess_user_col_values(
     value: &[f64],
     perform_feasibility_check: bool,
 ) -> crate::lp_data::highs_status::HighsStatus {
-    todo!("assessUserColValues")
+    use crate::io::highs_io::highs_log_user;
+    use crate::lp_data::highs_lp_utils::{assess_col_primal_solution, highs_var_type_to_string};
+    use crate::lp_data::highs_status::HighsStatus;
+    let log = &options.log_options;
+    let packed = !index.is_empty();
+    if packed && num_entries < 0 {
+        highs_log_user(log, HighsLogType::kError, &format!("assessUserColValues: packed solution has num_entries = {num_entries} < 0\n"));
+        return HighsStatus::kError;
+    }
+    if packed && num_entries == 0 {
+        highs_log_user(log, HighsLogType::kWarning, "assessUserColValues: packed solution has num_entries = 0, so no user solution is defined\n");
+        return HighsStatus::kWarning;
+    }
+    if !packed && num_entries != lp.num_col_ {
+        highs_log_user(log, HighsLogType::kError, &format!("assessUserColValues: full solution has num_entries ({num_entries}) not equal to num_col ({})\n", lp.num_col_));
+        return HighsStatus::kError;
+    }
+    if value.len() < num_entries as usize || (packed && index.len() < num_entries as usize) {
+        return HighsStatus::kError;
+    }
+    let mut is_set = vec![false; lp.num_col_ as usize];
+    let mut duplicates = 0;
+    let mut infeasible = 0;
+    let assess_as_mip = lp.is_mip() && !options.solve_relaxation;
+    let tolerance = if assess_as_mip { options.mip_feasibility_tolerance } else { options.primal_feasibility_tolerance };
+    for ix in 0..num_entries as usize {
+        let col = if packed { index[ix] } else { ix as HighsInt };
+        if col < 0 || col >= lp.num_col_ {
+            highs_log_user(log, HighsLogType::kError,
+                &format!("assessUserColValues: Entry {ix} of user solution has index {col} out of range [0, {})\n", lp.num_col_));
+            return HighsStatus::kError;
+        }
+        let col = col as usize;
+        if is_set[col] {
+            duplicates += 1;
+        }
+        is_set[col] = true;
+        if !perform_feasibility_check || value[ix] == kHighsUndefined {
+            continue;
+        }
+        let kind = lp.integrality_.get(col).copied().unwrap_or(HighsVarType::kContinuous);
+        let (lower, upper) = (lp.col_lower_[col], lp.col_upper_[col]);
+        let (mut bound_error, mut integer_error) = (0.0, 0.0);
+        assess_col_primal_solution(assess_as_mip, options, value[ix], lower, upper, kind, &mut bound_error, &mut integer_error);
+        if bound_error > tolerance || integer_error > options.mip_feasibility_tolerance {
+            infeasible += 1;
+            if infeasible <= 10 {
+                let suffix = if lp.integrality_.is_empty() { String::new() } else { format!(" and type {}", highs_var_type_to_string(kind)) };
+                highs_log_user(log, HighsLogType::kWarning,
+                    &format!("assessUserColValues: Entry {ix} of user solution has value {}: infeasible for bounds [{}, {}]{suffix}\n",
+                        c_format_g(value[ix], 6), c_format_g(lower, 6), c_format_g(upper, 6)));
+            }
+        }
+    }
+    if duplicates > 0 {
+        let s = if duplicates == 1 { "" } else { "s" };
+        highs_log_user(log, HighsLogType::kWarning,
+            &format!("assessUserColValues: Set of user solution indices has {duplicates} duplicate{s}: last value used\n"));
+    }
+    if infeasible > 10 {
+        highs_log_user(log, HighsLogType::kWarning,
+            &format!("assessUserColValues: {infeasible} entries of user solution are infeasible\n"));
+    }
+    if duplicates > 0 || infeasible > 0 { HighsStatus::kWarning } else { HighsStatus::kOk }
 }
 
 fn form_simplex_lp_basis_and_factor_return(

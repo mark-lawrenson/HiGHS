@@ -1075,11 +1075,26 @@ impl Highs {
     }
 
     pub fn read_solution(&mut self, filename: &str, style: HighsInt) -> HighsStatus {
-        todo!()
+        self.log_header();
+        crate::lp_data::highs_lp_utils::read_solution_file(
+            filename, &self.options_, &mut self.model_.lp_, &mut self.basis_, &mut self.solution_, style,
+        )
     }
 
     pub fn assess_primal_solution(&mut self, valid: &mut bool, integral: &mut bool, feasible: &mut bool) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let status = crate::lp_data::highs_lp_utils::assess_lp_primal_solution(
+            "", &self.options_, &self.model_.lp_, &self.solution_, valid, integral, feasible,
+        );
+        self.solution_.value_valid = *valid;
+        self.info_.primal_solution_status = if !*valid {
+            kSolutionStatusNone
+        } else if *feasible {
+            kSolutionStatusFeasible
+        } else {
+            kSolutionStatusInfeasible
+        };
+        status
     }
 
     pub fn read_options(&mut self, filename: &str) -> HighsStatus {
@@ -3780,19 +3795,124 @@ impl Highs {
     }
 
     pub fn scale_col(&mut self, col: HighsInt, scale_value: f64) -> HighsStatus {
-        todo!()
+        self.scale_col_or_row(true, col, scale_value)
     }
 
     pub fn scale_row(&mut self, row: HighsInt, scale_value: f64) -> HighsStatus {
-        todo!()
+        self.scale_col_or_row(false, row, scale_value)
+    }
+
+    fn scale_col_or_row(&mut self, column: bool, index: HighsInt, scale: f64) -> HighsStatus {
+        use crate::lp_data::highs_lp_utils::{apply_scaling_to_lp_col, apply_scaling_to_lp_row};
+        use crate::simplex::simplex_const::{LpAction, kNonbasicMoveDn, kNonbasicMoveUp};
+        self.log_header();
+        self.clear_derived_model_properties();
+        let lp = &mut self.model_.lp_;
+        lp.ensure_colwise();
+        let (status, action, method) = if column {
+            (apply_scaling_to_lp_col(lp, index, scale), LpAction::kScaledCol, "scaleCol")
+        } else {
+            (apply_scaling_to_lp_row(lp, index, scale), LpAction::kScaledRow, "scaleRow")
+        };
+        if interpret_call_status(&self.options_.log_options, status, HighsStatus::kOk, method) == HighsStatus::kError {
+            return HighsStatus::kError;
+        }
+        if scale < 0.0 {
+            if self.basis_.valid {
+                let statuses = if column { &mut self.basis_.col_status } else { &mut self.basis_.row_status };
+                let status = &mut statuses[index as usize];
+                *status = match *status {
+                    HighsBasisStatus::kLower => HighsBasisStatus::kUpper,
+                    HighsBasisStatus::kUpper => HighsBasisStatus::kLower,
+                    other => other,
+                };
+            }
+            let ekk = &mut self.ekk_instance_;
+            if ekk.status_.initialised_for_solve && ekk.status_.has_basis {
+                let var = if column { index } else { lp.num_col_ + index };
+                let movement = &mut ekk.basis_.nonbasicMove_[var as usize];
+                if *movement == kNonbasicMoveUp || *movement == kNonbasicMoveDn {
+                    *movement = -*movement;
+                }
+            }
+        }
+        self.invalidate_model_status_solution_and_info();
+        self.ekk_instance_.update_status(action);
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn set_solution(&mut self, solution: &HighsSolution) -> HighsStatus {
-        todo!()
+        use crate::lp_data::highs_lp_utils::{calculate_col_duals_quad, calculate_row_values_quad_solution};
+        self.log_header();
+        let (cols, rows) = (self.model_.lp_.num_col_, self.model_.lp_.num_row_);
+        let primal = cols > 0 && solution.col_value.len() >= cols as usize;
+        let dual = rows > 0 && solution.row_dual.len() >= rows as usize;
+        if !primal && !dual {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                &format!("setSolution: User solution is rejected due to mismatch between size of col_value and row_dual vectors ({}, {}) and number of columns and rows in the model ({cols}, {rows})\n",
+                    solution.col_value.len(), solution.row_dual.len()));
+            return HighsStatus::kError;
+        }
+        self.invalidate_solver_data();
+        let lp = &mut self.model_.lp_;
+        let mut status = HighsStatus::kOk;
+        let mut modified = solution.clone();
+        if primal {
+            status = crate::lp_data::highs_solution::assess_user_col_values(lp, &self.options_, cols, &[], &solution.col_value, true);
+            debug_assert!(status != HighsStatus::kError);
+            if rows > 0 {
+                modified.row_value.resize(rows as usize, 0.0);
+                lp.a_matrix_.ensure_colwise();
+                status = interpret_call_status(&self.options_.log_options,
+                    calculate_row_values_quad_solution(lp, &mut modified, -1), status, "calculateRowValuesQuad");
+                if status == HighsStatus::kError {
+                    return status;
+                }
+            }
+            self.solution_.col_value = std::mem::take(&mut modified.col_value);
+            self.solution_.row_value = std::mem::take(&mut modified.row_value);
+            self.solution_.value_valid = true;
+        }
+        if dual {
+            if cols > 0 {
+                modified.col_dual.resize(cols as usize, 0.0);
+                lp.a_matrix_.ensure_colwise();
+                status = interpret_call_status(&self.options_.log_options, calculate_col_duals_quad(lp, &mut modified), status, "calculateColDuals");
+                if status == HighsStatus::kError {
+                    return status;
+                }
+            }
+            self.solution_.col_dual = modified.col_dual;
+            self.solution_.row_dual = modified.row_dual;
+            self.solution_.dual_valid = true;
+        }
+        self.return_from_highs(status)
     }
 
     pub fn set_sparse_solution(&mut self, num_entries: HighsInt, index: &[HighsInt], value: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let lp = &self.model_.lp_;
+        if lp.num_col_ == 0 {
+            return HighsStatus::kOk;
+        }
+        if num_entries < 0 {
+            return self.negative_argument_error("setSolution", "num_entries");
+        }
+        if value.is_empty() && (index.is_empty() || num_entries > 0) {
+            return self.null_argument_error("setSolution", "value");
+        }
+        let status = crate::lp_data::highs_solution::assess_user_col_values(lp, &self.options_, num_entries, index, value, false);
+        if status == HighsStatus::kError {
+            return status;
+        }
+        let mut solution = HighsSolution::default();
+        solution.col_value.resize(lp.num_col_ as usize, kHighsUndefined);
+        for i in 0..num_entries as usize {
+            let col = if index.is_empty() { i } else { index[i] as usize };
+            solution.col_value[col] = value[i];
+        }
+        let call_status = self.set_solution(&solution);
+        interpret_call_status(&self.options_.log_options, call_status, status, "setSolution")
     }
 
     pub fn start_callback(&mut self, callback_type: HighsCallbackType) -> HighsStatus {
