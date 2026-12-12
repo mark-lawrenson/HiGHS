@@ -1793,19 +1793,21 @@ impl Highs {
     }
 
     pub fn get_num_nz(&self) -> HighsInt {
-        todo!()
+        self.model_.lp_.num_nz()
     }
 
     pub fn get_hessian_num_nz(&self) -> HighsInt {
-        todo!()
+        self.model_.hessian_.num_nz()
     }
 
     pub fn get_objective_sense(&self, sense: &mut ObjSense) -> HighsStatus {
-        todo!()
+        *sense = self.model_.lp_.sense_;
+        HighsStatus::kOk
     }
 
     pub fn get_objective_offset(&self, offset: &mut f64) -> HighsStatus {
-        todo!()
+        *offset = self.model_.lp_.offset_;
+        HighsStatus::kOk
     }
 
     pub fn get_cols_by_range(&self, from_col: HighsInt, to_col: HighsInt, num_col: &mut HighsInt, cost: &mut [f64], lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) -> HighsStatus {
@@ -1963,7 +1965,25 @@ impl Highs {
     }
 
     pub fn get_coeff(&self, row: HighsInt, col: HighsInt, value: &mut f64) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let lp = &self.model_.lp_;
+        for (kind, index, limit) in [("Row", row, lp.num_row_), ("Col", col, lp.num_col_)] {
+            if index < 0 || index >= limit {
+                highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                    &format!("{kind} {index} supplied to Highs::getCoeff is not in the range [0, {limit}]\n"));
+                return HighsStatus::kError;
+            }
+        }
+        let a = &lp.a_matrix_;
+        let (vector, target) = if a.is_colwise() { (col as usize, row) } else { (row as usize, col) };
+        *value = 0.0;
+        for el in a.start_[vector] as usize..a.start_[vector + 1] as usize {
+            if a.index_[el] == target {
+                *value = a.value_[el];
+                break;
+            }
+        }
+        HighsStatus::kOk
     }
 
     pub fn write_model(&mut self, filename: &str) -> HighsStatus {
@@ -4213,11 +4233,16 @@ impl Highs {
     }
 
     pub fn get_dual_edge_weights(&self) -> &[f64] {
-        todo!()
+        if self.ekk_instance_.status_.has_dual_steepest_edge_weights {
+            &self.ekk_instance_.dual_edge_weight_
+        } else {
+            &[]
+        }
     }
 
     pub fn get_basic_variables_array(&self) -> &[HighsInt] {
-        todo!()
+        debug_assert!(self.ekk_instance_.status_.has_invert);
+        &self.ekk_instance_.basis_.basicIndex_
     }
 
     // ---- Ported by factor: HighsInterface's getBasicVariablesInterface and
