@@ -16,6 +16,8 @@ pub const kErrorNegativeComponent: Error = 8;
 pub const kErrorInvalidPointer: Error = 9;
 pub const kErrorFailedAllocation: Error = 10;
 pub const kErrorScheduler: Error = 11;
+// Carries the C++ HighsPredictedOutOfMemory exception to the solve wrapper.
+pub(crate) const kErrorPredictedOutOfMemory: Error = 12;
 
 pub type Status = Int;
 pub const kStatusTypeStopped: Status = 100;
@@ -63,6 +65,7 @@ pub fn error_string(error: Error) -> String {
         kErrorInvalidPointer => "Invalid pointer",
         kErrorFailedAllocation => "Failed allocation",
         kErrorScheduler => "Task scheduler not initialised",
+        kErrorPredictedOutOfMemory => "predicted to run out of memory",
         _ => "Unknown error",
     }
     .to_string()

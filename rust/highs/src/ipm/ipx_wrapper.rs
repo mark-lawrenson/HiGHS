@@ -419,6 +419,16 @@ mod hipo {
         hipo.ipx_lps_.set_timer_offset(timer.read(0));
         hipo.solve();
         let h = &hipo.info_;
+        if h.error == kErrorPredictedOutOfMemory {
+            let source = if q.empty() { "HiPO(LP)" } else { "HiPO(QP)" };
+            highs_log_user(
+                &options.log_options,
+                HighsLogType::kWarning,
+                &format!("Exception {} in {source}\n", error_string(h.error)),
+            );
+            *status = HighsModelStatus::kMemoryLimit;
+            return kError;
+        }
         let solve_status = h.status;
         let cross = h.ipx_info.status_crossover;
         info.ipm_iteration_count += h.ipm_iter + h.ipx_info.iter;

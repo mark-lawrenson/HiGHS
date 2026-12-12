@@ -113,7 +113,7 @@ impl FactorHighsSolver {
         }
         let available = available_memory_bytes();
         if available >= 0. && required > available && options.stop_if_no_memory {
-            return kErrorFailedAllocation;
+            return kErrorPredictedOutOfMemory;
         }
         kOk
     }
