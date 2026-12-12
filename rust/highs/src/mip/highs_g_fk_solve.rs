@@ -358,10 +358,104 @@ impl HighsGFkSolve {
             (val.to_i64().wrapping_abs() as u32) % K;
     }
 
+    // Consistency is independent of pivot order. Leave the sparse matrix intact
+    // so solve reports solutions in its original order whenever one may exist.
+    pub fn may_have_solution<const K: u32, const K_NUM_RHS: usize>(&self) -> bool {
+        let mut dense_row = vec![-1; self.num_row as usize];
+        let mut solvable = [true; K_NUM_RHS];
+        let mut num_dense_row = 0;
+        for row in 0..self.num_row as usize {
+            if self.rowsize[row] != 0 {
+                dense_row[row] = num_dense_row;
+                num_dense_row += 1;
+            } else {
+                for i in 0..K_NUM_RHS {
+                    if self.rhs[K_NUM_RHS * row + i] != 0 {
+                        solvable[i] = false;
+                    }
+                }
+            }
+        }
+        let num_dense_col = self.colsize.iter().filter(|&&size| size != 0).count();
+        if !solvable.contains(&true) {
+            return false;
+        }
+
+        // Leave large or sparse systems to solve.
+        let width = num_dense_col + K_NUM_RHS;
+        let area = num_dense_row as usize * width;
+        if area > 64 * self.num_nonzeros() as usize || area > 1 << 22 {
+            return true;
+        }
+
+        let mut a = vec![0u8; area];
+        let mut dense_col = 0;
+        for col in 0..self.num_col as usize {
+            if self.colsize[col] == 0 {
+                continue;
+            }
+            let mut pos = self.colhead[col];
+            while pos != -1 {
+                let row = self.arow[pos as usize] as usize;
+                a[dense_row[row] as usize * width + dense_col] = self.avalue[pos as usize] as u8;
+                pos = self.anext[pos as usize];
+            }
+            dense_col += 1;
+        }
+        for row in 0..self.num_row as usize {
+            if dense_row[row] != -1 {
+                for i in 0..K_NUM_RHS {
+                    a[dense_row[row] as usize * width + num_dense_col + i] =
+                        self.rhs[K_NUM_RHS * row + i] as u8;
+                }
+            }
+        }
+
+        // Reduce each row with previous pivots. A zero row requires a zero RHS.
+        let mut pivot_row_of_col = vec![-1; num_dense_col];
+        let mut pivot_inverse = vec![0u8; num_dense_col];
+        for row in 0..num_dense_row {
+            let (previous, r) = a.split_at_mut(row as usize * width);
+            let mut col = 0;
+            while col != num_dense_col {
+                if r[col] != 0 {
+                    let pivot_row = pivot_row_of_col[col];
+                    if pivot_row == -1 {
+                        break;
+                    }
+                    let p = &previous[pivot_row as usize * width..];
+                    let scale = (pivot_inverse[col] as u32 * (K - r[col] as u32)) % K;
+                    for j in col..width {
+                        r[j] = ((r[j] as u32 + scale * p[j] as u32) % K) as u8;
+                    }
+                }
+                col += 1;
+            }
+            if col != num_dense_col {
+                pivot_row_of_col[col] = row;
+                pivot_inverse[col] = HighsGFk::<K>::inverse(r[col] as u32) as u8;
+                continue;
+            }
+            for i in 0..K_NUM_RHS {
+                if r[num_dense_col + i] != 0 {
+                    solvable[i] = false;
+                }
+            }
+            if !solvable.contains(&true) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn solve<const K: u32, const K_NUM_RHS: usize>(
         &mut self,
         mut report_solution: impl FnMut(&mut Vec<SolutionEntry>, i32),
     ) {
+        if !self.may_have_solution::<K, K_NUM_RHS>() {
+            return;
+        }
+
         // std::priority_queue with a comparator that compares the first entry
         // only: ties are broken by libstdc++'s heap, so the exact port is used.
         let mut pqueue: PriorityQueue<(HighsInt, HighsInt), _> =
