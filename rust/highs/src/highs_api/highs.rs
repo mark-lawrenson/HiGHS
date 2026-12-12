@@ -5793,7 +5793,39 @@ impl Highs {
     }
 
     pub fn lp_i_crash(&mut self) -> HighsStatus {
-        todo!()
+        use crate::presolve::i_crash::{ICrashOptions, call_i_crash, parse_i_crash_strategy};
+        let Some(strategy) = parse_i_crash_strategy(&self.options_.icrash_strategy) else {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "ICrash error: unknown strategy.\n");
+            return HighsStatus::kError;
+        };
+        let options = ICrashOptions {
+            dualize: self.options_.icrash_dualize,
+            strategy,
+            starting_weight: self.options_.icrash_starting_weight,
+            iterations: self.options_.icrash_iterations,
+            approximate_minimization_iterations: self.options_.icrash_approx_iter,
+            exact: self.options_.icrash_exact,
+            breakpoints: self.options_.icrash_breakpoints,
+            log_options: self.options_.log_options.clone(),
+        };
+        let status = call_i_crash(&self.model_.lp_, &options, &mut self.icrash_info_);
+        if status != HighsStatus::kOk {
+            return status;
+        }
+        self.solution_.col_value.clone_from(&self.icrash_info_.x_values);
+        let crossover = crate::presolve::i_crash_x::call_crossover(
+            &self.options_, &self.model_.lp_, &mut self.basis_, &mut self.solution_,
+            &mut self.model_status_, &mut self.info_, &mut self.callback_,
+        );
+        highs_log_user(&self.options_.log_options, HighsLogType::kInfo,
+            &format!("Crossover following iCrash has return status of {}, and problem status is {}\n",
+                self.highs_status_to_string(crossover), self.model_status_to_string(self.model_status_)));
+        // Primal simplex cleans up imprecise duals reported as a crossover warning.
+        if crossover == HighsStatus::kError {
+            return crossover;
+        }
+        debug_assert_eq!(self.options_.simplex_strategy, crate::simplex::simplex_const::kSimplexStrategyPrimal);
+        HighsStatus::kOk
     }
 
     pub fn lp_use_presolve(&self, context: &OptimizeModelContext, lp_solve_msg: &mut String) -> bool {
