@@ -16,11 +16,22 @@ impl HPresolve {
         let small = options.small_matrix_value;
         let mut maxima = vec![(0.0_f64, 0); self.colsize.len()];
         let mut hashes: Vec<_> = self.colsize.iter().map(|&n| n as u64).collect();
+        let mut row_max = vec![(0.0_f64, 0); self.rowsize.len()];
+        let mut row_hashes: Vec<_> = self.rowsize.iter().map(|&n| n as u64).collect();
         for (p, &v) in self.a_value.iter().enumerate() {
             if v == 0. {
                 continue;
             }
             let c = self.a_col[p] as usize;
+            let r = self.a_row[p] as usize;
+            if self.colsize[c] == 1 {
+                row_hashes[r] -= 1;
+            } else {
+                let (best, index) = row_max[r];
+                if v.abs() >= best.abs() - small && (v.abs() > best.abs() + small || self.a_col[p] < index) {
+                    row_max[r] = (v, self.a_col[p]);
+                }
+            }
             let (best, index) = maxima[c];
             if self.colsize[c] == 1
                 || (v.abs() >= best.abs() - small && (v.abs() > best.abs() + small || self.a_row[p] < index))
@@ -36,6 +47,12 @@ impl HPresolve {
             if self.colsize[c] == 1 {
                 hashes[c] = self.a_row[p] as u64;
             } else {
+                let r = self.a_row[p] as usize;
+                HighsHashHelpers::sparse_combine(
+                    &mut row_hashes[r],
+                    self.a_col[p],
+                    HighsHashHelpers::double_hash_code(v / row_max[r].0) as u64,
+                );
                 HighsHashHelpers::sparse_combine(
                     &mut hashes[c],
                     self.a_row[p],
@@ -191,7 +208,192 @@ impl HPresolve {
                 bucket.insert(bucket.len().saturating_sub(1), i);
             }
         }
+        buckets.clear();
+        // A cut cannot absorb a permanent constraint: it may later move back to the cut pool.
+        let mut order: Vec<_> = (0..self.rowsize.len()).collect();
+        crate::ext::pdqsort::pdqsort::pdqsort_by(&mut order, |&a, &b| {
+            (stack.is_cut_row(a as HighsInt), a) < (stack.is_cut_row(b as HighsInt), b)
+        });
+        for i in order {
+            if self.row_deleted[i] {
+                continue;
+            }
+            let mut positions = self.get_row_positions(i);
+            let mut singletons = self.count_row_singletons(&positions);
+            if self.rowsize[i] <= 1 || (self.rowsize[i] == 2 && self.is_equation(i)) || self.rowsize[i] == singletons {
+                let result = self.row_presolve(stack, i);
+                if result != Result::kOk {
+                    return result;
+                }
+                continue;
+            }
+            if self.may_require_basis_postsolve_ && singletons != 0 {
+                continue;
+            }
+            let bucket = buckets.entry(row_hashes[i]).or_default();
+            let mut deleted = None;
+            let mut next = 0;
+            let mut last = 0;
+            while next < bucket.len() {
+                let j = bucket[next];
+                last = next;
+                next += 1;
+                if self.row_deleted[j] {
+                    continue;
+                }
+                // Earlier reductions may have changed either row since the hashes were computed.
+                let candidate = self.get_row_positions(j);
+                let other = self.count_row_singletons(&candidate);
+                if self.may_require_basis_postsolve_ && other != 0 {
+                    continue;
+                }
+                if self.rowsize[i] - singletons != self.rowsize[j] - other {
+                    continue;
+                }
+                if other > 1 || singletons > 1 {
+                    if (singletons != 0 || !self.is_equation(i)) && (other != 0 || !self.is_equation(j)) {
+                        continue;
+                    }
+                } else if other != singletons && !self.is_equation(i) && !self.is_equation(j) {
+                    continue;
+                }
+                let scale = row_max[j].0 / row_max[i].0;
+                let parallel = positions.iter().all(|&p| {
+                    let c = self.a_col[p];
+                    self.colsize[c as usize] == 1
+                        || candidate.binary_search_by_key(&c, |&q| self.a_col[q]).is_ok_and(|k| {
+                            (self.a_value[candidate[k]] - HighsCDouble::from(scale) * self.a_value[p]).abs() <= small
+                        })
+                });
+                if !parallel {
+                    continue;
+                }
+                if singletons == 0 && other == 0 {
+                    // Dual bounds here are derived from the LP sides, not stored separately.
+                    // SAFETY: set_input keeps the caller's LP live during presolve.
+                    let lp = unsafe { &mut *self.model };
+                    let (lower, upper) = if scale > 0.0 {
+                        (lp.row_lower_[i] * scale, lp.row_upper_[i] * scale)
+                    } else {
+                        (lp.row_upper_[i] * scale, lp.row_lower_[i] * scale)
+                    };
+                    if upper < lp.row_lower_[j] - self.primal_feastol {
+                        return Result::kPrimalInfeasible;
+                    }
+                    let upper = upper.max(lp.row_lower_[j]);
+                    let tighten_upper = upper < lp.row_upper_[j];
+                    if tighten_upper {
+                        lp.row_upper_[j] = upper;
+                    }
+                    if lower > lp.row_upper_[j] + self.primal_feastol {
+                        return Result::kPrimalInfeasible;
+                    }
+                    let lower = lower.min(lp.row_upper_[j]);
+                    let tighten_lower = lower > lp.row_lower_[j];
+                    if tighten_lower {
+                        lp.row_lower_[j] = lower;
+                    }
+                    if tighten_upper || tighten_lower {
+                        self.mark_changed_row(j);
+                    }
+                    stack.duplicate_row(j as HighsInt, tighten_upper, tighten_lower, i as HighsInt, scale);
+                    deleted = Some(i);
+                    self.remove_row(i);
+                    break;
+                } else if self.is_equation(i) {
+                    let result = self.equality_row_addition(stack, i, j, -scale, &positions);
+                    if result != Result::kOk {
+                        return result;
+                    }
+                    deleted = Some(j);
+                    bucket.remove(last);
+                    next = last;
+                    if self.row_deleted[i] {
+                        break;
+                    }
+                    positions = self.get_row_positions(i);
+                    singletons = self.count_row_singletons(&positions);
+                    if self.rowsize[i] == singletons {
+                        break;
+                    }
+                } else if self.is_equation(j) {
+                    let result = self.equality_row_addition(stack, j, i, -row_max[i].0 / row_max[j].0, &candidate);
+                    if result != Result::kOk {
+                        return result;
+                    }
+                    deleted = Some(i);
+                    break;
+                }
+            }
+            if deleted != Some(i) && !self.row_deleted[i] && self.rowsize[i] != singletons {
+                bucket.insert(last, i);
+            }
+            if deleted.is_some() {
+                let result = self.check_limits(stack);
+                if result != Result::kOk {
+                    return result;
+                }
+            }
+        }
         self.stop_rule(kPresolveRuleParallelRowsAndCols, on);
         Result::kOk
+    }
+
+    fn is_equation(&self, r: usize) -> bool {
+        self.model().row_lower_[r] == self.model().row_upper_[r]
+    }
+
+    fn count_row_singletons(&self, positions: &[usize]) -> HighsInt {
+        positions
+            .iter()
+            .filter(|&&p| self.colsize[self.a_col[p] as usize] == 1)
+            .count() as HighsInt
+    }
+
+    fn equality_row_addition(
+        &mut self,
+        stack: &mut HighsPostsolveStack,
+        stay: usize,
+        remove: usize,
+        scale: f64,
+        positions: &[usize],
+    ) -> Result {
+        debug_assert!(!self.may_require_basis_postsolve_);
+        stack.equality_row_addition(
+            remove as HighsInt,
+            stay as HighsInt,
+            scale,
+            positions.iter().map(|&p| (self.a_col[p], self.a_value[p])),
+        );
+        let equation = self.equations.remove(&(self.rowsize[remove], remove));
+        for &p in positions {
+            let c = self.a_col[p];
+            let root = crate::util::highs_splay::highs_splay(
+                &c,
+                self.rowroot[remove],
+                &mut self.ar_left,
+                &mut self.ar_right,
+                |i| self.a_col[i as usize],
+            );
+            self.rowroot[remove] = root;
+            if root != -1 && self.a_col[root as usize] == c {
+                self.unlink(root as usize);
+            } else {
+                self.add_to_matrix(remove as HighsInt, c, scale * self.a_value[p]);
+            }
+        }
+        // SAFETY: the LP belongs to the caller throughout presolve.
+        let lp = unsafe { &mut *self.model };
+        let delta = HighsCDouble::from(scale) * lp.row_upper_[stay];
+        if lp.row_lower_[remove] != -kHighsInf {
+            lp.row_lower_[remove] = (lp.row_lower_[remove] + delta).to_f64();
+        }
+        if lp.row_upper_[remove] != kHighsInf {
+            lp.row_upper_[remove] = (lp.row_upper_[remove] + delta).to_f64();
+        }
+        if equation {
+            self.equations.insert((self.rowsize[remove], remove));
+        }
+        self.row_presolve(stack, remove)
     }
 }
