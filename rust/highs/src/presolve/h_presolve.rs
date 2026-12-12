@@ -68,6 +68,7 @@ pub struct HPresolve {
     pub singleton_rows: Vec<HighsInt>,
     pub singleton_columns: Vec<HighsInt>,
     pub single_equation_checked: Vec<bool>,
+    pub(super) num_single_equation_checked: usize,
     pub a_row: Vec<HighsInt>,
     pub a_col: Vec<HighsInt>,
     pub a_value: Vec<f64>,
@@ -309,9 +310,8 @@ impl HPresolve {
         if !self.col_deleted[c] {
             if self.colsize[c] == 1 {
                 self.singleton_columns.push(c as HighsInt);
-            } else if !self.changed_col_flag[c] {
-                self.changed_col_indices.push(c as HighsInt);
-                self.changed_col_flag[c] = true;
+            } else {
+                self.mark_changed_col(c);
             }
         }
         highs_splay_unlink(
@@ -346,8 +346,29 @@ impl HPresolve {
         self.freeslots.push(p);
     }
 
+    fn reset_single_equation_checked(&mut self, r: usize) {
+        if std::mem::take(&mut self.single_equation_checked[r]) {
+            self.num_single_equation_checked -= 1;
+        }
+    }
+
+    pub(super) fn mark_changed_col(&mut self, c: usize) {
+        if !self.changed_col_flag[c] {
+            self.changed_col_indices.push(c as HighsInt);
+            self.changed_col_flag[c] = true;
+        }
+        // Removing a lock can enable dual fixing in another equation even
+        // when that equation's own coefficients did not change.
+        for nz in self.get_column_vector(c) {
+            if self.num_single_equation_checked == 0 {
+                break;
+            }
+            self.reset_single_equation_checked(nz.index() as usize);
+        }
+    }
+
     pub(super) fn mark_changed_row(&mut self, r: usize) {
-        self.single_equation_checked[r] = false;
+        self.reset_single_equation_checked(r);
         if !self.changed_row_flag[r] {
             self.changed_row_indices.push(r as HighsInt);
             self.changed_row_flag[r] = true;
@@ -360,10 +381,7 @@ impl HPresolve {
         });
         self.rowroot[r] = root;
         self.mark_changed_row(r);
-        if !self.changed_col_flag[c] {
-            self.changed_col_indices.push(col);
-            self.changed_col_flag[c] = true;
-        }
+        self.mark_changed_col(c);
         if root == -1 || self.a_col[root as usize] != col {
             let p = if let Some(p) = self.freeslots.pop() {
                 self.a_row[p] = row;
@@ -909,10 +927,7 @@ impl HPresolve {
             checked!(self.change_col_bound(c, lo, true));
             checked!(self.change_col_bound(c, hi, false));
         }
-        if !self.changed_col_flag[c] {
-            self.changed_col_indices.push(col);
-            self.changed_col_flag[c] = true;
-        }
+        self.mark_changed_col(c);
         Result::kOk
     }
 
@@ -1295,6 +1310,7 @@ impl HPresolve {
     }
     fn mark_row_deleted(&mut self, r: usize) {
         self.equations.remove(&(self.rowsize[r], r));
+        self.reset_single_equation_checked(r);
         self.changed_row_flag[r] = true;
         self.row_deleted[r] = true;
         self.num_deleted_rows += 1;
@@ -1659,12 +1675,8 @@ impl HPresolve {
                 self.col_impl_source_by_row[row as usize].insert(c);
             }
         }
-        if sign * old <= sign * bound + self.primal_feastol
-            && sign * value > sign * bound + self.primal_feastol
-            && !self.changed_col_flag[c]
-        {
-            self.changed_col_flag[c] = true;
-            self.changed_col_indices.push(c as HighsInt);
+        if sign * old <= sign * bound + self.primal_feastol && sign * value > sign * bound + self.primal_feastol {
+            self.mark_changed_col(c);
         }
         let free = self.impl_col_lower[c] >= self.model().col_lower_[c] - self.primal_feastol
             && self.impl_col_upper[c] <= self.model().col_upper_[c] + self.primal_feastol;

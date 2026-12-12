@@ -178,10 +178,7 @@ impl HPresolve {
                         (&mut *self.model).integrality_[c] = HighsVarType::kContinuous;
                     }
                 }
-                if !self.changed_col_flag[c] {
-                    self.changed_col_flag[c] = true;
-                    self.changed_col_indices.push(c as HighsInt);
-                }
+                self.mark_changed_col(c);
                 self.presolve_clique_table.eliminate_col(c as HighsInt);
                 let (a, b) = if scale > 0. { (dl, du) } else { (du, dl) };
                 // changeColBounds expands the old interval before moving past it.

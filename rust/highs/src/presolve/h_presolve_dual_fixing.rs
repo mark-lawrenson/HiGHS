@@ -61,6 +61,7 @@ impl HPresolve {
             if !self.single_equation_checked[r] {
                 let result = self.handle_single_equation(stack, r);
                 self.single_equation_checked[r] = true;
+                self.num_single_equation_checked += 1;
                 if result != Result::kOk || self.col_deleted[c] {
                     return result;
                 }
@@ -154,8 +155,8 @@ impl HPresolve {
             true
         };
         let mut entries = Vec::with_capacity(self.rowsize[r] as usize);
-        for p in self.get_row_positions(r) {
-            let (c, v) = (self.a_col[p] as usize, self.a_value[p]);
+        for nz in self.get_row_vector(r) {
+            let (c, v) = (nz.index() as usize, nz.value());
             let mark = if check_column(c, v.signum()) {
                 1.
             } else if check_column(c, -v.signum()) {
