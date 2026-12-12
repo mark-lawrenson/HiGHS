@@ -41,6 +41,39 @@ fn expired_cut_has_no_coefficients_until_reused() {
 }
 
 #[test]
+fn centring_after_basis_switch() {
+    // light 88fa1102: the starting basis already satisfies the IPM stopping test.
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 6;
+    lp.num_row_ = 2;
+    lp.offset_ = -3.;
+    lp.col_cost_ = vec![-2., 3., 4., -2., 14., -1.];
+    lp.col_lower_ = vec![-2.5, 0., 1., 0., -INF, 0.];
+    lp.col_upper_ = vec![-1.5, 1., 11., 1., 5.5, 1.];
+    lp.integrality_ = vec![HighsVarType::kInteger; 6];
+    lp.integrality_[2] = HighsVarType::kContinuous;
+    lp.row_lower_ = vec![33.25, 8.];
+    lp.row_upper_ = vec![INF; 2];
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.num_col_ = 6;
+    lp.a_matrix_.num_row_ = 2;
+    lp.a_matrix_.start_ = vec![0, 0, 0, 1, 1, 3, 4];
+    lp.a_matrix_.index_ = vec![0, 0, 1, 0];
+    lp.a_matrix_.value_ = vec![2., 7., 3., 2.];
+    let mut highs = Highs::new();
+    highs.set_option_value("output_flag", DEV_RUN);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", "off");
+    highs.set_option_value("random_seed", 2);
+    highs.set_option_value("mip_heuristic_run_feasibility_jump", false);
+    assert_eq!(highs.pass_model(lp), HighsStatus::kOk);
+    assert_eq!(highs.run(), HighsStatus::kOk);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(highs.get_objective_value(), 60.5);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn integer_knapsack_after_root_cuts() {
     // Enumerating the 768 assignments gives a unique optimum at weight 47.
     let mut lp = HighsLp::default();
