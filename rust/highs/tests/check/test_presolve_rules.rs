@@ -1,9 +1,4 @@
 //! Port of `check/TestPresolveRules.cpp`.
-// Off until the types these tests call are pushed: Highs, HighsLp, HighsOptions
-// and the constants of HConst (api), HighsMipSolver, HighsMipSolverData,
-// HighsCliqueTable and HighsDomain (mip-core), HighsTimer and HighsTaskExecutor
-// (util). Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use highs::highs_api::highs::*;
 use highs::lp_data::h_const::*;
 use highs::lp_data::h_struct::*;
@@ -26,7 +21,7 @@ const dev_run: bool = false;
 
 /// The MIP solver the rule tests build by hand, as the C++ does:
 /// `HighsMipSolver mipsolver(callback, options, lp, solution[, true, 1])`,
-/// then, when `profiling` is given, `timer_.start()` and `setProfiling`, and
+/// then, when `profiling` is given, `timer_.start(0)` and `setProfiling`, and
 /// then `mipdata_ = new HighsMipSolverData(mipsolver)`. The tests call
 /// `init` and `setupDomainPropagation` themselves, since some do not.
 fn new_mip_solver(
@@ -40,17 +35,17 @@ fn new_mip_solver(
 ) -> Box<HighsMipSolver> {
     let mut mipsolver = Box::new(HighsMipSolver::new(callback, options, lp, solution, submip, submip_level));
     if let Some(profiling) = profiling {
-        mipsolver.timer_.start();
+        mipsolver.timer_.start(0);
         profiling.initialize(&mut mipsolver.timer_, true, true);
         mipsolver.set_profiling(profiling);
     }
-    let mipdata = HighsMipSolverData::new(&mut mipsolver);
-    mipsolver.mipdata_ = Some(Box::new(mipdata));
+    let mipdata = HighsMipSolverData::new(&mut *mipsolver);
+    mipsolver.set_mipdata(Some(mipdata));
     mipsolver
 }
 
 fn mipdata(mipsolver: &mut HighsMipSolver) -> &mut HighsMipSolverData {
-    mipsolver.mipdata_.as_mut().unwrap()
+    mipsolver.mipdata_mut()
 }
 
 /// A binary model with columnwise matrix of `num_row` rows: the shape every
@@ -161,7 +156,7 @@ fn test_col_stuffing() {
     }
     lp.clear();
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 /// The implied bound aggregation tests: probing on `lp` with the variable
@@ -199,7 +194,7 @@ fn implied_bound_aggregation(
     assert_eq!(status, HighsModelStatus::kNotset);
     drop(presolve);
 
-    let postsolve_stack = &mipsolver.mipdata_.as_ref().unwrap().post_solve_stack;
+    let postsolve_stack = &mipsolver.mipdata().post_solve_stack;
     let presolved = mipsolver.model();
     let mut agg_row: HighsInt = -1;
     for i in 0..mipsolver.num_row() {
@@ -306,9 +301,9 @@ fn test_implied_bound_aggregation_vub() {
         lp,
         |mipdata| {
             let implications = &mut mipdata.implications;
-            implications.add_vub_with_bound(0, 1, 10.0, 20.0, 30.0, false, 1);
-            implications.add_vub_with_bound(0, 2, 20.0, 10.0, 30.0, false, 2);
-            implications.add_vub_with_bound(0, 3, 30.0, 0.0, 30.0, false, 3);
+            implications.add_vub_bound(0, 1, 10.0, 20.0, 30.0, false, 1);
+            implications.add_vub_bound(0, 2, 20.0, 10.0, 30.0, false, 2);
+            implications.add_vub_bound(0, 3, 30.0, 0.0, 30.0, false, 3);
         },
         -kHighsInf,
         -30.0,
@@ -409,7 +404,7 @@ fn test_parallel_rows_cut_ordering() {
     options.output_flag = dev_run;
 
     let mut timer = HighsTimer::default();
-    timer.start();
+    timer.start(0);
 
     let mut postsolve_stack = HighsPostsolveStack::default();
     postsolve_stack.initialize_index_maps(lp.num_row_, lp.num_col_);
@@ -421,7 +416,7 @@ fn test_parallel_rows_cut_ordering() {
     assert!(presolve.ok_setup_presolve_data_structures());
     let status = presolve.run(&mut postsolve_stack);
     drop(presolve);
-    timer.stop();
+    timer.stop(0);
     assert_eq!(status, HighsModelStatus::kNotset);
     // One row must have been removed
     assert_eq!(lp.num_row_, 1);
@@ -541,7 +536,7 @@ fn test_fourier_motzkin() {
         presolve_off_on("FM example from paper - tightened and with costs", &lp, &mut h, &solvers, 1, 6, 6);
     }
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 /// The parallel column tests: presolve with only the parallel rows and
@@ -555,11 +550,11 @@ fn parallel_cols_merge(lp: HighsLp, num_col: HighsInt, objective: f64) {
     h.presolve();
     assert_eq!(h.get_presolved_lp().num_col_, num_col);
     h.run();
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_info().num_primal_infeasibilities, 0);
     assert!((h.get_objective_value() - objective).abs() < 1e-8);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 fn rowwise_lp(
@@ -821,7 +816,7 @@ fn normalise_clique_rows(lp: &HighsLp, num_reductions: Option<usize>) -> Box<Hig
     assert!(presolve.ok_setup_presolve_data_structures());
     let result = presolve.normalise_clique_rows(&mut mipdata(&mut mipsolver).post_solve_stack);
     drop(presolve);
-    mipsolver.timer_.stop();
+    mipsolver.timer_.stop(0);
     assert_eq!(result as i32, 0);
     if let Some(n) = num_reductions {
         assert_eq!(mipdata(&mut mipsolver).post_solve_stack.num_reductions(), n);
@@ -894,9 +889,7 @@ fn clique_solver(highs: &mut Highs, lp: &HighsLp, solution: &HighsSolution) -> B
     highs.set_option_value("output_flag", dev_run);
     highs.pass_model(lp.clone());
 
-    let mut callback = HighsCallback::new(highs);
-    let options = highs.get_options().clone();
-    let mut mipsolver = new_mip_solver(&mut callback, &options, lp, solution, false, 0, None);
+    let mut mipsolver = new_mip_solver(&mut highs.callback_, &highs.options_, lp, solution, false, 0, None);
     let mipdata = mipdata(&mut mipsolver);
     mipdata.feastol = 1e-6;
     mipdata.post_solve_stack.initialize_index_maps(lp.num_row_, lp.num_col_);
@@ -929,14 +922,14 @@ fn test_clique_no_delete_ranged_row() {
     let mipdata = mipdata(&mut mipsolver);
     // SAFETY: extractCliques takes the solver whose clique table it fills, as
     // the C++ does; mipsolver outlives the call.
-    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr });
+    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, true);
     let domain = &mut mipdata.domains[0];
     mipdata.cliquetable.run_clique_merging(domain);
 
     let deleted = mipdata.cliquetable.get_deleted_rows();
     assert!(deleted.is_empty());
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -962,16 +955,16 @@ fn test_clique_implied_equality() {
     let mipsolver_ptr: *mut HighsMipSolver = &mut *mipsolver;
     let mipdata = mipdata(&mut mipsolver);
     // SAFETY: as in test_clique_no_delete_ranged_row.
-    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr });
+    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, true);
 
-    let domain = mipdata.get_domain();
-    domain.fix_col(0, 0.0);
+    let domain = mipdata.get_domain_mut();
+    domain.fix_col(0, 0.0, highs::mip::highs_domain::Reason::unspecified());
     domain.propagate();
     assert!(!domain.infeasible());
     assert!(domain.is_fixed(1));
     assert_eq!(domain.col_lower_[1], 1.0);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -999,7 +992,7 @@ fn issue_3364() {
     options.run_crossover = kHighsOffString.to_string();
     options.output_flag = dev_run;
     let mut timer = HighsTimer::default();
-    timer.start();
+    timer.start(0);
     let mut postsolve_stack = HighsPostsolveStack::default();
     postsolve_stack.initialize_index_maps(lp.num_row_, lp.num_col_);
     let mut presolve = HPresolve::default();
@@ -1037,7 +1030,7 @@ fn test_parallel_rows_singleton_count() {
     options.run_crossover = kHighsOffString.to_string();
     options.output_flag = dev_run;
     let mut timer = HighsTimer::default();
-    timer.start();
+    timer.start(0);
     let mut postsolve_stack = HighsPostsolveStack::default();
     postsolve_stack.initialize_index_maps(lp.num_row_, lp.num_col_);
     let mut presolve = HPresolve::default();
@@ -1045,7 +1038,7 @@ fn test_parallel_rows_singleton_count() {
     assert!(presolve.ok_setup_presolve_data_structures());
     let status = presolve.run(&mut postsolve_stack);
     drop(presolve);
-    timer.stop();
+    timer.stop(0);
     assert_eq!(status, HighsModelStatus::kNotset);
     assert_eq!(lp.num_row_, 3);
     assert_eq!(postsolve_stack.get_orig_row_index(0), 2);
@@ -1086,14 +1079,14 @@ fn test_aggregator_ranged_row() {
     solution.value_valid = true;
     solution.dual_valid = true;
     assert_eq!(h.postsolve(&solution), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_info().num_primal_infeasibilities, 0);
     assert_eq!(h.get_info().num_dual_infeasibilities, 0);
     let postsolved = h.get_solution();
     assert!((postsolved.col_value[0] - 2.0).abs() < 1e-8);
     assert!(postsolved.col_value[1].abs() < 1e-8);
     assert!((postsolved.row_dual[0] + 1.0).abs() < 1e-8);
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 /// The set-up of the remaining clique table tests: the solver, profiled,
@@ -1120,8 +1113,7 @@ fn add_clique(mipsolver: &mut HighsMipSolver, clique: &mut [CliqueVar]) {
     let mipsolver_ptr: *mut HighsMipSolver = mipsolver;
     // SAFETY: addClique reads the solver that owns the clique table, as the
     // C++ does; mipsolver outlives the call.
-    let n = clique.len() as HighsInt;
-    mipdata(mipsolver).cliquetable.add_clique(unsafe { &*mipsolver_ptr }, clique, n, false, kHighsIInf);
+    mipdata(mipsolver).cliquetable.add_clique(unsafe { &*mipsolver_ptr }, clique, false, kHighsIInf);
 }
 
 #[test]
@@ -1318,7 +1310,7 @@ fn test_probing_inherited_clique_table() {
     assert_eq!(status, HighsModelStatus::kNotset);
 
     // x0 has been deleted, and no row of the reduced model contains it
-    let postsolve_stack = &mipsolver.mipdata_.as_ref().unwrap().post_solve_stack;
+    let postsolve_stack = &mipsolver.mipdata().post_solve_stack;
     let presolved = mipsolver.model();
     for j in 0..presolved.num_col_ {
         assert_ne!(postsolve_stack.get_orig_col_index(j), 0);
@@ -1374,7 +1366,7 @@ fn test_substitute_zero_scale() {
 
     // x0 is fixed and removed, x1 remains in row 0 only and x2 in row 1 only,
     // each with coefficient 1
-    let postsolve_stack = &mipsolver.mipdata_.as_ref().unwrap().post_solve_stack;
+    let postsolve_stack = &mipsolver.mipdata().post_solve_stack;
     let presolved = mipsolver.model();
     assert_eq!(presolved.num_col_, 2);
     assert_eq!(presolved.num_row_, 2);
@@ -1481,7 +1473,7 @@ fn test_enumeration_substitution_fixing() {
     drop(presolve);
     let mut sol = HighsSolution::default();
     sol.value_valid = true;
-    mipdata(&mut mipsolver).post_solve_stack.undo_primal(&options, &mut sol, -1);
+    mipdata(&mut mipsolver).post_solve_stack.undo_primal(&options, &mut sol, -1, false);
     assert_eq!(sol.col_value, model_solution);
 
     HighsTaskExecutor::shutdown(true);
@@ -1529,12 +1521,12 @@ fn test_inherited_substitution_fixing() {
     submip.col_lower_[0] = 1.0;
     let solution = HighsSolution::default();
     let mut mipsolver = Box::new(HighsMipSolver::new(&mut callback, &options, &submip, &solution, true, 1));
-    mipsolver.timer_.start();
+    mipsolver.timer_.start(0);
     mipsolver.set_profiling(&mut profiling);
     // SAFETY: the parent's clique table outlives the sub-MIP, as in the C++.
     mipsolver.clqtableinit = &mut mipdata(&mut parent).cliquetable as *mut HighsCliqueTable;
-    let mipdata_new = HighsMipSolverData::new(&mut mipsolver);
-    mipsolver.mipdata_ = Some(Box::new(mipdata_new));
+    let mipdata_new = HighsMipSolverData::new(&mut *mipsolver);
+    mipsolver.set_mipdata(Some(mipdata_new));
     mipdata(&mut mipsolver).init();
 
     let mut presolve = HPresolve::default();
@@ -1582,7 +1574,7 @@ fn solve_and_check(
     if dev_run {
         h.write_solution("", 1);
     }
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_info().num_primal_infeasibilities, 0);
     assert_eq!(h.get_info().num_dual_infeasibilities, 0);
     if use_presolve {

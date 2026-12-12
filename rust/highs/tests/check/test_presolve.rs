@@ -1,9 +1,4 @@
 //! Port of `check/TestPresolve.cpp`.
-// Off until the types these tests call are pushed: Highs, HighsLp, HighsOptions
-// and the constants of HConst (api), HighsMipSolver, HighsMipSolverData,
-// HighsCliqueTable and HighsDomain (mip-core), HighsTimer and HighsTaskExecutor
-// (util). Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use crate::special_lps::SpecialLps;
 use highs::highs_api::highs::*;
 use highs::io::highs_io::*;
@@ -44,7 +39,7 @@ fn test_all_lp_solvers_crossover_option(
         highs.set_option_value("run_crossover", run_crossover);
         let status = highs.run();
         assert_eq!(status, HighsStatus::kOk);
-        assert_eq!(highs.get_model_status(), require_model_status);
+        assert_eq!(*highs.get_model_status(), require_model_status);
         if dev_run && write_solution {
             highs.write_solution("", 1);
         }
@@ -109,11 +104,11 @@ fn postsolve_no_basis() {
         if k == 0 {
             // With dual values, optimality can be identified
             assert_eq!(status, HighsStatus::kOk);
-            assert_eq!(highs.get_model_status(), HighsModelStatus::kOptimal);
+            assert_eq!(*highs.get_model_status(), HighsModelStatus::kOptimal);
         } else {
             // Without dual values, optimality can't be identified
             assert_eq!(status, HighsStatus::kWarning);
-            assert_eq!(highs.get_model_status(), HighsModelStatus::kUnknown);
+            assert_eq!(*highs.get_model_status(), HighsModelStatus::kUnknown);
         }
         assert!(
             (highs.get_info().objective_function_value - objective_function_value).abs()
@@ -144,7 +139,7 @@ fn postsolve_no_basis() {
         solution.row_dual.clear();
     }
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -166,18 +161,18 @@ fn presolve() {
 
     // Make sure that an empty LP returns kNotReduced
     assert_eq!(highs.presolve(), HighsStatus::kOk);
-    assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kNotReduced);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kNotReduced);
 
     let model_file = crate::instance("adlittle.mps");
     highs.read_model(&model_file);
     assert_eq!(highs.presolve(), HighsStatus::kOk);
-    assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kReduced);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kReduced);
     assert!(!highs.get_presolved_model().is_empty());
 
     let model_file = crate::instance("gas11.mps");
     highs.read_model(&model_file);
     assert_eq!(highs.presolve(), HighsStatus::kOk);
-    assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kUnboundedOrInfeasible);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kUnboundedOrInfeasible);
     assert!(highs.get_presolved_model().is_empty());
 
     let mut lp = HighsLp::default();
@@ -188,8 +183,8 @@ fn presolve() {
     special_lps.scip_lpi3_lp(&mut lp, &mut require_model_status);
     highs.pass_model(lp.clone());
     assert_eq!(highs.presolve(), HighsStatus::kOk);
-    assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kInfeasible);
-    assert_eq!(highs.get_model_status(), require_model_status);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kInfeasible);
+    assert_eq!(*highs.get_model_status(), require_model_status);
     assert!(highs.get_presolved_model().is_empty());
 
     special_lps.distillation_lp(&mut lp, &mut require_model_status, &mut optimal_objective);
@@ -200,16 +195,16 @@ fn presolve() {
     highs.set_option_value("presolve_rule_off", 1 << kPresolveRuleFourierMotzkin);
     assert_eq!(highs.presolve(), HighsStatus::kOk);
     assert!(lp.equal_but_for_names(&highs.get_presolved_model().lp_));
-    assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kNotReduced);
-    assert_eq!(highs.get_model_status(), HighsModelStatus::kNotset);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kNotReduced);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kNotset);
     assert!(!highs.get_presolved_model().is_empty());
     highs.set_option_value("presolve_rule_off", 0);
 
     special_lps.primal_dual_infeasible1_lp(&mut lp, &mut require_model_status);
     highs.pass_model(lp.clone());
     assert_eq!(highs.presolve(), HighsStatus::kOk);
-    assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kInfeasible);
-    assert_eq!(highs.get_model_status(), HighsModelStatus::kInfeasible);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kInfeasible);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kInfeasible);
     assert!(highs.get_presolved_model().is_empty());
 }
 
@@ -237,7 +232,7 @@ fn empty_row() {
     let basis = highs.get_basis();
     assert_eq!(basis.row_status.len() as HighsInt, lp.num_row_);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 fn presolve_solve_postsolve(model_file: &str, solve_relaxation: bool) {
@@ -249,7 +244,7 @@ fn presolve_solve_postsolve(model_file: &str, solve_relaxation: bool) {
     highs0.set_option_value("solve_relaxation", solve_relaxation);
     let return_status = highs0.presolve();
     assert_eq!(return_status, HighsStatus::kOk);
-    let model_presolve_status = highs0.get_model_presolve_status();
+    let model_presolve_status = *highs0.get_model_presolve_status();
     if model_presolve_status == HighsPresolveStatus::kTimeout {
         if dev_run {
             println!("Presolve timeout: return status = {}", return_status as i32);
@@ -271,13 +266,13 @@ fn presolve_solve_postsolve(model_file: &str, solve_relaxation: bool) {
             highs1.set_option_value(kSolverString, solver);
         }
         highs1.run();
-        assert_eq!(highs1.get_model_status(), HighsModelStatus::kOptimal);
+        assert_eq!(*highs1.get_model_status(), HighsModelStatus::kOptimal);
         let solution = highs1.get_solution().clone();
         let objective_value = highs1.get_info().objective_function_value;
         if use_mip_solver {
             let return_status = highs0.postsolve(&solution);
             assert_eq!(return_status, HighsStatus::kWarning);
-            let model_status = highs0.get_model_status();
+            let model_status = *highs0.get_model_status();
             assert_eq!(model_status, HighsModelStatus::kUnknown);
             let dl_objective_value = (highs0.get_info().objective_function_value - objective_value).abs();
             assert!(dl_objective_value < 1e-9);
@@ -291,13 +286,13 @@ fn presolve_solve_postsolve(model_file: &str, solve_relaxation: bool) {
             assert!(basis.valid);
             let return_status = highs0.postsolve_with_basis(&solution, &basis);
             assert_eq!(return_status, HighsStatus::kOk);
-            let model_status = highs0.get_model_status();
+            let model_status = *highs0.get_model_status();
             assert_eq!(model_status, HighsModelStatus::kOptimal);
             assert!(highs0.get_info().simplex_iteration_count <= 0);
         }
     }
 
-    highs1.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 /// The LP of the small presolve tests: columns given by their starts after
@@ -340,7 +335,7 @@ fn run_small_lp(lp: HighsLp, run_twice: bool) -> HighsStatus {
     }
     let status = highs.run();
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 
     status
 }
@@ -449,7 +444,7 @@ fn presolve_issue_425() {
     let status = highs.run();
     assert_eq!(status, HighsStatus::kOk);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -470,7 +465,7 @@ fn postsolve_reduced_to_empty() {
     assert_eq!(presolve_status, HighsStatus::kOk);
 
     // Presolve reduced the problem to empty
-    assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kReducedToEmpty);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kReducedToEmpty);
 
     // Set up empty solution
     let mut hsol = HighsSolution::default();
@@ -482,7 +477,7 @@ fn postsolve_reduced_to_empty() {
     assert_eq!(postsolve_status, HighsStatus::kOk);
 
     // Postsolved solution should be feasible / optimal
-    assert_eq!(highs.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(highs.get_info().num_primal_infeasibilities, 0);
     assert_eq!(highs.get_info().num_dual_infeasibilities, 0);
 }
@@ -513,7 +508,7 @@ fn write_presolved_model() {
     assert_eq!(highs.get_info().simplex_iteration_count, -1);
     let _ = std::fs::remove_file(&presolved_model_file);
 
-    highs1.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 /// Read a model and presolve it, requiring the presolve status, as the issue
@@ -524,10 +519,10 @@ fn presolve_model_file(name: &str, require: HighsPresolveStatus, reset: bool) {
     highs.set_option_value("output_flag", dev_run);
     highs.read_model(&model_file);
     assert_eq!(highs.presolve(), HighsStatus::kOk);
-    assert_eq!(highs.get_model_presolve_status(), require);
+    assert_eq!(*highs.get_model_presolve_status(), require);
 
     if reset {
-        highs.reset_thread_scheduler(true);
+        Highs::reset_thread_scheduler(true);
     }
 }
 
@@ -548,7 +543,7 @@ fn presolve_only_at_root() {
     highs.read_model(&model_file);
     assert_eq!(highs.run(), HighsStatus::kOk);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -605,7 +600,7 @@ fn presolve_solve_postsolve_no_col_dual() {
     solution.col_dual.clear();
     assert_eq!(highs.postsolve(&solution), HighsStatus::kError);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -666,7 +661,7 @@ fn presolve_egout_ac() {
     assert_eq!(h.run(), HighsStatus::kOk);
     assert!(h.get_presolve_log().rule[kPresolveRuleSparsify as usize].call > 0);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -732,7 +727,7 @@ fn presolve_rule_off() {
             }
         }
     }
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -752,7 +747,7 @@ fn presolve_light() {
     let mut presolved_num_nz: HighsInt = 0;
     for k in 0..2 {
         assert_eq!(highs.presolve(), HighsStatus::kOk);
-        assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kReduced);
+        assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kReduced);
         let presolved_lp = highs.get_presolved_lp();
         if k == 1 {
             assert!(presolved_lp.num_col_ > presolved_num_col);
@@ -772,10 +767,10 @@ fn presolve_light() {
                 presolved_num_nz
             );
         }
-        highs.set_option_value("presolve_mode", kPresolveModeLight);
+        highs.set_option_value("presolve_mode", kPresolveModeLight as HighsInt);
     }
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -807,7 +802,7 @@ fn presolve_initial_sweep_postsolve() {
         highs.write_solution("", 1);
     }
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -846,13 +841,13 @@ fn presolve_initial_sweep() {
             lp.col_upper_ = vec![1.0];
             lp.a_matrix_.start_ = vec![0, 1];
         } else if k == 1 {
-            assert_eq!(highs.get_model_status(), HighsModelStatus::kOptimal);
+            assert_eq!(*highs.get_model_status(), HighsModelStatus::kOptimal);
         }
         if dev_run {
             highs.write_solution("", 1);
         }
     }
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -860,7 +855,7 @@ fn presolve_initial_sweep_all() {
     // Tests all cases in initial sweep
     let mut highs = Highs::default();
     highs.set_option_value("output_flag", dev_run);
-    highs.set_option_value("presolve_mode", kPresolveModeLight);
+    highs.set_option_value("presolve_mode", kPresolveModeLight as HighsInt);
     if dev_run {
         highs.set_option_value("presolve_rule_logging", true);
     }
@@ -895,7 +890,7 @@ fn presolve_initial_sweep_all() {
         highs.write_solution("", 1);
     }
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -906,9 +901,9 @@ fn bound_implied() {
     highs.set_option_value("output_flag", dev_run);
     highs.read_model(&model_file);
     highs.run();
-    assert_eq!(highs.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kOptimal);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -924,7 +919,7 @@ fn issue_2962() {
     h.read_model(&model_file);
     test_all_lp_solvers_crossover_choose(&mut h, HighsModelStatus::kOptimal, false);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -978,16 +973,16 @@ fn add_to_matrix() {
     h.set_option_value("presolve", "off");
     assert_eq!(h.pass_model(lp.clone()), HighsStatus::kOk);
     h.run();
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_info().objective_function_value, 2.0);
 
     h.set_option_value("presolve", "on");
     assert_eq!(h.pass_model(lp.clone()), HighsStatus::kOk);
     h.run();
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_info().objective_function_value, 2.0);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1021,7 +1016,7 @@ fn max_lp_dual_postsolve() {
     if dev_run {
         h.write_solution("", kSolutionStylePretty);
     }
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
 
     let optimal_objective = h.get_objective_value();
     let solution = h.get_solution().clone();
@@ -1037,7 +1032,7 @@ fn max_lp_dual_postsolve() {
     if dev_run {
         h.write_solution("", kSolutionStylePretty);
     }
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
 
     assert!(double_equal(optimal_objective, h.get_objective_value()));
     // Check that the dual values are unchanged for the original problem
@@ -1048,7 +1043,7 @@ fn max_lp_dual_postsolve() {
         assert!(double_equal(solution.row_dual[i_row], h.get_solution().row_dual[i_row]));
     }
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1074,12 +1069,12 @@ fn issue_3140() {
 
     assert_eq!(highs.pass_model(lp), HighsStatus::kOk);
     assert_eq!(highs.presolve(), HighsStatus::kOk);
-    assert_eq!(highs.get_model_presolve_status(), HighsPresolveStatus::kReduced);
+    assert_eq!(*highs.get_model_presolve_status(), HighsPresolveStatus::kReduced);
     // No longer reduced to empty with dominated column rule off (#3342)
     //
     // HighsPresolveStatus::kReducedToEmpty);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1105,9 +1100,9 @@ fn dual_bound_relaxation_unbounded() {
     highs.set_option_value("output_flag", dev_run);
     assert_eq!(highs.pass_model(lp), HighsStatus::kOk);
     assert_eq!(highs.run(), HighsStatus::kOk);
-    assert_eq!(highs.get_model_status(), HighsModelStatus::kUnbounded);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kUnbounded);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1118,11 +1113,11 @@ fn presolve_light_no_crossover() {
 
     assert_eq!(h.read_model(&filename), HighsStatus::kOk);
 
-    assert_eq!(h.set_option_value("presolve_mode", kPresolveModeLight), HighsStatus::kOk);
+    assert_eq!(h.set_option_value("presolve_mode", kPresolveModeLight as HighsInt), HighsStatus::kOk);
     assert_eq!(h.set_option_value("solve_relaxation", true), HighsStatus::kOk);
     test_all_lp_solvers_crossover_choose(&mut h, HighsModelStatus::kOptimal, false);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1151,9 +1146,9 @@ fn test_non_stop_initial_sweep() {
     h.set_option_value("run_crossover", kHighsOffString);
 
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1195,9 +1190,9 @@ fn test_sparsify_primal_dual_postsolve() {
         h.write_solution("", 1);
     }
     assert_eq!(status, HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1238,7 +1233,7 @@ fn test_duplicate_row_postsolve() {
         lp.row_upper_ = vec![kHighsInf, 4.0];
     }
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1265,7 +1260,7 @@ fn test_weakly_dominated_column_primal_dual_postsolve() {
     h.set_option_value("presolve_rule_logging", true);
     test_all_lp_solvers_crossover_choose(&mut h, HighsModelStatus::kOptimal, false);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1293,7 +1288,7 @@ fn test_dual_fixing_primal_dual_postsolve() {
     h.set_option_value("presolve_rule_logging", true);
     test_all_lp_solvers_crossover_choose(&mut h, HighsModelStatus::kOptimal, false);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1365,7 +1360,7 @@ fn presolve_rules_off() {
         }
     }
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1403,9 +1398,9 @@ fn issue_3359() {
     assert_eq!(h.read_model(&model_file), HighsStatus::kOk);
 
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1439,9 +1434,9 @@ fn issue_3391() {
     h.set_option_value("run_crossover", kHighsOffString);
     assert_eq!(h.pass_model(lp), HighsStatus::kOk);
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kUnbounded);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kUnbounded);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 fn debug_primal_dual_presolve(lp: &HighsLp, reduces_to_empty: bool, options: &mut HighsOptions) {
@@ -1465,7 +1460,7 @@ fn debug_primal_dual_presolve(lp: &HighsLp, reduces_to_empty: bool, options: &mu
     assert_eq!(h.set_option_value(kPresolveString, kHighsOffString), HighsStatus::kOk);
 
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     if debugging {
         h.write_model("");
         h.write_solution("", 1);
@@ -1508,7 +1503,7 @@ fn debug_primal_dual_presolve(lp: &HighsLp, reduces_to_empty: bool, options: &mu
     }
 
     let status = h.run();
-    let model_status = h.get_model_status();
+    let model_status = *h.get_model_status();
 
     if debugging {
         h.write_solution("", 1);
@@ -1529,7 +1524,7 @@ fn debug_primal_dual_presolve(lp: &HighsLp, reduces_to_empty: bool, options: &mu
     h.set_option_value("run_crossover", kHighsOnString);
 
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
 
     if debugging {
         h.write_solution("", 1);
@@ -1539,7 +1534,7 @@ fn debug_primal_dual_presolve(lp: &HighsLp, reduces_to_empty: bool, options: &mu
         assert_eq!(h.get_run_data().num_simplex_iterations_after_postsolve, 0);
     }
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1564,11 +1559,11 @@ fn initial_sweep_empty_fixed_col() {
     assert_eq!(h.set_option_value("presolve_rule_off", 1 << kPresolveRuleEmptyCol), HighsStatus::kOk);
     assert_eq!(h.pass_model(lp), HighsStatus::kOk);
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_info().objective_function_value, 7.0);
     assert_eq!(h.get_solution().col_value[1], 2.0);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1582,10 +1577,10 @@ fn dominated_cols_container_overflow() {
     assert_eq!(h.read_model(&model_file), HighsStatus::kOk);
 
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_info().objective_function_value, 2.0);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1620,10 +1615,10 @@ fn doubleton_equations_reinserted_row() {
     assert_eq!(h.pass_model(lp), HighsStatus::kOk);
 
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_info().objective_function_value, -34.0);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 /// `#ifdef HIPO` in the C++. With `logging` false, its comparisons of the
@@ -1671,7 +1666,7 @@ fn hipo_ipx_pdlp_no_crossover() {
     h.postsolve(&ipx_solution);
     h.postsolve(&hipo_solution);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1693,7 +1688,7 @@ fn presolve_mode() {
             let text = format!("Testing presolve mode {} ({})", i_mode, presolve_modes[i_mode as usize]);
             highs_print_string_as_heading(&text);
         }
-        assert_eq!(h.set_option_value("presolve_mode", i_mode), HighsStatus::kOk);
+        assert_eq!(h.set_option_value("presolve_mode", i_mode as HighsInt), HighsStatus::kOk);
         assert_eq!(h.presolve(), HighsStatus::kOk);
         let presolved_lp = h.get_presolved_lp();
         if dev_run {
@@ -1718,7 +1713,7 @@ fn presolve_mode() {
             assert!(initial_sweep_num_nz > presolved_lp.num_nz());
         }
     }
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1741,11 +1736,11 @@ fn issue_3545() {
 
     // Get the optimal objective value
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     let optimal_objective_value = h.get_objective_value();
     assert_eq!(h.clear_solver(), HighsStatus::kOk);
 
-    assert_eq!(h.set_option_value("presolve_mode", kPresolveModeInitialSweep), HighsStatus::kOk);
+    assert_eq!(h.set_option_value("presolve_mode", kPresolveModeInitialSweep as HighsInt), HighsStatus::kOk);
 
     assert_eq!(h.presolve(), HighsStatus::kOk);
     // Presolve with just initial sweep fixes the empty column (z) at
@@ -1758,10 +1753,10 @@ fn issue_3545() {
     // if the presolved LP is solved
     assert_eq!(h.set_option_value(kPresolveString, kHighsOffString), HighsStatus::kOk);
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert_eq!(h.get_objective_value(), optimal_objective_value);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1779,11 +1774,11 @@ fn issue_3565() {
     h.set_option_value("output_flag", dev_run);
     assert_eq!(h.read_model(&model_file), HighsStatus::kOk);
     assert_eq!(h.run(), HighsStatus::kOk);
-    assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
 
     let _ = std::fs::remove_file(&model_file);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
 
 #[test]
@@ -1832,16 +1827,16 @@ fn stale_implied_col_bounds_after_relaxation() {
                 assert_eq!(h.pass_model(lp), HighsStatus::kOk);
                 h.set_option_value("presolve", kHighsOffString);
                 assert_eq!(h.run(), HighsStatus::kOk);
-                assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+                assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
                 let objective = h.get_info().objective_function_value;
 
                 h.clear_solver();
                 h.set_option_value("presolve", kHighsOnString);
                 assert_eq!(h.run(), HighsStatus::kOk);
-                assert_eq!(h.get_model_status(), HighsModelStatus::kOptimal);
+                assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
                 assert!((h.get_info().objective_function_value - objective).abs() <= 1e-6);
 
-                h.reset_thread_scheduler(true);
+                Highs::reset_thread_scheduler(true);
             }
         }
     }
@@ -1861,10 +1856,10 @@ fn fix_presolve_sense() {
     assert_eq!(h.read_model(&model_file), HighsStatus::kOk);
 
     assert_eq!(h.presolve(), HighsStatus::kOk);
-    assert_eq!(h.get_model_presolve_status(), HighsPresolveStatus::kNotReduced);
+    assert_eq!(*h.get_model_presolve_status(), HighsPresolveStatus::kNotReduced);
     assert_eq!(h.get_presolved_lp().sense_, h.get_lp().sense_);
 
     let _ = std::fs::remove_file(&model_file);
 
-    h.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }

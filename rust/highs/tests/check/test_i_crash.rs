@@ -1,9 +1,4 @@
 //! Port of `check/TestICrash.cpp`.
-// Off until the types these tests call are pushed: Highs, HighsLp, HighsOptions
-// and the constants of HConst (api), HighsMipSolver, HighsMipSolverData,
-// HighsCliqueTable and HighsDomain (mip-core), HighsTimer and HighsTaskExecutor
-// (util). Remove this line then, and fix the calls to the real signatures.
-#![cfg(any())]
 use highs::highs_api::highs::*;
 use highs::lp_data::h_const::*;
 use highs::lp_data::highs_options::*;
@@ -37,7 +32,7 @@ fn icrash_qap04() {
     let run_status = highs.run();
     assert_eq!(run_status, HighsStatus::kOk);
 
-    let info: ICrashInfo = highs.get_i_crash_info();
+    let info: &ICrashInfo = highs.get_i_crash_info();
 
     // assert objective is close enough to the optimal one
     // c'x
@@ -47,5 +42,5 @@ fn icrash_qap04() {
     assert!(info.final_residual_norm_2 >= -1e08);
     assert!(info.final_residual_norm_2 < 1e08);
 
-    highs.reset_thread_scheduler(true);
+    Highs::reset_thread_scheduler(true);
 }
