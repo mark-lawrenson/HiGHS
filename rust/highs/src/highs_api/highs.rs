@@ -1889,11 +1889,20 @@ impl Highs {
     }
 
     pub fn change_objective_sense(&mut self, sense: ObjSense) -> HighsStatus {
+        self.change_objective_sense_raw(sense as HighsInt)
+    }
+
+    // C++ allows ObjSense(42); validate before constructing a Rust enum.
+    pub fn change_objective_sense_raw(&mut self, raw: HighsInt) -> HighsStatus {
         self.log_header();
-        if !(sense == ObjSense::kMinimize || sense == ObjSense::kMaximize) {
+        let sense = if raw == ObjSense::kMinimize as HighsInt {
+            ObjSense::kMinimize
+        } else if raw == ObjSense::kMaximize as HighsInt {
+            ObjSense::kMaximize
+        } else {
             highs_log_user(&self.options_.log_options, HighsLogType::kError, "changeObjectiveSense: sense is not minimize or maximize\n");
             return HighsStatus::kError;
-        }
+        };
         if (sense == ObjSense::kMinimize) != (self.model_.lp_.sense_ == ObjSense::kMinimize) {
             self.model_.lp_.sense_ = sense;
             // Nontrivial change

@@ -1361,3 +1361,10 @@ fn lp_modification() {
     assert_eq!(h.run(), kOk);
     Highs::reset_thread_scheduler(true);
 }
+
+#[test]
+fn issue_3672() {
+    let mut h = quiet();
+    h.add_cols(1, &[1.], &[0.], &[10.], 0, &[], &[], &[]);
+    assert_eq!(h.change_objective_sense_raw(42), kError);
+}
