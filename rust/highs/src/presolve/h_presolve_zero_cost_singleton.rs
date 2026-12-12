@@ -38,6 +38,9 @@ impl HPresolve {
         let lp = unsafe { &mut *self.model };
         lp.row_lower_[r] = new_lower;
         lp.row_upper_[r] = new_upper;
+        if new_lower < lower || new_upper > upper {
+            self.reset_bounds_from_row(r);
+        }
         if lower == upper && new_lower != new_upper {
             self.equations.remove(&(self.rowsize[r], r));
         }

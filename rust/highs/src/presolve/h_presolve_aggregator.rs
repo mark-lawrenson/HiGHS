@@ -8,26 +8,8 @@ use crate::util::highs_hash::HighsHashHelpers;
 use crate::util::highs_int::HighsInt;
 
 impl HPresolve {
-    pub(super) fn implied_bounds(&self, stack: &HighsPostsolveStack, c: usize) -> (f64, f64) {
-        let (mut lower, mut upper) = (-kHighsInf, kHighsInf);
-        let mut pos = self.colhead[c];
-        while pos != -1 {
-            let p = pos as usize;
-            if !stack.is_cut_row(self.a_row[p]) {
-                let (lo, hi) = self.col_bounds_from_row(p);
-                if lo > lower + 1000. * self.primal_feastol {
-                    lower = lo;
-                }
-                if hi < upper - 1000. * self.primal_feastol {
-                    upper = hi;
-                }
-            }
-            pos = self.a_next[p];
-        }
-        (lower, upper)
-    }
-
-    pub(super) fn aggregation_side(&self, r: usize, c: usize, (lower, upper): (f64, f64)) -> Option<RowType> {
+    pub(super) fn aggregation_side(&self, r: usize, c: usize) -> Option<RowType> {
+        let (lower, upper) = (self.impl_col_lower[c], self.impl_col_upper[c]);
         let lp = self.model();
         if lower < lp.col_lower_[c] - self.primal_feastol || upper > lp.col_upper_[c] + self.primal_feastol {
             return None;
@@ -95,10 +77,9 @@ impl HPresolve {
             if self.col_deleted[c] {
                 continue;
             }
-            let bounds = self.implied_bounds(stack, c);
             for nz in self.get_column_vector(c) {
                 let r = nz.index() as usize;
-                if self.aggregation_side(r, c, bounds).is_some() {
+                if self.aggregation_side(r, c).is_some() {
                     opportunities.push((r, c));
                 }
             }
@@ -120,7 +101,7 @@ impl HPresolve {
             if self.row_deleted[r] || self.col_deleted[c] {
                 continue;
             }
-            let Some(kind) = self.aggregation_side(r, c, self.implied_bounds(stack, c)) else {
+            let Some(kind) = self.aggregation_side(r, c) else {
                 continue;
             };
             let positions = self.get_row_positions(r);

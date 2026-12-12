@@ -1,6 +1,5 @@
 //! Port of `highs/presolve/HPresolveImpliedInts.cpp`.
 use super::h_presolve::{checked, HPresolve, Result};
-use super::highs_postsolve_stack::HighsPostsolveStack;
 use crate::lp_data::h_const::*;
 use crate::util::highs_utils::fractionality;
 
@@ -120,7 +119,7 @@ impl HPresolve {
         true
     }
 
-    pub(super) fn convert_implied_integer(&mut self, stack: &HighsPostsolveStack, c: usize) -> Result {
+    pub(super) fn convert_implied_integer(&mut self, c: usize) -> Result {
         if self.col_deleted[c]
             || self.model().integrality_[c] != HighsVarType::kContinuous
             || !self.is_implied_integer(c)
@@ -132,7 +131,7 @@ impl HPresolve {
             (&mut *self.model).integrality_[c] = HighsVarType::kImplicitInteger;
         }
         let (mut lo, mut hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
-        let (lower, upper) = self.implied_bounds(stack, c);
+        let (lower, upper) = (self.impl_col_lower[c], self.impl_col_upper[c]);
         if lower > lo + self.primal_feastol {
             lo = lower;
         }

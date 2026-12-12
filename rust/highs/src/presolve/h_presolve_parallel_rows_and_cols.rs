@@ -99,14 +99,35 @@ impl HPresolve {
                 let c_compensates = int_i == int_j;
                 let d_compensates = !(int_i && int_j) || scale == 1.;
                 let (scaled_lo, scaled_hi) = if scale > 0. { (lo, hi) } else { (-hi, -lo) };
+                // LP dual postsolve needs strict redundancy. MIP only needs a feasible replacement.
+                let redundant = |col: usize| {
+                    let (lb, ub) = (lp.col_lower_[col], lp.col_upper_[col]);
+                    let (implied_lb, implied_ub) = (self.impl_col_lower[col], self.impl_col_upper[col]);
+                    if self.mipsolver.is_null() {
+                        (
+                            lb == -kHighsInf || implied_lb > lb + self.primal_feastol,
+                            ub == kHighsInf || implied_ub < ub - self.primal_feastol,
+                        )
+                    } else {
+                        (
+                            lb == -kHighsInf || implied_lb >= lb - self.primal_feastol,
+                            ub == kHighsInf || implied_ub <= ub + self.primal_feastol,
+                        )
+                    }
+                };
+                let (mut lower, mut upper) = redundant(c);
+                if scale < 0. {
+                    std::mem::swap(&mut lower, &mut upper);
+                }
+                let (duplicate_lower, duplicate_upper) = redundant(d);
                 let tol = options.dual_feasibility_tolerance;
-                let fix = if diff <= tol && c_compensates && scaled_hi == kHighsInf && dl != -kHighsInf {
+                let fix = if diff <= tol && c_compensates && upper && dl != -kHighsInf {
                     Some((d, true))
-                } else if diff >= -tol && c_compensates && scaled_lo == -kHighsInf && du != kHighsInf {
+                } else if diff >= -tol && c_compensates && lower && du != kHighsInf {
                     Some((d, false))
-                } else if diff >= -tol && d_compensates && du == kHighsInf && scaled_lo != -kHighsInf {
+                } else if diff >= -tol && d_compensates && duplicate_upper && scaled_lo != -kHighsInf {
                     Some((c, scale > 0.))
-                } else if diff <= tol && d_compensates && dl == -kHighsInf && scaled_hi != kHighsInf {
+                } else if diff <= tol && d_compensates && duplicate_lower && scaled_hi != kHighsInf {
                     Some((c, scale < 0.))
                 } else {
                     None
@@ -122,11 +143,10 @@ impl HPresolve {
                     continue;
                 }
                 for nz in self.get_column_vector(c) {
-                    let positions = self.get_row_positions(nz.index() as usize);
-                    let Ok(k) = positions.binary_search_by_key(&(d as HighsInt), |&p| self.a_col[p]) else {
+                    let Some(p) = self.find_nonzero(nz.index() as usize, d as HighsInt) else {
                         continue 'candidate;
                     };
-                    if (self.a_value[positions[k]] - HighsCDouble::from(scale) * nz.value()).abs() > small {
+                    if (self.a_value[p] - HighsCDouble::from(scale) * nz.value()).abs() > small {
                         continue 'candidate;
                     }
                 }
@@ -189,6 +209,7 @@ impl HPresolve {
                 unsafe {
                     (&mut *self.model).col_cost_[d] = 0.;
                 }
+                self.reset_col_implied_bounds(c, -1);
                 deleted = Some((index, d));
                 break;
             }
