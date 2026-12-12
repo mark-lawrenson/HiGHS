@@ -321,6 +321,11 @@ class HEkk {
   void choosePriceTechnique(const HighsInt price_strategy,
                             const double row_ep_density, bool& use_col_price,
                             bool& use_row_price_w_switch) const;
+  static constexpr HighsInt kLongColumn = 17;
+  vector<HighsInt> price_start_;
+  vector<HighsInt> price_columns_[kLongColumn + 1];
+  void priceByColumn(const bool quad_precision, HVector& result,
+                     const HVector& column, const HighsInt debug_report);
   void tableauRowPrice(const bool quad_precision, const HVector& row_ep,
                        HVector& row_ap,
                        const HighsInt debug_report = kDebugReportOff);

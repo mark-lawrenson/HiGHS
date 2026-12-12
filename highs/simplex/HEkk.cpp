@@ -127,6 +127,8 @@ void HEkk::clearEkkData() {
   this->simplex_in_scaled_space_ = false;
   this->ar_matrix_.clear();
   this->scaled_a_matrix_.clear();
+  price_start_.clear();
+  for (auto& group : price_columns_) group.clear();
 
   this->cost_scale_ = 1;
   this->iteration_count_ = 0;
@@ -2914,6 +2916,56 @@ void HEkk::choosePriceTechnique(const HighsInt price_strategy,
       price_strategy == kSimplexPriceStrategyRowSwitchColSwitch;
 }
 
+// Both callers clear result before pricing. Group short columns by length
+// so independent dot products have the same trip count and no uneven tails.
+void HEkk::priceByColumn(const bool quad_precision, HVector& result,
+                         const HVector& column, const HighsInt debug_report) {
+  const HighsSparseMatrix& matrix = lp_.a_matrix_;
+  const HighsInt num_col = matrix.num_col_;
+  const HighsInt* start = matrix.start_.data();
+  if (quad_precision || debug_report >= kDebugReportAll || num_col < 512 ||
+      start[num_col] / num_col >= kLongColumn) {
+    matrix.priceByColumn(quad_precision, result, column, debug_report);
+    return;
+  }
+
+  // Only column boundaries determine the groups. Read indices and values
+  // from the current LP even when its column lengths have not changed.
+  if (price_start_.size() != size_t(num_col) + 1 ||
+      !std::equal(price_start_.begin(), price_start_.end(), start)) {
+    price_start_.assign(start, start + num_col + 1);
+    for (auto& group : price_columns_) group.clear();
+    for (HighsInt col = 0; col < num_col; col++) {
+      const HighsInt length = start[col + 1] - start[col];
+      price_columns_[length < kLongColumn ? length : kLongColumn].push_back(col);
+    }
+  }
+
+  const HighsInt* index = matrix.index_.data();
+  const double* value = matrix.value_.data();
+  const double* x = column.array.data();
+  double* y = result.array.data();
+  for (const auto& group : price_columns_) {
+    for (HighsInt col : group) {
+      double sum = 0;
+      for (HighsInt i = start[col]; i < start[col + 1]; i++)
+        sum += x[index[i]] * value[i];
+      y[col] = sum;
+    }
+  }
+
+  // Pack in original column order, independent of the order of evaluation.
+  HighsInt count = 0;
+  HighsInt* result_index = result.index.data();
+  for (HighsInt col = 0; col < num_col; col++) {
+    const bool keep = fabs(y[col]) > kHighsTiny;
+    y[col] = keep ? y[col] : 0.0;
+    result_index[count] = col;
+    count += keep;
+  }
+  result.count = count;
+}
+
 void HEkk::tableauRowPrice(const bool quad_precision, const HVector& row_ep,
                            HVector& row_ap, const HighsInt debug_report) {
   analysis_.simplexTimerStart(PriceClock);
@@ -2943,7 +2995,7 @@ void HEkk::tableauRowPrice(const bool quad_precision, const HVector& row_ep,
   row_ap.clear();
   if (use_col_price) {
     // Perform column-wise PRICE
-    lp_.a_matrix_.priceByColumn(quad_precision, row_ap, row_ep, debug_report);
+    priceByColumn(quad_precision, row_ap, row_ep, debug_report);
   } else if (use_row_price_w_switch) {
     // Perform hyper-sparse row-wise PRICE, but switch if the density of row_ap
     // becomes extreme
@@ -2980,7 +3032,7 @@ void HEkk::fullPrice(const HVector& full_col, HVector& full_row) {
                                     expected_density);
   }
   const bool quad_precision = false;
-  lp_.a_matrix_.priceByColumn(quad_precision, full_row, full_col);
+  priceByColumn(quad_precision, full_row, full_col, kDebugReportOff);
   if (analysis_.analyse_simplex_summary_data)
     analysis_.operationRecordAfter(kSimplexNlaPriceFull, full_row);
   analysis_.simplexTimerStop(PriceFullClock);
