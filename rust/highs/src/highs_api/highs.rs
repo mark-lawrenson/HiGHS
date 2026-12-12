@@ -716,17 +716,20 @@ impl Highs {
 
     /// Deprecated: `setHighsOptionValue` for every value type.
     pub fn set_highs_option_value(&mut self, option: &str, value: impl Into<OptionValue>) -> HighsStatus {
-        todo!()
+        self.deprecation_message("setHighsOptionValue", "setOptionValue");
+        self.set_option_value(option, value)
     }
 
     /// Deprecated: `getHighsOptionValue` for every value type.
     pub fn get_highs_option_value<T: OptionValueOut>(&self, option: &str, value: &mut T) -> HighsStatus {
-        todo!()
+        self.deprecation_message("getHighsOptionValue", "getOptionValue");
+        self.get_option_value(option, value)
     }
 
     /// Deprecated: `getHighsInfoValue` for HighsInt and double.
     pub fn get_highs_info_value<T: InfoValueOut>(&self, info: &str, value: &mut T) -> HighsStatus {
-        todo!()
+        self.deprecation_message("getHighsInfoValue", "getInfoValue");
+        self.get_info_value(info, value)
     }
 
     pub fn version(&self) -> String {
@@ -5219,7 +5222,7 @@ impl Highs {
     }
 
     pub fn get_primal_phase1_dual(&self) -> &[f64] {
-        todo!()
+        &self.ekk_instance_.primal_phase1_dual_
     }
 
     pub fn get_col_or_row_name(&self, lp: &HighsLp, is_col: bool, index: HighsInt, name: &mut String) -> HighsStatus {
@@ -5241,15 +5244,17 @@ impl Highs {
     }
 
     pub fn define_clock(&mut self, name: &str) -> HighsInt {
-        todo!()
+        self.timer_.clock_def(name)
     }
 
     pub fn write_all_clocks(&mut self) {
-        todo!()
+        self.timer_.write_all_clocks();
     }
 
     pub fn clear_model_names(&mut self) -> HighsStatus {
-        todo!()
+        self.model_.lp_.col_names_.clear();
+        self.model_.lp_.row_names_.clear();
+        HighsStatus::kOk
     }
 
     pub fn compilation_date(&self) -> String {
@@ -5257,39 +5262,48 @@ impl Highs {
     }
 
     pub fn get_num_cols(&self) -> HighsInt {
-        todo!()
+        self.deprecation_message("getNumCols", "getNumCol");
+        self.get_num_col()
     }
 
     pub fn get_num_rows(&self) -> HighsInt {
-        todo!()
+        self.deprecation_message("getNumRows", "getNumRow");
+        self.get_num_row()
     }
 
     pub fn get_num_entries(&mut self) -> HighsInt {
-        todo!()
+        self.deprecation_message("getNumEntries", "getNumNz");
+        self.get_num_nz()
     }
 
     pub fn read_highs_options(&mut self, filename: &str) -> HighsStatus {
-        todo!()
+        self.deprecation_message("readHighsOptions", "readOptions");
+        self.read_options(filename)
     }
 
     pub fn pass_highs_options(&mut self, options: &HighsOptions) -> HighsStatus {
-        todo!()
+        self.deprecation_message("passHighsOptions", "passOptions");
+        self.pass_options(options)
     }
 
     pub fn get_highs_option_type(&mut self, option: &str, type_: &mut HighsOptionType) -> HighsStatus {
-        todo!()
+        self.deprecation_message("getHighsOptionType", "getOptionType");
+        self.get_option_type(option, type_)
     }
 
     pub fn get_highs_options(&self) -> &HighsOptions {
-        todo!()
+        self.deprecation_message("getHighsOptions", "getOptions");
+        self.get_options()
     }
 
     pub fn reset_highs_options(&mut self) -> HighsStatus {
-        todo!()
+        self.deprecation_message("resetHighsOptions", "resetOptions");
+        self.reset_options()
     }
 
     pub fn write_highs_options(&mut self, filename: &str, report_only_deviations: bool) -> HighsStatus {
-        todo!()
+        self.deprecation_message("writeHighsOptions", "writeOptions");
+        self.write_options(filename, report_only_deviations)
     }
 
     pub fn get_simplex_iteration_count(&mut self) -> HighsInt {
@@ -5297,32 +5311,41 @@ impl Highs {
         self.info_.simplex_iteration_count
     }
 
-    pub fn set_highs_logfile(&mut self, logfile: &mut HighsOutput) -> HighsStatus {
-        todo!()
+    pub fn set_highs_logfile(&mut self, _logfile: &mut HighsOutput) -> HighsStatus {
+        self.deprecation_message("setHighsLogfile", "None");
+        self.options_.output_flag = false;
+        HighsStatus::kOk
     }
 
-    pub fn set_highs_output(&mut self, output: &mut HighsOutput) -> HighsStatus {
-        todo!()
+    pub fn set_highs_output(&mut self, _output: &mut HighsOutput) -> HighsStatus {
+        self.deprecation_message("setHighsOutput", "None");
+        self.options_.output_flag = false;
+        HighsStatus::kOk
     }
 
     pub fn get_highs_info(&self) -> &HighsInfo {
-        todo!()
+        self.deprecation_message("getHighsInfo", "getInfo");
+        self.get_info()
     }
 
     pub fn write_highs_info(&mut self, filename: &str) -> HighsStatus {
-        todo!()
+        self.deprecation_message("writeHighsInfo", "writeInfo");
+        self.write_info(filename)
     }
 
     pub fn get_highs_infinity(&mut self) -> f64 {
-        todo!()
+        self.deprecation_message("getHighsInfinity", "getInfinity");
+        self.get_infinity()
     }
 
     pub fn get_highs_run_time(&mut self) -> f64 {
-        todo!()
+        self.deprecation_message("getHighsRunTime", "getRunTime");
+        self.get_run_time()
     }
 
-    pub fn get_model_status_scaled(&self, scaled_model: bool) -> &HighsModelStatus {
-        todo!()
+    pub fn get_model_status_scaled(&self, _scaled_model: bool) -> &HighsModelStatus {
+        self.deprecation_message("getModelStatus(const bool scaled_model)", "getModelStatus()");
+        &self.model_status_
     }
 
     pub fn deprecation_message(&self, method_name: &str, alt_method_name: &str) {
@@ -5335,23 +5358,27 @@ impl Highs {
     }
 
     pub fn get_hot_start(&self) -> &HotStart {
-        todo!()
+        &self.ekk_instance_.hot_start_
     }
 
-    pub fn set_hot_start(&mut self, hot_start: &HotStart) -> HighsStatus {
-        todo!()
+    pub fn set_hot_start(&mut self, _hot_start: &HotStart) -> HighsStatus {
+        self.deprecation_message("setHotStart", "None");
+        HighsStatus::kError
     }
 
-    pub fn freeze_basis(&mut self, frozen_basis_id: &mut HighsInt) -> HighsStatus {
-        todo!()
+    pub fn freeze_basis(&mut self, _frozen_basis_id: &mut HighsInt) -> HighsStatus {
+        self.deprecation_message("freezeBasis", "None");
+        HighsStatus::kError
     }
 
-    pub fn unfreeze_basis(&mut self, frozen_basis_id: HighsInt) -> HighsStatus {
-        todo!()
+    pub fn unfreeze_basis(&mut self, _frozen_basis_id: HighsInt) -> HighsStatus {
+        self.deprecation_message("unfreezeBasis", "None");
+        HighsStatus::kError
     }
 
     pub fn frozen_basis_all_data_clear(&mut self) -> HighsStatus {
-        todo!()
+        self.deprecation_message("frozenBasisAllDataClear", "None");
+        HighsStatus::kError
     }
 
     pub fn reset_global_scheduler(blocking: bool) {
