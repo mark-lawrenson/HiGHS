@@ -499,10 +499,17 @@ pub fn highs_status_from_highs_model_status(
     }
 }
 
-/// `statusToString(HighsBasisStatus, lower, upper)`. Signature added by
-/// simplex (writeRangingFile); api ports the body.
+/// `statusToString(HighsBasisStatus, lower, upper)`.
 pub fn status_to_string(status: HighsBasisStatus, lower: f64, upper: f64) -> String {
-    todo!("statusToString")
+    use HighsBasisStatus::*;
+    match status {
+        kLower | kUpper if lower == upper => "FX",
+        kLower => "LB",
+        kBasic => "BS",
+        kUpper => "UB",
+        kZero => "FR",
+        kNonbasic => "NB",
+    }.into()
 }
 
 pub fn util_postsolve_status_to_string(postsolve_status: crate::lp_data::h_const::HighsPostsolveStatus) -> String {

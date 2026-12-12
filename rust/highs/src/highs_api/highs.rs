@@ -775,7 +775,22 @@ impl Highs {
     }
 
     pub fn release_memory(&mut self) -> HighsStatus {
-        todo!()
+        self.clear_model();
+        self.saved_objective_and_solution_.shrink_to_fit();
+        self.solution_.clear();
+        self.solution_.col_value.shrink_to_fit();
+        self.solution_.col_dual.shrink_to_fit();
+        self.solution_.row_value.shrink_to_fit();
+        self.solution_.row_dual.shrink_to_fit();
+        self.basis_.clear();
+        self.basis_.col_status.shrink_to_fit();
+        self.basis_.row_status.shrink_to_fit();
+        self.ranging_ = HighsRanging::default();
+        self.iis_.clear();
+        self.standard_form_cost_.shrink_to_fit();
+        self.standard_form_rhs_.shrink_to_fit();
+        self.timer_.zero_all_clocks();
+        self.return_from_highs(HighsStatus::kOk)
     }
 
     pub fn check_hessian_oracle(&self, exit_on_first_error: bool) -> HighsStatus {
@@ -1524,7 +1539,7 @@ impl Highs {
     }
 
     pub fn zero_all_clocks(&mut self) {
-        todo!()
+        self.timer_.zero_all_clocks();
     }
 
     pub fn get_saved_mip_solutions(&self) -> &[HighsObjectiveSolution] {
@@ -6137,7 +6152,76 @@ impl Highs {
     }
 
     pub fn complete_solution_from_discrete_assignment(&mut self) -> HighsStatus {
-        todo!()
+        use crate::lp_data::highs_lp_utils::{assess_col_primal_solution, assess_lp_primal_solution};
+        debug_assert!(self.model_.is_mip() && self.solution_.value_valid);
+        let lp = &mut self.model_.lp_;
+        if !self.solution_.has_undefined() {
+            let (mut valid, mut integral, mut feasible) = (false, false, false);
+            let status = assess_lp_primal_solution(
+                "", &self.options_, lp, &self.solution_, &mut valid, &mut integral, &mut feasible,
+            );
+            if status == HighsStatus::kError { return status; }
+            debug_assert!(valid);
+            if feasible { return HighsStatus::kOk; }
+        }
+        let lower = lp.col_lower_.clone();
+        let upper = lp.col_upper_.clone();
+        let integrality = lp.integrality_.clone();
+        let (mut fixed, mut unfixed) = (0, 0);
+        for i in 0..lp.num_col_ as usize {
+            let primal = self.solution_.col_value[i];
+            self.solution_.col_value[i] = lower[i];
+            if integrality[i] == HighsVarType::kContinuous { continue; }
+            if primal == kHighsUndefined {
+                unfixed += 1;
+                continue;
+            }
+            let (mut bound, mut integer) = (0.0, 0.0);
+            assess_col_primal_solution(true, &self.options_, primal, lower[i], upper[i], integrality[i], &mut bound, &mut integer);
+            let tol = self.options_.mip_feasibility_tolerance;
+            if integer > tol || bound > tol {
+                unfixed += 1;
+            } else {
+                fixed += 1;
+                lp.col_lower_[i] = primal;
+                lp.col_upper_[i] = primal;
+                lp.integrality_[i] = HighsVarType::kContinuous;
+            }
+        }
+        debug_assert!(!self.solution_.has_undefined());
+        let discrete = fixed + unfixed;
+        let continuous = lp.num_col_ - discrete;
+        let call_run = unfixed != 0 || continuous != 0;
+        let log = &self.options_.log_options;
+        if !call_run {
+            highs_log_user(log, HighsLogType::kInfo, "No continuous variables, so user-supplied values of discrete variables cannot yield feasible solution\n");
+        } else if unfixed == 0 {
+            lp.integrality_.clear();
+            highs_log_user(log, HighsLogType::kInfo, "Attempting to find feasible solution by solving LP for user-supplied values of discrete variables\n");
+        } else if 10 * fixed < discrete {
+            highs_log_user(log, HighsLogType::kWarning, &format!("User-supplied values fix only {fixed} / {discrete} discrete variables, so attempt to complete a feasible solution may be expensive\n"));
+        } else {
+            highs_log_user(log, HighsLogType::kInfo, &format!("Attempting to find feasible solution by solving MIP for user-supplied values of {fixed} / {discrete} discrete variables\n"));
+        }
+        self.solution_.clear();
+        let mut status = HighsStatus::kOk;
+        if call_run {
+            let max_nodes = self.options_.mip_max_nodes;
+            self.options_.mip_max_nodes = self.options_.mip_max_start_nodes;
+            self.basis_.clear();
+            status = self.optimize_model();
+            if !self.profiling_.is_null() { self.reset_profiling(); }
+            self.options_.mip_max_nodes = max_nodes;
+        }
+        self.model_.lp_.col_lower_ = lower;
+        self.model_.lp_.col_upper_ = upper;
+        self.model_.lp_.integrality_ = integrality;
+        if status == HighsStatus::kError {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                           "Highs::optimizeModel() error trying to find feasible solution\n");
+            return status;
+        }
+        HighsStatus::kOk
     }
 
     pub fn multiobjective_solve(&mut self) -> HighsStatus {
