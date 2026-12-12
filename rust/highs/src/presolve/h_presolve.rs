@@ -7,12 +7,12 @@ use crate::lp_data::h_const::*;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::{may_require_basis_postsolve, may_require_dual_postsolve, use_pdlp, HighsOptions};
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
+use crate::presolve::highs_postsolve_stack::{HighsPostsolveStack, RowType};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_linear_sum_bounds::HighsLinearSumBounds;
 use crate::util::highs_matrix_slice::{HighsTripletListSlice, HighsTripletTreeSliceInOrder};
-use crate::util::highs_splay::{highs_splay_link, highs_splay_unlink};
+use crate::util::highs_splay::{highs_splay, highs_splay_link, highs_splay_unlink};
 use crate::util::highs_timer::HighsTimer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +63,8 @@ pub struct HPresolve {
     pub a_row: Vec<HighsInt>,
     pub a_col: Vec<HighsInt>,
     pub a_value: Vec<f64>,
+    pub freeslots: Vec<usize>,
+    pub equations: std::collections::BTreeSet<(HighsInt, usize)>,
     pub a_next: Vec<HighsInt>,
     pub a_prev: Vec<HighsInt>,
     pub ar_left: Vec<HighsInt>,
@@ -215,6 +217,8 @@ impl HPresolve {
         self.a_value.clone_from(&a.value_);
         self.a_col.clear();
         self.a_row.clear();
+        self.freeslots.clear();
+        self.equations.clear();
         let nnz = self.a_value.len();
         if self.a_col.try_reserve(nnz).is_err() || self.a_row.try_reserve(nnz).is_err() {
             return false;
@@ -237,6 +241,11 @@ impl HPresolve {
         self.ar_right.resize(nnz, -1);
         for p in 0..nnz {
             self.link(p);
+        }
+        for r in 0..m {
+            if lp.row_lower_[r] == lp.row_upper_[r] {
+                self.equations.insert((self.rowsize[r], r));
+            }
         }
         self.num_deleted_cols = 0;
         self.num_deleted_rows = 0;
@@ -308,12 +317,56 @@ impl HPresolve {
                 .remove(r as HighsInt, c as HighsInt, self.a_value[p]);
         }
         self.a_value[p] = 0.0;
+        self.freeslots.push(p);
     }
 
     fn mark_changed_row(&mut self, r: usize) {
         if !self.changed_row_flag[r] {
             self.changed_row_indices.push(r as HighsInt);
             self.changed_row_flag[r] = true;
+        }
+    }
+    fn add_to_matrix(&mut self, row: HighsInt, col: HighsInt, val: f64) {
+        let (r, c) = (row as usize, col as usize);
+        let root = highs_splay(&col, self.rowroot[r], &mut self.ar_left, &mut self.ar_right, |i| {
+            self.a_col[i as usize]
+        });
+        self.rowroot[r] = root;
+        self.mark_changed_row(r);
+        if !self.changed_col_flag[c] {
+            self.changed_col_indices.push(col);
+            self.changed_col_flag[c] = true;
+        }
+        if root == -1 || self.a_col[root as usize] != col {
+            let p = if let Some(p) = self.freeslots.pop() {
+                self.a_row[p] = row;
+                self.a_col[p] = col;
+                self.a_value[p] = val;
+                p
+            } else {
+                let p = self.a_value.len();
+                self.a_row.push(row);
+                self.a_col.push(col);
+                self.a_value.push(val);
+                self.a_next.push(-1);
+                self.a_prev.push(-1);
+                self.ar_left.push(-1);
+                self.ar_right.push(-1);
+                p
+            };
+            self.link(p);
+        } else {
+            let p = root as usize;
+            let old = self.a_value[p];
+            let sum = old + val;
+            // SAFETY: options outlive the presolve.
+            if sum.abs() <= unsafe { (*self.options).small_matrix_value } {
+                self.unlink(p);
+            } else {
+                self.a_value[p] = sum;
+                self.implied_row_bounds
+                    .impl_bnds_valid_after_coef_change(row, col, old, sum);
+            }
         }
     }
     pub fn add_row_to_matrix(
@@ -365,18 +418,13 @@ impl HPresolve {
         for (i, cols) in indices.iter().enumerate() {
             let row = old + i as HighsInt;
             for (&col, &val) in cols.iter().zip(&values[i]) {
-                let p = self.a_value.len();
-                self.a_row.push(row);
-                self.a_col.push(col);
-                self.a_value.push(val);
-                self.a_next.push(-1);
-                self.a_prev.push(-1);
-                self.ar_left.push(-1);
-                self.ar_right.push(-1);
-                self.link(p);
+                self.add_to_matrix(row, col, val);
             }
             if self.rowsize[row as usize] == 1 {
                 self.singleton_rows.push(row);
+            }
+            if lower[i] == upper[i] {
+                self.equations.insert((self.rowsize[row as usize], row as usize));
             }
         }
         true
@@ -610,10 +658,13 @@ impl HPresolve {
         stack: &mut HighsPostsolveStack,
         substcol: HighsInt,
         staycol: HighsInt,
-        scale: f64,
         offset: f64,
-    ) {
-        todo!()
+        scale: f64,
+    ) -> Result {
+        checked!(self.substitute(substcol as usize, staycol as usize, offset, scale, None));
+        self.shrink_problem(stack);
+        self.to_csc();
+        Result::kOk
     }
     pub fn presolve_test_transform_column(
         &mut self,
@@ -621,8 +672,148 @@ impl HPresolve {
         col: HighsInt,
         scale: f64,
         constant: f64,
-    ) {
-        todo!()
+    ) -> Result {
+        self.transform_column(stack, col as usize, scale, constant)
+    }
+
+    fn transform_column(&mut self, stack: &mut HighsPostsolveStack, c: usize, scale: f64, constant: f64) -> Result {
+        let col = c as HighsInt;
+        if !self.mipsolver.is_null() {
+            // SAFETY: MIP data owns the implications for the duration of presolve.
+            unsafe {
+                (*self.mipsolver)
+                    .mipdata_mut()
+                    .implications
+                    .column_transformed(col, scale, constant);
+            }
+        }
+        // SAFETY: caller owns the model. Its bound arrays stay allocated while their entries change.
+        let lp = unsafe { &mut *self.model };
+        if lp.integrality_[c] == HighsVarType::kInteger && lp.col_lower_[c] == 0.0 && lp.col_upper_[c] == 1.0 {
+            self.presolve_clique_table.eliminate_col(col);
+        }
+        stack.linear_transform(col, scale, constant);
+        if constant != 0.0 {
+            let (lo, hi) = (lp.col_lower_[c], lp.col_upper_[c]);
+            lp.col_upper_[c] -= constant;
+            lp.col_lower_[c] -= constant;
+            for nz in self.get_column_vector(c) {
+                self.implied_row_bounds
+                    .updated_var_lower(nz.index(), col, nz.value(), lo);
+                self.implied_row_bounds
+                    .updated_var_upper(nz.index(), col, nz.value(), hi);
+            }
+            let (lo, hi) = (self.impl_col_lower[c], self.impl_col_upper[c]);
+            self.impl_col_lower[c] -= constant;
+            self.impl_col_upper[c] -= constant;
+            for nz in self.get_column_vector(c) {
+                self.implied_row_bounds.updated_impl_var_lower(
+                    nz.index(),
+                    col,
+                    nz.value(),
+                    lo,
+                    self.col_lower_source[c],
+                );
+                self.implied_row_bounds.updated_impl_var_upper(
+                    nz.index(),
+                    col,
+                    nz.value(),
+                    hi,
+                    self.col_upper_source[c],
+                );
+            }
+        }
+        let bound_scale = 1.0 / scale;
+        lp.col_lower_[c] *= bound_scale;
+        lp.col_upper_[c] *= bound_scale;
+        self.impl_col_lower[c] *= bound_scale;
+        self.impl_col_upper[c] *= bound_scale;
+        if scale < 0.0 {
+            std::mem::swap(&mut lp.col_lower_[c], &mut lp.col_upper_[c]);
+            std::mem::swap(&mut self.impl_col_lower[c], &mut self.impl_col_upper[c]);
+            std::mem::swap(&mut self.col_lower_source[c], &mut self.col_upper_source[c]);
+        }
+        lp.offset_ += lp.col_cost_[c] * constant;
+        lp.col_cost_[c] *= scale;
+        let mut pos = self.colhead[c];
+        while pos != -1 {
+            let p = pos as usize;
+            let r = self.a_row[p] as usize;
+            let shift = self.a_value[p] * constant;
+            self.a_value[p] *= scale;
+            if lp.row_lower_[r] != -kHighsInf {
+                lp.row_lower_[r] -= shift;
+            }
+            if lp.row_upper_[r] != kHighsInf {
+                lp.row_upper_[r] -= shift;
+            }
+            pos = self.a_next[p];
+        }
+        if lp.integrality_[c] != HighsVarType::kContinuous {
+            let (lo, hi) = (lp.col_lower_[c], lp.col_upper_[c]);
+            checked!(self.change_col_bound(c, lo, true));
+            checked!(self.change_col_bound(c, hi, false));
+        }
+        if !self.changed_col_flag[c] {
+            self.changed_col_indices.push(col);
+            self.changed_col_flag[c] = true;
+        }
+        Result::kOk
+    }
+
+    fn scale_mip(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+        if self.mipsolver.is_null() {
+            return Result::kOk;
+        }
+        for r in 0..self.rowsize.len() {
+            if self.row_deleted[r] || self.rowsize[r] < 1 {
+                continue;
+            }
+            let positions = self.get_row_positions(r);
+            let mut max = 0.0f64;
+            for &p in &positions {
+                if self.model().integrality_[self.a_col[p] as usize] == HighsVarType::kContinuous {
+                    max = max.max(self.a_value[p].abs());
+                }
+            }
+            if max == 0.0 {
+                continue;
+            }
+            let mut scale = (-max.log2()).round().exp2();
+            if scale == 1.0 {
+                continue;
+            }
+            // SAFETY: LP and options outlive the matrix being scaled.
+            let (lp, small) = unsafe { (&mut *self.model, (*self.options).small_matrix_value) };
+            if lp.row_upper_[r] == kHighsInf {
+                scale = -scale;
+            }
+            lp.row_upper_[r] *= scale;
+            lp.row_lower_[r] *= scale;
+            for &p in &positions {
+                self.a_value[p] *= scale;
+            }
+            self.implied_row_bounds.sum_scaled(r as HighsInt, scale);
+            if scale < 0.0 {
+                std::mem::swap(&mut lp.row_lower_[r], &mut lp.row_upper_[r]);
+            }
+            for p in positions {
+                if self.a_value[p].abs() <= small {
+                    self.unlink(p);
+                }
+            }
+        }
+        for c in 0..self.colsize.len() {
+            if self.col_deleted[c] || self.colsize[c] < 1 || self.model().integrality_[c] != HighsVarType::kContinuous {
+                continue;
+            }
+            let max = self.get_column_vector(c).fold(0.0f64, |m, nz| m.max(nz.value().abs()));
+            let scale = (-max.log2()).round().exp2();
+            if scale != 1.0 {
+                checked!(self.transform_column(stack, c, scale, 0.0));
+            }
+        }
+        Result::kOk
     }
 
     fn check_limits(&self, stack: &HighsPostsolveStack) -> Result {
@@ -704,7 +895,7 @@ impl HPresolve {
             return Result::kOutOfMemory;
         }
         if options.presolve == kHighsOffString {
-            return Result::kOk;
+            return self.scale_mip(stack);
         }
         if options.presolve_rule_test != 0 {
             todo!("presolveRuleTest");
@@ -724,22 +915,28 @@ impl HPresolve {
             self.changed_col_flag[c] = false;
         }
         checked!(self.check_limits(stack));
-        self.fast_presolve_loop(stack)
+        checked!(self.fast_presolve_loop(stack));
+        self.scale_mip(stack)
+    }
+
+    fn remove_row_singletons(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+        let mut i = 0;
+        while i < self.singleton_rows.len() {
+            let r = self.singleton_rows[i] as usize;
+            i += 1;
+            if !self.row_deleted[r] && self.rowsize[r] <= 1 {
+                checked!(self.row_presolve(stack, r));
+            }
+        }
+        self.singleton_rows.clear();
+        Result::kOk
     }
 
     fn fast_presolve_loop(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         loop {
             let old_m = self.model().num_row_ - self.num_deleted_rows;
             let old_n = self.model().num_col_ - self.num_deleted_cols;
-            let mut i = 0;
-            while i < self.singleton_rows.len() {
-                let r = self.singleton_rows[i] as usize;
-                i += 1;
-                if !self.row_deleted[r] && self.rowsize[r] <= 1 {
-                    checked!(self.row_presolve(stack, r));
-                }
-            }
-            self.singleton_rows.clear();
+            checked!(self.remove_row_singletons(stack));
             for row in std::mem::take(&mut self.changed_row_indices) {
                 let r = row as usize;
                 if self.row_deleted[r] {
@@ -748,7 +945,20 @@ impl HPresolve {
                 checked!(self.row_presolve(stack, r));
                 self.changed_row_flag[r] = self.row_deleted[r];
             }
-            i = 0;
+            use std::ops::Bound::{Excluded, Unbounded};
+            let mut from = Unbounded;
+            while let Some(&key) = self.equations.range((from, Unbounded)).next() {
+                if key.0 > 2 {
+                    break;
+                }
+                checked!(self.row_presolve(stack, key.1));
+                from = if self.row_deleted[key.1] {
+                    Unbounded
+                } else {
+                    Excluded(key)
+                };
+            }
+            let mut i = 0;
             while i < self.singleton_columns.len() {
                 let c = self.singleton_columns[i] as usize;
                 i += 1;
@@ -778,10 +988,7 @@ impl HPresolve {
     fn get_column_vector(&self, c: usize) -> HighsTripletListSlice {
         HighsTripletListSlice::new(&self.a_row, &self.a_value, &self.a_next, self.colhead[c])
     }
-    fn remove_row(&mut self, r: usize) {
-        self.changed_row_flag[r] = true;
-        self.row_deleted[r] = true;
-        self.num_deleted_rows += 1;
+    fn get_row_positions(&self, r: usize) -> Vec<usize> {
         let mut it = HighsTripletTreeSliceInOrder::new(
             &self.a_col,
             &self.a_value,
@@ -791,10 +998,17 @@ impl HPresolve {
         );
         let mut positions = Vec::with_capacity(self.rowsize[r] as usize);
         while it.next().is_some() {
-            positions.push(it.position());
+            positions.push(it.position() as usize);
         }
-        for p in positions {
-            self.unlink(p as usize);
+        positions
+    }
+    fn remove_row(&mut self, r: usize) {
+        self.equations.remove(&(self.rowsize[r], r));
+        self.changed_row_flag[r] = true;
+        self.row_deleted[r] = true;
+        self.num_deleted_rows += 1;
+        for p in self.get_row_positions(r) {
+            self.unlink(p);
         }
     }
     fn row_presolve(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
@@ -832,28 +1046,18 @@ impl HPresolve {
                 } => {
                     stack.singleton_row(row, col, val, lower_tightened, upper_tightened);
                     if lower_tightened {
-                        let old = std::mem::replace(&mut lp.col_lower_[c], lb);
-                        for nz in self.get_column_vector(c) {
-                            self.implied_row_bounds
-                                .updated_var_lower(nz.index(), col, nz.value(), old);
-                            self.mark_changed_row(nz.index() as usize);
-                        }
+                        checked!(self.change_col_bound(c, lb, true));
                     }
                     if lb == ub {
                         stack.removed_fixed_col(
                             col,
                             lb,
-                            lp.col_cost_[c],
+                            self.model().col_cost_[c],
                             self.get_column_vector(c).map(|v| (v.index(), v.value())),
                         );
                         checked!(self.remove_fixed_col(c, lb));
                     } else if upper_tightened {
-                        let old = std::mem::replace(&mut lp.col_upper_[c], ub);
-                        for nz in self.get_column_vector(c) {
-                            self.implied_row_bounds
-                                .updated_var_upper(nz.index(), col, nz.value(), old);
-                            self.mark_changed_row(nz.index() as usize);
-                        }
+                        checked!(self.change_col_bound(c, ub, false));
                     }
                     if !self.col_deleted[c] && self.colsize[c] == 0 {
                         checked!(self.col_presolve(stack, c));
@@ -874,6 +1078,91 @@ impl HPresolve {
             self.remove_row(r);
             self.stop_rule(rule, on);
             return self.check_limits(stack);
+        }
+        if !self.mipsolver.is_null() {
+            let it = crate::util::highs_matrix_slice::HighsTripletTreeSlicePreOrder::new(
+                &self.a_col,
+                &self.a_value,
+                &self.ar_left,
+                &self.ar_right,
+                self.rowroot[r],
+            );
+            for nz in it {
+                let c = nz.index() as usize;
+                let v = nz.value();
+                if self.model().integrality_[c] == HighsVarType::kContinuous
+                    || self.model().col_upper_[c] != self.model().col_lower_[c] + 1.0
+                {
+                    continue;
+                }
+                for dir in [1.0, -1.0] {
+                    let (lb, ub) = (self.model().col_lower_[c], self.model().col_upper_[c]);
+                    let offset = v.abs() * (HighsCDouble::from(ub) - HighsCDouble::from(lb));
+                    let (bound, side) = if dir > 0.0 {
+                        (self.implied_row_bounds.get_sum_upper_orig(row, -offset), lower)
+                    } else {
+                        (self.implied_row_bounds.get_sum_lower_orig(row, offset), upper)
+                    };
+                    if dir * bound >= dir * side - self.primal_feastol {
+                        continue;
+                    }
+                    if dir * v > 0.0 {
+                        checked!(self.change_col_bound(c, lb + 1.0, true));
+                    } else {
+                        checked!(self.change_col_bound(c, ub - 1.0, false));
+                    }
+                }
+            }
+            if self.implied_row_bounds.get_sum_lower(row, 0.0) >= lower - self.primal_feastol
+                && self.implied_row_bounds.get_sum_upper(row, 0.0) <= upper + self.primal_feastol
+            {
+                stack.redundant_row(row);
+                self.remove_row(r);
+                return self.check_limits(stack);
+            }
+        }
+        if self.rowsize[r] == 2 && lower == upper && self.allow_rule_[kPresolveRuleDoubletonEquation as usize] {
+            return self.doubleton_eq(stack, r, RowType::kEq);
+        }
+        self.check_limits(stack)
+    }
+
+    fn change_col_bound(&mut self, c: usize, mut value: f64, lower: bool) -> Result {
+        // SAFETY: the model's bound vectors are stable until shrink_problem.
+        let lp = unsafe { &mut *self.model };
+        let integral = lp.integrality_[c] != HighsVarType::kContinuous;
+        let side = if lower {
+            &mut lp.col_lower_[c]
+        } else {
+            &mut lp.col_upper_[c]
+        };
+        if integral {
+            value = if lower {
+                (value - self.primal_feastol).ceil()
+            } else {
+                (value + self.primal_feastol).floor()
+            };
+            if value == *side {
+                return Result::kOk;
+            }
+        }
+        let old = std::mem::replace(side, value);
+        let diff = lp.col_upper_[c] - lp.col_lower_[c];
+        if diff < -self.primal_feastol {
+            return Result::kPrimalInfeasible;
+        }
+        if diff <= 0.0 && lp.col_lower_[c].abs() == kHighsInf {
+            return Result::kDualInfeasible;
+        }
+        for nz in self.get_column_vector(c) {
+            if lower {
+                self.implied_row_bounds
+                    .updated_var_lower(nz.index(), c as HighsInt, nz.value(), old);
+            } else {
+                self.implied_row_bounds
+                    .updated_var_upper(nz.index(), c as HighsInt, nz.value(), old);
+            }
+            self.mark_changed_row(nz.index() as usize);
         }
         Result::kOk
     }
@@ -925,16 +1214,22 @@ impl HPresolve {
         self.check_limits(stack)
     }
 
-    fn remove_fixed_col(&mut self, c: usize, fixval: f64) -> Result {
+    fn mark_col_deleted(&mut self, c: usize) {
         self.changed_col_flag[c] = true;
         self.col_deleted[c] = true;
         self.num_deleted_cols += 1;
         self.presolve_clique_table.eliminate_col(c as HighsInt);
-        // SAFETY: LP is external; unlink only modifies the triplets and row activities.
+        // SAFETY: the LP belongs to the caller.
         let lp = unsafe { &mut *self.model };
         if lp.fme_obj_col_ == c as HighsInt {
             lp.fme_obj_col_ = -1;
         }
+    }
+
+    fn remove_fixed_col(&mut self, c: usize, fixval: f64) -> Result {
+        self.mark_col_deleted(c);
+        // SAFETY: LP is external; unlink only modifies the triplets and row activities.
+        let lp = unsafe { &mut *self.model };
         while self.colhead[c] != -1 {
             let p = self.colhead[c] as usize;
             let r = self.a_row[p] as usize;
@@ -946,10 +1241,159 @@ impl HPresolve {
                 lp.row_upper_[r] = (lp.row_upper_[r] + delta).to_f64();
             }
             self.mark_changed_row(r);
+            let old_size = self.rowsize[r];
             self.unlink(p);
+            if self.equations.remove(&(old_size, r)) {
+                self.equations.insert((self.rowsize[r], r));
+            }
         }
         lp.offset_ += lp.col_cost_[c] * fixval;
         lp.col_cost_[c] = 0.0;
+        Result::kOk
+    }
+
+    fn doubleton_eq(&mut self, stack: &mut HighsPostsolveStack, r: usize, row_type: RowType) -> Result {
+        let on = self.start_rule(kPresolveRuleDoubletonEquation);
+        let p = self.rowroot[r] as usize;
+        let q = if self.ar_right[p] != -1 {
+            self.ar_right[p]
+        } else {
+            self.ar_left[p]
+        } as usize;
+        let (i, j) = (self.a_col[p] as usize, self.a_col[q] as usize);
+        let (a, b) = (self.a_value[p].abs(), self.a_value[q].abs());
+        let (ni, nj) = (self.colsize[i], self.colsize[j]);
+        // SAFETY: options remain in place throughout run.
+        let small = unsafe { (*self.options).small_matrix_value };
+        let lp = self.model();
+        let int_i = lp.integrality_[i] == HighsVarType::kInteger;
+        let int_j = lp.integrality_[j] == HighsVarType::kInteger;
+        let first = if int_i && int_j {
+            if a < b - small {
+                true
+            } else if b < a - small {
+                false
+            } else {
+                ni < nj
+            }
+        } else if int_i != int_j {
+            !int_i
+        } else if ni == 1 {
+            true
+        } else if nj == 1 {
+            false
+        } else if ni != nj && a.max(b) <= 2.0 * a.min(b) {
+            ni < nj
+        } else {
+            a > b
+        };
+        let (subst, stay, sc, mut tc) = if first {
+            (i, j, self.a_value[p], self.a_value[q])
+        } else {
+            (j, i, self.a_value[q], self.a_value[p])
+        };
+        let mut rhs = lp.row_upper_[r];
+        if int_i && int_j {
+            let rounded = (tc / sc).round() * sc;
+            if (rounded - tc).abs() > small {
+                self.stop_rule(kPresolveRuleDoubletonEquation, on);
+                return Result::kOk;
+            }
+            tc = rounded;
+            let rounded = (rhs / sc).round() * sc;
+            if (rhs - rounded).abs() > self.primal_feastol {
+                return Result::kPrimalInfeasible;
+            }
+            rhs = rounded;
+        }
+        let (lower, upper) = (lp.col_lower_[subst], lp.col_upper_[subst]);
+        let (lo, hi) = if sc.is_sign_negative() != tc.is_sign_negative() {
+            (lower, upper)
+        } else {
+            (upper, lower)
+        };
+        let implied_lower = if lo.abs() == kHighsInf {
+            -kHighsInf
+        } else {
+            ((HighsCDouble::from(rhs) - sc * lo) / tc).to_f64()
+        };
+        let implied_upper = if hi.abs() == kHighsInf {
+            kHighsInf
+        } else {
+            ((HighsCDouble::from(rhs) - sc * hi) / tc).to_f64()
+        };
+        let tighten_lower = implied_lower > lp.col_lower_[stay] + self.primal_feastol;
+        let tighten_upper = implied_upper < lp.col_upper_[stay] - self.primal_feastol;
+        if tighten_lower {
+            checked!(self.change_col_bound(stay, implied_lower, true));
+        }
+        if tighten_upper {
+            checked!(self.change_col_bound(stay, implied_upper, false));
+        }
+        stack.doubleton_equation(
+            r as HighsInt,
+            subst as HighsInt,
+            stay as HighsInt,
+            sc,
+            tc,
+            rhs,
+            lower,
+            upper,
+            self.model().col_cost_[subst],
+            tighten_lower,
+            tighten_upper,
+            row_type,
+            self.get_column_vector(subst).map(|v| (v.index(), v.value())),
+        );
+        checked!(self.substitute(subst, stay, rhs / sc, -tc / sc, Some(r)));
+        self.stop_rule(kPresolveRuleDoubletonEquation, on);
+        checked!(self.remove_row_singletons(stack));
+        self.check_limits(stack)
+    }
+
+    fn substitute(&mut self, subst: usize, stay: usize, offset: f64, scale: f64, row: Option<usize>) -> Result {
+        if scale == 0.0 {
+            if let Some(r) = row {
+                self.remove_row(r);
+            }
+            return self.remove_fixed_col(subst, offset);
+        }
+        self.mark_col_deleted(subst);
+        if let Some(r) = row {
+            self.remove_row(r);
+        }
+        // SAFETY: the LP is owned by the caller. Matrix edits use separate triplet storage.
+        let lp = unsafe { &mut *self.model };
+        if lp.integrality_[subst] == HighsVarType::kInteger && lp.integrality_[stay] == HighsVarType::kImplicitInteger {
+            lp.integrality_[stay] = HighsVarType::kInteger;
+        }
+        while self.colhead[subst] != -1 {
+            let p = self.colhead[subst] as usize;
+            let r = self.a_row[p] as usize;
+            let val = self.a_value[p];
+            let old_size = self.rowsize[r];
+            self.unlink(p);
+            let delta = -HighsCDouble::from(val) * offset;
+            if lp.row_lower_[r] != -kHighsInf {
+                lp.row_lower_[r] = (lp.row_lower_[r] + delta).to_f64();
+            }
+            if lp.row_upper_[r] != kHighsInf {
+                lp.row_upper_[r] = (lp.row_upper_[r] + delta).to_f64();
+            }
+            self.add_to_matrix(r as HighsInt, stay as HighsInt, scale * val);
+            if self.equations.remove(&(old_size, r)) {
+                self.equations.insert((self.rowsize[r], r));
+            }
+        }
+        let cost = lp.col_cost_[subst];
+        if cost != 0.0 {
+            lp.offset_ += cost * offset;
+            lp.col_cost_[stay] += scale * cost;
+            if lp.col_cost_[stay].abs() <= unsafe { (*self.options).small_matrix_value } {
+                lp.col_cost_[stay] = 0.0;
+            }
+            lp.col_cost_[subst] = 0.0;
+        }
         Result::kOk
     }
 }
