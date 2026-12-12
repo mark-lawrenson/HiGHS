@@ -53,6 +53,9 @@ pub struct HPresolve {
     pub may_require_basis_postsolve_: bool,
     pub may_require_dual_postsolve_: bool,
     pub probing_contingent: i64,
+    pub(super) num_probed: i64,
+    pub(super) probing_num_del_col: HighsInt,
+    pub(super) probing_early_abort: bool,
     pub num_probes: Vec<u16>,
     pub num_deleted_rows: HighsInt,
     pub num_deleted_cols: HighsInt,
@@ -120,6 +123,8 @@ impl HPresolve {
         let data = unsafe { &mut *mipsolver.mipdata_ };
         self.presolve_clique_table.rebuild(&mut data.cliquetable);
         self.probing_contingent = 1000;
+        self.num_probed = 0;
+        self.probing_num_del_col = 0;
         self.num_probes = vec![0; mipsolver.num_col() as usize];
         if !std::ptr::eq(mipsolver.model_, &data.presolved_model) {
             data.presolved_model = mipsolver.model().clone();
@@ -618,7 +623,7 @@ impl HPresolve {
         self.analysis_.reset_num_deleted();
     }
 
-    fn to_csc(&mut self) {
+    pub(super) fn to_csc(&mut self) {
         // SAFETY: the external LP matrix is distinct from the presolve triplets.
         let a = unsafe { &mut (*self.model).a_matrix_ };
         a.format_ = MatrixFormat::kColwise;
@@ -1075,6 +1080,12 @@ impl HPresolve {
             }
             return self.row_presolve(stack, 0);
         }
+        if matches!(
+            options.presolve_rule_test,
+            kPresolveRuleProbing | kPresolveRuleEnumeration
+        ) {
+            return self.run_probing(stack, options.presolve_rule_test == kPresolveRuleEnumeration);
+        }
         if options.presolve_rule_test != 0 {
             todo!("presolveRuleTest");
         }
@@ -1094,11 +1105,15 @@ impl HPresolve {
         }
         checked!(self.check_limits(stack));
         let mut parallel_calls = 0;
+        let mut try_probing = !self.mipsolver.is_null();
         let mut try_sparsify = !self.may_require_basis_postsolve_;
         loop {
             checked!(self.fast_presolve_loop(stack));
             if self.num_deleted_rows == self.model().num_row_ || self.num_deleted_cols == self.model().num_col_ {
                 break;
+            }
+            if !self.mipsolver.is_null() {
+                checked!(self.apply_conflict_graph_substitutions(stack, false));
             }
             let before = self.num_deleted_cols;
             let before_rows = self.num_deleted_rows;
@@ -1141,9 +1156,39 @@ impl HPresolve {
                 checked!(self.strengthen_inequalities(stack));
             }
             checked!(self.fast_presolve_loop(stack));
+            if !self.mipsolver.is_null() && self.allow_rule_[kPresolveRuleEnumeration as usize] {
+                let size = self.problem_size();
+                checked!(self.run_probing(stack, true));
+                if self.problem_size_reduction(size) > 0.05 {
+                    continue;
+                }
+            }
+            if try_probing && self.allow_rule_[kPresolveRuleProbing as usize] {
+                let size = self.problem_size();
+                checked!(self.run_probing(stack, false));
+                let reduction = self.problem_size_reduction(size);
+                try_probing = self.probing_contingent > self.num_probed && (reduction > 1. || self.probing_early_abort);
+                try_sparsify = true;
+                if reduction > 0.05 || try_probing {
+                    continue;
+                }
+                checked!(self.fast_presolve_loop(stack));
+            }
             break;
         }
         self.scale_mip(stack)
+    }
+
+    fn problem_size(&self) -> (HighsInt, HighsInt) {
+        (
+            self.model().num_row_ - self.num_deleted_rows,
+            self.model().num_col_ - self.num_deleted_cols,
+        )
+    }
+
+    fn problem_size_reduction(&self, (rows, cols): (HighsInt, HighsInt)) -> f64 {
+        let (m, n) = self.problem_size();
+        (100. * (rows - m) as f64 / rows as f64).max(100. * (cols - n) as f64 / cols as f64)
     }
 
     pub(super) fn remove_row_singletons(&mut self, stack: &mut HighsPostsolveStack) -> Result {
@@ -1464,6 +1509,7 @@ impl HPresolve {
         while it.next().is_some() {
             checked!(self.update_col_implied_bounds(stack, it.position() as usize));
         }
+        self.extract_var_bounds(r);
         self.check_limits(stack)
     }
 
@@ -1847,7 +1893,7 @@ impl HPresolve {
         result
     }
 
-    fn remove_fixed_col(&mut self, c: usize, fixval: f64) -> Result {
+    pub(super) fn remove_fixed_col(&mut self, c: usize, fixval: f64) -> Result {
         checked!(self.update_clique_table_fixed_col(c, fixval));
         self.mark_col_deleted(c);
         // SAFETY: LP is external; unlink only modifies the triplets and row activities.
@@ -1973,7 +2019,14 @@ impl HPresolve {
         self.check_limits(stack)
     }
 
-    fn substitute(&mut self, subst: usize, stay: usize, offset: f64, scale: f64, row: Option<usize>) -> Result {
+    pub(super) fn substitute(
+        &mut self,
+        subst: usize,
+        stay: usize,
+        offset: f64,
+        scale: f64,
+        row: Option<usize>,
+    ) -> Result {
         if scale == 0.0 {
             if let Some(r) = row {
                 self.remove_row(r);
