@@ -13,9 +13,6 @@ use highs::util::highs_int::HighsInt;
 
 const dev_run: bool = false;
 
-/// `#ifdef HIPO`: the default C++ build (the oracle) has HIPO off.
-const use_hipo: bool = false;
-
 fn solve(
     highs: &mut Highs,
     presolve: &str,
@@ -182,7 +179,7 @@ fn issue425(highs: &mut Highs) {
     let status = pass_lp(highs, SpecialLps::issue425_lp);
     solve(highs, "on", "simplex", status, 0.0, -1.0);
     solve(highs, "off", "simplex", status, 0.0, 3.0);
-    if use_hipo {
+    if cfg!(feature = "hipo") {
         solve(highs, "off", "ipm", status, 0.0, -15.0);
     } else {
         solve(highs, "off", "ipx", status, 0.0, 4.0);

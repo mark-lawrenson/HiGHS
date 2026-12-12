@@ -119,12 +119,9 @@ fn report(message: &str, lp: &HighsLp, solution: &HighsSolution, basis: &HighsBa
     println!(" Obj {:11.4}", objective);
 }
 
-/// `#ifdef HIPO` in the C++: off in the default build, which is the oracle.
-const HIPO: bool = false;
-
 fn solvers() -> Vec<&'static str> {
     let mut solvers = vec![kPdlpString, kHiPdlpString, kIpxString];
-    if HIPO {
+    if cfg!(feature = "hipo") {
         solvers.push(kHipoString);
     }
     solvers

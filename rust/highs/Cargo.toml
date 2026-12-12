@@ -8,6 +8,10 @@ description = "HiGHS, ported to Rust from the C++ in this repository"
 [lib]
 path = "src/lib.rs"
 
+[features]
+# Exercise the C++ suite's optional HiPO branches. The solver itself is built in.
+hipo = []
+
 [[test]]
 name = "check"
 path = "tests/check/main.rs"
