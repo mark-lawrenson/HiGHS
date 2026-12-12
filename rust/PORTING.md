@@ -191,15 +191,15 @@ https://ampcode.com/threads/T-01a261bb-fbf7-71f2-b763-e10664ff191f.
 
 | Area | Thread | C++ it ports | Tests it ports first |
 | --- | --- | --- | --- |
-| util | T-01a261c4-29dc-72f4-a8e4-96f53d0344b2 | `highs/util` except HFactor*, HVector*, HighsSolverSelect*; `highs/parallel`; `extern/pdqsort`; `util::std_algo` | HighsCDouble, HighsHash, HighsRbTree, Sort, HSet, HighsSparseMatrix, SparseGraphUtils, HighsIntegers, HighsParallel |
-| api | T-01a261c4-3665-7284-a3eb-57733446bb7c | `highs/Highs.h`, `lp_data/` Highs, HighsLp, HighsOptions, HighsInfo, HighsStatus, HConst, HStruct, HighsSolve, HighsInterface, HighsModelUtils, HighsSolution, HighsDebug, HighsDeprecated, HighsAnalysis; `highs/model`; `highs/io` | Filereader, LpFileFormat, Options, Info, IO, HighsModel, HighsHessian, HighsVersion, Logging, Setup, Throw, Names, ModelProperties, LpOrientation |
-| api-checks | T-01a261c4-46c6-75ed-bb8e-3f553702e0ef | `lp_data/` HighsLpUtils, HighsIis, HighsCallback*, HighsRunData, HighsSolutionDebug, HighsInfoDebug; `util/HighsSolverSelect*` | LpValidation, LpModification, CheckSolution, RunData, UserScale, MultiObjective, Callbacks, Iis, SolverSelect |
-| factor | T-01a261c4-5226-7463-beb5-9258b5f70f41 | `util/HFactor*`, `util/HVector*`, `simplex/HSimplexNla*` | Factor, BasisSolves |
-| simplex | T-01a261c4-5b1b-72fe-a6dc-32445f41185a | the rest of `highs/simplex`, `lp_data/HighsRanging` | Ekk, Basis, AlienBasis, Rays, Ranging, SpecialLps, LpSolvers, Dualize |
-| presolve | T-01a261c4-66f5-7114-96cc-c526cf35ea10 | `highs/presolve` (with HighsSymmetry and ICrash) | Presolve, PresolveRules, ICrash, Symmetry |
-| mip-core | T-01a261c4-6f09-7103-9772-1e3a8ef82751 | `highs/mip`: MipSolver, MipSolverData, MipWorker, Search, NodeQueue, LpRelaxation, Domain, DomainChange, Pseudocost, ConflictPool, CutPool, RedcostFixing, ObjectiveFunction, DebugSol, DynamicRowMatrix, CliqueTable, Implications | MipSolver, SemiVariables, TspSolver |
-| mip-cuts | T-01a261c4-78e3-767a-80c7-34dc166ac010 | `highs/mip`: CutGeneration, Separation, Separator, Modk, Path, Tableau, MachineSched separators, TransformedLp, LpAggregator, GFkSolve, PrimalHeuristics, FeasibilityJump | HighsGFkSolve |
-| ipx | T-01a261c4-816d-7387-9139-53f52c39e1b1 | `ipm/ipx`, `ipm/basiclu`, `ipm/IpxWrapper` | Ipx, Ipm, Crossover |
-| hipo | T-01a261c4-9242-768b-b5c8-7c17167045c0 | `ipm/hipo`, `extern/amd`, `extern/metis`, `extern/rcm`, `extern/qdldl`, `extern/blas` | Hipo, HighsExternalDeps |
-| pdlp-qp | T-01a261c4-9a77-716e-a7ca-d10164deb7d4 | `highs/pdlp`, `highs/qpsolver` | Pdlp, HiPdlp, QpSolver, QpOracle |
-| integration | T-01a261c2-f7bb-7598-bcf3-593f95a62451 | `rust/worker`, `rust/cli`, `rust/tools`, `PORT_BASE`, `TESTS.md`; the oracle, the harness runs, tracking `master` | none: it runs everyone's |
+| util | T-01a268a6-6551-72aa-aa6b-548fbbc54914 | `highs/util` except HFactor*, HVector*, HighsSolverSelect*; `highs/parallel`; `extern/pdqsort`; `util::std_algo` | HighsCDouble, HighsHash, HighsRbTree, Sort, HSet, HighsSparseMatrix, SparseGraphUtils, HighsIntegers, HighsParallel |
+| api | T-01a268a6-12dc-72d1-add0-9ae94fd5c6bb | `highs/Highs.h`, `lp_data/` Highs, HighsLp, HighsOptions, HighsInfo, HighsStatus, HConst, HStruct, HighsSolve, HighsInterface, HighsModelUtils, HighsSolution, HighsDebug, HighsDeprecated, HighsAnalysis; `highs/model`; `highs/io` | Filereader, LpFileFormat, Options, Info, IO, HighsModel, HighsHessian, HighsVersion, Logging, Setup, Throw, Names, ModelProperties, LpOrientation |
+| api-checks | T-01a268a6-5b85-701a-8850-8d2ff7ba4b46 | `lp_data/` HighsLpUtils, HighsIis, HighsCallback*, HighsRunData, HighsSolutionDebug, HighsInfoDebug; `util/HighsSolverSelect*` | LpValidation, CheckSolution, RunData, UserScale, MultiObjective, Callbacks, Iis, SolverSelect |
+| factor | T-01a268a6-4252-7772-8857-03ce67e68100 | `util/HFactor*`, `util/HVector*`, `simplex/HSimplexNla*`, primal and parallel dual simplex | Factor, BasisSolves |
+| simplex | T-01a268a6-4ab1-775f-96b6-c85db7d387ee | the rest of `highs/simplex`, `lp_data/HighsRanging` | Ekk, Basis, AlienBasis, Rays, Ranging, SpecialLps, LpSolvers, Dualize |
+| presolve | T-01a268a6-013f-749e-b2d6-0ec689bfd924 | `highs/presolve` (with HighsSymmetry and ICrash) | Presolve, PresolveRules, ICrash, Symmetry |
+| mip-core | T-01a268a5-f1b4-76f7-92b4-8823649497bf | `highs/mip`: MipSolverData, root evaluation, runMipPresolve, MipWorker, Search, NodeQueue, Domain, DomainChange, Pseudocost, ConflictPool, CutPool, RedcostFixing, ObjectiveFunction, DebugSol, DynamicRowMatrix, CliqueTable | MipSolver, SemiVariables, TspSolver |
+| mip-cuts | T-01a268a6-0950-7227-906f-18dd25641a9e | `highs/mip`: MipSolver driver, LpRelaxation, Implications, CutGeneration, Separation, Separator, Modk, Path, Tableau, MachineSched separators, TransformedLp, LpAggregator, GFkSolve, PrimalHeuristics, FeasibilityJump | HighsGFkSolve, LpModification |
+| ipx | T-01a268a6-a18a-7137-9b46-4b6aee23fb82 | `ipm/ipx`, `ipm/basiclu`, `ipm/IpxWrapper` | Ipx, Ipm, Crossover |
+| hipo | T-01a268a6-b16d-742b-b52e-94187e284ab5 | `ipm/hipo`, `extern/amd`, `extern/metis`, `extern/rcm`, `extern/qdldl`, `extern/blas` | Hipo, HighsExternalDeps |
+| pdlp-qp | T-01a268a6-c0e3-72ae-b720-c12e37c8fd6b | `highs/pdlp`, `highs/qpsolver` | Pdlp, HiPdlp, QpSolver, QpOracle |
+| integration | T-01a268a6-ca33-743a-bf9a-b46d7a06ccff | `rust/worker`, `rust/cli`, `rust/tools`, `PORT_BASE`, `TESTS.md`; the oracle, the harness runs, tracking `master` | none: it runs everyone's |
