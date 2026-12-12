@@ -7,8 +7,7 @@ use highs::lp_data::highs_callback::{HighsCallbackInput, HighsCallbackOutput};
 use highs::lp_data::highs_lp::HighsLp;
 use highs::lp_data::highs_status::HighsStatus;
 use highs::simplex::simplex_const::*;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 const dev_run: bool = false;
 
@@ -116,7 +115,7 @@ fn ekk_primal_all() {
 
 #[test]
 fn ekk_excessive_primal_value() {
-    let log = Rc::new(RefCell::new(String::new()));
+    let log = Arc::new(Mutex::new(String::new()));
     let mut highs = Highs::default();
     assert!(highs.set_option_value("log_to_console", dev_run) == HighsStatus::kOk);
     assert!(highs.set_option_value("log_dev_level", kHighsLogDevLevelInfo) == HighsStatus::kOk);
@@ -130,7 +129,7 @@ fn ekk_excessive_primal_value() {
                   _: &mut HighsCallbackInput,
                   _: *mut std::ffi::c_void| {
                 if callback_type == kCallbackLogging {
-                    log_in.borrow_mut().push_str(message);
+                    log_in.lock().unwrap().push_str(message);
                 }
             }
         ), std::ptr::null_mut()) == HighsStatus::kOk
@@ -151,7 +150,7 @@ fn ekk_excessive_primal_value() {
     lp.a_matrix_.format_ = MatrixFormat::kColwise;
     assert!(highs.pass_model(lp) == HighsStatus::kOk);
     assert!(highs.run() == HighsStatus::kError);
-    assert!(log.borrow().contains("Excessive primal value"));
+    assert!(log.lock().unwrap().contains("Excessive primal value"));
 
     Highs::reset_thread_scheduler(true);
 }

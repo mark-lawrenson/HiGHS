@@ -4,9 +4,8 @@
 //! is a member of the `Highs` it points at, or lives on the stack of a test
 //! beside it, so the `Highs` outlives every use.
 
-use std::cell::Cell;
 use std::ffi::{c_int, c_void};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use crate::highs_api::highs::Highs;
 use crate::io::highs_io::highs_log_user;
@@ -102,10 +101,12 @@ impl Default for HighsCallbackInput {
     }
 }
 
-pub type HighsCallbackFunctionType = Box<dyn FnMut(i32, &str, &HighsCallbackOutput, &mut HighsCallbackInput, *mut c_void)>;
+pub type HighsCallbackFunctionType = Box<dyn FnMut(i32, &str, &HighsCallbackOutput, &mut HighsCallbackInput, *mut c_void) + Send>;
+// The logger and IIS subsolver share the registered FnMut with the solver.
+pub type SharedCallback = Arc<Mutex<HighsCallbackFunctionType>>;
 
 pub struct HighsCallback {
-    pub user_callback: Option<HighsCallbackFunctionType>,
+    pub user_callback: Option<SharedCallback>,
     pub c_callback: HighsCCallbackType,
     pub user_callback_data: *mut c_void,
     pub highs: *mut Highs,
@@ -206,7 +207,7 @@ impl HighsCallback {
             return false;
         }
         let user_callback_data = self.user_callback_data;
-        let user_callback = self.user_callback.as_mut().unwrap();
+        let mut user_callback = self.user_callback.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
         user_callback(callback_type, message, &self.data_out, &mut self.data_in, user_callback_data);
         // Assess any action
         let action = self.data_in.user_interrupt;
@@ -388,8 +389,7 @@ impl HighsCallbackInput {
         }
 
         // set callback to stop at first feasible solution
-        let user_interrupt = Rc::new(Cell::new(false));
-        let interrupt = user_interrupt.clone();
+        let mut interrupt = false;
         let mip_callback: HighsCallbackFunctionType = Box::new(
             move |callback_type: i32,
                   _message: &str,
@@ -397,9 +397,9 @@ impl HighsCallbackInput {
                   data_in: &mut HighsCallbackInput,
                   _user_callback_data: *mut c_void| {
                 if callback_type == kCallbackMipSolution {
-                    interrupt.set(true);
+                    interrupt = true;
                 } else {
-                    data_in.user_interrupt = interrupt.get();
+                    data_in.user_interrupt = interrupt;
                 }
             },
         );

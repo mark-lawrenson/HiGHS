@@ -11,10 +11,8 @@ use highs::lp_data::{
     highs_status::HighsStatus::*,
 };
 use std::{
-    cell::{Cell, RefCell},
     ffi::{c_char, c_void},
     ptr::null_mut,
-    rc::Rc,
     sync::{Arc, Mutex},
 };
 
@@ -112,11 +110,11 @@ fn highs_callback_solution_basis_logging() {
 #[test]
 fn highs_exception_then_solve_again() {
     let throwing = |h: &mut Highs| {
-        let flag = Rc::new(Cell::new(true));
+        let flag = Arc::new(Mutex::new(true));
         let active = flag.clone();
         h.set_callback(
             Box::new(move |_, message, _, _, _| {
-                if active.get() && message.contains("Solving the presolved LP") {
+                if *active.lock().unwrap() && message.contains("Solving the presolved LP") {
                     panic!("test exception");
                 }
             }),
@@ -136,7 +134,7 @@ fn highs_exception_then_solve_again() {
         assert_eq!(*h.get_model_status(), HighsModelStatus::kSolveError);
         assert_eq!(h.get_options().solver, kHighsChooseString);
         assert_eq!(h.get_lp().col_cost_[0], kHighsInf);
-        flag.set(false);
+        *flag.lock().unwrap() = false;
         assert_eq!(h.run(), kOk);
         assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
         assert_eq!(h.get_info().ipm_iteration_count > 0, strategy == 5);
@@ -403,21 +401,21 @@ fn issue_3340() {
     start.col_value[0] = 1.;
     start.col_value[40] = 1.;
     h.set_solution(&start);
-    let bounds = Rc::new(RefCell::new(Vec::new()));
+    let bounds = Arc::new(Mutex::new(Vec::new()));
     let queries = bounds.clone();
     h.set_callback(
         Box::new(move |_, _, out, input, _| {
-            if queries.borrow().is_empty() {
+            if queries.lock().unwrap().is_empty() {
                 input.user_has_solution = true;
                 input.user_solution = solution.clone();
             }
-            queries.borrow_mut().push(out.mip_primal_bound);
+            queries.lock().unwrap().push(out.mip_primal_bound);
         }),
         null_mut(),
     );
     h.start_callback(kCallbackMipUserSolution);
     h.run();
-    for &bound in bounds.borrow().iter().skip(1) {
+    for &bound in bounds.lock().unwrap().iter().skip(1) {
         assert_eq!(bound, optimum);
     }
     Highs::reset_thread_scheduler(true);
@@ -440,12 +438,12 @@ fn issue_3821() {
         lp.a_matrix_.value_ = vec![1.; 2];
         lp.integrality_ = vec![HighsVarType::kInteger; 2];
         assert_eq!(h.pass_model(lp), kOk);
-        let result = Rc::new(RefCell::new(None));
+        let result = Arc::new(Mutex::new(None));
         let saved = result.clone();
         let mut first = true;
         h.set_callback(
             Box::new(move |_, _, _, input, _| {
-                if saved.borrow().is_some() {
+                if saved.lock().unwrap().is_some() {
                     return;
                 }
                 if mode == 4 && first {
@@ -464,14 +462,14 @@ fn issue_3821() {
                     3 => input.set_solution_by_index(2, &[0, 1], &[11., 2.]),
                     _ => input.set_solution_by_index(1, &[1], &[2.]),
                 };
-                *saved.borrow_mut() =
+                *saved.lock().unwrap() =
                     Some((status, input.user_has_solution, input.user_solution.clone()));
             }),
             null_mut(),
         );
         h.start_callback(kCallbackMipUserSolution);
         h.run();
-        let (status, has, solution) = result.borrow_mut().take().expect("callback completed");
+        let (status, has, solution) = result.lock().unwrap().take().expect("callback completed");
         let expected = [
             [kHighsUndefined; 2],
             [1., 2.],

@@ -653,16 +653,63 @@ impl Highs {
     }
 
     pub fn set_callback(&mut self, user_callback: HighsCallbackFunctionType, user_callback_data: *mut c_void) -> HighsStatus {
-        todo!()
+        self.install_callback(Some(std::sync::Arc::new(std::sync::Mutex::new(user_callback))), user_callback_data)
+    }
+
+    pub fn set_shared_callback(&mut self, callback: &HighsCallback) -> HighsStatus {
+        self.install_callback(callback.user_callback.clone(), callback.user_callback_data)
+    }
+
+    fn install_callback(&mut self, callback: Option<SharedCallback>, data: *mut c_void) -> HighsStatus {
+        let this = self as *mut Highs;
+        self.callback_.highs = this;
+        self.callback_.data_in.highs = this;
+        self.callback_.data_out.highs = this;
+        self.callback_.clear();
+        self.callback_.user_callback = callback.clone();
+        self.callback_.user_callback_data = data;
+        let log = &mut self.options_.log_options;
+        log.user_callback = callback.map(|cb| -> crate::io::highs_io::HighsLogUserCallback {
+            std::sync::Arc::new(move |log_type, message, data| {
+                // A callback can itself issue a diagnostic (e.g. invalid user solution).
+                // Never re-enter an FnMut that is still handling that event.
+                let mut f = match cb.try_lock() {
+                    Ok(f) => f,
+                    Err(std::sync::TryLockError::WouldBlock) => return,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                };
+                let out = HighsCallbackOutput { log_type, ..Default::default() };
+                f(kCallbackLogging, message, &out, &mut HighsCallbackInput::default(), data);
+            })
+        });
+        log.user_callback_data = data;
+        log.user_callback_active = false;
+        HighsStatus::kOk
     }
 
     pub fn set_c_callback(&mut self, c_callback: HighsCCallbackType, user_callback_data: *mut c_void) -> HighsStatus {
-        todo!()
+        let Some(callback) = c_callback else { return self.install_callback(None, user_callback_data) };
+        self.set_callback(Box::new(move |kind, message, out, input, data| {
+            let message = std::ffi::CString::new(message.split('\0').next().unwrap()).unwrap();
+            let cc_out = out.to_data_out();
+            let mut cc_in = input.to_data_in();
+            if kind == kCallbackLogging {
+                cc_in.cbdata = std::ptr::null_mut();
+            }
+            // SAFETY: the message and both views borrow live buffers for the duration of the C call.
+            unsafe { callback(kind, message.as_ptr(), &cc_out, &mut cc_in, data) };
+            if kind != kCallbackLogging {
+                input.assign_from_data_in(&cc_in);
+            }
+        }), user_callback_data)
     }
 
     /// Deprecated
     pub fn set_log_callback(&mut self, user_log_callback: HighsUserLogCallback, user_log_callback_data: *mut c_void) -> HighsStatus {
-        todo!()
+        self.deprecation_message("setLogCallback", "setCallback");
+        self.options_.log_options.user_log_callback = Some(user_log_callback);
+        self.options_.log_options.user_log_callback_data = user_log_callback_data;
+        HighsStatus::kOk
     }
 
     /// Deprecated: `setHighsOptionValue` for every value type.
@@ -4170,11 +4217,32 @@ impl Highs {
     }
 
     pub fn start_callback(&mut self, callback_type: HighsCallbackType) -> HighsStatus {
-        todo!()
+        self.set_callback_active(callback_type, true)
     }
 
     pub fn stop_callback(&mut self, callback_type: HighsCallbackType) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.set_callback_active(callback_type, false)
+    }
+
+    fn set_callback_active(&mut self, callback_type: HighsCallbackType, active: bool) -> HighsStatus {
+        if !(kCallbackMin..=kCallbackMax).contains(&callback_type) {
+            return HighsStatus::kError;
+        }
+        if self.callback_.user_callback.is_none() {
+            let (action, level, status) = if active {
+                ("start", HighsLogType::kError, HighsStatus::kError)
+            } else {
+                ("stop", HighsLogType::kWarning, HighsStatus::kWarning)
+            };
+            highs_log_user(&self.options_.log_options, level, &format!("Cannot {action} callback when user_callback not defined\n"));
+            return status;
+        }
+        self.callback_.active[callback_type as usize] = active as u8;
+        if callback_type == kCallbackLogging {
+            self.options_.log_options.user_callback_active = active;
+        }
+        HighsStatus::kOk
     }
 
     pub fn set_basis(&mut self, basis: &HighsBasis, origin: &str) -> HighsStatus {
