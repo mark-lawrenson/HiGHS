@@ -491,41 +491,39 @@ bool HighsTransformedLp::untransform(std::vector<double>& vals,
         vectorsum.add(col, -vals[i]);
         break;
       }
-      case BoundType::kSimpleLb: {
-        if (col < slackOffset) {
-          tmpRhs += vals[i] * globaldom_.col_lower_[col];
-          vectorsum.add(col, vals[i]);
-        } else {
-          HighsInt row = col - slackOffset;
-          tmpRhs += vals[i] * lprelaxation.slackLower(row, globaldom_);
-
-          HighsInt rowlen;
-          const HighsInt* rowinds;
-          const double* rowvals;
-          lprelaxation.getRow(row, rowlen, rowinds, rowvals);
-
-          for (HighsInt j = 0; j != rowlen; ++j)
-            vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
-        }
-        break;
-      }
+      case BoundType::kSimpleLb:
       case BoundType::kSimpleUb: {
+        const bool lower = boundTypes[col] == BoundType::kSimpleLb;
+        const double weight = lower ? vals[i] : -vals[i];
         if (col < slackOffset) {
-          tmpRhs -= vals[i] * globaldom_.col_upper_[col];
-          vectorsum.add(col, -vals[i]);
-        } else {
-          HighsInt row = col - slackOffset;
-          tmpRhs -= vals[i] * lprelaxation.slackUpper(row, globaldom_);
-          vals[i] = -vals[i];
-
-          HighsInt rowlen;
-          const HighsInt* rowinds;
-          const double* rowvals;
-          lprelaxation.getRow(row, rowlen, rowinds, rowvals);
-
-          for (HighsInt j = 0; j != rowlen; ++j)
-            vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
+          tmpRhs += weight * (lower ? globaldom_.col_lower_[col]
+                                    : globaldom_.col_upper_[col]);
+          vectorsum.add(col, weight);
+          break;
         }
+
+        const HighsInt row = col - slackOffset;
+        tmpRhs += weight * (lower ? lprelaxation.slackLower(row, globaldom_)
+                                  : lprelaxation.slackUpper(row, globaldom_));
+        HighsInt rowlen;
+        const HighsInt* rowinds;
+        const double* rowvals;
+        lprelaxation.getRow(row, rowlen, rowinds, rowvals);
+
+        // As in HighsLpAggregator, record first touches in row order and
+        // keep cancellations marked. One scratch slot suffices at full size.
+        auto& nz = vectorsum.nonzeroinds;
+        size_t count = nz.size();
+        nz.resize(std::min(count + size_t(rowlen), size_t(slackOffset) + 1));
+        for (HighsInt j = 0; j != rowlen; ++j) {
+          const HighsInt index = rowinds[j];
+          HighsCDouble& sum = vectorsum.values[index];
+          nz[count] = index;
+          count += (sum == 0.0);
+          sum += weight * rowvals[j];
+          if (sum == 0.0) sum = (std::numeric_limits<double>::min)();
+        }
+        nz.resize(count);
         break;
       }
       case BoundType::kUnused: {
@@ -550,12 +548,14 @@ bool HighsTransformedLp::untransform(std::vector<double>& vals,
     rhs = std::round(double(tmpRhs));
   } else {
     bool abort = false;
+    const double small = std::max(mip.mipdata_->epsilon, mip.mipdata_->feastol);
     auto IsZero = [&](HighsInt col, double val) {
       assert(col < mip.numCol());
+      const double absval = std::abs(val);
+      if (absval > small) return false;
       if (termIsZero(val, globaldom_.col_lower_[col],
                      globaldom_.col_upper_[col], mip.mipdata_->epsilon))
         return true;
-      double absval = std::abs(val);
 
       if (absval <= mip.mipdata_->feastol) {
         if (val > 0) {
