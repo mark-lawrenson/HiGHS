@@ -54,6 +54,27 @@ fn run_write_read_check_solution(h: &mut Highs, name: &str, status: HighsModelSt
     let _ = fs::remove_file(file);
     Highs::reset_thread_scheduler(true);
 }
+
+#[test]
+fn raw_tiny_primal() {
+    let mut h = quiet();
+    let coefficient = 3.2e8;
+    assert_eq!(h.add_var(0.0, INF), kOk);
+    assert_eq!(h.add_row(8e-6, 8e-6, 1, &[0], &[coefficient]), kOk);
+    h.pass_col_name(0, "x");
+    h.pass_row_name(0, "row");
+    assert_eq!(h.run(), kOk);
+    let x = h.get_solution().col_value[0];
+    assert!((coefficient * x - 8e-6).abs() <= 100.0 * f32::EPSILON as f64 * 8e-6);
+
+    let file = "raw-tiny-primal.sol";
+    assert_eq!(h.write_solution(file, kSolutionStyleRaw), kOk);
+    assert_eq!(h.clear_solver(), kOk);
+    assert_eq!(h.read_solution(file, kSolutionStyleRaw), kOk);
+    fs::remove_file(file).unwrap();
+    assert_eq!(h.get_solution().col_value[0], x);
+}
+
 #[test]
 fn check_solution() {
     let mut h = quiet();
