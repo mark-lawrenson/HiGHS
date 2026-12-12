@@ -11,7 +11,7 @@ pub struct FilereaderLp {}
 impl Filereader for FilereaderLp {
     fn read_model_from_file(&mut self, options: &HighsOptions, filename: &str, model: &mut HighsModel)
         -> FilereaderRetcode {
-        todo!()
+        super::lp_reader::read_lp_file(&options.log_options, filename, model)
     }
     fn write_model_to_file(&mut self, options: &HighsOptions, filename: &str, model: &HighsModel) -> HighsStatus {
         todo!()
