@@ -3981,10 +3981,10 @@ double HEkk::factorSolveError() {
   const HighsSparseMatrix& a_matrix = this->lp_.a_matrix_;
   const vector<HighsInt>& basic_index = this->basis_.basicIndex_;
   const HighsSparseMatrix& ar_matrix = this->ar_matrix_;
-  HVector btran_rhs;
-  HVector ftran_rhs;
-  btran_rhs.setup(num_row);
-  ftran_rhs.setup(num_row);
+  HVector& btran_rhs = factor_btran_rhs_;
+  HVector& ftran_rhs = factor_ftran_rhs_;
+  btran_rhs.setupFresh(num_row);
+  ftran_rhs.setupFresh(num_row);
 
   // Solve for a random solution
   HighsRandom random(1);

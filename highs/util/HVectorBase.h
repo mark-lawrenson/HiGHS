@@ -30,6 +30,15 @@ class HVectorBase {
   void setup(HighsInt size_  //!< Dimension of the vector to be initialised
   );
 
+  // Match setup on a fresh vector, retaining capacity. setup resizes
+  // these three buffers and assigns all the others.
+  void setupFresh(HighsInt dim) {
+    index.clear();
+    packIndex.clear();
+    packValue.clear();
+    setup(dim);
+  }
+
   /**
    * @brief Clear the vector - or just its scalars
    *
