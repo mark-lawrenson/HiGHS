@@ -40,6 +40,7 @@ pub use crate::lp_data::highs::{HIGHS_GITHASH, HIGHS_VERSION_MAJOR, HIGHS_VERSIO
 use crate::lp_data::highs_lp_utils::{
     append_cols_to_lp_vectors, append_rows_to_lp_vectors, assess_bounds, assess_costs, change_lp_col_bounds, change_lp_costs,
     change_lp_integrality, change_lp_matrix_coeff, change_lp_row_bounds, delete_scale,
+    get_sub_vectors, get_sub_vectors_transpose,
 };
 use crate::model::highs_hessian_utils::complete_hessian;
 use crate::simplex::simplex_const::{
@@ -1691,15 +1692,56 @@ impl Highs {
     }
 
     pub fn get_cols_by_range(&self, from_col: HighsInt, to_col: HighsInt, num_col: &mut HighsInt, cost: &mut [f64], lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if from_col > to_col {
+            *num_col = 0;
+            *num_nz = 0;
+            return HighsStatus::kOk;
+        }
+        let mut ic = HighsIndexCollection::default();
+        let dim = self.model_.lp_.num_col_;
+        if create_by_range(&mut ic, from_col, to_col, dim) != 0 {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, &format!("Interval [{from_col}, {to_col}] supplied to Highs::getCols is out of range [0, {dim})\n"));
+            return HighsStatus::kError;
+        }
+        self.get_cols_interface(&ic, num_col, cost, lower, upper, num_nz, start, index, value);
+        HighsStatus::kOk
     }
 
     pub fn get_cols_by_set(&self, num_set_entries: HighsInt, set: &[HighsInt], num_col: &mut HighsInt, cost: &mut [f64], lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_set_entries < 0 { return self.negative_argument_error("getCols", "num_set_entries"); }
+        if num_set_entries == 0 {
+            *num_col = 0;
+            *num_nz = 0;
+            return HighsStatus::kOk;
+        }
+        if set.is_empty() { return self.null_argument_error("getCols", "set"); }
+        let mut ic = HighsIndexCollection::default();
+        let dim = self.model_.lp_.num_col_;
+        let error = create_by_set(&mut ic, num_set_entries, set, dim);
+        if error != 0 {
+            return analyse_set_create_error(&self.options_.log_options, "getCols", error, false, num_set_entries, set, dim);
+        }
+        self.get_cols_interface(&ic, num_col, cost, lower, upper, num_nz, start, index, value);
+        HighsStatus::kOk
     }
 
     pub fn get_cols_by_mask(&self, mask: &[HighsInt], num_col: &mut HighsInt, cost: &mut [f64], lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let dim = self.model_.lp_.num_col_;
+        if dim != 0 && mask.is_empty() { return self.null_argument_error("getCols", "mask"); }
+        let mut ic = HighsIndexCollection::default();
+        let error = create_by_mask(&mut ic, mask, dim);
+        debug_assert_eq!(error, 0);
+        self.get_cols_interface(&ic, num_col, cost, lower, upper, num_nz, start, index, value);
+        HighsStatus::kOk
+    }
+
+    fn get_cols_interface(&self, ic: &HighsIndexCollection, num_col: &mut HighsInt, cost: &mut [f64], lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) {
+        let lp = &self.model_.lp_;
+        let get = if lp.a_matrix_.is_colwise() { get_sub_vectors } else { get_sub_vectors_transpose };
+        get(ic, lp.num_col_, &lp.col_cost_, &lp.col_lower_, &lp.col_upper_, &lp.a_matrix_, num_col, cost, lower, upper, num_nz, start, index, value);
     }
 
     pub fn get_col_name(&self, col: HighsInt, name: &mut String) -> HighsStatus {
@@ -1723,15 +1765,56 @@ impl Highs {
     }
 
     pub fn get_rows_by_range(&self, from_row: HighsInt, to_row: HighsInt, num_row: &mut HighsInt, lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if from_row > to_row {
+            *num_row = 0;
+            *num_nz = 0;
+            return HighsStatus::kOk;
+        }
+        let mut ic = HighsIndexCollection::default();
+        let dim = self.model_.lp_.num_row_;
+        if create_by_range(&mut ic, from_row, to_row, dim) != 0 {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, &format!("Interval [{from_row}, {to_row}] supplied to Highs::getRows is out of range [0, {dim})\n"));
+            return HighsStatus::kError;
+        }
+        self.get_rows_interface(&ic, num_row, lower, upper, num_nz, start, index, value);
+        HighsStatus::kOk
     }
 
     pub fn get_rows_by_set(&self, num_set_entries: HighsInt, set: &[HighsInt], num_row: &mut HighsInt, lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if num_set_entries < 0 { return self.negative_argument_error("getRows", "num_set_entries"); }
+        if num_set_entries == 0 {
+            *num_row = 0;
+            *num_nz = 0;
+            return HighsStatus::kOk;
+        }
+        if set.is_empty() { return self.null_argument_error("getRows", "set"); }
+        let mut ic = HighsIndexCollection::default();
+        let dim = self.model_.lp_.num_row_;
+        let error = create_by_set(&mut ic, num_set_entries, set, dim);
+        if error != 0 {
+            return analyse_set_create_error(&self.options_.log_options, "getRows", error, false, num_set_entries, set, dim);
+        }
+        self.get_rows_interface(&ic, num_row, lower, upper, num_nz, start, index, value);
+        HighsStatus::kOk
     }
 
     pub fn get_rows_by_mask(&self, mask: &[HighsInt], num_row: &mut HighsInt, lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let dim = self.model_.lp_.num_row_;
+        if dim != 0 && mask.is_empty() { return self.null_argument_error("getRows", "mask"); }
+        let mut ic = HighsIndexCollection::default();
+        let error = create_by_mask(&mut ic, mask, dim);
+        debug_assert_eq!(error, 0);
+        self.get_rows_interface(&ic, num_row, lower, upper, num_nz, start, index, value);
+        HighsStatus::kOk
+    }
+
+    fn get_rows_interface(&self, ic: &HighsIndexCollection, num_row: &mut HighsInt, lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) {
+        let lp = &self.model_.lp_;
+        let get = if lp.a_matrix_.is_colwise() { get_sub_vectors_transpose } else { get_sub_vectors };
+        get(ic, lp.num_row_, &[], &lp.row_lower_, &lp.row_upper_, &lp.a_matrix_, num_row, &mut [], lower, upper, num_nz, start, index, value);
     }
 
     pub fn get_row_name(&self, row: HighsInt, name: &mut String) -> HighsStatus {
@@ -2222,7 +2305,8 @@ impl Highs {
     }
 
     pub fn set_matrix_format(&mut self, desired_format: MatrixFormat) -> HighsStatus {
-        todo!()
+        self.model_.lp_.set_format(desired_format);
+        HighsStatus::kOk
     }
 
     pub fn add_col(&mut self, cost: f64, lower: f64, upper: f64, num_new_nz: HighsInt, indices: &[HighsInt], values: &[f64]) -> HighsStatus {
@@ -2333,11 +2417,13 @@ impl Highs {
     }
 
     pub fn ensure_colwise(&mut self) -> HighsStatus {
-        todo!()
+        self.model_.lp_.ensure_colwise();
+        HighsStatus::kOk
     }
 
     pub fn ensure_rowwise(&mut self) -> HighsStatus {
-        todo!()
+        self.model_.lp_.ensure_rowwise();
+        HighsStatus::kOk
     }
 
     pub fn delete_cols_by_range(&mut self, from_col: HighsInt, to_col: HighsInt) -> HighsStatus {

@@ -3071,7 +3071,36 @@ pub fn get_sub_vectors(
     sub_matrix_index: &mut [HighsInt],
     sub_matrix_value: &mut [f64],
 ) {
-    todo!()
+    debug_assert!(!data0.is_empty() || sub_vector_data0.is_empty());
+    debug_assert!(ok(index_collection));
+    let (mut from_k, mut to_k) = (0, 0);
+    limits(index_collection, &mut from_k, &mut to_k);
+    debug_assert!(0 <= from_k && to_k < data_dim);
+    let (mut out_from, mut out_to, mut in_from, mut in_to, mut current) = (0, 0, 0, -1, 0);
+    *num_sub_vector = 0;
+    *sub_matrix_num_nz = 0;
+    for _ in from_k..=to_k {
+        update_out_in_index(index_collection, &mut out_from, &mut out_to, &mut in_from, &mut in_to, &mut current);
+        debug_assert!(out_to < data_dim && in_to < data_dim);
+        let first = matrix.start_[out_from as usize];
+        for i in out_from..=out_to {
+            let j = *num_sub_vector as usize;
+            if !sub_vector_data0.is_empty() { sub_vector_data0[j] = data0[i as usize]; }
+            if !sub_vector_data1.is_empty() { sub_vector_data1[j] = data1[i as usize]; }
+            if !sub_vector_data2.is_empty() { sub_vector_data2[j] = data2[i as usize]; }
+            if !sub_matrix_start.is_empty() {
+                sub_matrix_start[j] = *sub_matrix_num_nz + matrix.start_[i as usize] - first;
+            }
+            *num_sub_vector += 1;
+        }
+        for el in first..matrix.start_[(out_to + 1) as usize] {
+            let j = *sub_matrix_num_nz as usize;
+            if !sub_matrix_index.is_empty() { sub_matrix_index[j] = matrix.index_[el as usize]; }
+            if !sub_matrix_value.is_empty() { sub_matrix_value[j] = matrix.value_[el as usize]; }
+            *sub_matrix_num_nz += 1;
+        }
+        if out_to == data_dim - 1 || in_to == data_dim - 1 { break; }
+    }
 }
 
 pub fn get_sub_vectors_transpose(
@@ -3090,7 +3119,69 @@ pub fn get_sub_vectors_transpose(
     sub_matrix_index: &mut [HighsInt],
     sub_matrix_value: &mut [f64],
 ) {
-    todo!()
+    debug_assert!(!data0.is_empty() || sub_vector_data0.is_empty());
+    debug_assert!(ok(index_collection));
+    let (mut from_k, mut to_k) = (0, 0);
+    limits(index_collection, &mut from_k, &mut to_k);
+    debug_assert!(0 <= from_k && to_k < data_dim);
+    // Map each selected vector to its position in the transposed result.
+    let mut new_index = vec![-1; data_dim as usize];
+    *num_sub_vector = 0;
+    *sub_matrix_num_nz = 0;
+    if !index_collection.is_mask_ {
+        let (mut in_from, mut in_to, mut out_from, mut out_to, mut current) = (0, 0, 0, -1, 0);
+        for _ in from_k..=to_k {
+            update_out_in_index(index_collection, &mut in_from, &mut in_to, &mut out_from, &mut out_to, &mut current);
+            for i in in_from..=in_to {
+                new_index[i as usize] = *num_sub_vector;
+                *num_sub_vector += 1;
+            }
+            if out_to >= data_dim - 1 { break; }
+        }
+    } else {
+        for i in 0..data_dim as usize {
+            if index_collection.mask_[i] != 0 {
+                new_index[i] = *num_sub_vector;
+                *num_sub_vector += 1;
+            }
+        }
+    }
+    if *num_sub_vector == 0 { return; }
+    for (i, &j) in new_index.iter().enumerate() {
+        if j < 0 { continue; }
+        debug_assert!(j < *num_sub_vector);
+        if !sub_vector_data0.is_empty() { sub_vector_data0[j as usize] = data0[i]; }
+        if !sub_vector_data1.is_empty() { sub_vector_data1[j as usize] = data1[i]; }
+        if !sub_vector_data2.is_empty() { sub_vector_data2[j as usize] = data2[i]; }
+    }
+    let mut length = vec![0; *num_sub_vector as usize];
+    for pair in matrix.start_.windows(2) {
+        for el in pair[0]..pair[1] {
+            let j = new_index[matrix.index_[el as usize] as usize];
+            if j >= 0 { length[j as usize] += 1; }
+        }
+    }
+    if sub_matrix_start.is_empty() {
+        *sub_matrix_num_nz = length.iter().sum();
+        return;
+    }
+    // Reuse the lengths as insertion positions for the second pass.
+    for (i, next) in length.iter_mut().enumerate() {
+        sub_matrix_start[i] = *sub_matrix_num_nz;
+        *sub_matrix_num_nz += *next;
+        *next = sub_matrix_start[i];
+    }
+    if sub_matrix_index.is_empty() && sub_matrix_value.is_empty() { return; }
+    for (vector, pair) in matrix.start_.windows(2).enumerate() {
+        for el in pair[0]..pair[1] {
+            let j = new_index[matrix.index_[el as usize] as usize];
+            if j < 0 { continue; }
+            let next = &mut length[j as usize];
+            if !sub_matrix_index.is_empty() { sub_matrix_index[*next as usize] = vector as HighsInt; }
+            if !sub_matrix_value.is_empty() { sub_matrix_value[*next as usize] = matrix.value_[el as usize]; }
+            *next += 1;
+        }
+    }
 }
 
 /// The two C++ overloads of `highsVarTypeToString` (HighsVarType and
