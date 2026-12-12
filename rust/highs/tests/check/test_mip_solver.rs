@@ -15,6 +15,7 @@ use highs::lp_data::highs_options::{
 use highs::lp_data::highs_status::HighsStatus;
 use highs::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
 use highs::mip::highs_conflict_pool::HighsConflictPool;
+use highs::mip::highs_cut_pool::HighsCutPool;
 use highs::mip::highs_domain::Reason;
 use highs::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use highs::mip::highs_mip_solver::HighsMipSolver;
@@ -26,6 +27,18 @@ const DOUBLE_EQUAL_TOLERANCE: f64 = 1e-5;
 const INF: f64 = kHighsInf;
 // `#ifdef HIPO` in the C++: the Rust crate ports ipm/hipo, so it is built in
 const HIPO: bool = true;
+
+#[test]
+fn expired_cut_has_no_coefficients_until_reused() {
+    let mut pool = HighsCutPool::new(3, 10, 100, 0);
+    let cut = pool.matrix_.add_row(&[0, 2], &[1., -2.], 2, true);
+    pool.matrix_.remove_row(cut);
+    // A bound change may still refer to this cut during conflict analysis.
+    assert_eq!(pool.get_cut(cut), (&[][..], &[][..]));
+    let replacement = pool.matrix_.add_row(&[1], &[3.], 1, true);
+    assert_eq!(replacement, cut);
+    assert_eq!(pool.get_cut(cut), (&[1][..], &[3.][..]));
+}
 
 #[test]
 fn integer_knapsack_after_root_cuts() {

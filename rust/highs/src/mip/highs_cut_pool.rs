@@ -748,9 +748,15 @@ impl HighsCutPool {
 
     /// `getCut(cut, cutlen, cutinds, cutvals)`: the indices and values.
     pub fn get_cut(&self, cut: HighsInt) -> (&[HighsInt], &[f64]) {
-        let start = self.matrix_.get_row_start(cut) as usize;
-        let end = self.matrix_.get_row_end(cut) as usize;
-        (&self.matrix_.get_ar_index()[start..end], &self.matrix_.get_ar_value()[start..end])
+        let start = self.matrix_.get_row_start(cut);
+        let end = self.matrix_.get_row_end(cut);
+        // Conflict analysis can revisit an expired cut. Its (-1, -1) range
+        // has length zero in C++, but -1 is not a valid slice offset.
+        if (start, end) == (-1, -1) {
+            return (&[], &[]);
+        }
+        let range = start as usize..end as usize;
+        (&self.matrix_.get_ar_index()[range.clone()], &self.matrix_.get_ar_value()[range])
     }
 
     pub fn sync_cut_pool(&mut self, mipsolver: &HighsMipSolver, syncpool: &mut HighsCutPool) {
