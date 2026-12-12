@@ -22,6 +22,7 @@
 #include "util/HFactorDebug.h"
 #include "util/HVector.h"
 #include "util/HVectorBase.h"
+#include "util/HighsHash.h"
 #include "util/HighsTimer.h"
 
 // std::vector, std::max and std::min used in HFactor.h for local
@@ -1791,8 +1792,32 @@ void HFactor::ftranL(HVector& rhs, const double expected_density,
     const double* l_value = this->l_value.data();
     // Local accumulation of RHS count
     HighsInt rhs_count = 0;
+    // Leading empty columns cannot change any other pivot. For a sparse
+    // input, enumerate just its entries in this prefix, in pivot order.
+    // During refactorization the unfinished tail can have stale starts.
+    HighsInt first = 0;
+    if (rhs.count >= 0 && rhs.count <= num_row / 8 && num_row >= 128 &&
+        l_start[num_row / 2] == 0 &&
+        l_start[num_row] == (HighsInt)this->l_index.size()) {
+      HighsInt* mask = rhs.iwork.data();
+      fill_n(mask, (num_row - 1) / 32 + 1, 0);
+      for (HighsInt k = 0; k < rhs.count; ++k) {
+        const HighsInt i = l_pivot_lookup[rhs_index[k]];
+        mask[i / 32] |= 1u << (i % 32);
+      }
+      for (; first <= num_row - 32 && !l_start[first + 32]; first += 32) {
+        for (uint32_t bits = mask[first / 32]; bits; bits &= bits - 1) {
+          const HighsInt i = first + HighsHashHelpers::log2i(bits & -bits);
+          const HighsInt row = l_pivot_index[i];
+          if (fabs(rhs_array[row]) > kHighsTiny)
+            rhs_index[rhs_count++] = row;
+          else
+            rhs_array[row] = 0;
+        }
+      }
+    }
     // Transform
-    for (HighsInt i = 0; i < num_row; i++) {
+    for (HighsInt i = first; i < num_row; i++) {
       HighsInt pivotRow = l_pivot_index[i];
       const double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
