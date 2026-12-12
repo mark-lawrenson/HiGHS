@@ -563,6 +563,74 @@ impl HPresolve {
         }
     }
 
+    fn move_cuts_to_pool(&mut self, stack: &HighsPostsolveStack) {
+        use crate::util::highs_utils::fractionality;
+
+        let cuts = stack.get_cut_rows();
+        if cuts.is_empty() {
+            return;
+        }
+        // SAFETY: the MIP solver owns the pools and options throughout restart presolve.
+        let solver = unsafe { &*self.mipsolver };
+        let small = solver.options().small_matrix_value;
+        let mut inds = Vec::with_capacity(self.model().num_col_ as usize);
+        let mut vals = Vec::with_capacity(inds.capacity());
+        for row in cuts {
+            let r = row as usize;
+            inds.clear();
+            vals.clear();
+            let mut integral = true;
+            for nz in HighsTripletTreeSliceInOrder::new(
+                &self.a_col,
+                &self.a_value,
+                &self.ar_left,
+                &self.ar_right,
+                self.rowroot[r],
+            ) {
+                inds.push(nz.index());
+                vals.push(nz.value());
+                integral &= matches!(
+                    self.model().integrality_[nz.index() as usize],
+                    HighsVarType::kInteger | HighsVarType::kImplicitInteger
+                ) && fractionality(nz.value(), None) <= small;
+            }
+            let rhs = self.model().row_upper_[r];
+            // SAFETY: restart presolve is the sole writer of the solver's cut pool.
+            let pool = unsafe { (*solver.mipdata_).get_cut_pool_mut() };
+            pool.add_cut(solver, &mut inds, &mut vals, rhs, integral, true, false, false);
+            self.remove_row(r);
+        }
+
+        // shrink_problem would replace the pool we just populated.
+        // SAFETY: the solver keeps the presolved model in place until run returns.
+        let lp = unsafe { &mut *self.model };
+        let mut new_row_index = vec![-1; lp.num_row_ as usize];
+        let mut n = 0;
+        for (i, index) in new_row_index.iter_mut().enumerate() {
+            if self.row_deleted[i] {
+                continue;
+            }
+            *index = n as HighsInt;
+            if n != i {
+                lp.row_lower_[n] = lp.row_lower_[i];
+                lp.row_upper_[n] = lp.row_upper_[i];
+            }
+            n += 1;
+        }
+        lp.num_row_ = n as HighsInt;
+        lp.row_lower_.truncate(n);
+        lp.row_upper_.truncate(n);
+        lp.row_names_.resize(n, String::new());
+        for (row, &value) in self.a_row.iter_mut().zip(&self.a_value) {
+            if value != 0.0 {
+                *row = new_row_index[*row as usize];
+                debug_assert_ne!(*row, -1);
+            }
+        }
+        // SAFETY: solver owns the implications and no other worker runs during presolve.
+        unsafe { (*solver.mipdata_).implications.reindex_rows(lp.num_row_, &new_row_index) };
+    }
+
     pub fn run(&mut self, stack: &mut HighsPostsolveStack) -> HighsModelStatus {
         use HighsModelStatus as M;
         use HighsPresolveStatus as P;
@@ -600,7 +668,7 @@ impl HPresolve {
             data.domains[0].add_cutpool(&mut data.cutpools[0]);
             data.domains[0].add_conflict_pool(&mut data.conflictpools[0]);
             if data.num_restarts != 0 {
-                todo!("moveCutsToPool");
+                self.move_cuts_to_pool(stack);
             }
         }
         if setup {
