@@ -4231,7 +4231,26 @@ impl Highs {
     }
 
     pub fn crossover(&mut self, user_solution: &HighsSolution) -> HighsStatus {
-        todo!()
+        if self.model_.lp_.is_mip() || self.model_.is_qp() {
+            let kind = if self.model_.lp_.is_mip() { "MIP" } else { "QP" };
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                           &format!("Cannot apply crossover to solve {kind}\n"));
+            return self.return_from_highs(HighsStatus::kError);
+        }
+        self.clear_solver();
+        self.solution_ = user_solution.clone();
+        let status = crate::presolve::i_crash_x::call_crossover(
+            &self.options_, &self.model_.lp_, &mut self.basis_, &mut self.solution_,
+            &mut self.model_status_, &mut self.info_, &mut self.callback_,
+        );
+        if status == HighsStatus::kError {
+            return status;
+        }
+        self.info_.objective_function_value = self.model_.lp_.objective_value(&self.solution_.col_value);
+        crate::lp_data::highs_solution::get_lp_kkt_failures(
+            &self.options_, &self.model_.lp_, &self.solution_, &self.basis_, &mut self.info_, None, false,
+        );
+        self.return_from_highs(status)
     }
 
     pub fn open_log_file(&mut self, log_file: &str) -> HighsStatus {
