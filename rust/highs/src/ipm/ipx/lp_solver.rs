@@ -1,6 +1,7 @@
 //! Port of `highs/ipm/ipx/lp_solver.cc`, `highs/ipm/ipx/lp_solver.h`.
 
 use super::{basis::Basis, control::Control, ipx_internal::*, iterate::Iterate, model::Model};
+use super::{crossover::Crossover, ipx_status::*, timer::Timer};
 use crate::lp_data::highs_callback::HighsCallback;
 
 #[derive(Default)]
@@ -16,6 +17,12 @@ pub struct LpSolver {
     z_crossover_: Vector,
     crossover_weights_: Vector,
     basic_statuses_: Vec<Int>,
+    x_start_: Vector,
+    xl_start_: Vector,
+    xu_start_: Vector,
+    y_start_: Vector,
+    zl_start_: Vector,
+    zu_start_: Vector,
 }
 impl LpSolver {
     pub fn new() -> Self {
@@ -47,6 +54,99 @@ impl LpSolver {
     pub fn clear_model(&mut self) {
         self.model_.clear();
         self.clear_solution();
+        self.clear_ipm_starting_point();
+    }
+    pub fn clear_ipm_starting_point(&mut self) {
+        self.x_start_.clear();
+        self.xl_start_.clear();
+        self.xu_start_.clear();
+        self.y_start_.clear();
+        self.zl_start_.clear();
+        self.zu_start_.clear();
+    }
+    pub fn load_ipm_starting_point(
+        &mut self,
+        x: &[f64],
+        xl: &[f64],
+        xu: &[f64],
+        slack: &[f64],
+        y: &[f64],
+        zl: &[f64],
+        zu: &[f64],
+    ) -> Int {
+        let size = (self.model_.rows() + self.model_.cols()) as usize;
+        for v in [
+            &mut self.x_start_,
+            &mut self.xl_start_,
+            &mut self.xu_start_,
+            &mut self.zl_start_,
+            &mut self.zu_start_,
+        ] {
+            v.resize(size, 0.);
+        }
+        self.y_start_.resize(self.model_.rows() as usize, 0.);
+        let err = self.model_.presolve_ipm_starting_point(
+            Some(x),
+            Some(xl),
+            Some(xu),
+            Some(slack),
+            Some(y),
+            Some(zl),
+            Some(zu),
+            &mut self.x_start_,
+            &mut self.xl_start_,
+            &mut self.xu_start_,
+            &mut self.y_start_,
+            &mut self.zl_start_,
+            &mut self.zu_start_,
+        );
+        if err != 0 {
+            self.clear_ipm_starting_point();
+            return err;
+        }
+        self.make_ipm_starting_point_valid();
+        0
+    }
+    fn make_ipm_starting_point_valid(&mut self) {
+        let mut sum = 0.;
+        let mut count = 0;
+        for j in 0..self.x_start_.len() {
+            for (x, z) in [
+                (self.xl_start_[j], self.zl_start_[j]),
+                (self.xu_start_[j], self.zu_start_[j]),
+            ] {
+                if x > 0. && z > 0. {
+                    sum += x * z;
+                    count += 1;
+                }
+            }
+        }
+        let mu = if count > 0 { sum / count as f64 } else { 1. };
+        for j in 0..self.x_start_.len() {
+            for (bound, x, z) in [
+                (
+                    self.model_.lb()[j],
+                    &mut self.xl_start_[j],
+                    &mut self.zl_start_[j],
+                ),
+                (
+                    self.model_.ub()[j],
+                    &mut self.xu_start_[j],
+                    &mut self.zu_start_[j],
+                ),
+            ] {
+                if bound.is_finite() {
+                    if *x == 0. && *z == 0. {
+                        *x = mu.sqrt();
+                        *z = *x;
+                    } else if *x == 0. {
+                        *x = mu / *z;
+                    } else if *z == 0. {
+                        *z = mu / *x;
+                    }
+                }
+            }
+        }
     }
     pub fn load_model(
         &mut self,
@@ -90,7 +190,108 @@ impl LpSolver {
         y: &[f64],
         z: &[f64],
     ) -> Int {
-        todo!()
+        self.clear_solution();
+        let model = &self.model_;
+        let m = model.rows();
+        let size = (m + model.cols()) as usize;
+        let (lb, ub) = (model.lb(), model.ub());
+        self.x_crossover_.resize(size, 0.);
+        self.y_crossover_.resize(m as usize, 0.);
+        self.z_crossover_.resize(size, 0.);
+        model.presolve_starting_point(
+            Some(x),
+            Some(slack),
+            Some(y),
+            Some(z),
+            &mut self.x_crossover_,
+            &mut self.y_crossover_,
+            &mut self.z_crossover_,
+        );
+        let (x, z) = (&self.x_crossover_, &self.z_crossover_);
+        for j in 0..size {
+            if x[j] < lb[j]
+                || x[j] > ub[j]
+                || (x[j] != lb[j] && z[j] > 0.)
+                || (x[j] != ub[j] && z[j] < 0.)
+            {
+                return IPX_ERROR_invalid_vector;
+            }
+        }
+        let basis = self.basis_.insert(Basis::new(&self.control_, model));
+        if self.control_.crash_basis() != 0 {
+            let timer = Timer::default();
+            let mut weights = vec![0.; size];
+            for j in 0..size {
+                let priority = m - model.ai().entries_of(j as Int) + 1;
+                weights[j] = if lb[j] == ub[j] {
+                    0.
+                } else if lb[j].is_infinite() && ub[j].is_infinite() {
+                    f64::INFINITY
+                } else if z[j] != 0. {
+                    0.
+                } else if x[j] != lb[j] && x[j] != ub[j] {
+                    (m + priority) as f64
+                } else {
+                    priority as f64
+                };
+            }
+            basis.construct_basis_from_weights(&weights, &mut self.info_);
+            self.info_.time_starting_basis += timer.elapsed();
+            if self.info_.errflag != 0 {
+                self.clear_solution();
+                return 0;
+            }
+        }
+        self.run_crossover();
+        0
+    }
+    fn run_crossover(&mut self) {
+        let basis = self.basis_.as_mut().unwrap();
+        let info = &mut self.info_;
+        let (x, y, z) = (
+            &mut self.x_crossover_,
+            &mut self.y_crossover_,
+            &mut self.z_crossover_,
+        );
+        let weights =
+            (!self.crossover_weights_.is_empty()).then_some(self.crossover_weights_.as_slice());
+        self.basic_statuses_.clear();
+        let mut cross = Crossover::default();
+        cross.push_all(&self.control_, basis, x, y, z, weights, info);
+        info.time_crossover = cross.time_primal_ + cross.time_dual_;
+        info.updates_crossover = cross.primal_pivots_ + cross.dual_pivots_;
+        if info.status_crossover != IPX_STATUS_optimal {
+            x.clear();
+            y.clear();
+            z.clear();
+            return;
+        }
+        basis.compute_basic_solution(x, y, z);
+        let (lb, ub) = (self.model_.lb(), self.model_.ub());
+        for j in 0..x.len() {
+            self.basic_statuses_.push(if basis.is_basic(j as Int) {
+                IPX_basic
+            } else if lb[j] == ub[j] {
+                if z[j] >= 0. {
+                    IPX_nonbasic_lb
+                } else {
+                    IPX_nonbasic_ub
+                }
+            } else if x[j] == lb[j] {
+                IPX_nonbasic_lb
+            } else if x[j] == ub[j] {
+                IPX_nonbasic_ub
+            } else {
+                IPX_superbasic
+            });
+        }
+        self.model_
+            .evaluate_basic_solution(x, y, z, &self.basic_statuses_, info);
+        if info.primal_infeas > self.control_.pfeasibility_tol()
+            || info.dual_infeas > self.control_.dfeasibility_tol()
+        {
+            info.status_crossover = IPX_STATUS_imprecise;
+        }
     }
     pub fn get_interior_solution(
         &self,
