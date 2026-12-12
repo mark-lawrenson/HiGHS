@@ -6,6 +6,7 @@ use super::h_presolve_utils::{compute_singleton_row_bounds, SingletonRowResult};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::{may_require_basis_postsolve, may_require_dual_postsolve, use_pdlp, HighsOptions};
+use crate::mip::highs_clique_table::CliqueVar;
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::presolve::highs_postsolve_stack::{HighsPostsolveStack, RowType};
 use crate::util::highs_c_double::HighsCDouble;
@@ -1164,6 +1165,9 @@ impl HPresolve {
             }
             self.mark_changed_row(nz.index() as usize);
         }
+        if !self.mipsolver.is_null() && diff == 0.0 {
+            checked!(self.update_clique_table_fixed_col(c, value));
+        }
         Result::kOk
     }
 
@@ -1226,7 +1230,42 @@ impl HPresolve {
         }
     }
 
+    fn apply_clique_fixings(&mut self, fixings: Vec<CliqueVar>) -> Result {
+        for v in fixings {
+            let c = v.col() as usize;
+            if self.col_deleted[c] {
+                continue;
+            }
+            let value = v.val() as f64;
+            let (lo, hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
+            if value < lo - self.primal_feastol || value > hi + self.primal_feastol {
+                return Result::kPrimalInfeasible;
+            }
+            checked!(self.change_col_bound(c, value, value <= hi));
+            checked!(self.change_col_bound(c, value, value > hi));
+        }
+        Result::kOk
+    }
+
+    fn update_clique_table_fixed_col(&mut self, c: usize, value: f64) -> Result {
+        if !self.presolve_clique_table.is_active()
+            || self.model().integrality_[c] == HighsVarType::kContinuous
+            || (value != 0.0 && value != 1.0)
+        {
+            return Result::kOk;
+        }
+        let mut fixings = Vec::new();
+        if !self
+            .presolve_clique_table
+            .fix_col(c as HighsInt, value != 0.0, &mut fixings)
+        {
+            return Result::kPrimalInfeasible;
+        }
+        self.apply_clique_fixings(fixings)
+    }
+
     fn remove_fixed_col(&mut self, c: usize, fixval: f64) -> Result {
+        checked!(self.update_clique_table_fixed_col(c, fixval));
         self.mark_col_deleted(c);
         // SAFETY: LP is external; unlink only modifies the triplets and row activities.
         let lp = unsafe { &mut *self.model };
@@ -1357,6 +1396,24 @@ impl HPresolve {
                 self.remove_row(r);
             }
             return self.remove_fixed_col(subst, offset);
+        }
+        if self.presolve_clique_table.is_active()
+            && [subst, stay].iter().all(|&c| {
+                self.model().integrality_[c] != HighsVarType::kContinuous
+                    && self.model().col_lower_[c] == 0.0
+                    && self.model().col_upper_[c] == 1.0
+            })
+            && ((offset == 0.0 && scale == 1.0) || (offset == 1.0 && scale == -1.0))
+        {
+            let replacement = CliqueVar::new(stay as HighsInt, (scale == 1.0) as HighsInt);
+            let mut fixings = Vec::new();
+            if !self
+                .presolve_clique_table
+                .substitute_col(subst as HighsInt, replacement, &mut fixings)
+            {
+                return Result::kPrimalInfeasible;
+            }
+            checked!(self.apply_clique_fixings(fixings));
         }
         self.mark_col_deleted(subst);
         if let Some(r) = row {
