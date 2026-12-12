@@ -110,15 +110,16 @@ pub fn assess_matrix_partitioned(
         );
         return HighsStatus::kError;
     }
+    // The C++ caller passes vector::data(), null for an unnamed LP.
     let possible_col_name = |ix: HighsInt| -> String {
-        match col_names {
-            Some(n) => format!(" (col {})", n[ix as usize]),
+        match col_names.and_then(|n| n.get(ix as usize)) {
+            Some(name) => format!(" (col {})", name),
             None => String::new(),
         }
     };
     let possible_row_name = |component: HighsInt| -> String {
-        match row_names {
-            Some(n) => format!(" (row {})", n[component as usize]),
+        match row_names.and_then(|n| n.get(component as usize)) {
+            Some(name) => format!(" (row {})", name),
             None => String::new(),
         }
     };
