@@ -65,15 +65,11 @@ void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
       const HighsInt start = (section == 0) ? randomStart : 0;
       const HighsInt end = (section == 0) ? numRow : randomStart;
       for (HighsInt iRow = start; iRow < end; iRow++) {
-        if (work_infeasibility[iRow] > kHighsZero) {
-          const double myInfeas = work_infeasibility[iRow];
-          const double myWeight = edge_weight[iRow];
-          //	  printf("Dense: Row %4" HIGHSINT_FORMAT " weight = %g\n", iRow,
-          // myWeight);
-          if (bestMerit * myWeight < myInfeas) {
-            bestMerit = myInfeas / myWeight;
-            bestIndex = iRow;
-          }
+        const double myInfeas = work_infeasibility[iRow];
+        const double myWeight = edge_weight[iRow];
+        if (std::max(bestMerit * myWeight, kHighsZero) < myInfeas) {
+          bestMerit = myInfeas / myWeight;
+          bestIndex = iRow;
         }
       }
     }
@@ -89,18 +85,11 @@ void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
       const HighsInt end = (section == 0) ? workCount : randomStart;
       for (HighsInt i = start; i < end; i++) {
         HighsInt iRow = work_index[i];
-        if (work_infeasibility[iRow] > kHighsZero) {
-          const double myInfeas = work_infeasibility[iRow];
-          const double myWeight = edge_weight[iRow];
-          /*
-          const double myMerit = myInfeas / myWeight;
-          printf("CHUZR: iRow = %6" HIGHSINT_FORMAT "; Infeas = %11.4g; Weight =
-          %11.4g; Merit = %11.4g\n", iRow, myInfeas, myWeight, myMerit);
-          */
-          if (bestMerit * myWeight < myInfeas) {
-            bestMerit = myInfeas / myWeight;
-            bestIndex = iRow;
-          }
+        const double myInfeas = work_infeasibility[iRow];
+        const double myWeight = edge_weight[iRow];
+        if (std::max(bestMerit * myWeight, kHighsZero) < myInfeas) {
+          bestMerit = myInfeas / myWeight;
+          bestIndex = iRow;
         }
       }
     }
