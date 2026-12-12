@@ -454,7 +454,75 @@ impl Highs {
         q_value: &[f64],
         integrality: Option<&[HighsInt]>,
     ) -> HighsStatus {
-        todo!()
+        self.log_header();
+        for (count, name) in [(num_col, "num_col"), (num_row, "num_row"), (num_nz, "a_num_nz"), (q_num_nz, "q_num_nz")] {
+            if count < 0 { return self.negative_argument_error("passModel", name); }
+        }
+        let (n, m, nz, qnz) = (num_col as usize, num_row as usize, num_nz as usize, q_num_nz as usize);
+        let rowwise = nz > 0 && a_format == MatrixFormat::kRowwise as HighsInt;
+        let vectors = if rowwise { m } else { n };
+        for (len, required, name) in [
+            (col_cost.len(), n, "costs"), (col_lower.len(), n, "col_lower"), (col_upper.len(), n, "col_upper"),
+            (row_lower.len(), m, "row_lower"), (row_upper.len(), m, "row_upper"),
+            (a_start.len(), if nz > 0 { vectors } else { 0 }, "a_start"),
+            (a_index.len(), nz, "a_index"), (a_value.len(), nz, "a_value"),
+            (q_start.len(), if qnz > 0 { n } else { 0 }, "q_start"),
+            (q_index.len(), qnz, "q_index"), (q_value.len(), qnz, "q_value"),
+        ] {
+            if len < required { return self.null_argument_error("passModel", name); }
+        }
+        if nz > 0 && !rowwise && a_format != MatrixFormat::kColwise as HighsInt {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "Model has illegal constraint matrix format\n");
+            return HighsStatus::kError;
+        }
+        if qnz > 0 && q_format != HessianFormat::kSquare as HighsInt && q_format != HessianFormat::kTriangular as HighsInt {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "Model has illegal Hessian matrix format\n");
+            return HighsStatus::kError;
+        }
+        let mut model = HighsModel::default();
+        let lp = &mut model.lp_;
+        lp.num_col_ = num_col;
+        lp.num_row_ = num_row;
+        lp.col_cost_ = col_cost[..n].to_vec();
+        lp.col_lower_ = col_lower[..n].to_vec();
+        lp.col_upper_ = col_upper[..n].to_vec();
+        lp.row_lower_ = row_lower[..m].to_vec();
+        lp.row_upper_ = row_upper[..m].to_vec();
+        let a = &mut lp.a_matrix_;
+        if nz > 0 {
+            if n == 0 || m == 0 { return HighsStatus::kError; }
+            a.start_ = a_start[..vectors].to_vec();
+            a.index_ = a_index[..nz].to_vec();
+            a.value_ = a_value[..nz].to_vec();
+        }
+        a.start_.resize(vectors + 1, 0);
+        a.start_[vectors] = num_nz;
+        a.format_ = if rowwise { MatrixFormat::kRowwise } else { MatrixFormat::kColwise };
+        lp.sense_ = if sense == ObjSense::kMaximize as HighsInt { ObjSense::kMaximize } else { ObjSense::kMinimize };
+        lp.offset_ = offset;
+        if let Some(types) = integrality {
+            if types.len() < n { return self.null_argument_error("passModel", "integrality"); }
+            for (i, &value) in types[..n].iter().enumerate() {
+                let Some(kind) = HighsVarType::from_int(value) else {
+                    let name = crate::lp_data::highs_lp_utils::highs_var_type_to_string(value);
+                    highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                        &format!("Model has illegal integer value of {value} (type {name}) for integrality[{i}]\n"));
+                    return HighsStatus::kError;
+                };
+                lp.integrality_.push(kind);
+            }
+        }
+        if qnz > 0 {
+            if n == 0 { return HighsStatus::kError; }
+            let q = &mut model.hessian_;
+            q.dim_ = num_col;
+            q.format_ = if q_format == HessianFormat::kSquare as HighsInt { HessianFormat::kSquare } else { HessianFormat::kTriangular };
+            q.start_ = q_start[..n].to_vec();
+            q.start_.push(q_num_nz);
+            q.index_ = q_index[..qnz].to_vec();
+            q.value_ = q_value[..qnz].to_vec();
+        }
+        self.pass_model(model)
     }
 
     /// `passModel` with arrays and no Hessian (the C API's `Highs_passMip`, and
@@ -477,7 +545,10 @@ impl Highs {
         a_value: &[f64],
         integrality: Option<&[HighsInt]>,
     ) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.pass_model_arrays(num_col, num_row, num_nz, 0, a_format, 0, sense, offset,
+            col_cost, col_lower, col_upper, row_lower, row_upper, a_start, a_index, a_value,
+            &[], &[], &[], integrality)
     }
 
     pub fn pass_hessian(&mut self, hessian: impl Into<HighsHessian>) -> HighsStatus {
@@ -1078,11 +1149,135 @@ impl Highs {
     }
 
     pub fn postsolve(&mut self, solution: &HighsSolution) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.postsolve_with_basis(solution, &HighsBasis::default())
     }
 
     pub fn postsolve_with_basis(&mut self, solution: &HighsSolution, basis: &HighsBasis) -> HighsStatus {
-        todo!()
+        use HighsPresolveStatus::*;
+        self.log_header();
+        if !matches!(self.model_presolve_status_, kNotPresolved | kNotReduced | kReduced | kReducedToEmpty | kTimeout) {
+            let status = self.presolve_status_to_string(self.model_presolve_status_);
+            highs_log_user(&self.options_.log_options, HighsLogType::kWarning,
+                           &format!("Cannot run postsolve with presolve status: {status}\n"));
+            return HighsStatus::kWarning;
+        }
+        let mut profiling = HighsProfiling::default();
+        let already_profiling = !self.profiling_.is_null();
+        if !already_profiling { self.initialize_single_threaded_profiling(&mut profiling); }
+        let status = self.call_run_postsolve(solution, basis);
+        if !already_profiling { self.clear_profiling(); }
+        self.return_from_highs(status)
+    }
+
+    fn call_run_postsolve(&mut self, solution: &HighsSolution, basis: &HighsBasis) -> HighsStatus {
+        use crate::lp_data::highs_solution::{compute_objective_value, get_kkt_failures_inner, is_basis_consistent, refine_basis};
+        let fail = |h: &mut Self| {
+            h.invalidate_info();
+            h.invalidate_run_data();
+            h.invalidate_solution();
+            h.invalidate_basis();
+            HighsStatus::kError
+        };
+        let data = &mut self.presolve_.data_;
+        let reduced = &data.reduced_lp_;
+        if solution.col_value.len() != reduced.num_col_ as usize {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                &format!("Primal solution provided to postsolve is of size {} rather than {}\n", solution.col_value.len(), reduced.num_col_));
+            return HighsStatus::kError;
+        }
+        let supplied = !basis.col_status.is_empty() || !basis.row_status.is_empty() || basis.valid;
+        if supplied && !is_basis_consistent(reduced, basis) {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "Basis provided to postsolve is incorrect size or inconsistent\n");
+            return HighsStatus::kError;
+        }
+        let recovered = &mut data.recovered_solution_;
+        *recovered = solution.clone();
+        recovered.row_value = vec![0.0; reduced.num_row_ as usize];
+        recovered.value_valid = true;
+        let mip = self.model_.is_mip() && !basis.valid;
+        if mip {
+            recovered.dual_valid = false;
+            recovered.col_dual.clear();
+            recovered.row_dual.clear();
+            data.recovered_basis_.valid = false;
+        } else {
+            let dual = !solution.col_dual.is_empty() || !solution.row_dual.is_empty() || solution.dual_valid;
+            if dual {
+                for (name, len, expected) in [("Row", solution.row_dual.len(), reduced.num_row_), ("Column", solution.col_dual.len(), reduced.num_col_)] {
+                    if len != expected as usize {
+                        highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                            &format!("{name} dual solution provided to postsolve is of size {len} rather than {expected}\n"));
+                        return HighsStatus::kError;
+                    }
+                }
+            }
+            recovered.dual_valid = dual;
+            data.recovered_basis_ = basis.clone();
+            data.recovered_basis_.valid = supplied;
+        }
+        let post = self.run_postsolve();
+        let mut status = HighsStatus::kOk;
+        if post != HighsPostsolveStatus::kSolutionRecovered {
+            let message = crate::lp_data::highs_model_utils::util_postsolve_status_to_string(post);
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, &format!("Postsolve return status: {message}\n"));
+            self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kPostsolveError);
+            if !mip { return fail(self); }
+        } else if mip {
+            self.solution_ = self.presolve_.data_.recovered_solution_.clone();
+            self.model_status_ = HighsModelStatus::kUnknown;
+            self.invalidate_info();
+            let lp = &self.model_.lp_;
+            self.info_.objective_function_value = compute_objective_value(lp, &self.solution_);
+            get_kkt_failures_inner(&self.options_, false, lp, &lp.col_cost_, &self.solution_, &mut self.info_, true);
+            self.info_.max_integrality_violation = 0.0;
+            for i in 0..lp.num_col_ as usize {
+                if lp.integrality_[i] == HighsVarType::kInteger {
+                    let violation = crate::util::highs_utils::fractionality(self.solution_.col_value[i], None);
+                    self.info_.max_integrality_violation = violation.max(self.info_.max_integrality_violation);
+                }
+            }
+            highs_log_user(&self.options_.log_options, HighsLogType::kWarning, "Postsolve performed for MIP, but model status cannot be known\n");
+        } else {
+            highs_log_dev(&self.options_.log_options, HighsLogType::kVerbose, "Postsolve finished\n");
+            self.solution_ = self.presolve_.data_.recovered_solution_.clone();
+            if !self.solution_.dual_valid {
+                self.solution_.col_dual = vec![0.0; self.model_.lp_.num_col_ as usize];
+                self.solution_.row_dual = vec![0.0; self.model_.lp_.num_row_ as usize];
+            }
+            self.basis_ = self.presolve_.data_.recovered_basis_.clone();
+            self.basis_.debug_origin_name += ": after postsolve";
+            if self.basis_.valid {
+                let strategy = std::mem::replace(&mut self.options_.simplex_strategy, crate::simplex::simplex_const::kSimplexStrategyChoose);
+                let min = std::mem::replace(&mut self.options_.simplex_min_concurrency, 1);
+                let max = std::mem::replace(&mut self.options_.simplex_max_concurrency, 1);
+                refine_basis(&self.model_.lp_, &self.solution_, &mut self.basis_);
+                self.ekk_instance_.invalidate();
+                self.ekk_instance_.lp_name_ = "Postsolve LP".into();
+                let mut lp = self.model_.lp_.take_moved();
+                self.timer_.start(self.timer_.solve_clock);
+                let call = self.call_solve_lp(&mut lp, "Solving the original LP from the solution after postsolve");
+                self.timer_.stop(self.timer_.solve_clock);
+                self.model_.lp_ = lp;
+                status = interpret_call_status(&self.options_.log_options, call, status, "callSolveLp");
+                self.options_.simplex_strategy = strategy;
+                self.options_.simplex_min_concurrency = min;
+                self.options_.simplex_max_concurrency = max;
+                let lp = &self.model_.lp_;
+                get_kkt_failures_inner(&self.options_, false, lp, &lp.col_cost_, &self.solution_, &mut self.info_, true);
+                if status == HighsStatus::kError { return fail(self); }
+            } else {
+                self.basis_.clear();
+                self.model_status_ = if self.model_.lp_.is_mip() { HighsModelStatus::kNotset } else { HighsModelStatus::kUnknown };
+                let lp = &raw const self.model_.lp_;
+                self.call_lp_kkt_check(lp, "");
+                self.info_.valid = true;
+                let description = if self.solution_.dual_valid { "and dual solution, but no" } else { "but no dual solution or" };
+                highs_log_user(&self.options_.log_options, HighsLogType::kInfo, &format!("\nPure postsolve yields primal {description} basis: model status is {}\n", self.model_status_to_string(self.model_status_)));
+            }
+        }
+        let call = crate::lp_data::highs_model_utils::highs_status_from_highs_model_status(self.model_status_);
+        interpret_call_status(&self.options_.log_options, call, status, "highsStatusFromHighsModelStatus")
     }
 
     pub fn write_solution(&mut self, filename: &str, style: HighsInt) -> HighsStatus {
