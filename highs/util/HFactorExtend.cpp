@@ -100,6 +100,7 @@ void HFactor::addRows(const HighsSparseMatrix* ar_matrix) {
     for (HighsInt iX = 0; iX < rhs_num_nz; iX++) {
       HighsInt iCol = rhs.index[iX];
       lr_index.push_back(iCol);
+      lr_pivot.push_back(l_pivot_lookup[iCol]);
       lr_value.push_back(rhs.array[iCol]);
     }
     lr_start.push_back(lr_index.size());
