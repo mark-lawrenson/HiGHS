@@ -1,28 +1,28 @@
 # Coverage of the fork's `check/` suite
 
-At Rust `a9f0d7be5`, the two Linux `check` configurations together register
-**526 distinct Rust tests covering 525 of 556 Catch2 cases** at `PORT_BASE`
+At Rust `1d09c4409`, the two Linux `check` configurations together register
+**555 distinct Rust tests covering 554 of 556 Catch2 cases** at `PORT_BASE`
 `d8141faf0`. Both include one Rust-only scheduler check,
 `test_highs_parallel::one_thread_runs_tasks_serially_newest_first`. No test is
 `#[ignore]`d. A failing test still counts as present.
 
 | Rust run | Registered | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: | ---: |
-| Default | 525 | 470 | 55 | 0 |
-| `--features hipo` | 526 | 471 | 55 | 0 |
+| Default | 554 | 479 | 75 | 0 |
+| `--features hipo` | 555 | 480 | 75 | 0 |
 
-The same 55 tests failed in both runs. The only additional registration,
+The same 75 tests failed in both runs. The only additional registration,
 `test_presolve::hipo_ipx_pdlp_no_crossover`, passed. A different solver branch
 within a shared test does not add a case. The 11 dedicated HiPO tests and the LP
 and MIP solver option checks use built-in HiPO in both configurations.
 
 | C++ configuration | Cases | In Rust `check` | Absent |
 | --- | ---: | ---: | ---: |
-| Linux, CPU PDLP, no HiPO or shared extras | 543 | 513 | 30 |
+| Linux, CPU PDLP, no HiPO or shared extras | 543 | 542 | 1 |
 | Additional `TestHipo.cpp` cases | 11 | 11 | 0 |
 | Additional HiPO presolve case | 1 | 1 | 0 |
 | Additional shared extras case | 1 | 0 | 1 |
-| All configurations, counting each case once | 556 | 525 | 31 |
+| All configurations, counting each case once | 556 | 554 | 2 |
 
 To recount, run `cargo nextest list --release --test check --run-ignored all
 --message-format oneline` with and without `--features hipo`. Compare the union
@@ -32,20 +32,10 @@ Match within each file, ignoring punctuation and case. `2913` and `3015` become
 two under `#if 0` and two pairs of alternative definitions. Preprocess before
 counting. This is a case inventory, not proof that every assertion is equivalent.
 
-## 29 cases are missing from the port
+## Only two C++ cases have no Rust test
 
-| Source | Missing | What is absent |
-| --- | ---: | --- |
-| `TestLpFileFormat.cpp` | 17 of 17 | `test_lp_file_format.rs` contains only the module comment. All `lp-file-format-*` cases are missing, including parser errors and warnings, model semantics, large inputs, UTF-8 and corrupt gzip. |
-| `TestFilereader.cpp` | 4 of 31 | No tests for `read-highs-lp-file0`, `read-highs-lp-file1`, `lp-duplicate-variable` or `lp-file-format-corrupt-files`. These are separate from the 17 above. |
-| `TestMipSolver.cpp` | 8 of 78 | The Rust file has comments reserving hand ports, but no test bodies for the eight cases below. |
-
-The eight MIP cases are `MIP-equality-clique-fixing`, `MIP-equality-clique-fixing-to-zero`,
-`MIP-clique-table-duplicate-size-two-cliques`, `redcost-fixing-large-bounds`,
-`dual-fix-probing-nonzero-cost`, `dual-fix-probing-tentative-global-fix`,
-`dual-fix-probing-tentative-clique-complement` and `dual-fix-probing-tentative-clique-equivalence`.
-
-## Two more cases do not run in Rust
+Both builds register all 78 `TestMipSolver`, 31 `TestFilereader` and 17
+`TestLpFileFormat` cases. The two exclusions are specific to the C++ runtime.
 
 | Case | Reason |
 | --- | --- |
@@ -54,7 +44,7 @@ The eight MIP cases are `MIP-equality-clique-fixing`, `MIP-equality-clique-fixin
 
 ## Registered cases can cover only part of the C++ test
 
-These are included in the 525 matched cases. Do not subtract them again.
+These are included in the 554 matched cases. Do not subtract them again.
 
 | Cases | Difference or condition |
 | --- | --- |
@@ -89,6 +79,12 @@ These are included in the 525 matched cases. Do not subtract them again.
 all tests and exact iterations enabled, it defines 193 instance runs: 20 LPs and
 10 MIPs at five settings each, 10 MIPs at three solver-selection strategies and
 13 PDLP runs without presolve. They are not Rust `check` registrations.
+
+Run `tools/cli.sh` from `rust/` to exercise these same registrations against
+the release `highs-rs`. It requires CMake and Ninja. CMake generates the commands,
+options files and pass/fail expressions in `target/cli-ctest`; only the executable
+changes. CTest gets a 300-second timeout per process. `tools/cli.sh -N` lists
+the cases and `tools/cli.sh -R '^afiro' --output-on-failure` selects one model.
 
 The other entry points test bindings or CUDA, outside the native Rust API:
 
