@@ -412,10 +412,172 @@ impl HighsHessian {
         square_hessian
     }
     pub fn check_oracle(&self, log_options: &HighsLogOptions, exit_on_first_error: bool) -> HighsStatus {
-        todo!()
+        use crate::io::highs_io::{c_format_g, highs_log_user};
+        let oracle = &self.oracle_;
+        if !self.is_oracle() {
+            highs_log_user(log_options, HighsLogType::kError, "Hessian oracle is not defined\n");
+            return HighsStatus::kError;
+        }
+        if !oracle.has_product_call() {
+            highs_log_user(log_options, HighsLogType::kError, "Hessian oracle has no product call\n");
+            return HighsStatus::kError;
+        }
+        let n = oracle.dim_ as usize;
+        let mut h = HighsHessian::new();
+        h.dim_ = oracle.dim_;
+        h.format_ = HessianFormat::kSquare;
+        for col in 0..oracle.dim_ {
+            for row in 0..oracle.dim_ {
+                let v = oracle.entry(col, row);
+                if v != 0.0 {
+                    h.index_.push(row);
+                    h.value_.push(v);
+                }
+            }
+            h.start_.push(h.index_.len() as HighsInt);
+        }
+        let entries = |col: usize| h.start_[col] as usize..h.start_[col + 1] as usize;
+        let mut column = vec![0.0; n];
+        let mut asymmetry = [(0, kHighsInf, 0.0_f64); 2];
+        let mut record = |delta: f64| {
+            if delta == 0.0 { return; }
+            let (count, min, max) = &mut asymmetry[(delta > kSquareHessianAsymmetryTolerance) as usize];
+            *count += 1;
+            *min = min.min(delta);
+            *max = max.max(delta);
+        };
+        for col in 0..n {
+            for p in entries(col) {
+                let row = h.index_[p] as usize;
+                if row > col { column[row] = h.value_[p]; }
+            }
+            for j in col + 1..n {
+                for p in entries(j) {
+                    if h.index_[p] as usize == col {
+                        record((column[j] - h.value_[p]).abs());
+                        column[j] = 0.0;
+                        break;
+                    }
+                }
+            }
+            for p in entries(col) {
+                let row = h.index_[p] as usize;
+                if row > col { record(column[row].abs()); }
+            }
+        }
+        let mut status = HighsStatus::kOk;
+        for (i, (count, min, max)) in asymmetry.into_iter().enumerate() {
+            if count == 0 { continue; }
+            let (level, relation) = if i == 0 {
+                status = HighsStatus::kWarning;
+                (HighsLogType::kWarning, "within")
+            } else {
+                status = HighsStatus::kError;
+                (HighsLogType::kError, "exceeding")
+            };
+            let suffix = if count == 1 { "y" } else { "ies" };
+            highs_log_user(log_options, level, &format!("Hessian oracle contains {count} non-symmetr{suffix} in [{}, {}] {relation} tolerance of {}\n",
+                c_format_g(min, 2), c_format_g(max, 2), c_format_g(kSquareHessianAsymmetryTolerance, 1)));
+            if exit_on_first_error && i != 0 { return status; }
+        }
+        let product_ok = |col: HighsInt, row: usize, actual: f64, expected: f64, tol: f64| {
+            let delta = (actual - expected).abs() / (1.0 + expected.abs());
+            if delta <= tol { return true; }
+            highs_log_user(log_options, HighsLogType::kError, &format!("Hessian oracle product {col} yields value {row} of {actual}, not {expected}, a relative difference of {delta}\n"));
+            false
+        };
+        let mut random = crate::util::highs_random::HighsRandom::default();
+        let mut value = vec![0.0; n];
+        let mut actual = vec![0.0; n];
+        let mut check = vec![0.0; n];
+        for col in 0..n {
+            value[col] = random.fraction();
+            for p in entries(col) { check[h.index_[p] as usize] += h.value_[p] * value[col]; }
+        }
+        for sparse in [true, false] {
+            if sparse { oracle.product_sparse(oracle.dim_, None, &value, &mut actual); }
+            else { oracle.product_full(&value, &mut actual); }
+            for i in 0..n {
+                if !product_ok(-1, i, actual[i], check[i], 0.0) {
+                    if exit_on_first_error { return HighsStatus::kError; }
+                    status = HighsStatus::kError;
+                }
+                actual[i] = 0.0;
+            }
+        }
+        value.fill(0.0);
+        check.fill(0.0);
+        let mut index = vec![0; n];
+        for col in 0..n {
+            let mut bad_column = false;
+            let rows = &h.index_[entries(col)];
+            for p in entries(col) { value[h.index_[p] as usize] = h.value_[p]; }
+            let mut count = 0;
+            oracle.get_scattered_column(col as HighsInt, &mut count, &mut index, &mut actual);
+            for (pass, indices) in [&index[..count as usize], rows].into_iter().enumerate() {
+                for &row in indices {
+                    let i = row as usize;
+                    if actual[i] != value[i] {
+                        highs_log_user(log_options, HighsLogType::kError, &format!("Hessian oracle yields column {col} value {i} of {}, not {}\n", actual[i], value[i]));
+                        if exit_on_first_error { return HighsStatus::kError; }
+                        bad_column = true;
+                    }
+                    if pass == 1 { actual[i] = 0.0; }
+                }
+            }
+            for i in 0..n {
+                if actual[i] != 0.0 {
+                    highs_log_user(log_options, HighsLogType::kError, &format!("Hessian oracle yields column {col} value {i} of {}, not 0\n", actual[i]));
+                    if exit_on_first_error { return HighsStatus::kError; }
+                    bad_column = true;
+                }
+            }
+            for &row in rows {
+                let i = row as usize;
+                actual[i] = value[i] * random.fraction();
+                value[i] = 0.0;
+            }
+            if bad_column {
+                status = HighsStatus::kError;
+            } else {
+                for &j in rows {
+                    for p in entries(j as usize) { check[h.index_[p] as usize] += h.value_[p] * actual[j as usize]; }
+                }
+                oracle.product_sparse(count, Some(&index), &actual, &mut value);
+                for i in 0..n {
+                    if !product_ok(col as HighsInt, i, value[i], check[i], 1e-12) {
+                        if exit_on_first_error { return HighsStatus::kError; }
+                        status = HighsStatus::kError;
+                    }
+                }
+                value.fill(0.0);
+                check.fill(0.0);
+            }
+            for &row in rows { actual[row as usize] = 0.0; }
+        }
+        status
     }
     pub fn print(&self, message: &str) {
-        todo!()
+        if self.is_oracle() {
+            println!("Hessian is represented via an oracle");
+            return;
+        }
+        let shape = if self.format_ == HessianFormat::kTriangular { "Triangular" } else { "Square" };
+        println!("{shape} Hessian of dimension {} and {} entries: {message}", self.dim_, self.num_nz());
+        println!("Start; Index; Value of sizes {}; {}; {}", self.start_.len(), self.index_.len(), self.value_.len());
+        if self.dim_ <= 0 { return; }
+        print!(" Row|");
+        for col in 0..self.dim_ { print!(" {col:4}"); }
+        println!("\n{}", "-----".repeat(self.dim_ as usize + 1));
+        let mut column = vec![String::new(); self.dim_ as usize];
+        for col in 0..self.dim_ as usize {
+            let entries = self.start_[col] as usize..self.start_[col + 1] as usize;
+            for p in entries.clone() { column[self.index_[p] as usize] = crate::io::highs_io::c_format_g(self.value_[p], 6); }
+            print!("{col:4}|");
+            for x in &column { print!(" {x:>4}"); }
+            println!();
+            for p in entries { column[self.index_[p] as usize].clear(); }
+        }
     }
     pub fn legal_dimensions(&self, log_options: &HighsLogOptions) -> bool {
         debug_assert!(!self.is_oracle());
