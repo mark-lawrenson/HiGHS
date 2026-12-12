@@ -366,7 +366,9 @@ impl HighsLp {
         }
     }
     pub fn ok_names(&self) -> bool {
-        todo!()
+        self.col_names_.len() == self.num_col_ as usize
+            && self.row_names_.len() == self.num_row_ as usize
+            && self.col_names_.iter().chain(&self.row_names_).all(|name| !name.is_empty() && !name.contains(' '))
     }
     // addColNames, addRowNames, deleteColsFromVectors, deleteRowsFromVectors,
     // deleteCols and deleteRows: ported by mip-cuts in api's file by agreement.
