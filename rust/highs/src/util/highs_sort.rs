@@ -4,10 +4,19 @@ use crate::lp_data::h_const::{kHighsIInf, kHighsInf, kHighsTiny};
 use crate::util::highs_int::HighsInt;
 
 /// `increasingSetOk(const vector<HighsInt>&, lower, upper, strict)`
-pub fn increasing_set_ok(set: &[HighsInt], set_entry_lower: HighsInt, set_entry_upper: HighsInt, strict: bool) -> bool {
+pub fn increasing_set_ok(
+    set: &[HighsInt],
+    set_entry_lower: HighsInt,
+    set_entry_upper: HighsInt,
+    strict: bool,
+) -> bool {
     let check_bounds = set_entry_lower <= set_entry_upper;
     let mut previous_entry: HighsInt = if check_bounds {
-        if strict { set_entry_lower - 1 } else { set_entry_lower }
+        if strict {
+            set_entry_lower - 1
+        } else {
+            set_entry_lower
+        }
     } else {
         -kHighsIInf
     };
@@ -28,7 +37,12 @@ pub fn increasing_set_ok(set: &[HighsInt], set_entry_lower: HighsInt, set_entry_
 }
 
 /// `increasingSetOk(const vector<double>&, lower, upper, strict)`
-pub fn increasing_set_ok_f64(set: &[f64], set_entry_lower: f64, set_entry_upper: f64, strict: bool) -> bool {
+pub fn increasing_set_ok_f64(
+    set: &[f64],
+    set_entry_lower: f64,
+    set_entry_upper: f64,
+    strict: bool,
+) -> bool {
     let check_bounds = set_entry_lower <= set_entry_upper;
     let mut previous_entry: f64 = if check_bounds {
         if strict {
@@ -167,10 +181,15 @@ pub fn sort_decreasing_heap(n: HighsInt, heap_v: &mut [f64], heap_ix: &mut [High
 // maxheapsort(HighsInt*, HighsInt*, n) and sortSetData: added by mip-cuts for
 // the set overloads of Highs::change*, in util's file by agreement.
 
-/// `maxHeapify(HighsInt* heap_v, HighsInt* heap_i, i, n)`: 1-based heap.
-fn max_heapify_int_with_index(heap_v: &mut [HighsInt], heap_i: &mut [HighsInt], i: HighsInt, n: HighsInt) {
+/// `maxHeapify`: 1-based heap, with or without an index array.
+fn max_heapify<T: Copy + PartialOrd>(
+    heap_v: &mut [T],
+    heap_i: &mut [HighsInt],
+    i: HighsInt,
+    n: HighsInt,
+) {
     let temp_v = heap_v[i as usize];
-    let temp_i = heap_i[i as usize];
+    let temp_i = heap_i.get(i as usize).copied();
     let mut j = 2 * i;
     while j <= n {
         if j < n && heap_v[(j + 1) as usize] > heap_v[j as usize] {
@@ -180,29 +199,35 @@ fn max_heapify_int_with_index(heap_v: &mut [HighsInt], heap_i: &mut [HighsInt], 
             break;
         } else {
             heap_v[(j / 2) as usize] = heap_v[j as usize];
-            heap_i[(j / 2) as usize] = heap_i[j as usize];
+            if temp_i.is_some() {
+                heap_i[(j / 2) as usize] = heap_i[j as usize];
+            }
             j *= 2;
         }
     }
     heap_v[(j / 2) as usize] = temp_v;
-    heap_i[(j / 2) as usize] = temp_i;
+    if let Some(ix) = temp_i {
+        heap_i[(j / 2) as usize] = ix;
+    }
 }
 
-/// `maxheapsort(HighsInt* heap_v, HighsInt* heap_i, n)`: sorts entries
-/// 1..=n of `heap_v` into increasing order, carrying `heap_i` along.
-pub fn maxheapsort_int_with_index(heap_v: &mut [HighsInt], heap_i: &mut [HighsInt], n: HighsInt) {
+/// Sort entries 1..=n of `heap_v` into increasing order. Pass an empty
+/// `heap_i` for the overload without indices.
+pub fn maxheapsort<T: Copy + PartialOrd>(heap_v: &mut [T], heap_i: &mut [HighsInt], n: HighsInt) {
     // buildMaxheap
     let mut i = n / 2;
     while i >= 1 {
-        max_heapify_int_with_index(heap_v, heap_i, i, n);
+        max_heapify(heap_v, heap_i, i, n);
         i -= 1;
     }
     // maxHeapsort
     let mut i = n;
     while i >= 2 {
         heap_v.swap(i as usize, 1);
-        heap_i.swap(i as usize, 1);
-        max_heapify_int_with_index(heap_v, heap_i, 1, i - 1);
+        if !heap_i.is_empty() {
+            heap_i.swap(i as usize, 1);
+        }
+        max_heapify(heap_v, heap_i, 1, i - 1);
         i -= 1;
     }
 }
@@ -222,7 +247,7 @@ pub fn sort_set_data_perm(num_entries: HighsInt, set: &mut [HighsInt]) -> Vec<us
         sort_set[1 + ix] = set[ix];
         perm[1 + ix] = ix as HighsInt;
     }
-    maxheapsort_int_with_index(&mut sort_set, &mut perm, num_entries);
+    maxheapsort(&mut sort_set, &mut perm, num_entries);
     for ix in 0..n {
         set[ix] = sort_set[1 + ix];
     }
@@ -231,7 +256,12 @@ pub fn sort_set_data_perm(num_entries: HighsInt, set: &mut [HighsInt]) -> Vec<us
 
 /// `sortSetData(num_entries, set, data0, data1, data2, sorted_data0, sorted_data1, sorted_data2)`
 /// with the data arrays that are not NULL.
-pub fn sort_set_data<T: Copy>(num_entries: HighsInt, set: &mut [HighsInt], data: &[&[T]], sorted_data: &mut [&mut [T]]) {
+pub fn sort_set_data<T: Copy>(
+    num_entries: HighsInt,
+    set: &mut [HighsInt],
+    data: &[&[T]],
+    sorted_data: &mut [&mut [T]],
+) {
     let perm = sort_set_data_perm(num_entries, set);
     for (d, s) in data.iter().zip(sorted_data.iter_mut()) {
         for (ix, &p) in perm.iter().enumerate() {

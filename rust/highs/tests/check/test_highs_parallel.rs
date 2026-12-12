@@ -1,8 +1,6 @@
 //! Port of `check/TestHighsParallel.cpp`.
 //!
-//! The OpenMP cases are `#if 0` in the C++ and are not ported. issue-3637
-//! needs `Highs::reset_thread_scheduler` and `get_thread_scheduler_num_threads`
-//! (api) and stays out until they are ported. AffinityReducedCoreCount
+//! The OpenMP cases are `#if 0` in the C++ and are not ported. AffinityReducedCoreCount
 //! changes the affinity of the whole test process on Linux, which the other
 //! tests running in parallel would see, so it runs under a lock of its own
 //! that the other tests here also take.
@@ -18,6 +16,27 @@ use highs::util::highs_int::HighsInt;
 /// Each test owns this thread's scheduler; the lock keeps the affinity test
 /// from running beside the others
 static SERIAL: Mutex<()> = Mutex::new(());
+
+#[test]
+fn issue_3637() {
+    use highs::{highs_api::highs::Highs, lp_data::highs_status::HighsStatus::*};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    Highs::reset_thread_scheduler(true);
+    assert_eq!(Highs::get_thread_scheduler_num_threads(), 0);
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", false);
+    assert_eq!(h.read_model(&crate::instance("flugpl.mps")), kOk);
+    h.set_option_value("threads", 2);
+    assert_eq!(h.run(), kOk);
+    assert_eq!(Highs::get_thread_scheduler_num_threads(), 2);
+    h.set_option_value("threads", 1);
+    assert_eq!(h.run(), kError);
+    Highs::reset_thread_scheduler(true);
+    assert_eq!(Highs::get_thread_scheduler_num_threads(), 0);
+    assert_eq!(h.run(), kOk);
+    assert_eq!(Highs::get_thread_scheduler_num_threads(), 1);
+    Highs::reset_thread_scheduler(true);
+}
 
 fn num_threads() -> i32 {
     parallel::available_core_count() as i32
@@ -165,7 +184,9 @@ fn affinity_reduced_core_count() {
 
     // Restrict the affinity of the process (all its threads) to one core
     let pid = std::process::id().to_string();
-    let original = std::process::Command::new("taskset").args(["-a", "-p", "-c", &pid]).output();
+    let original = std::process::Command::new("taskset")
+        .args(["-a", "-p", "-c", &pid])
+        .output();
     let Ok(original) = original else {
         eprintln!("taskset not available: skipped");
         HighsTaskExecutor::shutdown(false);
@@ -173,11 +194,17 @@ fn affinity_reduced_core_count() {
     };
     let original = String::from_utf8_lossy(&original.stdout);
     let original_list = original.rsplit(':').next().unwrap().trim().to_string();
-    let status = std::process::Command::new("taskset").args(["-a", "-p", "-c", "0", &pid]).output().unwrap();
+    let status = std::process::Command::new("taskset")
+        .args(["-a", "-p", "-c", "0", &pid])
+        .output()
+        .unwrap();
     assert!(status.status.success());
 
     let cores = parallel::available_core_count();
-    std::process::Command::new("taskset").args(["-a", "-p", "-c", &original_list, &pid]).output().unwrap();
+    std::process::Command::new("taskset")
+        .args(["-a", "-p", "-c", &original_list, &pid])
+        .output()
+        .unwrap();
     assert_eq!(cores, 1);
     assert!(initial_threads >= cores as i32);
     HighsTaskExecutor::shutdown(false);
@@ -293,4 +320,3 @@ fn one_thread_runs_tasks_serially_newest_first() {
     assert_eq!(*order.lock().unwrap(), vec![4, 3, 2, 1, 0]);
     HighsTaskExecutor::shutdown(true);
 }
-
