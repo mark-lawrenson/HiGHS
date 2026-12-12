@@ -856,6 +856,8 @@ fn mip_get_saved_solutions_presolve() {
                 == highs.get_solution().col_value[i_col as usize]
         );
     }
+    let report = std::fs::read_to_string(&solution_file).unwrap();
+    assert_eq!(report, "Objective 1\n# Columns -1 sparse\nNoName 1 0\n");
     let _ = std::fs::remove_file(&solution_file);
 
     Highs::reset_thread_scheduler(true);

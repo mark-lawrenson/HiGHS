@@ -35,7 +35,9 @@ use crate::util::highs_int::HighsInt;
 use std::sync::Arc;
 use crate::util::highs_utils::{fractionality, highs_sparse_transpose};
 use crate::highs_api::highs::Highs;
-use crate::io::highs_io::{highs_log_dev, highs_log_user};
+use crate::io::highs_io::{highs_double_to_string, highs_fprintf_string, highs_log_dev, highs_log_user, HighsOutput};
+use crate::lp_data::h_const::kHighsSolutionValueToStringTolerance;
+use crate::lp_data::highs_model_utils::write_primal_solution;
 use crate::lp_data::h_const::{kCentringStatusSuccess, kHighsOffString, kSubSolverHipoAc, kSubSolverIpxAc, HighsLogType};
 use crate::lp_data::highs_options::{kHipoString, kIpxString};
 use crate::mip::highs_domain::Reason;
@@ -1162,8 +1164,14 @@ impl HighsMipSolverData {
             record.col_value = ms.solution_.clone();
             ms.saved_objective_and_solution_.push(record);
         }
-        if ms.improving_solution_file_.is_some() {
-            todo!("HighsMipSolverData::saveReportMipSolution: needs io's writeLpObjective and writePrimalSolution");
+        if let Some(mut file) = ms.improving_solution_file_.as_ref() {
+            let lp = ms.orig_model();
+            let options = ms.options();
+            let mut output = HighsOutput::File(&mut file);
+            let mut print = |s: &str| highs_fprintf_string(Some(&mut output), &options.log_options, s);
+            let objective = highs_double_to_string(lp.objective_value(&ms.solution_), kHighsSolutionValueToStringTolerance);
+            print(&format!("Objective {objective}\n"));
+            write_primal_solution(print, lp, &ms.solution_, options.mip_improving_solution_report_sparse, false);
         }
     }
     pub fn check_add_solution(&mut self, from_cleanup_solve: bool) {
