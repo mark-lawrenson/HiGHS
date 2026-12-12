@@ -107,12 +107,15 @@ pub struct HighsMipSolverData {
     // it is set.
     pub mipsolver: *mut HighsMipSolver,
 
-    pub lps: Vec<Box<HighsLpRelaxation>>,
-    pub cutpools: Vec<Box<HighsCutPool>>,
-    pub conflictpools: Vec<Box<HighsConflictPool>>,
-    pub domains: Vec<Box<HighsDomain>>,
-    pub pseudocosts: Vec<Box<HighsPseudocost>>,
+    // Rust drops fields in declaration order, C++ in reverse. Both the
+    // workers' search domains and the global domains unregister from both
+    // pools on drop, so the pools must follow them here.
     pub workers: Vec<Box<HighsMipWorker>>,
+    pub pseudocosts: Vec<Box<HighsPseudocost>>,
+    pub domains: Vec<Box<HighsDomain>>,
+    pub conflictpools: Vec<Box<HighsConflictPool>>,
+    pub cutpools: Vec<Box<HighsCutPool>>,
+    pub lps: Vec<Box<HighsLpRelaxation>>,
     pub parallel_lock: bool,
     pub worker_lp_iterations_stop: AtomicI64,
     // Set when the search finds a node whose integer columns are all fixed
@@ -209,12 +212,12 @@ impl HighsMipSolverData {
         let ms = unsafe { &*mipsolver };
         let mut d = Box::new(HighsMipSolverData {
             mipsolver,
-            lps: Vec::new(),
-            cutpools: Vec::new(),
-            conflictpools: Vec::new(),
-            domains: Vec::new(),
-            pseudocosts: vec![Box::new(HighsPseudocost::default())],
             workers: Vec::new(),
+            pseudocosts: vec![Box::new(HighsPseudocost::default())],
+            domains: Vec::new(),
+            conflictpools: Vec::new(),
+            cutpools: Vec::new(),
+            lps: Vec::new(),
             parallel_lock: false,
             worker_lp_iterations_stop: AtomicI64::new(0),
             unbounded_node_found: AtomicBool::new(false),
