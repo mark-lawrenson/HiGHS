@@ -17,30 +17,40 @@
 #include "mip/HighsCutPool.h"
 #include "mip/HighsMipSolverData.h"
 
+static HighsCDouble activityProduct(double coef, double bound) {
+  if (bound == 0.0 || bound == 1.0 || std::fabs(coef) == 1.0)
+    return coef * bound;
+  return coef * static_cast<HighsCDouble>(bound);
+}
+
 static HighsCDouble activityContributionMin(double coef, const double& lb,
                                             const double& ub) {
-  if (coef < 0) {
-    if (ub == kHighsInf) return -kHighsInf;
-
-    return coef * static_cast<HighsCDouble>(ub);
-  } else {
-    if (lb == -kHighsInf) return -kHighsInf;
-
-    return coef * static_cast<HighsCDouble>(lb);
-  }
+  const double bound = coef < 0 ? ub : lb;
+  if (bound == (coef < 0 ? kHighsInf : -kHighsInf)) return -kHighsInf;
+  return activityProduct(coef, bound);
 }
 
 static HighsCDouble activityContributionMax(double coef, const double& lb,
                                             const double& ub) {
-  if (coef < 0) {
-    if (lb == -kHighsInf) return kHighsInf;
+  const double bound = coef < 0 ? lb : ub;
+  if (bound == (coef < 0 ? -kHighsInf : kHighsInf)) return kHighsInf;
+  return activityProduct(coef, bound);
+}
 
-    return coef * static_cast<HighsCDouble>(lb);
-  } else {
-    if (ub == kHighsInf) return kHighsInf;
+static HighsCDouble propagationBound(HighsCDouble residual, double coef) {
+  if (std::fabs(coef) != 1.0) return residual / coef;
+  // Division by a unit has no correction, but still normalizes the parts.
+  if (coef < 0) residual = -residual;
+  residual.renormalize();
+  return residual;
+}
 
-    return coef * static_cast<HighsCDouble>(ub);
-  }
+static bool largePropagationBound(HighsCDouble bound, double feastol) {
+  // The quotient is normalized. Only skip the compensated test when the
+  // rounded product is less than half the limit, far from a rounding tie.
+  if (std::fabs(static_cast<double>(bound)) * kHighsTiny < 0.5 * feastol)
+    return false;
+  return abs(bound) * kHighsTiny > feastol;
 }
 
 static inline HighsCDouble computeDelta(double val, double oldbound,
@@ -1690,18 +1700,19 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
   HighsInt numchgs = 0;
   for (HighsInt i = 0; i != Rlen; ++i) {
     HighsCDouble minresact;
-    HighsCDouble actcontribution = activityContributionMin(
-        Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
     if (ninfmin == 1) {
-      if (actcontribution != -kHighsInf) continue;
-
+      if (Rvalue[i] < 0 ? col_upper_[Rindex[i]] != kHighsInf
+                        : col_lower_[Rindex[i]] != -kHighsInf)
+        continue;
       minresact = minactivity;
     } else {
-      minresact = minactivity - actcontribution;
+      const HighsCDouble contribution = activityContributionMin(
+          Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
+      minresact = minactivity - contribution;
     }
 
-    HighsCDouble boundVal = (Rupper - minresact) / Rvalue[i];
-    if (abs(boundVal) * kHighsTiny > feastol()) continue;
+    HighsCDouble boundVal = propagationBound(Rupper - minresact, Rvalue[i]);
+    if (largePropagationBound(boundVal, feastol())) continue;
 
     if (Rvalue[i] > 0) {
       bool accept;
@@ -1733,18 +1744,19 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
   HighsInt numchgs = 0;
   for (HighsInt i = 0; i != Rlen; ++i) {
     HighsCDouble maxresact;
-    HighsCDouble actcontribution = activityContributionMax(
-        Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
     if (ninfmax == 1) {
-      if (actcontribution != kHighsInf) continue;
-
+      if (Rvalue[i] < 0 ? col_lower_[Rindex[i]] != -kHighsInf
+                        : col_upper_[Rindex[i]] != kHighsInf)
+        continue;
       maxresact = maxactivity;
     } else {
-      maxresact = maxactivity - actcontribution;
+      const HighsCDouble contribution = activityContributionMax(
+          Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
+      maxresact = maxactivity - contribution;
     }
 
-    HighsCDouble boundVal = (Rlower - maxresact) / Rvalue[i];
-    if (abs(boundVal) * kHighsTiny > feastol()) continue;
+    HighsCDouble boundVal = propagationBound(Rlower - maxresact, Rvalue[i]);
+    if (largePropagationBound(boundVal, feastol())) continue;
 
     if (Rvalue[i] < 0) {
       bool accept;
