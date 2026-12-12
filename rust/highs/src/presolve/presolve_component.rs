@@ -4,10 +4,10 @@
 //! `HighsComponent`, which hold only `is_valid` flags that nothing reads
 //! through the base; the derived structs hold their own `is_valid`.
 use crate::lp_data::h_const::{HighsPostsolveStatus, HighsPresolveStatus};
-use crate::lp_data::highs_status::HighsStatus;
 use crate::lp_data::h_struct::{HighsBasis, HighsPresolveLog, HighsSolution};
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
+use crate::lp_data::highs_status::HighsStatus;
 use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_timer::HighsTimer;
@@ -81,15 +81,30 @@ impl PresolveComponent {
     }
 
     pub fn init(&mut self, lp: &HighsLp, timer: &mut HighsTimer, mip: bool) -> HighsStatus {
-        self.data_.post_solve_stack.initialize_index_maps(lp.num_row_, lp.num_col_);
+        self.data_
+            .post_solve_stack
+            .initialize_index_maps(lp.num_row_, lp.num_col_);
         self.data_.reduced_lp_ = lp.clone();
         self.timer = timer;
         HighsStatus::kOk
     }
 
-    /// Runs HPresolve on the reduced LP; waits for HPresolve.
     pub fn run(&mut self) -> HighsPresolveStatus {
-        todo!()
+        let mut presolve = super::h_presolve::HPresolve::default();
+        // SAFETY: Highs sets both pointers before calling run and owns them throughout.
+        let (options, timer) = unsafe { (self.options_.as_ref().unwrap(), self.timer.as_mut()) };
+        presolve.set_input(
+            &mut self.data_.reduced_lp_,
+            options,
+            options.presolve_reduction_limit,
+            timer,
+        );
+        presolve.run(&mut self.data_.post_solve_stack);
+        self.presolve_status_ = presolve.get_presolve_status();
+        if !presolve.failed() {
+            self.data_.presolve_log_ = presolve.analysis_.presolve_log_;
+        }
+        self.presolve_status_
     }
 
     pub fn get_reduced_problem(&mut self) -> &mut HighsLp {

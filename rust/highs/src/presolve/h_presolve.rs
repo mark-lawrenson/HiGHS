@@ -1,10 +1,18 @@
 //! Port of `highs/presolve/HPresolve.cpp`, `highs/presolve/HPresolve.h`.
+use super::h_presolve_analysis::HPresolveAnalysis;
+use super::h_presolve_clique_table::HPresolveCliqueTable;
+use super::h_presolve_initial_sweep::HPresolveInitialSweep;
+use super::h_presolve_utils::{compute_singleton_row_bounds, SingletonRowResult};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_lp::HighsLp;
-use crate::lp_data::highs_options::HighsOptions;
+use crate::lp_data::highs_options::{may_require_basis_postsolve, may_require_dual_postsolve, use_pdlp, HighsOptions};
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
+use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
+use crate::util::highs_linear_sum_bounds::HighsLinearSumBounds;
+use crate::util::highs_matrix_slice::{HighsTripletListSlice, HighsTripletTreeSliceInOrder};
+use crate::util::highs_splay::{highs_splay_link, highs_splay_unlink};
 use crate::util::highs_timer::HighsTimer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,8 +25,57 @@ pub enum Result {
     kException,
 }
 
+macro_rules! checked {
+    ($call:expr) => {
+        match $call {
+            Result::kOk => (),
+            other => return other,
+        }
+    };
+}
+
 #[derive(Default)]
 pub struct HPresolve {
+    // SAFETY: the caller owns these objects and keeps them in place from set_input through run.
+    model: *mut HighsLp,
+    options: *const HighsOptions,
+    timer: *mut HighsTimer,
+    mipsolver: *mut HighsMipSolver,
+    pub presolve_clique_table: HPresolveCliqueTable,
+    pub analysis_: HPresolveAnalysis,
+    pub primal_feastol: f64,
+    pub reduction_limit: usize,
+    pub allow_rule_: Vec<bool>,
+    pub may_require_basis_postsolve_: bool,
+    pub may_require_dual_postsolve_: bool,
+    pub probing_contingent: i64,
+    pub num_probes: Vec<u16>,
+    pub num_deleted_rows: HighsInt,
+    pub num_deleted_cols: HighsInt,
+    pub row_deleted: Vec<bool>,
+    pub col_deleted: Vec<bool>,
+    pub changed_row_flag: Vec<bool>,
+    pub changed_col_flag: Vec<bool>,
+    pub changed_row_indices: Vec<HighsInt>,
+    pub changed_col_indices: Vec<HighsInt>,
+    pub singleton_rows: Vec<HighsInt>,
+    pub singleton_columns: Vec<HighsInt>,
+    pub a_row: Vec<HighsInt>,
+    pub a_col: Vec<HighsInt>,
+    pub a_value: Vec<f64>,
+    pub a_next: Vec<HighsInt>,
+    pub a_prev: Vec<HighsInt>,
+    pub ar_left: Vec<HighsInt>,
+    pub ar_right: Vec<HighsInt>,
+    pub rowroot: Vec<HighsInt>,
+    pub colhead: Vec<HighsInt>,
+    pub rowsize: Vec<HighsInt>,
+    pub colsize: Vec<HighsInt>,
+    pub impl_col_lower: Vec<f64>,
+    pub impl_col_upper: Vec<f64>,
+    pub col_lower_source: Vec<HighsInt>,
+    pub col_upper_source: Vec<HighsInt>,
+    pub implied_row_bounds: HighsLinearSumBounds,
     pub presolve_status_: HighsPresolveStatus,
 }
 
@@ -30,20 +87,234 @@ impl HPresolve {
         presolve_reduction_limit: HighsInt,
         timer: Option<&mut HighsTimer>,
     ) {
-        todo!()
+        self.model = model;
+        self.options = options;
+        self.timer = timer.map_or(std::ptr::null_mut(), |t| t);
+        self.choose_rules(options);
+        self.analysis_.setup(self.model, self.options, self.timer);
+        self.analysis_.presolve_timer_start(0);
+        if self.mipsolver.is_null() {
+            self.primal_feastol = options.primal_feasibility_tolerance;
+            model.integrality_ = vec![HighsVarType::kContinuous; model.num_col_ as usize];
+        } else {
+            self.primal_feastol = options.mip_feasibility_tolerance;
+        }
+        self.reduction_limit = if presolve_reduction_limit < 0 {
+            kHighsSize_tInf
+        } else {
+            presolve_reduction_limit as usize
+        };
     }
-    pub fn set_input_mip(
-        &mut self,
-        mipsolver: &mut HighsMipSolver,
-        presolve_reduction_limit: HighsInt,
-    ) {
-        todo!()
+    pub fn set_input_mip(&mut self, mipsolver: &mut HighsMipSolver, presolve_reduction_limit: HighsInt) {
+        self.mipsolver = mipsolver;
+        // SAFETY: solver owns mipdata and borrows the original model and options throughout presolve.
+        let data = unsafe { &mut *mipsolver.mipdata_ };
+        self.presolve_clique_table.rebuild(&mut data.cliquetable);
+        self.probing_contingent = 1000;
+        self.num_probes = vec![0; mipsolver.num_col() as usize];
+        if !std::ptr::eq(mipsolver.model_, &data.presolved_model) {
+            data.presolved_model = mipsolver.model().clone();
+            mipsolver.model_ = &data.presolved_model;
+        } else {
+            data.presolved_model.col_lower_ = data.get_domain().col_lower_.clone();
+            data.presolved_model.col_upper_ = data.get_domain().col_upper_.clone();
+        }
+        data.implications
+            .resize(data.presolved_model.num_col_, data.presolved_model.num_row_);
+        self.set_input(
+            &mut data.presolved_model,
+            unsafe { &*mipsolver.options_mip_ },
+            presolve_reduction_limit,
+            Some(&mut mipsolver.timer_),
+        );
     }
     pub fn model(&self) -> &HighsLp {
-        todo!()
+        assert!(!self.model.is_null());
+        // SAFETY: see set_input.
+        unsafe { &*self.model }
+    }
+    fn choose_rules(&mut self, options: &HighsOptions) {
+        let mode = options.presolve_mode as u8;
+        let rules = &mut self.allow_rule_;
+        *rules = vec![true; kPresolveRuleCount as usize];
+        if mode == kPresolveModeInitialSweep {
+            rules.fill(false);
+            for rule in [
+                kPresolveRuleEmptyRow,
+                kPresolveRuleSingletonRow,
+                kPresolveRuleRedundantRow,
+                kPresolveRuleEmptyCol,
+                kPresolveRuleFixedCol,
+                kPresolveRuleInitialSweep,
+            ] {
+                rules[rule as usize] = true;
+            }
+        } else if mode == kPresolveModeLight || (mode == kPresolveModeDefault && use_pdlp(&options.solver)) {
+            for rule in [
+                kPresolveRuleDominatedCol,
+                kPresolveRuleDependentEquations,
+                kPresolveRuleDependentFreeCols,
+                kPresolveRuleAggregator,
+                kPresolveRuleParallelRowsAndCols,
+                kPresolveRuleSparsify,
+                kPresolveRuleProbing,
+                kPresolveRuleEnumeration,
+                kPresolveRuleDualFixing,
+                kPresolveRuleZeroCostSingleton,
+                kPresolveRuleColStuffing,
+                kPresolveRuleFourierMotzkin,
+            ] {
+                rules[rule as usize] = false;
+            }
+        }
+        for i in kPresolveRuleMin..kPresolveRuleCount {
+            if options.presolve_rule_off & (1 << i) != 0 {
+                rules[i as usize] = false;
+            }
+        }
+        self.may_require_dual_postsolve_ = self.mipsolver.is_null() && may_require_dual_postsolve(options);
+        self.may_require_basis_postsolve_ = self.mipsolver.is_null() && may_require_basis_postsolve(options);
+        if self.may_require_dual_postsolve_ {
+            rules[kPresolveRuleWeaklyDominatedCol as usize] = false;
+            rules[kPresolveRuleDualFixing as usize] = false;
+            rules[kPresolveRuleZeroCostSingleton as usize] = false;
+        }
+        if self.may_require_basis_postsolve_ {
+            rules[kPresolveRuleSparsify as usize] = false;
+        }
+        if self.may_require_dual_postsolve_ || self.may_require_basis_postsolve_ {
+            rules[kPresolveRuleDominatedCol as usize] = false;
+        }
+        if !rules[kPresolveRuleDominatedCol as usize] {
+            rules[kPresolveRuleWeaklyDominatedCol as usize] = false;
+        }
     }
     pub fn ok_setup_presolve_data_structures(&mut self) -> bool {
-        todo!()
+        // SAFETY: model outlives the matrix and its bound arrays; shrink rebinds them.
+        let lp = unsafe { &*self.model };
+        let (m, n) = (lp.num_row_ as usize, lp.num_col_ as usize);
+        self.impl_col_lower.resize(n, -kHighsInf);
+        self.impl_col_upper.resize(n, kHighsInf);
+        self.col_lower_source.resize(n, -1);
+        self.col_upper_source.resize(n, -1);
+        self.implied_row_bounds.set_num_sums(0);
+        self.implied_row_bounds.set_bound_arrays(
+            lp.col_lower_.as_ptr(),
+            lp.col_upper_.as_ptr(),
+            self.impl_col_lower.as_ptr(),
+            self.impl_col_upper.as_ptr(),
+            self.col_lower_source.as_ptr(),
+            self.col_upper_source.as_ptr(),
+        );
+        self.implied_row_bounds.set_num_sums(lp.num_row_);
+        self.rowroot = vec![-1; m];
+        self.colhead = vec![-1; n];
+        self.rowsize = vec![0; m];
+        self.colsize = vec![0; n];
+        let a = &lp.a_matrix_;
+        self.a_value.clone_from(&a.value_);
+        self.a_col.clear();
+        self.a_row.clear();
+        let nnz = self.a_value.len();
+        if self.a_col.try_reserve(nnz).is_err() || self.a_row.try_reserve(nnz).is_err() {
+            return false;
+        }
+        for i in 0..a.start_.len() - 1 {
+            for p in a.start_[i]..a.start_[i + 1] {
+                let j = a.index_[p as usize];
+                let (r, c) = if a.is_rowwise() {
+                    (i as HighsInt, j)
+                } else {
+                    (j, i as HighsInt)
+                };
+                self.a_col.push(c);
+                self.a_row.push(r);
+            }
+        }
+        self.a_next.resize(nnz, -1);
+        self.a_prev.resize(nnz, -1);
+        self.ar_left.resize(nnz, -1);
+        self.ar_right.resize(nnz, -1);
+        for p in 0..nnz {
+            self.link(p);
+        }
+        self.num_deleted_cols = 0;
+        self.num_deleted_rows = 0;
+        self.analysis_.reset_num_deleted();
+        self.changed_row_flag.resize(m, true);
+        self.changed_col_flag.resize(n, true);
+        self.row_deleted.resize(m, false);
+        self.col_deleted.resize(n, false);
+        true
+    }
+
+    fn link(&mut self, p: usize) {
+        let (r, c) = (self.a_row[p] as usize, self.a_col[p] as usize);
+        let next = self.colhead[c];
+        self.a_next[p] = next;
+        self.a_prev[p] = -1;
+        self.colhead[c] = p as HighsInt;
+        if next != -1 {
+            self.a_prev[next as usize] = p as HighsInt;
+        }
+        self.colsize[c] += 1;
+        highs_splay_link(
+            p as HighsInt,
+            &mut self.rowroot[r],
+            &mut self.ar_left,
+            &mut self.ar_right,
+            |i| self.a_col[i as usize],
+        );
+        self.rowsize[r] += 1;
+        self.implied_row_bounds
+            .add(self.a_row[p], self.a_col[p], self.a_value[p]);
+    }
+
+    fn unlink(&mut self, p: usize) {
+        let (r, c) = (self.a_row[p] as usize, self.a_col[p] as usize);
+        let (next, prev) = (self.a_next[p], self.a_prev[p]);
+        if next != -1 {
+            self.a_prev[next as usize] = prev;
+        }
+        if prev != -1 {
+            self.a_next[prev as usize] = next;
+        } else {
+            self.colhead[c] = next;
+        }
+        self.colsize[c] -= 1;
+        if !self.col_deleted[c] {
+            if self.colsize[c] == 1 {
+                self.singleton_columns.push(c as HighsInt);
+            } else if !self.changed_col_flag[c] {
+                self.changed_col_indices.push(c as HighsInt);
+                self.changed_col_flag[c] = true;
+            }
+        }
+        highs_splay_unlink(
+            p as HighsInt,
+            &mut self.rowroot[r],
+            &mut self.ar_left,
+            &mut self.ar_right,
+            |i| self.a_col[i as usize],
+        );
+        self.rowsize[r] -= 1;
+        if !self.row_deleted[r] {
+            if self.rowsize[r] == 1 {
+                self.singleton_rows.push(r as HighsInt);
+            } else {
+                self.mark_changed_row(r);
+            }
+            self.implied_row_bounds
+                .remove(r as HighsInt, c as HighsInt, self.a_value[p]);
+        }
+        self.a_value[p] = 0.0;
+    }
+
+    fn mark_changed_row(&mut self, r: usize) {
+        if !self.changed_row_flag[r] {
+            self.changed_row_indices.push(r as HighsInt);
+            self.changed_row_flag[r] = true;
+        }
     }
     pub fn add_row_to_matrix(
         &mut self,
@@ -53,7 +324,7 @@ impl HPresolve {
         indices: &[HighsInt],
         values: &[f64],
     ) -> bool {
-        todo!()
+        self.add_rows_to_matrix(stack, &[lower], &[upper], &[indices.to_vec()], &[values.to_vec()])
     }
     pub fn add_rows_to_matrix(
         &mut self,
@@ -63,13 +334,262 @@ impl HPresolve {
         indices: &[Vec<HighsInt>],
         values: &[Vec<f64>],
     ) -> bool {
-        todo!()
+        if indices.is_empty() {
+            return true;
+        }
+        // SAFETY: set_input borrows the LP for the duration of presolve.
+        let lp = unsafe { &mut *self.model };
+        let old = lp.num_row_;
+        let count = indices.len() as HighsInt;
+        lp.num_row_ += count;
+        lp.a_matrix_.num_row_ += count;
+        stack.append_rows_to_model(count);
+        lp.row_lower_.extend_from_slice(lower);
+        lp.row_upper_.extend_from_slice(upper);
+        let m = lp.num_row_ as usize;
+        self.rowsize.resize(m, 0);
+        self.rowroot.resize(m, -1);
+        self.changed_row_flag.resize(m, false);
+        self.row_deleted.resize(m, false);
+        lp.row_names_.resize(m, String::new());
+        self.implied_row_bounds.set_num_sums(lp.num_row_);
+        if !self.mipsolver.is_null() {
+            // SAFETY: the MIP solver owns the implications table throughout presolve.
+            unsafe {
+                (*self.mipsolver)
+                    .mipdata_mut()
+                    .implications
+                    .resize(lp.num_col_, lp.num_row_);
+            }
+        }
+        for (i, cols) in indices.iter().enumerate() {
+            let row = old + i as HighsInt;
+            for (&col, &val) in cols.iter().zip(&values[i]) {
+                let p = self.a_value.len();
+                self.a_row.push(row);
+                self.a_col.push(col);
+                self.a_value.push(val);
+                self.a_next.push(-1);
+                self.a_prev.push(-1);
+                self.ar_left.push(-1);
+                self.ar_right.push(-1);
+                self.link(p);
+            }
+            if self.rowsize[row as usize] == 1 {
+                self.singleton_rows.push(row);
+            }
+        }
+        true
     }
     pub fn shrink_problem(&mut self, stack: &mut HighsPostsolveStack) {
-        todo!()
+        if self.col_deleted.is_empty() && self.row_deleted.is_empty() {
+            return;
+        }
+        // SAFETY: the caller owns the LP until run returns.
+        let lp = unsafe { &mut *self.model };
+        let mut cols = vec![-1; lp.num_col_ as usize];
+        let mut rows = vec![-1; lp.num_row_ as usize];
+        lp.num_col_ = 0;
+        lp.num_row_ = 0;
+        for (i, index) in cols.iter_mut().enumerate() {
+            if self.col_deleted[i] {
+                continue;
+            }
+            *index = lp.num_col_;
+            lp.num_col_ += 1;
+            let j = *index as usize;
+            if j < i {
+                lp.col_cost_[j] = lp.col_cost_[i];
+                lp.col_lower_[j] = lp.col_lower_[i];
+                lp.col_upper_[j] = lp.col_upper_[i];
+                lp.integrality_[j] = lp.integrality_[i];
+                self.colsize[j] = self.colsize[i];
+                self.colhead[j] = self.colhead[i];
+                if !lp.col_names_.is_empty() {
+                    lp.col_names_.swap(i, j);
+                }
+                if !self.mipsolver.is_null() {
+                    self.num_probes[j] = self.num_probes[i];
+                }
+            }
+        }
+        if lp.fme_obj_col_ >= 0 {
+            lp.fme_obj_col_ = cols[lp.fme_obj_col_ as usize];
+        }
+        let n = lp.num_col_ as usize;
+        lp.col_cost_.truncate(n);
+        lp.col_lower_.truncate(n);
+        lp.col_upper_.truncate(n);
+        lp.integrality_.truncate(n);
+        lp.col_names_.truncate(n);
+        self.colsize.truncate(n);
+        self.colhead.truncate(n);
+        self.num_probes.truncate(n);
+        for (i, index) in rows.iter_mut().enumerate() {
+            if self.row_deleted[i] {
+                continue;
+            }
+            *index = lp.num_row_;
+            lp.num_row_ += 1;
+            let j = *index as usize;
+            if j < i {
+                lp.row_lower_[j] = lp.row_lower_[i];
+                lp.row_upper_[j] = lp.row_upper_[i];
+                self.rowsize[j] = self.rowsize[i];
+                self.rowroot[j] = self.rowroot[i];
+                if !lp.row_names_.is_empty() {
+                    lp.row_names_.swap(i, j);
+                }
+            }
+        }
+        let m = lp.num_row_ as usize;
+        lp.row_lower_.truncate(m);
+        lp.row_upper_.truncate(m);
+        lp.row_names_.truncate(m);
+        self.rowsize.truncate(m);
+        self.rowroot.truncate(m);
+        self.row_deleted = vec![false; m];
+        self.col_deleted = vec![false; n];
+        self.num_deleted_rows = 0;
+        self.num_deleted_cols = 0;
+        stack.compress_index_maps(&rows, &cols);
+        for p in 0..self.a_value.len() {
+            if self.a_value[p] == 0.0 {
+                continue;
+            }
+            self.a_col[p] = cols[self.a_col[p] as usize];
+            self.a_row[p] = rows[self.a_row[p] as usize];
+        }
+        if !self.mipsolver.is_null() {
+            use crate::mip::{
+                highs_conflict_pool::HighsConflictPool, highs_cut_pool::HighsCutPool, highs_domain::HighsDomain,
+                highs_objective_function::HighsObjectiveFunction,
+            };
+            // SAFETY: solver owns the data; replace the domain before rebuilding its pools.
+            let (solver, options) = unsafe { (&*self.mipsolver, &*self.options) };
+            let data = unsafe { &mut *solver.mipdata_ };
+            data.row_matrix_set = false;
+            data.objective_function = HighsObjectiveFunction::new(solver);
+            data.domains[0] = HighsDomain::new(self.mipsolver);
+            data.cliquetable
+                .rebuild(n as HighsInt, stack, &data.domains[0], &cols, &rows);
+            self.presolve_clique_table.rebuild(&mut data.cliquetable);
+            data.implications.rebuild(n as HighsInt, &cols, &rows);
+            *data.cutpools[0] = HighsCutPool::new(
+                n as HighsInt,
+                options.mip_pool_age_limit,
+                options.mip_pool_soft_limit,
+                0,
+            );
+            *data.conflictpools[0] =
+                HighsConflictPool::new(5 * options.mip_pool_age_limit, options.mip_pool_soft_limit);
+            data.debug_solution.shrink(&cols);
+        }
+        lp.set_matrix_dimensions();
+        self.analysis_.reset_num_deleted();
     }
-    pub fn run(&mut self, postsolve_stack: &mut HighsPostsolveStack) -> HighsModelStatus {
-        todo!()
+
+    fn to_csc(&mut self) {
+        // SAFETY: the external LP matrix is distinct from the presolve triplets.
+        let a = unsafe { &mut (*self.model).a_matrix_ };
+        a.format_ = MatrixFormat::kColwise;
+        a.start_.clear();
+        a.start_.push(0);
+        let mut nnz = 0;
+        for &size in &self.colsize {
+            nnz += size;
+            a.start_.push(nnz);
+        }
+        a.value_.resize(nnz as usize, 0.0);
+        a.index_.resize(nnz as usize, 0);
+        for p in 0..self.a_value.len() {
+            if self.a_value[p] == 0.0 {
+                continue;
+            }
+            let c = self.a_col[p] as usize;
+            let i = (a.start_[c + 1] - self.colsize[c]) as usize;
+            self.colsize[c] -= 1;
+            a.index_[i] = self.a_row[p];
+            a.value_[i] = self.a_value[p];
+        }
+    }
+
+    pub fn run(&mut self, stack: &mut HighsPostsolveStack) -> HighsModelStatus {
+        use HighsModelStatus as M;
+        use HighsPresolveStatus as P;
+        self.presolve_status_ = P::kNotSet;
+        let result = self.presolve(stack);
+        self.analysis_
+            .stop_presolve_rule_log(-1, self.num_deleted_rows, self.num_deleted_cols);
+        self.analysis_
+            .analyse_presolve_rule_log(true, self.num_deleted_rows, self.num_deleted_cols);
+        match result {
+            Result::kOk | Result::kStopped => (),
+            Result::kPrimalInfeasible => {
+                self.presolve_status_ = P::kInfeasible;
+                return M::kInfeasible;
+            }
+            Result::kDualInfeasible => {
+                self.presolve_status_ = P::kUnboundedOrInfeasible;
+                return M::kUnboundedOrInfeasible;
+            }
+            Result::kOutOfMemory => {
+                self.presolve_status_ = P::kOutOfMemory;
+                return M::kMemoryLimit;
+            }
+            Result::kException => {
+                self.presolve_status_ = P::kException;
+                return M::kSolveError;
+            }
+        }
+        let setup = !self.col_deleted.is_empty() || !self.row_deleted.is_empty();
+        self.shrink_problem(stack);
+        if !self.mipsolver.is_null() {
+            // SAFETY: both pools outlive the domain registrations in the solver's data.
+            let data = unsafe { (*self.mipsolver).mipdata_mut() };
+            data.cliquetable.set_max_entries(self.colsize.iter().sum());
+            data.domains[0].add_cutpool(&mut data.cutpools[0]);
+            data.domains[0].add_conflict_pool(&mut data.conflictpools[0]);
+            if data.num_restarts != 0 {
+                todo!("moveCutsToPool");
+            }
+        }
+        if setup {
+            self.to_csc();
+        }
+        self.analysis_.presolve_timer_stop(0);
+        self.analysis_.report_presolve_timer();
+        if self.model().num_col_ == 0 {
+            if !self.mipsolver.is_null() {
+                // SAFETY: solver data outlives this presolve.
+                let data = unsafe { (*self.mipsolver).mipdata_mut() };
+                if data.presolved_model.offset_ > data.upper_limit {
+                    self.presolve_status_ = P::kInfeasible;
+                    return M::kInfeasible;
+                }
+                data.lower_bound = 0.0;
+            } else if self.model().num_row_ != 0 && stack.num_reductions() < self.reduction_limit {
+                self.presolve_status_ = P::kNotPresolved;
+                return M::kNotset;
+            }
+            self.presolve_status_ = P::kReducedToEmpty;
+            if self
+                .model()
+                .row_lower_
+                .iter()
+                .zip(&self.model().row_upper_)
+                .any(|(&lo, &hi)| lo > self.primal_feastol || hi < -self.primal_feastol)
+            {
+                return M::kInfeasible;
+            }
+            return M::kOptimal;
+        }
+        self.presolve_status_ = if stack.num_reductions() > 0 {
+            P::kReduced
+        } else {
+            P::kNotReduced
+        };
+        M::kNotset
     }
     pub fn get_presolve_status(&self) -> HighsPresolveStatus {
         self.presolve_status_
@@ -103,5 +623,333 @@ impl HPresolve {
         constant: f64,
     ) {
         todo!()
+    }
+
+    fn check_limits(&self, stack: &HighsPostsolveStack) -> Result {
+        let n = stack.num_reductions();
+        // SAFETY: options and timer belong to the caller of run.
+        let limit = unsafe { (*self.options).time_limit };
+        if n & 1023 == 0 && limit < kHighsInf && unsafe { (*self.timer).read(0) } >= limit {
+            return Result::kStopped;
+        }
+        if n >= self.reduction_limit {
+            Result::kStopped
+        } else {
+            Result::kOk
+        }
+    }
+
+    fn start_rule(&mut self, rule: HighsInt) -> bool {
+        let on = self.analysis_.logging_on_;
+        if on {
+            self.analysis_
+                .start_presolve_rule_log(rule, self.num_deleted_rows, self.num_deleted_cols);
+        }
+        on
+    }
+    fn stop_rule(&mut self, rule: HighsInt, on: bool) {
+        self.analysis_.logging_on_ = on;
+        if on {
+            self.analysis_
+                .stop_presolve_rule_log(rule, self.num_deleted_rows, self.num_deleted_cols);
+        }
+    }
+
+    fn presolve(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+        // SAFETY: set_input records the LP and options owned by the caller.
+        let (lp, options) = unsafe { (&mut *self.model, &*self.options) };
+        if lp.sense_ == ObjSense::kMaximize {
+            for cost in &mut lp.col_cost_ {
+                *cost = -*cost;
+            }
+            lp.offset_ = -lp.offset_;
+            lp.sense_ = ObjSense::kMinimize;
+        }
+        for c in 0..lp.num_col_ as usize {
+            if !self.mipsolver.is_null() && lp.integrality_[c] != HighsVarType::kContinuous {
+                lp.col_lower_[c] = (lp.col_lower_[c] - self.primal_feastol).ceil();
+                lp.col_upper_[c] = (lp.col_upper_[c] + self.primal_feastol).floor();
+            }
+            if lp.col_lower_[c] > lp.col_upper_[c] {
+                return Result::kPrimalInfeasible;
+            }
+        }
+        for r in 0..lp.num_row_ as usize {
+            if lp.row_lower_[r] > lp.row_upper_[r] {
+                return Result::kPrimalInfeasible;
+            }
+        }
+        if options.presolve != kHighsOffString
+            && self.mipsolver.is_null()
+            && options.presolve_rule_test == 0
+            && self.allow_rule_[kPresolveRuleInitialSweep as usize]
+        {
+            let on = self.start_rule(kPresolveRuleInitialSweep);
+            let mut sweep = HPresolveInitialSweep {
+                lp_: lp,
+                options_: options,
+                allow_rule_: &self.allow_rule_,
+                primal_feastol_: self.primal_feastol,
+                num_deleted_cols_: 0,
+                num_deleted_rows_: 0,
+            };
+            let result = sweep.run(stack);
+            self.num_deleted_cols = sweep.num_deleted_cols_;
+            self.num_deleted_rows = sweep.num_deleted_rows_;
+            self.stop_rule(kPresolveRuleInitialSweep, on);
+            checked!(result);
+            checked!(self.check_limits(stack));
+        }
+        if !self.ok_setup_presolve_data_structures() {
+            return Result::kOutOfMemory;
+        }
+        if options.presolve == kHighsOffString {
+            return Result::kOk;
+        }
+        if options.presolve_rule_test != 0 {
+            todo!("presolveRuleTest");
+        }
+        for r in 0..self.rowsize.len() {
+            if self.row_deleted[r] {
+                continue;
+            }
+            checked!(self.row_presolve(stack, r));
+            self.changed_row_flag[r] = false;
+        }
+        for c in 0..self.colsize.len() {
+            if self.col_deleted[c] {
+                continue;
+            }
+            checked!(self.col_presolve(stack, c));
+            self.changed_col_flag[c] = false;
+        }
+        checked!(self.check_limits(stack));
+        self.fast_presolve_loop(stack)
+    }
+
+    fn fast_presolve_loop(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+        loop {
+            let old_m = self.model().num_row_ - self.num_deleted_rows;
+            let old_n = self.model().num_col_ - self.num_deleted_cols;
+            let mut i = 0;
+            while i < self.singleton_rows.len() {
+                let r = self.singleton_rows[i] as usize;
+                i += 1;
+                if !self.row_deleted[r] && self.rowsize[r] <= 1 {
+                    checked!(self.row_presolve(stack, r));
+                }
+            }
+            self.singleton_rows.clear();
+            for row in std::mem::take(&mut self.changed_row_indices) {
+                let r = row as usize;
+                if self.row_deleted[r] {
+                    continue;
+                }
+                checked!(self.row_presolve(stack, r));
+                self.changed_row_flag[r] = self.row_deleted[r];
+            }
+            i = 0;
+            while i < self.singleton_columns.len() {
+                let c = self.singleton_columns[i] as usize;
+                i += 1;
+                if !self.col_deleted[c] {
+                    checked!(self.col_presolve(stack, c));
+                }
+            }
+            self.singleton_columns
+                .retain(|&c| !self.col_deleted[c as usize] && self.colsize[c as usize] <= 1);
+            for col in std::mem::take(&mut self.changed_col_indices) {
+                let c = col as usize;
+                if self.col_deleted[c] {
+                    continue;
+                }
+                checked!(self.col_presolve(stack, c));
+                self.changed_col_flag[c] = self.col_deleted[c];
+            }
+            let rows = 100.0 * (old_m - (self.model().num_row_ - self.num_deleted_rows)) as f64 / old_m as f64;
+            let cols = 100.0 * (old_n - (self.model().num_col_ - self.num_deleted_cols)) as f64 / old_n as f64;
+            if !(if rows < cols { cols } else { rows } > 0.01) {
+                break;
+            }
+        }
+        Result::kOk
+    }
+
+    fn get_column_vector(&self, c: usize) -> HighsTripletListSlice {
+        HighsTripletListSlice::new(&self.a_row, &self.a_value, &self.a_next, self.colhead[c])
+    }
+    fn remove_row(&mut self, r: usize) {
+        self.changed_row_flag[r] = true;
+        self.row_deleted[r] = true;
+        self.num_deleted_rows += 1;
+        let mut it = HighsTripletTreeSliceInOrder::new(
+            &self.a_col,
+            &self.a_value,
+            &self.ar_left,
+            &self.ar_right,
+            self.rowroot[r],
+        );
+        let mut positions = Vec::with_capacity(self.rowsize[r] as usize);
+        while it.next().is_some() {
+            positions.push(it.position());
+        }
+        for p in positions {
+            self.unlink(p as usize);
+        }
+    }
+    fn row_presolve(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
+        let row = r as HighsInt;
+        let lo = self.implied_row_bounds.get_sum_lower(row, 0.0);
+        let hi = self.implied_row_bounds.get_sum_upper(row, 0.0);
+        let (lower, upper) = (self.model().row_lower_[r], self.model().row_upper_[r]);
+        if lo > upper + self.primal_feastol || hi < lower - self.primal_feastol {
+            return Result::kPrimalInfeasible;
+        }
+        if self.rowsize[r] == 1 {
+            let on = self.start_rule(kPresolveRuleSingletonRow);
+            let p = self.rowroot[r] as usize;
+            let (col, val) = (self.a_col[p], self.a_value[p]);
+            let c = col as usize;
+            self.remove_row(r);
+            // SAFETY: the caller owns the LP. Bound updates do not reallocate the arrays.
+            let lp = unsafe { &mut *self.model };
+            match compute_singleton_row_bounds(
+                val,
+                lower,
+                upper,
+                lp.col_lower_[c],
+                lp.col_upper_[c],
+                self.primal_feastol,
+                lp.integrality_[c] != HighsVarType::kContinuous,
+            ) {
+                SingletonRowResult::kPrimalInfeasible => return Result::kPrimalInfeasible,
+                SingletonRowResult::kRedundant => stack.redundant_row(row),
+                SingletonRowResult::kBoundsTightened {
+                    lb,
+                    ub,
+                    lower_tightened,
+                    upper_tightened,
+                } => {
+                    stack.singleton_row(row, col, val, lower_tightened, upper_tightened);
+                    if lower_tightened {
+                        let old = std::mem::replace(&mut lp.col_lower_[c], lb);
+                        for nz in self.get_column_vector(c) {
+                            self.implied_row_bounds
+                                .updated_var_lower(nz.index(), col, nz.value(), old);
+                            self.mark_changed_row(nz.index() as usize);
+                        }
+                    }
+                    if lb == ub {
+                        stack.removed_fixed_col(
+                            col,
+                            lb,
+                            lp.col_cost_[c],
+                            self.get_column_vector(c).map(|v| (v.index(), v.value())),
+                        );
+                        checked!(self.remove_fixed_col(c, lb));
+                    } else if upper_tightened {
+                        let old = std::mem::replace(&mut lp.col_upper_[c], ub);
+                        for nz in self.get_column_vector(c) {
+                            self.implied_row_bounds
+                                .updated_var_upper(nz.index(), col, nz.value(), old);
+                            self.mark_changed_row(nz.index() as usize);
+                        }
+                    }
+                    if !self.col_deleted[c] && self.colsize[c] == 0 {
+                        checked!(self.col_presolve(stack, c));
+                    }
+                }
+            }
+            self.stop_rule(kPresolveRuleSingletonRow, on);
+            return self.check_limits(stack);
+        }
+        if lo >= lower - self.primal_feastol && hi <= upper + self.primal_feastol {
+            let rule = if self.rowsize[r] == 0 {
+                kPresolveRuleEmptyRow
+            } else {
+                kPresolveRuleRedundantRow
+            };
+            let on = self.start_rule(rule);
+            stack.redundant_row(row);
+            self.remove_row(r);
+            self.stop_rule(rule, on);
+            return self.check_limits(stack);
+        }
+        Result::kOk
+    }
+
+    fn col_presolve(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
+        let col = c as HighsInt;
+        let (lo, hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
+        let mut cost = self.model().col_cost_[c];
+        if hi - lo <= 0.0 {
+            if hi - lo < -self.primal_feastol {
+                return Result::kPrimalInfeasible;
+            }
+            if lo.abs() == kHighsInf {
+                return Result::kDualInfeasible;
+            }
+            stack.removed_fixed_col(col, lo, cost, self.get_column_vector(c).map(|v| (v.index(), v.value())));
+            let on = self.start_rule(kPresolveRuleFixedCol);
+            checked!(self.remove_fixed_col(c, lo));
+            self.stop_rule(kPresolveRuleFixedCol, on);
+            return self.check_limits(stack);
+        }
+        if self.colsize[c] != 0 {
+            return Result::kOk;
+        }
+        let on = self.start_rule(kPresolveRuleEmptyCol);
+        if (cost > 0.0 && lo == -kHighsInf) || (cost < 0.0 && hi == kHighsInf) {
+            // SAFETY: set_input records the external options and LP.
+            if cost.abs() > unsafe { (*self.options).dual_feasibility_tolerance } {
+                return Result::kDualInfeasible;
+            }
+            cost = 0.0;
+            unsafe {
+                (&mut *self.model).col_cost_[c] = 0.0;
+            }
+        }
+        let fixval;
+        if cost > 0.0 || (cost == 0.0 && hi.abs() >= lo.abs() && lo != -kHighsInf) {
+            fixval = lo;
+            stack.fixed_col_at_lower(col, lo, cost, []);
+        } else if cost < 0.0 || hi.abs() < lo.abs() {
+            fixval = hi;
+            stack.fixed_col_at_upper(col, hi, cost, []);
+        } else {
+            fixval = 0.0;
+            stack.fixed_col_at_zero(col, cost, []);
+        }
+        checked!(self.remove_fixed_col(c, fixval));
+        self.stop_rule(kPresolveRuleEmptyCol, on);
+        self.check_limits(stack)
+    }
+
+    fn remove_fixed_col(&mut self, c: usize, fixval: f64) -> Result {
+        self.changed_col_flag[c] = true;
+        self.col_deleted[c] = true;
+        self.num_deleted_cols += 1;
+        self.presolve_clique_table.eliminate_col(c as HighsInt);
+        // SAFETY: LP is external; unlink only modifies the triplets and row activities.
+        let lp = unsafe { &mut *self.model };
+        if lp.fme_obj_col_ == c as HighsInt {
+            lp.fme_obj_col_ = -1;
+        }
+        while self.colhead[c] != -1 {
+            let p = self.colhead[c] as usize;
+            let r = self.a_row[p] as usize;
+            let delta = -HighsCDouble::from(self.a_value[p]) * fixval;
+            if lp.row_lower_[r] != -kHighsInf {
+                lp.row_lower_[r] = (lp.row_lower_[r] + delta).to_f64();
+            }
+            if lp.row_upper_[r] != kHighsInf {
+                lp.row_upper_[r] = (lp.row_upper_[r] + delta).to_f64();
+            }
+            self.mark_changed_row(r);
+            self.unlink(p);
+        }
+        lp.offset_ += lp.col_cost_[c] * fixval;
+        lp.col_cost_[c] = 0.0;
+        Result::kOk
     }
 }
