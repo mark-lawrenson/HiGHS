@@ -974,7 +974,129 @@ impl HighsMipSolverData {
         }
     }
     pub fn run_mip_presolve(&mut self, presolve_reduction_limit: HighsInt) {
-        todo!("HighsMipSolverData::runMipPresolve")
+        use crate::presolve::h_presolve::HPresolve;
+        use crate::lp_data::highs_lp_utils::report_presolve_reductions;
+
+        // SAFETY: the solver owns this data and its presolved model throughout the solve.
+        let ms = unsafe { &mut *self.mipsolver };
+        ms.timer_.start(ms.timer_.presolve_clock);
+        if ms.options().presolve == kHighsOffString {
+            self.setup_without_presolve();
+            ms.timer_.stop(ms.timer_.presolve_clock);
+            return;
+        }
+        let mut presolve = HPresolve::default();
+        presolve.set_input_mip(ms, presolve_reduction_limit);
+        ms.modelstatus_ = presolve.run(&mut self.post_solve_stack);
+        self.presolve_status = presolve.get_presolve_status();
+        ms.timer_.stop(ms.timer_.presolve_clock);
+        if !presolve.failed() && self.num_restarts == 0 {
+            report_presolve_reductions(&ms.options().log_options, self.presolve_status, ms.orig_model(), ms.model());
+        }
+    }
+
+    // HPresolve still rounds bounds, scales and rebuilds the MIP with reductions
+    // switched off. Use the original CSC directly until HPresolve has this path.
+    fn setup_without_presolve(&mut self) {
+        // SAFETY: see run_mip_presolve. The boxed solver data keeps the model address stable.
+        let ms = unsafe { &mut *self.mipsolver };
+        if !std::ptr::eq(ms.model_, &self.presolved_model) {
+            self.presolved_model = ms.model().clone();
+            ms.model_ = &raw const self.presolved_model;
+        } else {
+            self.presolved_model.col_lower_.clone_from(&self.domains[0].col_lower_);
+            self.presolved_model.col_upper_.clone_from(&self.domains[0].col_upper_);
+        }
+        let model = &mut self.presolved_model;
+        self.implications.resize(model.num_col_, model.num_row_);
+        if model.sense_ == ObjSense::kMaximize {
+            for cost in &mut model.col_cost_ { *cost = -*cost; }
+            model.offset_ = -model.offset_;
+            model.sense_ = ObjSense::kMinimize;
+        }
+        for j in 0..model.num_col_ as usize {
+            if model.integrality_[j] != HighsVarType::kContinuous {
+                model.col_lower_[j] = (model.col_lower_[j] - self.feastol).ceil();
+                model.col_upper_[j] = (model.col_upper_[j] + self.feastol).floor();
+            }
+            if model.col_lower_[j] > model.col_upper_[j] {
+                self.presolve_status = HighsPresolveStatus::kInfeasible;
+                ms.modelstatus_ = HighsModelStatus::kInfeasible;
+                return;
+            }
+        }
+        if model.row_lower_.iter().zip(&model.row_upper_).any(|(l, u)| l > u) {
+            self.presolve_status = HighsPresolveStatus::kInfeasible;
+            ms.modelstatus_ = HighsModelStatus::kInfeasible;
+            return;
+        }
+        highs_log_user(&ms.options().log_options, HighsLogType::kInfo, "\nPresolve is switched off\n");
+
+        // scaleMIP: only continuous entries determine row and column scales.
+        let a = &mut model.a_matrix_;
+        let mut row_scale = vec![0.0f64; model.num_row_ as usize];
+        for j in 0..model.num_col_ as usize {
+            if model.integrality_[j] != HighsVarType::kContinuous { continue; }
+            for k in a.start_[j] as usize..a.start_[j + 1] as usize {
+                let i = a.index_[k] as usize;
+                row_scale[i] = row_scale[i].max(a.value_[k].abs());
+            }
+        }
+        for (i, scale) in row_scale.iter_mut().enumerate() {
+            *scale = if *scale == 0.0 { 1.0 } else { (-scale.log2()).round().exp2() };
+            if *scale == 1.0 { continue; }
+            if model.row_upper_[i] == kHighsInf { *scale = -*scale; }
+            model.row_lower_[i] *= *scale;
+            model.row_upper_[i] *= *scale;
+            if *scale < 0.0 { std::mem::swap(&mut model.row_lower_[i], &mut model.row_upper_[i]); }
+        }
+        let mut nnz = 0;
+        for j in 0..model.num_col_ as usize {
+            let start = a.start_[j] as usize;
+            a.start_[j] = nnz as HighsInt;
+            let mut max_abs = 0.0f64;
+            for k in start..a.start_[j + 1] as usize {
+                let scale = row_scale[a.index_[k] as usize];
+                let value = a.value_[k] * scale;
+                if scale != 1.0 && value.abs() <= self.epsilon { continue; }
+                a.index_[nnz] = a.index_[k];
+                a.value_[nnz] = value;
+                nnz += 1;
+                max_abs = max_abs.max(value.abs());
+            }
+            if model.integrality_[j] != HighsVarType::kContinuous || max_abs == 0.0 { continue; }
+            let scale = (-max_abs.log2()).round().exp2();
+            if scale == 1.0 { continue; }
+            self.implications.column_transformed(j as HighsInt, scale, 0.0);
+            self.post_solve_stack.linear_transform(j as HighsInt, scale, 0.0);
+            model.col_lower_[j] *= 1.0 / scale;
+            model.col_upper_[j] *= 1.0 / scale;
+            model.offset_ += model.col_cost_[j] * 0.0;
+            model.col_cost_[j] *= scale;
+            for value in &mut a.value_[a.start_[j] as usize..nnz] { *value *= scale; }
+        }
+        a.start_[model.num_col_ as usize] = nnz as HighsInt;
+        a.index_.truncate(nnz);
+        a.value_.truncate(nnz);
+
+        let cols: Vec<_> = (0..model.num_col_).collect();
+        let rows: Vec<_> = (0..model.num_row_).collect();
+        self.row_matrix_set = false;
+        self.objective_function = HighsObjectiveFunction::new(ms);
+        self.domains[0].assign_from(&HighsDomain::new(self.mipsolver));
+        self.cliquetable.rebuild(ms.num_col(), &self.post_solve_stack, &self.domains[0], &cols, &rows);
+        self.implications.rebuild(ms.num_col(), &cols, &rows);
+        let opts = ms.options();
+        *self.cutpools[0] = HighsCutPool::new(ms.num_col(), opts.mip_pool_age_limit, opts.mip_pool_soft_limit, 0);
+        *self.conflictpools[0] = HighsConflictPool::new(5 * opts.mip_pool_age_limit, opts.mip_pool_soft_limit);
+        self.debug_solution.shrink(&cols);
+        self.cliquetable.set_max_entries(nnz as HighsInt);
+        self.domains[0].add_cutpool(&mut self.cutpools[0]);
+        self.domains[0].add_conflict_pool(&mut self.conflictpools[0]);
+        self.presolve_status = if self.post_solve_stack.num_reductions() > 0 {
+            HighsPresolveStatus::kReduced
+        } else { HighsPresolveStatus::kNotReduced };
+        ms.modelstatus_ = HighsModelStatus::kNotset;
     }
     pub fn setup_domain_propagation(&mut self) {
         // SAFETY: see the field `mipsolver`.
