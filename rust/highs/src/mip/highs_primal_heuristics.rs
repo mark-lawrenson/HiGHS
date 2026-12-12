@@ -367,6 +367,7 @@ impl HighsPrimalHeuristics {
                 );
             }
         }
+        submipoptions.set_log_options();
 
         submipoptions.mip_max_nodes = maxnodes;
         submipoptions.mip_max_stall_nodes = stallnodes;
