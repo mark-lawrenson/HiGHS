@@ -520,4 +520,311 @@ impl<'a> Solver<'a> {
         self.it_.data.back().correctors = cor;
         false
     }
+
+    fn set_status(&mut self, status: Status) {
+        if self.status_phase1 == kStatusNotSet {
+            self.status_phase1 = status;
+        } else {
+            self.status_phase2 = status;
+        }
+    }
+    fn get_status(&self) -> Status {
+        if self.status_phase2 != kStatusNotSet {
+            self.status_phase2
+        } else {
+            self.status_phase1
+        }
+    }
+    fn check_interrupt(&mut self) -> bool {
+        let status = self.control_.interrupt_check(self.iter_);
+        if status != 0 {
+            self.set_status(status);
+        }
+        status != 0
+    }
+    fn error_or_interrupt(&self) -> bool {
+        matches!(self.get_status(), kStatusTimeLimit | kStatusUserInterrupt)
+            || self.info_.error != 0
+    }
+    fn crossover_is_on(&self) -> bool {
+        self.options_.crossover == kHighsOnString && !self.model_.qp()
+    }
+    fn check_iterate(&mut self) -> bool {
+        let p = &self.it_.point;
+        if p.vectors().into_iter().any(is_nan_vector) {
+            self.info_.error = kErrorNan;
+            return true;
+        }
+        if p.vectors().into_iter().any(is_inf_vector) {
+            self.info_.error = kErrorNan;
+            return false;
+        } // C++ shadows terminate in this branch.
+        for i in 0..self.n_ {
+            if (self.model_.has_lb(i) && (p.xl[i] < 0. || p.zl[i] < 0.))
+                || (self.model_.has_ub(i) && (p.xu[i] < 0. || p.zu[i] < 0.))
+            {
+                self.info_.error = kErrorNegativeComponent;
+                return true;
+            }
+        }
+        false
+    }
+    fn check_bad_iter(&mut self) -> bool {
+        let it = &mut self.it_;
+        let stagnation = self.iter_ > 0 && it.stagnation();
+        let large = it.best_mu > 0. && it.mu > it.best_mu * kDivergeTol;
+        let infeasible = self.iter_ > 5
+            && (it.pobj < -(it.dobj.abs() * kDivergeTol * kDivergeTol).max(1.)
+                || it.dobj > (it.pobj.abs() * kDivergeTol * kDivergeTol).max(1.));
+        if stagnation || large || infeasible {
+            if it.pobj < -(it.dobj.abs() * kDivergeTol).max(1.) {
+                self.set_status(kStatusDualInfeasible);
+                return true;
+            }
+            if it.dobj > (it.pobj.abs() * kDivergeTol).max(1.) {
+                self.set_status(kStatusPrimalInfeasible);
+                return true;
+            }
+            if stagnation {
+                if self.switch_to_multifrontal() {
+                    self.it_.reset_best(&mut self.model_, self.iter_);
+                    return false;
+                }
+                if self.status_phase1 == kStatusOptimal {
+                    self.status_phase2 = kStatusNoProgress;
+                    self.it_.reset_best(&mut self.model_, self.iter_);
+                } else if self.check_termination_kkt() {
+                    self.status_phase1 = kStatusOptimal;
+                } else {
+                    self.status_phase1 = kStatusNoProgress;
+                    self.it_.reset_best(&mut self.model_, self.iter_);
+                }
+                return true;
+            }
+        }
+        false
+    }
+    fn check_termination_kkt(&self) -> bool {
+        if self.model_.qp() {
+            return false;
+        }
+        let mut status = HighsModelStatus::kOptimal;
+        let mut options = self.highs_options.clone();
+        options.output_flag = false;
+        options.set_log_options();
+        let mut solution = Default::default();
+        crate::ipm::ipx_wrapper::get_hipo_non_vertex_solution(&options, self, &mut solution);
+        lp_no_basis_kkt_check(
+            &mut status,
+            &mut Default::default(),
+            self.lp,
+            &solution,
+            &options,
+            "During HiPO solve",
+        );
+        status == HighsModelStatus::kOptimal
+    }
+    fn check_termination(&mut self) -> bool {
+        let it = &self.it_;
+        let o = &self.options_;
+        if it.pinf < o.feasibility_tol && it.dinf < o.feasibility_tol && it.pdgap < o.optimality_tol
+        {
+            if self.crossover_is_on() {
+                self.status_phase1 = kStatusOptimal;
+                return it.infeas_after_dropping(&self.model_) < o.crossover_tol;
+            }
+            if self.model_.qp() || self.check_termination_kkt() {
+                self.status_phase1 = kStatusOptimal;
+                return true;
+            }
+        }
+        false
+    }
+    fn prepare_iter(&mut self) -> bool {
+        self.it_.save_best(
+            &mut self.model_,
+            self.options_.feasibility_tol,
+            self.options_.optimality_tol,
+            self.iter_,
+        );
+        if self.check_iterate()
+            || self.check_bad_iter()
+            || self.check_termination()
+            || self.check_interrupt()
+        {
+            return true;
+        }
+        self.iter_ += 1;
+        let p = &mut self.it_.point;
+        self.model_.adjust_free_vars(&p.x, &mut p.xl, &mut p.xu);
+        self.it_.delta = NewtonDir::new(self.m_, self.n_);
+        self.ls_.clear();
+        self.it_.data.append();
+        self.it_.data.back().factorisation_used = self.ls_.solver_type();
+        self.it_.compute_scaling(&self.model_);
+        false
+    }
+    fn update_indicators(&mut self) {
+        self.it_.residual1234(&self.model_);
+        self.it_.compute_mu(&self.model_);
+        self.it_.indicators(&self.model_);
+    }
+    fn run_ipm(&mut self) {
+        self.info_.error = self.ls_.setup(
+            &self.model_,
+            &mut self.options_,
+            &mut self.info_,
+            &self.control_,
+        );
+        if self.info_.error != 0 {
+            return;
+        }
+        self.it_.data.append();
+        self.it_.data.back().factorisation_used = self.ls_.solver_type();
+        if self.check_interrupt() {
+            return;
+        }
+        let (flops, spops, nz) = self.ls_.effort();
+        let mut ratio = (1. / 112.) * (flops + 100. * spops) / (2. * nz);
+        if ratio.is_nan() {
+            ratio = 0.;
+        }
+        let thresh = ratio / (1. + kRefineMaxIter as f64 / 2.) - 1.;
+        self.info_.correctors = (thresh.floor() as Int).clamp(1, kMaxCorrectors);
+        if self.starting_point() {
+            return;
+        }
+        self.update_indicators();
+        if self.check_interrupt() {
+            return;
+        }
+        while self.iter_ < self.options_.max_iter {
+            if self.prepare_iter() || self.check_interrupt() {
+                break;
+            }
+            self.it_.data.back().sigma_aff = kSigmaAffine;
+            self.it_.residual56(&self.model_, kSigmaAffine);
+            let Some(delta) = self.solve_newton_system() else {
+                break;
+            };
+            self.it_.delta = delta;
+            if self.check_interrupt() || self.centrality_correctors() {
+                break;
+            }
+            self.step_sizes();
+            self.it_.make_step(self.alpha_primal_, self.alpha_dual_);
+            self.update_indicators();
+        }
+    }
+    pub fn get_interior_solution(&self) -> NewtonDir {
+        let m = &self.model_;
+        if !self.info_.ipx_used {
+            return m.preprocessor_.undo(m, &self.it_.point);
+        }
+        let mut p = NewtonDir::new(m.m_orig_ as usize, m.n_orig_ as usize);
+        p.slack.resize(m.m_orig_ as usize, 0.);
+        self.ipx_lps_.get_interior_solution(
+            &mut p.x,
+            &mut p.xl,
+            &mut p.xu,
+            &mut p.slack,
+            &mut p.y,
+            &mut p.zl,
+            &mut p.zu,
+        );
+        p
+    }
+    fn run_ipx(&mut self) {
+        if self.check_interrupt() {
+            return;
+        }
+        let o = &self.options_;
+        let refine =
+            self.status_phase1 == kStatusNoProgress && o.refine_with_ipx && !self.model_.qp();
+        if !refine && !(self.status_phase1 == kStatusOptimal && self.crossover_is_on()) {
+            return;
+        }
+        let param = Parameters {
+            display: o.display as Int,
+            highs_logging: true,
+            log_options: &self.highs_options.log_options,
+            dualize: 0,
+            run_crossover: match o.crossover.as_str() {
+                kHighsOnString => 1,
+                kHighsOffString => 0,
+                _ => -1,
+            },
+            ipm_feasibility_tol: o.feasibility_tol,
+            ipm_optimality_tol: o.optimality_tol,
+            start_crossover_tol: o.crossover_tol,
+            time_limit: o.time_limit,
+            timeless_log: o.timeless_log,
+            ipm_maxiter: o.max_iter - self.iter_,
+            ..Default::default()
+        };
+        self.ipx_lps_.set_parameters(param);
+        self.ipx_lps_.set_callback(
+            self.control_
+                .callback_
+                .as_deref_mut()
+                .map_or(std::ptr::null_mut(), std::ptr::from_mut),
+        );
+        if Model::load_into_ipx(self.lp, &mut self.ipx_lps_) != 0 {
+            return;
+        }
+        let p = self.get_interior_solution();
+        if self
+            .ipx_lps_
+            .load_ipm_starting_point(&p.x, &p.xl, &p.xu, &p.slack, &p.y, &p.zl, &p.zu)
+            != 0
+        {
+            return;
+        }
+        self.ipx_lps_.solve();
+        self.info_.ipx_info = self.ipx_lps_.get_info();
+        let ipx = &self.info_.ipx_info;
+        let usable = |s| s != IPX_STATUS_not_run && s != IPX_STATUS_failed;
+        if usable(ipx.status_ipm) {
+            self.info_.ipx_used = true;
+            let status = IpxToHipoStatus(ipx.status_ipm);
+            if refine {
+                self.status_phase1 = status;
+            } else {
+                self.status_phase2 = status;
+            }
+            if usable(ipx.status_crossover) {
+                self.status_phase2 = IpxToHipoStatus(ipx.status_crossover);
+            }
+        }
+    }
+    pub fn solve(&mut self) {
+        if !self.model_.ready_ {
+            self.info_.error = kErrorModel;
+        } else if !HighsTaskExecutor::is_running() {
+            self.info_.error = kErrorScheduler;
+        } else if !self.check_interrupt() {
+            self.run_ipm();
+            if !self.error_or_interrupt() {
+                self.run_ipx();
+            }
+            if !self.error_or_interrupt() {
+                self.it_.final_residuals(&self.model_, &mut self.info_);
+            }
+        }
+        self.info_.ipm_iter = self.iter_;
+        self.info_.status = self.get_status();
+        if self.info_.error != 0 {
+            if matches!(self.info_.error, kErrorAnalyse | kErrorFactorise)
+                && self.control_.time_limit_reached()
+            {
+                self.info_.error = kOk;
+                self.info_.status = kStatusTimeLimit;
+            } else {
+                self.info_.status = kStatusError;
+            }
+        }
+        if self.info_.status == kStatusNotSet {
+            self.info_.status = kStatusMaxIter;
+        }
+    }
 }
