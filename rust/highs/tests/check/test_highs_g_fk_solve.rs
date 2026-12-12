@@ -110,3 +110,70 @@ fn g_fk_solve() {
     test_g_fk_solve::<7>(&avalue, &aindex, &astart, num_row);
     test_g_fk_solve::<11>(&avalue, &aindex, &astart, num_row);
 }
+
+// Decide solvability independently by trying every candidate in GF(k).
+fn test_g_fk_solvable<const K: u32>(randgen: &mut HighsRandom) {
+    let num_row = randgen.integer_min_sup(1, 6);
+    let num_col = randgen.integer_min_sup(1, 6);
+    let mut avalue = Vec::new();
+    let mut aindex = Vec::new();
+    let mut astart = vec![0];
+    for _ in 0..num_col {
+        for r in 0..num_row {
+            if randgen.integer_min_sup(0, 3) != 0 {
+                continue;
+            }
+            avalue.push(randgen.integer_min_sup(-20, 21));
+            aindex.push(r);
+        }
+        astart.push(avalue.len() as HighsInt);
+    }
+    let rhs_row = randgen.integer_min_sup(0, num_row);
+
+    let mut solvable = false;
+    let mut x = vec![0; num_col as usize];
+    while !solvable {
+        let mut sums = vec![0i64; num_row as usize];
+        for i in 0..num_col as usize {
+            for j in astart[i] as usize..astart[i + 1] as usize {
+                sums[aindex[j] as usize] += (avalue[j] * x[i]) as i64;
+            }
+        }
+        solvable = true;
+        for r in 0..num_row {
+            let val = sums[r as usize].rem_euclid(K as i64);
+            if val != (if r == rhs_row { K as i64 - 1 } else { 0 }) {
+                solvable = false;
+            }
+        }
+        let mut i = 0;
+        while i != x.len() {
+            x[i] += 1;
+            if x[i] != K as HighsInt {
+                break;
+            }
+            x[i] = 0;
+            i += 1;
+        }
+        if i == x.len() {
+            break;
+        }
+    }
+
+    let mut gfk_solve = HighsGFkSolve::default();
+    gfk_solve.from_csc::<K, 1, HighsInt>(&avalue, &aindex, &astart, num_row);
+    gfk_solve.set_rhs::<K, 1, HighsInt>(rhs_row, K as HighsInt - 1, 0);
+    let mut num_reported = 0;
+    gfk_solve.solve::<K, 1>(|_, _| num_reported += 1);
+    assert_eq!(num_reported != 0, solvable);
+}
+
+#[test]
+fn g_fk_solve_solvable() {
+    let mut randgen = HighsRandom::default();
+    for _ in 0..300 {
+        test_g_fk_solvable::<2>(&mut randgen);
+        test_g_fk_solvable::<3>(&mut randgen);
+        test_g_fk_solvable::<7>(&mut randgen);
+    }
+}
