@@ -318,7 +318,9 @@ impl Highs {
     }
 
     pub fn option_change_action(&mut self) -> HighsStatus {
-        // iis_.valid_ / iis_.strategy_ / iis_.clear() once api-checks pushes HighsIis
+        if self.iis_.valid_ && self.options_.iis_strategy != self.iis_.strategy_ {
+            self.iis_.clear();
+        }
         HighsStatus::kOk
     }
 
