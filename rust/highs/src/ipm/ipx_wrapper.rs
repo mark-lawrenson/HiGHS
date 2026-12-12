@@ -1,10 +1,230 @@
 //! Port of `highs/ipm/IpxWrapper.cpp`, `highs/ipm/IpxWrapper.h`.
 
-// Signatures added by api (HighsSolve's solveLp dispatches to them); ipx ports the bodies.
 pub fn solve_lp_ipx(
-    solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
+    s: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
 ) -> crate::lp_data::highs_status::HighsStatus {
-    todo!()
+    use super::ipx::{ipx_internal::Parameters, ipx_status::*, lp_solver::LpSolver};
+    use crate::io::highs_io::{highs_log_user, kHighsLogDevLevelInfo, kHighsLogDevLevelVerbose};
+    use crate::lp_data::{h_const::*, highs_solution::*, highs_status::HighsStatus::*};
+    let options = s.options();
+    let lp = s.lp();
+    let basis = s.basis();
+    let solution = s.solution();
+    basis.valid = false;
+    solution.value_valid = false;
+    solution.dual_valid = false;
+    reset_model_status_and_highs_info(s);
+    let info = s.highs_info();
+    let mut lps = LpSolver::new();
+    lps.set_timer_offset(s.timer().read(0));
+    let mut p = Parameters::default();
+    p.display = (options.output_flag && options.log_to_console) as i32;
+    p.debug = match options.log_dev_level {
+        kHighsLogDevLevelInfo => 2,
+        kHighsLogDevLevelVerbose => 4,
+        _ => 0,
+    };
+    p.highs_logging = true;
+    p.timeless_log = options.timeless_log;
+    p.log_options = &options.log_options;
+    p.dualize = match options.ipx_dualize_strategy {
+        kIpxDualizeStrategyOn => 1,
+        kIpxDualizeStrategyOff => 0,
+        kIpxDualizeStrategyFilippo => -2,
+        _ => -1,
+    };
+    p.ipm_feasibility_tol = options
+        .primal_feasibility_tolerance
+        .min(options.dual_feasibility_tolerance);
+    p.ipm_optimality_tol = options.ipm_optimality_tolerance;
+    p.start_crossover_tol = options.start_crossover_tolerance;
+    if options.kkt_tolerance != kDefaultKktTolerance {
+        p.ipm_feasibility_tol = options.kkt_tolerance;
+        p.ipm_optimality_tol = 0.1 * options.kkt_tolerance;
+        p.start_crossover_tol = 0.1 * options.kkt_tolerance;
+    }
+    p.analyse_basis_data = options.highs_analysis_level & kHighsAnalysisLevelNlaData != 0;
+    p.time_limit = options.time_limit;
+    p.ipm_maxiter = options.ipm_iteration_limit - info.ipm_iteration_count;
+    p.run_crossover = if options.run_centring || options.run_crossover == kHighsOffString {
+        0
+    } else if options.run_crossover == kHighsOnString {
+        1
+    } else {
+        -1
+    };
+    if p.run_crossover == 0 {
+        p.start_crossover_tol = -1.;
+    }
+    p.run_centring = options.run_centring as i32;
+    p.max_centring_steps = options.max_centring_steps;
+    p.centring_ratio_tolerance = options.centring_ratio_tolerance;
+    lps.set_parameters(p);
+    lps.set_callback(s.callback_);
+    let (mut n, mut m, mut offset) = (0, 0, 0.);
+    let (mut obj, mut lb, mut ub, mut ap, mut ai, mut ax, mut rhs, mut types) = (
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
+    fill_in_ipx_data(
+        lp,
+        &mut n,
+        &mut m,
+        &mut offset,
+        &mut obj,
+        &mut lb,
+        &mut ub,
+        &mut ap,
+        &mut ai,
+        &mut ax,
+        &mut rhs,
+        &mut types,
+    );
+    highs_log_user(
+        &options.log_options,
+        HighsLogType::kInfo,
+        &format!(
+            "IPX model has {m} rows, {n} columns and {} nonzeros\n",
+            ap[n as usize]
+        ),
+    );
+    if lps.load_model(n, offset, &obj, &lb, &ub, m, &ap, &ai, &ax, &rhs, &types) != 0 {
+        s.model_status_ = HighsModelStatus::kSolveError;
+        return kError;
+    }
+    let status = lps.solve();
+    let i = lps.get_info();
+    info.ipm_iteration_count += i.iter;
+    info.crossover_iteration_count += i.updates_crossover;
+    info.centring_status = if i.centring_tried == 0 {
+        kCentringStatusNone
+    } else if i.centring_success != 0 {
+        kCentringStatusSuccess
+    } else {
+        kCentringStatusFailed
+    };
+    if !matches!(status, IPX_STATUS_solved | IPX_STATUS_stopped)
+        || [i.status_ipm, i.status_crossover]
+            .iter()
+            .any(|&v| !(IPX_STATUS_not_run..=IPX_STATUS_no_progress).contains(&v))
+    {
+        s.model_status_ = HighsModelStatus::kSolveError;
+        return kError;
+    }
+    let nonvertex = |solution: &mut crate::lp_data::h_struct::HighsSolution| {
+        let (mut x, mut xl, mut xu, mut zl, mut zu) = (
+            vec![0.; n as usize],
+            vec![0.; n as usize],
+            vec![0.; n as usize],
+            vec![0.; n as usize],
+            vec![0.; n as usize],
+        );
+        let (mut slack, mut y) = (vec![0.; m as usize], vec![0.; m as usize]);
+        lps.get_interior_solution(
+            &mut x, &mut xl, &mut xu, &mut slack, &mut y, &mut zl, &mut zu,
+        );
+        ipx_solution_to_highs_solution(
+            options, lp, &rhs, &types, n, m, &x, &slack, &y, &zl, &zu, solution,
+        );
+    };
+    if status == IPX_STATUS_stopped {
+        nonvertex(solution);
+        s.model_status_ = match i.status_crossover {
+            IPX_STATUS_time_limit => HighsModelStatus::kTimeLimit,
+            IPX_STATUS_not_run | IPX_STATUS_user_interrupt => match i.status_ipm {
+                IPX_STATUS_user_interrupt => HighsModelStatus::kInterrupt,
+                IPX_STATUS_time_limit => HighsModelStatus::kTimeLimit,
+                IPX_STATUS_iter_limit => HighsModelStatus::kIterationLimit,
+                IPX_STATUS_no_progress | IPX_STATUS_not_run => HighsModelStatus::kUnknown,
+                _ => return kError,
+            },
+            _ => return kError,
+        };
+        return kWarning;
+    }
+    if matches!(
+        i.status_ipm,
+        IPX_STATUS_primal_infeas | IPX_STATUS_dual_infeas
+    ) {
+        s.model_status_ = if i.status_ipm == IPX_STATUS_primal_infeas {
+            HighsModelStatus::kInfeasible
+        } else {
+            HighsModelStatus::kUnboundedOrInfeasible
+        };
+        nonvertex(solution);
+        return kOk;
+    }
+    if !matches!(i.status_ipm, IPX_STATUS_optimal | IPX_STATUS_imprecise)
+        || !matches!(
+            i.status_crossover,
+            IPX_STATUS_not_run | IPX_STATUS_optimal | IPX_STATUS_imprecise
+        )
+    {
+        return kError;
+    }
+    if i.status_crossover != IPX_STATUS_not_run {
+        let Some(basic) = get_ipx_basic_solution(&lps, n, m) else {
+            return kError;
+        };
+        if ipx_basic_solution_to_highs_basic_solution(
+            &options.log_options,
+            lp,
+            &rhs,
+            &types,
+            &basic,
+            basis,
+            solution,
+        ) != kOk
+        {
+            return kError;
+        }
+    } else {
+        nonvertex(solution);
+    }
+    info.basis_validity = if basis.valid {
+        kBasisValidityValid
+    } else {
+        kBasisValidityInvalid
+    };
+    if i.status_ipm == IPX_STATUS_imprecise || i.status_crossover == IPX_STATUS_imprecise {
+        s.model_status_ = HighsModelStatus::kUnknown;
+        kWarning
+    } else {
+        s.model_status_ = HighsModelStatus::kOptimal;
+        kOk
+    }
+}
+
+pub(crate) fn get_ipx_basic_solution(
+    lps: &super::ipx::lp_solver::LpSolver,
+    n: i32,
+    m: i32,
+) -> Option<super::ipx_solution::IpxSolution> {
+    let mut sol = super::ipx_solution::IpxSolution {
+        num_col: n,
+        num_row: m,
+        ipx_col_value: vec![0.; n as usize],
+        ipx_row_value: vec![0.; m as usize],
+        ipx_col_dual: vec![0.; n as usize],
+        ipx_row_dual: vec![0.; m as usize],
+        ipx_col_status: vec![0; n as usize],
+        ipx_row_status: vec![0; m as usize],
+    };
+    let err = lps.get_basic_solution(
+        &mut sol.ipx_col_value,
+        &mut sol.ipx_row_value,
+        &mut sol.ipx_row_dual,
+        &mut sol.ipx_col_dual,
+        &mut sol.ipx_row_status,
+        &mut sol.ipx_col_status,
+    );
+    (err == 0).then_some(sol)
 }
 
 pub fn fill_in_ipx_data(
