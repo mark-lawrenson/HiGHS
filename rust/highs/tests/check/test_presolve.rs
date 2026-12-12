@@ -14,6 +14,46 @@ use highs::util::highs_int::*;
 
 const dev_run: bool = false;
 
+#[test]
+fn dependent_equations_include_the_right_hand_side() {
+    // The third left side is the sum of the first two. No pair is parallel.
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 4;
+    lp.num_row_ = 3;
+    lp.col_cost_ = vec![1., 0., 0., 0.];
+    lp.col_lower_ = vec![0.; 4];
+    lp.col_upper_ = vec![6.; 4];
+    lp.row_lower_ = vec![10., 25., 35.];
+    lp.row_upper_ = lp.row_lower_.clone();
+    lp.a_matrix_.start_ = vec![0, 3, 6, 9, 12];
+    lp.a_matrix_.index_ = vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2];
+    lp.a_matrix_.value_ = vec![1., 1., 2., 1., 2., 3., 1., 3., 4., 1., 4., 5.];
+
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", false);
+    assert_eq!(highs.pass_model(lp.clone()), HighsStatus::kOk);
+    highs.set_option_value("presolve_rule_off", 1 << kPresolveRuleDependentEquations);
+    assert_eq!(highs.presolve(), HighsStatus::kOk);
+    assert_eq!(highs.get_presolved_lp().num_row_, 3);
+    highs.clear_solver();
+    highs.set_option_value("presolve_rule_off", 0);
+    assert_eq!(highs.presolve(), HighsStatus::kOk);
+    assert_eq!(highs.get_presolved_lp().num_row_, 2);
+    assert_eq!(highs.run(), HighsStatus::kOk);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kOptimal);
+    assert!(highs.get_objective_value().abs() < 1e-8);
+    assert_eq!(highs.get_solution().row_value, [10., 25., 35.]);
+    assert!(highs.get_basis().valid);
+
+    lp.row_lower_[2] = 36.;
+    lp.row_upper_[2] = 36.;
+    assert_eq!(highs.pass_model(lp), HighsStatus::kOk);
+    assert_eq!(highs.presolve(), HighsStatus::kOk);
+    assert_eq!(highs.get_presolved_lp().num_row_, 3);
+    assert_eq!(highs.run(), HighsStatus::kOk);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kInfeasible);
+}
+
 #[cfg(not(feature = "hipo"))]
 fn solvers() -> Vec<&'static str> {
     vec![kHighsChooseString, kPdlpString, kHiPdlpString, kIpxString]
