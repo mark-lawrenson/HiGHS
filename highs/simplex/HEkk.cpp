@@ -2173,6 +2173,32 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
   return weight;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+
+// Dense rows need no gathers. Keep the scalar order of operations and
+// preserve the old weight for both signs of zero, even below the minimum.
+__attribute__((target("avx"))) static HighsInt updateDenseDseWeights(
+    HighsInt num_row, double* weights, const double* column, const double* dse,
+    double pivotal_weight, double kai) {
+  const __m256d pivot = _mm256_set1_pd(pivotal_weight);
+  const __m256d factor = _mm256_set1_pd(kai);
+  const __m256d minimum = _mm256_set1_pd(kMinDualSteepestEdgeWeight);
+  HighsInt i = 0;
+  for (; i <= num_row - 4; i += 4) {
+    const __m256d a = _mm256_loadu_pd(column + i);
+    const __m256d old = _mm256_loadu_pd(weights + i);
+    const __m256d zero = _mm256_cmp_pd(a, _mm256_setzero_pd(), _CMP_EQ_OQ);
+    const __m256d sum = _mm256_add_pd(
+        _mm256_mul_pd(pivot, a), _mm256_mul_pd(factor, _mm256_loadu_pd(dse + i)));
+    const __m256d updated = _mm256_add_pd(old, _mm256_mul_pd(a, sum));
+    const __m256d clamped = _mm256_max_pd(updated, minimum);
+    _mm256_storeu_pd(weights + i, _mm256_blendv_pd(clamped, old, zero));
+  }
+  return i;
+}
+#endif
+
 // Update the DSE weights
 void HEkk::updateDualSteepestEdgeWeights(
     const HighsInt row_out, const HighsInt variable_in, const HVector* column,
@@ -2288,9 +2314,18 @@ void HEkk::updateDualSteepestEdgeWeights(
   HighsInt to_entry;
   const bool use_row_indices =
       simplex_nla_.sparseLoopStyle(column_count, num_row, to_entry);
-  const bool convert_to_scaled_space = !simplex_in_scaled_space_;
+  const bool convert_to_scaled_space =
+      !simplex_in_scaled_space_ && simplex_nla_.scale_;
   double* dual_edge_weight = dual_edge_weight_.data();
-  for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
+  HighsInt iEntry = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (!use_row_indices && !convert_to_scaled_space && !DSE_check &&
+      __builtin_cpu_supports("avx"))
+    iEntry = updateDenseDseWeights(num_row, dual_edge_weight, column_array,
+                                   dual_steepest_edge_array,
+                                   new_pivotal_edge_weight, Kai);
+#endif
+  for (; iEntry < to_entry; iEntry++) {
     const HighsInt iRow = use_row_indices ? variable_index[iEntry] : iEntry;
     double aa_iRow = column_array[iRow];
     if (!aa_iRow) continue;
