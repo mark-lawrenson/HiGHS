@@ -1091,6 +1091,7 @@ impl HPresolve {
         let mut try_probing = !self.mipsolver.is_null();
         let mut try_fm = !self.mipsolver.is_null();
         let mut try_sparsify = !self.may_require_basis_postsolve_;
+        let mut dependent_equations_called = !self.mipsolver.is_null();
         loop {
             checked!(self.fast_presolve_loop(stack));
             if self.num_deleted_rows == self.model().num_row_ || self.num_deleted_cols == self.model().num_col_ {
@@ -1122,15 +1123,7 @@ impl HPresolve {
                 try_sparsify = false;
             }
             if self.allow_rule_[kPresolveRuleParallelRowsAndCols as usize] && parallel_calls < 5 {
-                if self.num_deleted_cols >= self.model().num_col_ / 2
-                    || self.num_deleted_rows >= self.model().num_row_ / 2
-                {
-                    self.shrink_problem(stack);
-                    self.to_csc();
-                    if !self.ok_setup_presolve_data_structures() {
-                        return Result::kOutOfMemory;
-                    }
-                }
+                checked!(self.shrink_if_half_deleted(stack));
                 let before = (self.num_deleted_rows, self.num_deleted_cols);
                 checked!(self.detect_parallel_rows_and_cols(stack));
                 parallel_calls += 1;
@@ -1164,9 +1157,31 @@ impl HPresolve {
                 }
                 checked!(self.fast_presolve_loop(stack));
             }
+            if !dependent_equations_called {
+                checked!(self.shrink_if_half_deleted(stack));
+                let size = self.problem_size();
+                if self.allow_rule_[kPresolveRuleDependentEquations as usize] {
+                    self.remove_dependent_equations(stack);
+                    dependent_equations_called = true;
+                }
+                if self.problem_size_reduction(size) > 0.05 {
+                    continue;
+                }
+            }
             break;
         }
         self.scale_mip(stack)
+    }
+
+    fn shrink_if_half_deleted(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+        if self.num_deleted_cols >= self.model().num_col_ / 2 || self.num_deleted_rows >= self.model().num_row_ / 2 {
+            self.shrink_problem(stack);
+            self.to_csc();
+            if !self.ok_setup_presolve_data_structures() {
+                return Result::kOutOfMemory;
+            }
+        }
+        Result::kOk
     }
 
     fn problem_size(&self) -> (HighsInt, HighsInt) {
