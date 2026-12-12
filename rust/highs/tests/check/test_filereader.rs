@@ -261,6 +261,82 @@ fn handle_blank_space_names() {
 }
 
 #[test]
+fn read_highs_lp_file0() {
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 1;
+    lp.num_row_ = 3;
+    lp.col_cost_ = vec![8.];
+    lp.col_lower_ = vec![0.];
+    lp.col_upper_ = vec![INF];
+    lp.row_lower_ = vec![-21., 31., 43.];
+    lp.row_upper_ = vec![INF; 3];
+    lp.a_matrix_.start_ = vec![0, 3];
+    lp.a_matrix_.index_ = vec![0, 1, 2];
+    lp.a_matrix_.value_ = vec![2., -3., 7.];
+    lp.col_names_ = vec!["col".into()];
+    lp.row_names_ = vec!["row".into(), "55".into(), "9.9".into()];
+    let mut h = quiet();
+    let a = "read-highs-lp-file0-0.lp";
+    let b = "read-highs-lp-file0-1.lp";
+    assert_eq!(h.pass_model(lp), kOk);
+    assert_eq!(h.write_model(a), kOk);
+    assert_eq!(h.read_model(a), kOk);
+    assert_eq!(h.write_model(b), kOk);
+    fs::remove_file(a).unwrap();
+    fs::remove_file(b).unwrap();
+    Highs::reset_thread_scheduler(true);
+}
+#[test]
+fn read_highs_lp_file1() {
+    let mut h = quiet();
+    let file = "read-highs-lp-file1.lp";
+    assert_eq!(h.read_model(&crate::instance("rgn.mps")), kOk);
+    assert_eq!(h.write_model(file), kOk);
+    assert_eq!(h.read_model(file), kOk);
+    fs::remove_file(file).unwrap();
+    Highs::reset_thread_scheduler(true);
+}
+#[test]
+fn lp_duplicate_variable() {
+    let file = "lp-duplicate-variable.lp";
+    fs::write(file,"Minimize\n obj: 2 x + y + z\nSubject To\nr0: 2 x + y - x + 0 z >= 2\nr1: y + x - y >= 1\nEnd\n").unwrap();
+    assert_eq!(quiet().read_model(file), kWarning);
+    fs::remove_file(file).unwrap();
+}
+#[test]
+fn lp_file_format_corrupt_files() {
+    let file = "lp-file-format-corrupt-files.lp";
+    for input in [
+        "min\n obj: x y\nst\n c: x + y >= 1\nend\n",
+        "min\n obj: x + y\nst\n c: x + y >= 1 + 1\nend\n",
+        "min\n obj: x + y\nst\n c: x y >= 1\nend\n",
+        "min\n obj: 2 3 x\nst\n c: x >= 1\nend\n",
+        "min\n obj: x 3\nst\n c: x >= 1\nend\n",
+        "min\n obj: x [ x^2 ] / 2\nst\n c: x >= 1\nend\n",
+        "min\n obj: x + [ x^2 y^2 ] / 2\nst\n c: x + y >= 1\nend\n",
+        "min\n obj: x + [ x^2 2 x * y ] / 2\nst\n c: x + y >= 1\nend\n",
+        "x + y\nmin\n obj: x + y\nst\n c: x + y >= 1\nend\n",
+        "comment\nmin\nend",
+    ] {
+        fs::write(file, input).unwrap();
+        assert_eq!(quiet().read_model(file), kError, "{input}");
+    }
+    for input in [
+        "min\n obj: x + y\nst\n c: x + y >= 1\nend\n",
+        "min\n obj: - x - 2 y + 3\nst\n c: x\n + y >= 1\nend\n",
+        "min\n obj: 2 + 3 x\nst\n c: x >= 1\nend\n",
+        "min\n obj: x + [ x^2 + 2 x * y + y^2 ] / 2\nst\n c: x + y >= 1\nend\n",
+        "min\n obj: [ x^2 ] / 2 + x\nst\n c: x >= 1\n x + y >= 2\nend\n",
+        "\\ comment\nmin\n obj: x + y\nst\n c: x >= 1\nend\n",
+        "\\ comment",
+    ] {
+        fs::write(file, input).unwrap();
+        assert_eq!(quiet().read_model(file), kOk, "{input}");
+    }
+    fs::remove_file(file).unwrap();
+}
+
+#[test]
 fn efficient_add_row() {
     let mut h = quiet();
     assert_eq!(h.read_model(&crate::instance("adlittle.mps")), kOk);
