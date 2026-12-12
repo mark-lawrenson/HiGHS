@@ -2887,11 +2887,167 @@ pub fn is_less_infeasible_dse_candidate(log_options: &HighsLogOptions, lp: &High
 }
 
 pub fn without_semi_variables(lp: &HighsLp, solution: &mut HighsSolution, mip_feasibility_tolerance: f64) -> HighsLp {
-    todo!()
+    use HighsVarType::*;
+    let mut lp = lp.clone();
+    let num_col = lp.num_col_ as usize;
+    let is_semi = |kind| matches!(kind, kSemiContinuous | kSemiInteger);
+    let num_semi = lp.integrality_[..num_col].iter().filter(|&&kind| is_semi(kind)).count() as HighsInt;
+    debug_assert!(num_semi > 0);
+    let matrix = &mut lp.a_matrix_;
+    let start = &mut matrix.start_;
+    let index = &mut matrix.index_;
+    let value = &mut matrix.value_;
+    // Make room for two linking rows at the end of each semi-variable column.
+    let mut new_el = start[num_col] + 2 * num_semi;
+    index.resize(new_el as usize, 0);
+    value.resize(new_el as usize, 0.0);
+    for col in (0..num_col).rev() {
+        let end = start[col + 1];
+        start[col + 1] = new_el;
+        if is_semi(lp.integrality_[col]) {
+            new_el -= 2;
+        }
+        for el in (start[col] as usize..end as usize).rev() {
+            new_el -= 1;
+            index[new_el as usize] = index[el];
+            value[new_el as usize] = value[el];
+        }
+    }
+    debug_assert_eq!(new_el, 0);
+    let mut row = lp.num_row_;
+    for col in 0..num_col {
+        if is_semi(lp.integrality_[col]) {
+            let end = start[col + 1] as usize;
+            index[end - 2] = row;
+            index[end - 1] = row + 1;
+            value[end - 2..end].fill(1.0);
+            row += 2;
+        }
+    }
+    let new_num_nz = start[num_col] + 2 * num_semi;
+    let have_col_names = lp.col_names_.len() == num_col;
+    let have_row_names = lp.row_names_.len() == lp.num_row_ as usize;
+    if solution.value_valid {
+        debug_assert_eq!(solution.row_value.len(), lp.num_row_ as usize);
+        debug_assert_eq!(solution.col_value.len(), num_col);
+        solution.row_value.resize(row as usize, 0.0);
+    }
+    row = lp.num_row_;
+    for col in 0..num_col {
+        if !is_semi(lp.integrality_[col]) {
+            continue;
+        }
+        let lower = lp.col_lower_[col];
+        let upper = lp.col_upper_[col];
+        lp.col_cost_.push(0.0);
+        lp.col_lower_.push(0.0);
+        lp.col_upper_.push(1.0);
+        lp.row_lower_.push(0.0);
+        lp.row_upper_.push(kHighsInf);
+        let semi = (row - lp.num_row_) / 2;
+        if have_col_names {
+            lp.col_names_.push(format!("semi_binary_{semi}"));
+        }
+        if have_row_names {
+            lp.row_names_.push(format!("semi_lb_{semi}"));
+        }
+        index.push(row);
+        value.push(-lower);
+        if solution.value_valid {
+            let prev = solution.col_value[col];
+            if prev <= mip_feasibility_tolerance {
+                solution.col_value[col] = 0.0;
+                solution.col_value.push(0.0);
+            } else {
+                solution.col_value[col] = cpp_max(lower, prev);
+                solution.col_value.push(1.0);
+            }
+            let delta = solution.col_value[col] - prev;
+            if delta != 0.0 {
+                for el in start[col] as usize..start[col + 1] as usize {
+                    solution.row_value[index[el] as usize] += delta * value[el];
+                }
+            }
+            let binary = solution.col_value[lp.col_cost_.len() - 1];
+            solution.row_value[row as usize] = solution.col_value[col] - lower * binary;
+            solution.row_value[row as usize + 1] = solution.col_value[col] - upper * binary;
+        }
+        lp.row_lower_.push(-kHighsInf);
+        lp.row_upper_.push(0.0);
+        if have_row_names {
+            lp.row_names_.push(format!("semi_ub_{semi}"));
+        }
+        index.push(row + 1);
+        value.push(-upper);
+        row += 2;
+        start.push(index.len() as HighsInt);
+        lp.integrality_.push(kInteger);
+        lp.integrality_[col] = if lp.integrality_[col] == kSemiContinuous { kContinuous } else { kInteger };
+        lp.col_lower_[col] = 0.0;
+    }
+    lp.num_col_ += num_semi;
+    lp.num_row_ += 2 * num_semi;
+    debug_assert_eq!(index.len() as HighsInt, new_num_nz);
+    lp.set_matrix_dimensions();
+    lp.mods_.clear();
+    lp
 }
 
 pub fn remove_rows_of_count_one(log_options: &HighsLogOptions, lp: &mut HighsLp) {
-    todo!()
+    let a = &mut lp.a_matrix_;
+    let original_num_nz = a.start_[lp.num_col_ as usize];
+    let original_num_row = lp.num_row_;
+    let (mut start, mut index, mut value) = (vec![], vec![], vec![]);
+    highs_sparse_transpose(lp.num_row_, lp.num_col_, &a.start_, &a.index_, &a.value_, &mut start, &mut index, &mut value);
+    let mut new_row = 0;
+    let mut new_el = 0;
+    for row in 0..lp.num_row_ as usize {
+        let from = start[row] as usize;
+        let to = start[row + 1] as usize;
+        let lower = lp.row_lower_[row];
+        let upper = lp.row_upper_[row];
+        if to - from == 1 {
+            let col = index[from] as usize;
+            let coeff = value[from];
+            debug_assert_ne!(coeff, 0.0);
+            if coeff > 0.0 {
+                if lower > -kHighsInf {
+                    lp.col_lower_[col] = cpp_max(lower / coeff, lp.col_lower_[col]);
+                }
+                if upper < kHighsInf {
+                    lp.col_upper_[col] = cpp_min(upper / coeff, lp.col_upper_[col]);
+                }
+            } else {
+                if lower > -kHighsInf {
+                    lp.col_upper_[col] = cpp_min(lower / coeff, lp.col_upper_[col]);
+                }
+                if upper < kHighsInf {
+                    lp.col_lower_[col] = cpp_max(upper / coeff, lp.col_lower_[col]);
+                }
+            }
+            continue;
+        }
+        lp.row_lower_[new_row] = lower;
+        lp.row_upper_[new_row] = upper;
+        if !lp.row_names_.is_empty() {
+            lp.row_names_[new_row] = lp.row_names_[row].clone();
+        }
+        start[new_row] = new_el as HighsInt;
+        index.copy_within(from..to, new_el);
+        value.copy_within(from..to, new_el);
+        new_el += to - from;
+        new_row += 1;
+    }
+    start[new_row] = new_el as HighsInt;
+    lp.num_row_ = new_row as HighsInt;
+    lp.row_lower_.truncate(new_row);
+    lp.row_upper_.truncate(new_row);
+    lp.row_names_.truncate(new_row);
+    a.start_[0] = 0;
+    highs_sparse_transpose(lp.num_col_, lp.num_row_, &start, &index, &value, &mut a.start_, &mut a.index_, &mut a.value_);
+    let removed = original_num_row - lp.num_row_;
+    debug_assert_eq!(original_num_nz - new_el as HighsInt, removed);
+    highs_log_user(log_options, HighsLogType::kWarning, &format!("Removed {removed} rows of count 1\n"));
 }
 
 /// Get subvectors from data0, data1, data2 and matrix, whose storage is
