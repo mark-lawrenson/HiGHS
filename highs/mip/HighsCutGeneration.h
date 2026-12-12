@@ -51,7 +51,18 @@ class HighsCutGeneration {
   HighsInt rowlen;
   double initialScale;
 
-  std::vector<HighsInt> integerinds;
+  struct CmirInteger {
+    HighsInt index;
+    double value;
+    double solution;
+    double normWeight;
+
+    void accumulate(double aj, double& violation, double& norm) const {
+      violation += aj * solution;
+      norm += (aj * normWeight) * aj;
+    }
+  };
+  std::vector<CmirInteger> integers;
   std::vector<double> deltas;
   std::vector<double> intDownCoef;
   std::vector<double> intFracCoef;
@@ -83,15 +94,16 @@ class HighsCutGeneration {
 
   void removeComplementation();
 
+  bool contributesToNorm(HighsInt index, double aj) const {
+    if (aj > 0 && solval[index] <= feastol) return false;
+    if (aj < 0 && solval[index] >= upper[index] - feastol) return false;
+    return true;
+  }
+
   void updateViolationAndNorm(HighsInt index, double aj, double& violation,
                               double& norm) const {
-    // update violation
     violation += aj * solval[index];
-
-    // update norm
-    if (aj > 0 && solval[index] <= feastol) return;
-    if (aj < 0 && solval[index] >= upper[index] - feastol) return;
-    norm += aj * aj;
+    if (contributesToNorm(index, aj)) norm += aj * aj;
   }
 
   bool tryGenerateCut(std::vector<HighsInt>& inds, std::vector<double>& vals,

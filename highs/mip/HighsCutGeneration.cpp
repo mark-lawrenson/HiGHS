@@ -517,8 +517,6 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
 
   deltas.clear();
   deltas.reserve(rowlen + 3);
-  integerinds.clear();
-  integerinds.reserve(rowlen);
 
   double maxabsdelta = 0.0;
   constexpr double maxCMirScale = 1e6;
@@ -529,8 +527,6 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
 
   for (HighsInt i = 0; i != rowlen; ++i) {
     if (isintegral[i]) {
-      integerinds.push_back(i);
-
       if (upper[i] < 2 * solval[i]) flipComplementation(i);
 
       if (onlyInitialCMIRScale) continue;
@@ -576,46 +572,54 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
 
   deltas.erase(std::remove(deltas.begin(), deltas.end(), 0.0), deltas.end());
 
+  // Positive scaling and MIR rounding can make a coefficient zero but
+  // cannot reverse its sign. Thus the bound test for the norm is the same
+  // at every scale (a zero contributes nothing either way). Only flipping
+  // the column changes its solution value and the bound to test.
+  auto integer = [&](HighsInt j) {
+    return CmirInteger{j, vals[j], solval[j],
+                       contributesToNorm(j, vals[j]) ? 1.0 : 0.0};
+  };
+
   // An integer column at zero with a nonnegative coefficient adds exactly zero
   // to the violation and nothing to the norm at every scale tried below: its
   // rounded coefficient is nonnegative, and updateViolationAndNorm skips the
   // norm of a positive coefficient at zero. Nothing below flips such a column,
   // so it is left out of the sums. The bound on the scaled coefficient keeps
   // fast_floor exact; no scale below exceeds 1 / deltas[0].
-  {
-    const double maxscale = 1.0 / deltas[0];
-    integerinds.erase(
-        std::remove_if(integerinds.begin(), integerinds.end(),
-                       [&](HighsInt j) {
-                         return solval[j] == 0.0 && vals[j] >= 0.0 &&
-                                vals[j] * maxscale < 1e15;
-                       }),
-        integerinds.end());
+  const double maxscale = 1.0 / deltas[0];
+  integers.clear();
+  integers.reserve(rowlen);
+  for (HighsInt j = 0; j != rowlen; ++j) {
+    if (!isintegral[j]) continue;
+    if (solval[j] == 0.0 && vals[j] >= 0.0 && vals[j] * maxscale < 1e15)
+      continue;
+    integers.push_back(integer(j));
   }
 
   double bestdelta = -1;
   double bestefficacy = minEfficacy;
 
-  for (double delta : deltas) {
+  auto tryDelta = [&](double delta) {
     double scale = 1.0 / delta;
     double scalrhs = double(rhs) * scale;
     double downrhs = fast_floor(scalrhs);
 
     double f0 = scalrhs - downrhs;
-    if (f0 < f0min || f0 > f0max) continue;
+    if (f0 < f0min || f0 > f0max) return;
     double oneoveroneminusf0 = 1.0 / (1.0 - f0);
-    if (oneoveroneminusf0 > maxCMirScale) continue;
+    if (oneoveroneminusf0 > maxCMirScale) return;
 
     double contscale = scale * oneoveroneminusf0;
     double sqrnorm = contscale * contscale * continuoussqrnorm;
     double viol = contscale * continuouscontribution - downrhs;
 
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
+    for (const auto& col : integers) {
+      double scalaj = col.value * scale;
       double downaj = fast_floor(scalaj + kHighsTiny);
       double fj = scalaj - downaj;
       double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
+      col.accumulate(aj, viol, sqrnorm);
     }
 
     // TODO: Add some minimum violation check, e.g., 0.001 * feastol?
@@ -624,40 +628,14 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
       bestdelta = delta;
       bestefficacy = efficacy;
     }
-  }
+  };
 
+  for (double delta : deltas) tryDelta(delta);
   if (bestdelta == -1) return false;
 
   /* try if multiplying best delta by 2 4 or 8 gives a better efficacy */
-  for (HighsInt k = 1; !onlyInitialCMIRScale && k <= 3; ++k) {
-    double delta = bestdelta * (1 << k);
-    double scale = 1.0 / delta;
-    double scalrhs = double(rhs) * scale;
-    double downrhs = fast_floor(scalrhs);
-    double f0 = scalrhs - downrhs;
-    if (f0 < f0min || f0 > f0max) continue;
-
-    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
-    if (oneoveroneminusf0 > maxCMirScale) continue;
-
-    double contscale = scale * oneoveroneminusf0;
-    double sqrnorm = contscale * contscale * continuoussqrnorm;
-    double viol = contscale * continuouscontribution - downrhs;
-
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
-    }
-
-    double efficacy = viol / sqrt(sqrnorm);
-    if (efficacy > bestefficacy) {
-      bestdelta = delta;
-      bestefficacy = efficacy;
-    }
-  }
+  for (HighsInt k = 1; !onlyInitialCMIRScale && k <= 3; ++k)
+    tryDelta(bestdelta * (1 << k));
 
   assert(bestdelta != -1);
 
@@ -666,24 +644,30 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   // and their fractional parts are computed once and updated only for the
   // flipped column.
   const double bestscale = 1.0 / bestdelta;
-  const size_t numIntegers = integerinds.size();
+  const size_t numIntegers = integers.size();
   intDownCoef.resize(numIntegers);
   intFracCoef.resize(numIntegers);
   auto scaleIntegerCoef = [&](size_t p) {
-    double scalaj = vals[integerinds[p]] * bestscale;
+    double scalaj = integers[p].value * bestscale;
     double downaj = fast_floor(scalaj + kHighsTiny);
     intDownCoef[p] = downaj;
     intFracCoef[p] = scalaj - downaj;
   };
   for (size_t p = 0; p != numIntegers; ++p) scaleIntegerCoef(p);
 
+  auto flipInteger = [&](size_t p) {
+    HighsInt j = integers[p].index;
+    flipComplementation(j);
+    integers[p] = integer(j);
+    scaleIntegerCoef(p);
+  };
+
   for (size_t pk = 0; pk != numIntegers; ++pk) {
-    HighsInt k = integerinds[pk];
+    HighsInt k = integers[pk].index;
     if (upper[k] == kHighsInf) continue;
     if (solval[k] <= feastol) continue;
 
-    flipComplementation(k);
-    scaleIntegerCoef(pk);
+    flipInteger(pk);
 
     double delta = bestdelta;
     double scale = 1.0 / delta;
@@ -692,15 +676,13 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
 
     double f0 = scalrhs - downrhs;
     if (f0 < f0min || f0 > f0max) {
-      flipComplementation(k);
-      scaleIntegerCoef(pk);
+      flipInteger(pk);
       continue;
     }
 
     double oneoveroneminusf0 = 1.0 / (1.0 - f0);
     if (oneoveroneminusf0 > maxCMirScale) {
-      flipComplementation(k);
-      scaleIntegerCoef(pk);
+      flipInteger(pk);
       continue;
     }
 
@@ -711,15 +693,14 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     for (size_t p = 0; p != numIntegers; ++p) {
       double aj = intDownCoef[p] +
                   std::max(0.0, (intFracCoef[p] - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(integerinds[p], aj, viol, sqrnorm);
+      integers[p].accumulate(aj, viol, sqrnorm);
     }
 
     double efficacy = viol / sqrt(sqrnorm);
     if (efficacy > bestefficacy) {
       bestefficacy = efficacy;
     } else {
-      flipComplementation(k);
-      scaleIntegerCoef(pk);
+      flipInteger(pk);
     }
   }
 
