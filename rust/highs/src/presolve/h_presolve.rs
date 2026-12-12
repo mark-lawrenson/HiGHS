@@ -34,6 +34,7 @@ macro_rules! checked {
         }
     };
 }
+pub(super) use checked;
 
 #[derive(Default)]
 pub struct HPresolve {
@@ -41,7 +42,7 @@ pub struct HPresolve {
     pub(super) model: *mut HighsLp,
     pub(super) options: *const HighsOptions,
     timer: *mut HighsTimer,
-    mipsolver: *mut HighsMipSolver,
+    pub(super) mipsolver: *mut HighsMipSolver,
     pub presolve_clique_table: HPresolveCliqueTable,
     pub analysis_: HPresolveAnalysis,
     pub primal_feastol: f64,
@@ -1010,23 +1011,36 @@ impl HPresolve {
         }
         checked!(self.check_limits(stack));
         let mut parallel_calls = 0;
+        let mut try_sparsify = !self.may_require_basis_postsolve_;
         loop {
             checked!(self.fast_presolve_loop(stack));
             if self.num_deleted_rows == self.model().num_row_ || self.num_deleted_cols == self.model().num_col_ {
                 break;
             }
             let before = self.num_deleted_cols;
+            let before_rows = self.num_deleted_rows;
             if self.allow_rule_[kPresolveRuleAggregator as usize] {
                 checked!(self.aggregator(stack));
-                if self.num_deleted_cols != before {
+                let rows =
+                    100. * (self.num_deleted_rows - before_rows) as f64 / (self.model().num_row_ - before_rows) as f64;
+                let cols = 100. * (self.num_deleted_cols - before) as f64 / (self.model().num_col_ - before) as f64;
+                if rows.max(cols) > 0.05 {
                     continue;
                 }
+            }
+            if try_sparsify && self.allow_rule_[kPresolveRuleSparsify as usize] {
+                let nz = self.a_value.len() - self.freeslots.len();
+                checked!(self.sparsify(stack));
+                if self.a_value.len() - self.freeslots.len() < nz {
+                    checked!(self.fast_presolve_loop(stack));
+                }
+                try_sparsify = false;
             }
             if self.allow_rule_[kPresolveRuleParallelRowsAndCols as usize] && parallel_calls < 5 {
                 checked!(self.detect_parallel_rows_and_cols(stack));
                 parallel_calls += 1;
             }
-            if self.num_deleted_cols == before {
+            if self.num_deleted_cols == before && self.num_deleted_rows == before_rows {
                 break;
             }
         }
@@ -1046,6 +1060,23 @@ impl HPresolve {
         Result::kOk
     }
 
+    pub(super) fn remove_doubleton_equations(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut from = Unbounded;
+        while let Some(&key) = self.equations.range((from, Unbounded)).next() {
+            if key.0 > 2 {
+                break;
+            }
+            checked!(self.row_presolve(stack, key.1));
+            from = if self.row_deleted[key.1] {
+                Unbounded
+            } else {
+                Excluded(key)
+            };
+        }
+        Result::kOk
+    }
+
     fn fast_presolve_loop(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         loop {
             let old_m = self.model().num_row_ - self.num_deleted_rows;
@@ -1059,19 +1090,7 @@ impl HPresolve {
                 checked!(self.row_presolve(stack, r));
                 self.changed_row_flag[r] = self.row_deleted[r];
             }
-            use std::ops::Bound::{Excluded, Unbounded};
-            let mut from = Unbounded;
-            while let Some(&key) = self.equations.range((from, Unbounded)).next() {
-                if key.0 > 2 {
-                    break;
-                }
-                checked!(self.row_presolve(stack, key.1));
-                from = if self.row_deleted[key.1] {
-                    Unbounded
-                } else {
-                    Excluded(key)
-                };
-            }
+            checked!(self.remove_doubleton_equations(stack));
             let mut i = 0;
             while i < self.singleton_columns.len() {
                 let c = self.singleton_columns[i] as usize;
