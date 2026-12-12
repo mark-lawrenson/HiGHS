@@ -1037,6 +1037,7 @@ HighsStatus HEkk::solve(const bool force_phase2) {
   if (model_status_ == HighsModelStatus::kOptimal)
     return returnFromEkkSolve(HighsStatus::kOk);
 
+  initialisePartitionedRowwiseMatrix();
   HighsStatus return_status = HighsStatus::kOk;
   HighsStatus call_status;
   std::string algorithm_name;
@@ -1623,7 +1624,6 @@ void HEkk::initialiseForSolve() {
 
   updateSimplexOptions();
   initialiseSimplexLpRandomVectors();
-  initialisePartitionedRowwiseMatrix();  // Timed
   allocateWorkAndBaseArrays();
   initialiseCost(SimplexAlgorithm::kPrimal, kSolvePhaseUnknown, false);
   initialiseBound(SimplexAlgorithm::kPrimal, kSolvePhaseUnknown, false);
@@ -2362,8 +2362,8 @@ void HEkk::resetSyntheticClock() {
 void HEkk::initialisePartitionedRowwiseMatrix() {
   if (status_.has_ar_matrix) return;
   analysis_.simplexTimerStart(matrixSetupClock);
-  ar_matrix_.createRowwisePartitioned(lp_.a_matrix_,
-                                      basis_.nonbasicFlag_.data());
+  ar_matrix_.createRowwisePartitioned(lp_.a_matrix_, basis_.nonbasicFlag_.data(),
+                                      partition_workspace_);
   ar_matrix_.name_ = "partitioned row-wise constraint";
   // The partitioned row-wise matrix is generated from an accepted
   // constraint matrix, so it is OK so long as it's been constructed

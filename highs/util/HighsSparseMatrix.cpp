@@ -1285,6 +1285,13 @@ void HighsSparseMatrix::productTransposeQuad(
 
 void HighsSparseMatrix::createRowwisePartitioned(
     const HighsSparseMatrix& matrix, const int8_t* in_partition) {
+  PartitionWorkspace work;
+  createRowwisePartitioned(matrix, in_partition, work);
+}
+
+void HighsSparseMatrix::createRowwisePartitioned(
+    const HighsSparseMatrix& matrix, const int8_t* in_partition,
+    PartitionWorkspace& work) {
   assert(matrix.formatOk());
   assert(matrix.isColwise());
   assert(this->formatOk());
@@ -1301,54 +1308,40 @@ void HighsSparseMatrix::createRowwisePartitioned(
   vector<HighsInt>& ar_index = this->index_;
   vector<double>& ar_value = this->value_;
 
-  // Use ar_p_end and ar_end to compute lengths, which are then transformed into
-  // the p_ends and ends of the inserted entries
-  std::vector<HighsInt> ar_end;
-  ar_start.resize(num_row + 1);
-  ar_p_end.assign(num_row, 0);
-  ar_end.assign(num_row, 0);
-  // Count the nonzeros of nonbasic and basic columns in each row
-  for (HighsInt iCol = 0; iCol < num_col; iCol++) {
-    if (all_in_partition || in_partition[iCol]) {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        ar_p_end[iRow]++;
-      }
-    } else {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        ar_end[iRow]++;
-      }
-    }
+  // Row lengths depend only on the active row indices, even if column
+  // boundaries, scaling or the basis changed since the last solve.
+  if (work.row_start.size() != size_t(num_row) + 1 ||
+      work.row_index.size() != size_t(num_nz) ||
+      !std::equal(work.row_index.begin(), work.row_index.end(), a_index.begin())) {
+    work.row_index.assign(a_index.begin(), a_index.begin() + num_nz);
+    work.row_start.assign(num_row + 1, 0);
+    for (HighsInt row : work.row_index) work.row_start[row + 1]++;
+    for (HighsInt row = 0; row < num_row; row++)
+      work.row_start[row + 1] += work.row_start[row];
   }
-  // Compute the starts and turn the lengths into ends
-  ar_start[0] = 0;
-  for (HighsInt iRow = 0; iRow < num_row; iRow++)
-    ar_start[iRow + 1] = ar_start[iRow] + ar_p_end[iRow] + ar_end[iRow];
-  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
-    ar_end[iRow] = ar_start[iRow] + ar_p_end[iRow];
-    ar_p_end[iRow] = ar_start[iRow];
-  }
-  // Insert the entries
+
+  // Use the starts as insertion cursors. Defer basic columns in column
+  // order so both parts of every row are sorted without counting separately.
+  ar_start = work.row_start;
   ar_index.resize(num_nz);
   ar_value.resize(num_nz);
-  for (HighsInt iCol = 0; iCol < num_col; iCol++) {
-    if (all_in_partition || in_partition[iCol]) {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        HighsInt iToEl = ar_p_end[iRow]++;
-        ar_index[iToEl] = iCol;
-        ar_value[iToEl] = a_value[iEl];
-      }
-    } else {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        HighsInt iToEl = ar_end[iRow]++;
-        ar_index[iToEl] = iCol;
-        ar_value[iToEl] = a_value[iEl];
-      }
+  auto insert = [&](HighsInt col) {
+    for (HighsInt i = a_start[col]; i < a_start[col + 1]; i++) {
+      const HighsInt pos = ar_start[a_index[i]]++;
+      ar_index[pos] = col;
+      ar_value[pos] = a_value[i];
     }
+  };
+  work.basic.clear();
+  for (HighsInt col = 0; col < num_col; col++) {
+    if (all_in_partition || in_partition[col])
+      insert(col);
+    else
+      work.basic.push_back(col);
   }
+  ar_p_end.assign(ar_start.begin(), ar_start.begin() + num_row);
+  for (HighsInt col : work.basic) insert(col);
+  ar_start = work.row_start;
   this->format_ = MatrixFormat::kRowwisePartitioned;
   this->num_col_ = num_col;
   this->num_row_ = num_row;

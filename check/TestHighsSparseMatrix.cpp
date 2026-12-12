@@ -14,6 +14,38 @@ bool infNormDiffOk(const std::vector<double> x0, const std::vector<double> x1) {
   return norm_diff < 1e-12;
 }
 
+TEST_CASE("Repartition-rows", "[highs_sparse_matrix]") {
+  HighsSparseMatrix a, rows;
+  HighsSparseMatrix::PartitionWorkspace work;
+  a.num_col_ = 4;
+  a.num_row_ = 3;
+  a.start_ = {0, 1, 3, 4, 5};
+  a.index_ = {0, 0, 2, 0, 0};
+  a.value_ = {1, 2, 3, 4, 5};
+  const int8_t flags[] = {0, 1, 0, 1};
+  rows.createRowwisePartitioned(a, flags, work);
+  REQUIRE(rows.start_ == std::vector<HighsInt>{0, 4, 4, 5});
+  REQUIRE(rows.p_end_ == std::vector<HighsInt>{2, 4, 5});
+  REQUIRE(rows.index_ == std::vector<HighsInt>{1, 3, 0, 2, 1});
+  REQUIRE(rows.value_ == std::vector<double>{2, 5, 1, 4, 3});
+
+  // Same row counts, different columns, values and partition.
+  a.start_[2] = 2;
+  a.value_[2] = -3;
+  rows.createRowwisePartitioned(a, nullptr, work);
+  REQUIRE(rows.p_end_ == std::vector<HighsInt>{4, 4, 5});
+  REQUIRE(rows.index_ == std::vector<HighsInt>{0, 1, 2, 3, 2});
+  REQUIRE(rows.value_ == std::vector<double>{1, 2, 4, 5, -3});
+
+  // Same dimensions and nonzero count, different row counts.
+  a.index_[4] = 1;
+  rows.createRowwisePartitioned(a, flags, work);
+  REQUIRE(rows.start_ == std::vector<HighsInt>{0, 3, 4, 5});
+  REQUIRE(rows.p_end_ == std::vector<HighsInt>{1, 4, 4});
+  REQUIRE(rows.index_ == std::vector<HighsInt>{1, 0, 2, 3, 2});
+  REQUIRE(rows.value_ == std::vector<double>{2, 1, 4, 5, -3});
+}
+
 // No commas in test case name.
 TEST_CASE("Sparse-matrix-products", "[highs_sparse_matrix]") {
   Highs highs;

@@ -131,8 +131,16 @@ class HighsSparseMatrix {
       const HVector& x, const HighsInt debug_report = kDebugReportOff) const;
   // Methods for PRICE, including the creation and updating of the
   // partitioned row-wise matrix
+  struct PartitionWorkspace {
+    std::vector<HighsInt> row_index;
+    std::vector<HighsInt> row_start;
+    std::vector<HighsInt> basic;
+  };
   void createRowwisePartitioned(const HighsSparseMatrix& matrix,
                                 const int8_t* in_partition = NULL);
+  void createRowwisePartitioned(const HighsSparseMatrix& matrix,
+                                const int8_t* in_partition,
+                                PartitionWorkspace& work);
   bool debugPartitionOk(const int8_t* in_partition) const;
   void priceByColumn(const bool quad_precision, HVector& result,
                      const HVector& column,

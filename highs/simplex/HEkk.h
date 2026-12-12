@@ -203,6 +203,7 @@ class HEkk {
 
   bool simplex_in_scaled_space_;
   HighsSparseMatrix ar_matrix_;
+  HighsSparseMatrix::PartitionWorkspace partition_workspace_;
   HighsSparseMatrix scaled_a_matrix_;
   HSimplexNla simplex_nla_;
 
