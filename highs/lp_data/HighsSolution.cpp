@@ -10,6 +10,7 @@
  */
 #include "lp_data/HighsSolution.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,41 @@ void getLpKktFailures(const HighsOptions& options, const HighsLp& lp,
     getPrimalDualGlpsolErrors(options, lp, lp.col_cost_, solution,
                               *primal_dual_errors);
   }
+}
+
+static HighsCDouble dualObjectiveOffset(const double* gradient, const HighsLp& lp,
+                                       const HighsSolution& solution);
+
+// Both measures use the same bound, including the upper bound at a tie.
+static void accumulateDualMeasures(const HighsLp& lp,
+                                   const HighsSolution& solution,
+                                   HighsCDouble* objective, double tolerance,
+                                   HighsInt* num, double* maximum) {
+  if (num) {
+    *num = 0;
+    *maximum = 0;
+  }
+  auto accumulate = [&](HighsInt size, const vector<double>& lower,
+                        const vector<double>& upper, const vector<double>& value,
+                        const vector<double>& dual) {
+    for (HighsInt i = 0; i < size; i++) {
+      const bool free = lower[i] <= -kHighsInf && upper[i] >= kHighsInf;
+      const double bound = free ? 1 : (value[i] < (lower[i] + upper[i]) * 0.5
+                                           ? lower[i]
+                                           : upper[i]);
+      if (num) {
+        const double residual = free ? 1 : std::fabs(bound - value[i]);
+        const double violation = residual * std::fabs(dual[i]);
+        if (violation > tolerance) (*num)++;
+        *maximum = std::max(violation, *maximum);
+      }
+      if (objective) *objective += HighsCDouble(bound) * dual[i];
+    }
+  };
+  accumulate(lp.num_col_, lp.col_lower_, lp.col_upper_, solution.col_value,
+             solution.col_dual);
+  accumulate(lp.num_row_, lp.row_lower_, lp.row_upper_, solution.row_value,
+             solution.row_dual);
 }
 
 // Inner method
@@ -165,8 +201,7 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
 
   // Invalidate all the KKT measures
   highs_info.invalidateKkt();
-
-  std::vector<double> effective_costs = getEffectiveCosts(lp, options);
+  assert(lp.a_matrix_.isColwise());
 
   if (have_primal_solution) {
     // There's a primal solution, so check its size and initialise the
@@ -207,6 +242,14 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
   }
   // Without a primal solution, nothing can be done!
   if (!have_primal_solution) return;
+
+  // Only a free column singleton can start a cost substitution.
+  std::vector<double> substituted_costs;
+  if (std::find(lp.col_lower_.begin(), lp.col_lower_.end(), -kHighsInf) !=
+      lp.col_lower_.end())
+    substituted_costs = getEffectiveCosts(lp, options);
+  const auto& effective_costs =
+      substituted_costs.empty() ? lp.col_cost_ : substituted_costs;
 
   // Possibly compute Ax and A^Ty (to form A^Ty-c) as residual check
   // for solution.row_value and -solution.col_dual
@@ -480,14 +523,6 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
       max_relative_col_dual_infeasibility, max_relative_row_dual_infeasibility);
 
   if (have_dual_solution) {
-    // Determine the sum of complementarity violations
-    const bool have_values = getComplementarityViolations(
-        lp, solution, optimality_tolerance, num_complementarity_violation,
-        max_complementarity_violation);
-    assert(have_values);
-  }
-
-  if (have_dual_solution) {
     // Determine the primal-dual objective error
     //
     // IPX computes pdgap = (pobj-dobj) / (1.0 +
@@ -504,10 +539,11 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
     // gradient data if this is necessary
     const double* gradient_p = is_qp ? gradient.data() : nullptr;
     const double primal_objective_value = highs_info.objective_function_value;
-    double dual_objective_value;
-    bool dual_objective_status = computeDualObjectiveValue(
-        gradient_p, lp, solution, dual_objective_value);
-    assert(dual_objective_status);
+    HighsCDouble objective = dualObjectiveOffset(gradient_p, lp, solution);
+    accumulateDualMeasures(lp, solution, &objective, optimality_tolerance,
+                           &num_complementarity_violation,
+                           &max_complementarity_violation);
+    const double dual_objective_value = double(objective);
     const double abs_objective_difference =
         std::fabs(primal_objective_value - dual_objective_value);
     primal_dual_objective_error = abs_objective_difference;
@@ -1128,33 +1164,9 @@ bool getComplementarityViolations(const HighsLp& lp,
   max_complementarity_violation = kHighsIllegalComplementarityViolation;
   if (!solution.dual_valid) return false;
 
-  num_complementarity_violation = 0;
-  max_complementarity_violation = 0;
-  double primal_residual = 0;
-  for (HighsInt iVar = 0; iVar < lp.num_col_ + lp.num_row_; iVar++) {
-    const bool is_col = iVar < lp.num_col_;
-    const HighsInt iRow = iVar - lp.num_col_;
-    const double primal =
-        is_col ? solution.col_value[iVar] : solution.row_value[iRow];
-    const double dual =
-        is_col ? solution.col_dual[iVar] : solution.row_dual[iRow];
-    const double lower = is_col ? lp.col_lower_[iVar] : lp.row_lower_[iRow];
-    const double upper = is_col ? lp.col_upper_[iVar] : lp.row_upper_[iRow];
-    if (lower <= -kHighsInf && upper >= kHighsInf) {
-      // Free
-      primal_residual = 1;
-    } else {
-      const double mid = (lower + upper) * 0.5;
-      primal_residual =
-          primal < mid ? std::fabs(lower - primal) : std::fabs(upper - primal);
-    }
-    const double dual_residual = std::fabs(dual);
-    const double complementarity_violation = primal_residual * dual_residual;
-    if (complementarity_violation > optimality_tolerance)
-      num_complementarity_violation++;
-    max_complementarity_violation =
-        std::max(complementarity_violation, max_complementarity_violation);
-  }
+  accumulateDualMeasures(lp, solution, nullptr, optimality_tolerance,
+                         &num_complementarity_violation,
+                         &max_complementarity_violation);
   return true;
 }
 
@@ -1474,6 +1486,14 @@ bool computeDualObjectiveValue(const double* gradient, const HighsLp& lp,
                                double& dual_objective_value) {
   dual_objective_value = 0;
   if (!solution.dual_valid) return false;
+  HighsCDouble objective = dualObjectiveOffset(gradient, lp, solution);
+  accumulateDualMeasures(lp, solution, &objective, 0, nullptr, nullptr);
+  dual_objective_value = double(objective);
+  return true;
+}
+
+static HighsCDouble dualObjectiveOffset(const double* gradient, const HighsLp& lp,
+                                       const HighsSolution& solution) {
   // #2184 Make sure that the solution corresponds to this LP
   assert(solution.col_value.size() == static_cast<size_t>(lp.num_col_));
   assert(solution.col_dual.size() == static_cast<size_t>(lp.num_col_));
@@ -1494,27 +1514,7 @@ bool computeDualObjectiveValue(const double* gradient, const HighsLp& lp,
     }
     extended_dual_objective_value += 0.5 * extended_quad_value;
   }
-  double bound = 0;
-  for (HighsInt iVar = 0; iVar < lp.num_col_ + lp.num_row_; iVar++) {
-    const bool is_col = iVar < lp.num_col_;
-    const HighsInt iRow = iVar - lp.num_col_;
-    const double primal =
-        is_col ? solution.col_value[iVar] : solution.row_value[iRow];
-    const double dual =
-        is_col ? solution.col_dual[iVar] : solution.row_dual[iRow];
-    const double lower = is_col ? lp.col_lower_[iVar] : lp.row_lower_[iRow];
-    const double upper = is_col ? lp.col_upper_[iVar] : lp.row_upper_[iRow];
-    if (lower <= -kHighsInf && upper >= kHighsInf) {
-      // Free
-      bound = 1;
-    } else {
-      const double mid = (lower + upper) * 0.5;
-      bound = primal < mid ? lower : upper;
-    }
-    extended_dual_objective_value += HighsCDouble(bound) * dual;
-  }
-  dual_objective_value = double(extended_dual_objective_value);
-  return true;
+  return extended_dual_objective_value;
 }
 
 void HighsError::print(const std::string& message) {
