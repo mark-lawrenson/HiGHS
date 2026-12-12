@@ -1142,8 +1142,116 @@ pub fn get_primal_dual_glpsol_errors(
     solution: &HighsSolution,
     primal_dual_errors: &mut HighsPrimalDualErrors,
 ) {
-    let _ = (options, lp, gradient, solution, primal_dual_errors);
-    todo!()
+    let errors = primal_dual_errors;
+    let primal = &mut errors.glpsol_max_primal_infeasibility;
+    let dual = &mut errors.glpsol_max_dual_infeasibility;
+    primal.invalidate();
+    dual.invalidate();
+    let nc = lp.num_col_ as usize;
+    let nr = lp.num_row_ as usize;
+    debug_assert!(solution.value_valid || !solution.dual_valid);
+    if solution.value_valid {
+        debug_assert!(solution.col_value.len() >= nc && solution.row_value.len() >= nr);
+        primal.reset();
+        errors.glpsol_num_primal_residual_errors = 0;
+        errors.glpsol_max_primal_residual.reset();
+    } else {
+        errors.glpsol_num_primal_residual_errors = kHighsIllegalResidualCount;
+        errors.glpsol_max_primal_residual.invalidate();
+    }
+    if solution.dual_valid {
+        debug_assert!(solution.col_dual.len() >= nc && solution.row_dual.len() >= nr);
+        dual.reset();
+        errors.glpsol_num_dual_residual_errors = 0;
+        errors.glpsol_max_dual_residual.reset();
+    } else {
+        errors.glpsol_num_dual_residual_errors = kHighsIllegalResidualCount;
+        errors.glpsol_max_dual_residual.invalidate();
+    }
+    if !solution.value_valid {
+        return;
+    }
+    // The C++ accumulates these sums but never reduces them to residuals.
+    let mut primal_positive_sum = vec![0.0; nr];
+    let mut primal_negative_sum = vec![0.0; nr];
+    let mut dual_positive_sum = vec![0.0; if solution.dual_valid { nc } else { 0 }];
+    let mut dual_negative_sum = vec![0.0; dual_positive_sum.len()];
+    let mut dual_value = 0.0;
+    for i in 0..nc + nr {
+        let (lower, upper, value, integrality) = if i < nc {
+            if solution.dual_valid {
+                dual_value = solution.col_dual[i];
+            }
+            let kind = if lp.integrality_.is_empty() { HighsVarType::kContinuous } else { lp.integrality_[i] };
+            (lp.col_lower_[i], lp.col_upper_[i], solution.col_value[i], kind)
+        } else {
+            let row = i - nc;
+            if solution.dual_valid {
+                dual_value = solution.row_dual[row];
+            }
+            (lp.row_lower_[row], lp.row_upper_[row], solution.row_value[row], HighsVarType::kContinuous)
+        };
+        dual_value *= lp.sense_ as HighsInt as f64;
+        let (mut p, mut d, mut semi, mut at, mut mid) = (0.0, 0.0, 0.0, 0, 0);
+        get_variable_kkt_failures(
+            options.primal_feasibility_tolerance, options.dual_feasibility_tolerance, options.mip_feasibility_tolerance,
+            lower, upper, value, dual_value, integrality, &mut p, &mut d, &mut semi, &mut at, &mut mid, -1,
+        );
+        if p < semi {
+            p = semi;
+        }
+        let relative = if mid == kHighsSolutionLo {
+            p / (1.0 + lower.abs())
+        } else if mid == kHighsSolutionUp {
+            p / (1.0 + upper.abs())
+        } else if lower > -kHighsInf {
+            p / (1.0 + lower.abs())
+        } else {
+            0.0
+        };
+        if primal.absolute_value < p {
+            primal.absolute_value = p;
+            primal.absolute_index = i as HighsInt;
+        }
+        if primal.relative_value < relative {
+            primal.relative_value = relative;
+            primal.relative_index = i as HighsInt;
+        }
+        if solution.dual_valid && dual.absolute_value < d {
+            dual.absolute_value = d;
+            dual.absolute_index = i as HighsInt;
+        }
+        if i >= nc {
+            continue;
+        }
+        if solution.dual_valid {
+            if gradient[i] > 0.0 {
+                dual_positive_sum[i] = gradient[i];
+            } else {
+                dual_negative_sum[i] = -gradient[i];
+            }
+        }
+        let a = &lp.a_matrix_;
+        for el in a.start_[i] as usize..a.start_[i + 1] as usize {
+            let row = a.index_[el] as usize;
+            let term = value * a.value_[el];
+            if term > 0.0 {
+                primal_positive_sum[row] += term;
+            } else {
+                primal_negative_sum[row] -= term;
+            }
+            if solution.dual_valid {
+                let term = -solution.row_dual[row] * a.value_[el];
+                if term > 0.0 {
+                    dual_positive_sum[i] += term;
+                } else {
+                    dual_negative_sum[i] -= term;
+                }
+            }
+        }
+    }
+    dual.relative_value = dual.absolute_value;
+    dual.relative_index = dual.absolute_index;
 }
 
 pub fn get_primal_dual_basis_errors(
