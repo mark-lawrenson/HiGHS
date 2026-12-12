@@ -101,11 +101,13 @@ static HighsInt reachedPivots(const HighsInt num_row, const HighsInt* h_lookup,
   return tail;
 }
 
+template <bool pivot_edges = false>
 static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
                        const HighsInt* h_pivot_index,
                        const double* h_pivot_value, const HighsInt* h_start,
                        const HighsInt* h_end, const HighsInt* h_index,
-                       const double* h_value, HVector* rhs) {
+                       const double* h_value, HVector* rhs,
+                       const HighsInt* h_pivot = nullptr) {
   HighsInt rhs_count = rhs->count;
   HighsInt* rhs_index = rhs->index.data();
   double* rhs_array = rhs->array.data();
@@ -121,30 +123,31 @@ static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
   HighsInt count_pivot = 0;
   HighsInt count_entry = 0;
 
-  // Pivots are marked by their row, which h_lookup maps one to one to
-  // pivots (h_pivot_index[h_lookup[row]] == row), so that h_lookup is
-  // read once for each pivot reached rather than for each entry.
+  // L's row-wise copy is immutable between builds. For BTRAN its edges
+  // already name pivots, so only roots need a lookup. Otherwise mark by
+  // row and look up each reached pivot once. In either case h_index still
+  // names rows for the numerical solve.
   for (HighsInt i = 0; i < rhs_count; i++) {
-    // Skip touched index
-    const HighsInt i_row = rhs_index[i];
-    if (list_mark[i_row]) continue;
+    const HighsInt root = pivot_edges ? h_lookup[rhs_index[i]] : rhs_index[i];
+    if (list_mark[root]) continue;
 
-    HighsInt Hi = h_lookup[i_row];  // H matrix pivot index
-    HighsInt Hk = h_start[Hi];      // H matrix non zero position
-    HighsInt n_stack = -1;          // Usage of the stack (-1 not used)
+    HighsInt Hi = pivot_edges ? root : h_lookup[root];
+    HighsInt Hk = h_start[Hi];  // H matrix non zero position
+    HighsInt n_stack = -1;      // Usage of the stack (-1 not used)
 
-    list_mark[i_row] = true;  // Mark this as touched
+    list_mark[root] = true;
 
     for (;;) {
       HighsInt end = h_end[Hi];
       while (Hk < end) {
-        const HighsInt sub_row = h_index[Hk++];
-        if (list_mark[sub_row]) continue;
-        list_mark[sub_row] = true;  // Mark as touched
-        const HighsInt Hi_sub = h_lookup[sub_row];
+        const HighsInt child = (pivot_edges ? h_pivot : h_index)[Hk++];
+        if (list_mark[child]) continue;
+        list_mark[child] = true;
+        const HighsInt Hi_sub = pivot_edges ? child : h_lookup[child];
         const HighsInt sub_start = h_start[Hi_sub];
         const HighsInt sub_end = h_end[Hi_sub];
-        if (Hi_sub >= h_size) {
+        // Only updates to U can introduce pivots beyond h_size.
+        if (!pivot_edges && Hi_sub >= h_size) {
           count_pivot++;
           count_entry += sub_end - sub_start;
         }
@@ -175,7 +178,7 @@ static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
     for (HighsInt iList = list_count - 1; iList >= 0; iList--) {
       HighsInt i = list_index[iList];
       HighsInt pivotRow = h_pivot_index[i];
-      list_mark[pivotRow] = false;
+      list_mark[pivot_edges ? i : pivotRow] = false;
       double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
         rhs_index[rhs_count++] = pivotRow;
@@ -1666,6 +1669,7 @@ void HFactor::buildFinish() {
   // LR space
   HighsInt LcountX = l_index.size();
   lr_index.resize(LcountX);
+  lr_pivot.resize(LcountX);
   lr_value.resize(LcountX);
 
   // LR pointer
@@ -1684,6 +1688,7 @@ void HFactor::buildFinish() {
       HighsInt iRow = l_pivot_lookup[l_index[k]];
       HighsInt i_put = iwork[iRow]++;
       lr_index[i_put] = index;
+      lr_pivot[i_put] = i;
       lr_value[i_put] = l_value[k];
     }
   }
@@ -1898,8 +1903,9 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
     factor_timer.start(FactorBtranLowerHyper, factor_timer_clock_pointer);
     const HighsInt* lr_index = this->lr_index.data();
     const double* lr_value = this->lr_value.data();
-    solveHyper(num_row, l_pivot_lookup.data(), l_pivot_index.data(), 0,
-               lr_start.data(), &lr_start[1], &lr_index[0], &lr_value[0], &rhs);
+    solveHyper<true>(num_row, l_pivot_lookup.data(), l_pivot_index.data(), 0,
+                     lr_start.data(), &lr_start[1], lr_index, lr_value, &rhs,
+                     lr_pivot.data());
     factor_timer.stop(FactorBtranLowerHyper, factor_timer_clock_pointer);
   }
 
@@ -2857,6 +2863,9 @@ void HFactor::setInvert(const InvertibleRepresentation& invert) {
   this->lr_start = invert.lr_start;
   this->lr_index = invert.lr_index;
   this->lr_value = invert.lr_value;
+  lr_pivot.resize(lr_index.size());
+  for (size_t k = 0; k < lr_index.size(); ++k)
+    lr_pivot[k] = l_pivot_lookup[lr_index[k]];
 
   this->u_pivot_lookup = invert.u_pivot_lookup;
   this->u_pivot_index = invert.u_pivot_index;

@@ -448,6 +448,8 @@ class HFactor {
   vector<double> l_value;
   vector<HighsInt> lr_start;
   vector<HighsInt> lr_index;
+  // Same entries as lr_index, in pivot coordinates for BTRAN's DFS.
+  vector<HighsInt> lr_pivot;
   vector<double> lr_value;
 
   // Factor U
