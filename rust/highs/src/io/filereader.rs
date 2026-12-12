@@ -24,17 +24,28 @@ pub trait Filereader {
     fn write_model_to_file(&mut self, options: &HighsOptions, filename: &str, model: &HighsModel) -> HighsStatus;
 }
 
-/// `Filereader::getFilereader`
-pub fn get_filereader(log_options: &HighsLogOptions, filename: &str) -> Option<Box<dyn Filereader>> {
-    let extension = get_filename_ext(filename);
-    if extension == "gz" {
-        // Not built with zlib
-        highs_log_user(
-            log_options,
-            HighsLogType::kError,
-            "HiGHS build without zlib support. Cannot read .gz file.\n",
-        );
+/// Like zstr, detect compression from the stream, independently of the extension.
+pub(crate) fn open_input(filename: &str) -> std::io::Result<Box<dyn std::io::Read>> {
+    use flate2::bufread::{MultiGzDecoder, ZlibDecoder};
+    use std::io::{BufRead, BufReader, Error, ErrorKind};
+    let mut input = BufReader::new(std::fs::File::open(filename)?);
+    match input.fill_buf()? {
+        [0x1f, 0x8b, ..] => {
+            let mut gzip = MultiGzDecoder::new(input);
+            // miniz reports only a generic error for the reserved DEFLATE block type.
+            if gzip.header().is_some() && gzip.get_mut().fill_buf()?.first().is_some_and(|b| b & 6 == 6) {
+                return Err(Error::new(ErrorKind::InvalidData, "invalid block type"));
+            }
+            Ok(Box::new(gzip))
+        }
+        [0x78, 0x01 | 0x9c | 0xda, ..] => Ok(Box::new(ZlibDecoder::new(input))),
+        _ => Ok(Box::new(input)),
     }
+}
+
+/// `Filereader::getFilereader`
+pub fn get_filereader(_log_options: &HighsLogOptions, filename: &str) -> Option<Box<dyn Filereader>> {
+    let extension = get_filename_ext(filename.strip_suffix(".gz").unwrap_or(filename));
     let lower_case_extension = extension.to_ascii_lowercase();
     if lower_case_extension == "mps" {
         Some(Box::new(FilereaderMps::default()))
