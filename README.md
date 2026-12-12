@@ -1,5 +1,15 @@
 # HiGHS - Linear optimization software
 
+This is an experimental fork of [HiGHS](https://github.com/ERGO-Code/HiGHS).
+We're testing whether AI agents can reduce the time it takes to solve
+mixed-integer programs without introducing wrong answers. Agents work on the
+C++ solver here and on a separate [Rust port](https://github.com/mark-lawrenson/HiGHS/tree/rust).
+
+[mip-torture](https://github.com/mark-lawrenson/mip-torture) checks solutions
+and bounds, then times competing builds on the same problems. See the
+[measured results](https://github.com/mark-lawrenson/mip-torture#results-so-far)
+for comparisons with upstream and earlier versions of this fork.
+
 <!-- ![Build Status](https://github.com/ERGO-Code/HiGHS/actions/workflows/build.yml/badge.svg) -->
 
 [![Build Status][fast_build_svg]][fast_build_link]
