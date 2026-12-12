@@ -2992,3 +2992,52 @@ fn poss_inf_rel_diff(v0: f64, v1: f64, den: f64) -> f64 {
         (v1 - v0).abs() / dmax(1.0, den.abs())
     }
 }
+
+#[cfg(test)]
+mod teardown {
+    use super::*;
+    use crate::lp_data::highs_callback::HighsCallback;
+
+    // Stop before a late domain destructor can access a freed pool, even
+    // during unwinding. The allocator can otherwise mask a wrong drop order.
+    fn check_empty(pool: &str, registered: usize) {
+        if registered != 0 {
+            eprintln!("dropping {pool} with {registered} registered domains");
+            std::process::abort();
+        }
+    }
+
+    impl Drop for HighsCutPool {
+        fn drop(&mut self) {
+            check_empty("cut pool", self.propagation_domains.len());
+        }
+    }
+
+    impl Drop for HighsConflictPool {
+        fn drop(&mut self) {
+            check_empty("conflict pool", self.propagation_domains.len());
+        }
+    }
+
+    #[test]
+    fn global_and_worker_domains_unregister_before_pools_drop() {
+        let mut highs = Highs::new();
+        let mut callback = HighsCallback::new(&mut highs);
+        let lp = HighsLp::default();
+        let solution = HighsSolution::default();
+        let mut solver = Box::new(HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &solution, false, 0));
+        let mut data = HighsMipSolverData::new(&mut *solver);
+        let lp = data.get_lp_mut() as *mut _;
+        let dom = data.get_domain_mut() as *mut _;
+        let cp = data.get_cut_pool_mut() as *mut _;
+        let cf = data.get_conflict_pool_mut() as *mut _;
+        let ps = data.get_pseudo_cost_mut() as *mut _;
+        solver.set_mipdata(Some(data));
+        let worker = HighsMipWorker::new(&solver, lp, dom, cp, cf, ps);
+        let data = solver.mipdata_mut();
+        data.workers.push(worker);
+        assert_eq!(data.cutpools[0].propagation_domains.len(), 2);
+        assert_eq!(data.conflictpools[0].propagation_domains.len(), 2);
+        solver.set_mipdata(None);
+    }
+}
