@@ -18,6 +18,21 @@ impl HPresolve {
         if lo == hi {
             return Some(RowType::kEq);
         }
+        // The column that proves the row dual sign need not be the free
+        // column substituted by the aggregator.
+        for nz in self.get_row_vector(r) {
+            let source = nz.index() as usize;
+            if let Some(side) = self.dual_implied_side(r, source) {
+                return Some(side);
+            }
+        }
+        None
+    }
+
+    fn dual_implied_side(&self, r: usize, c: usize) -> Option<RowType> {
+        let lp = self.model();
+        let (lo, hi) = (lp.row_lower_[r], lp.row_upper_[r]);
+        let (lower, upper) = (self.impl_col_lower[c], self.impl_col_upper[c]);
         // Original row dual bounds are zero or infinite. A residual side is
         // finite precisely when all its infinite contributions are at the pivot.
         let margin = if self.colsize[c] == 1 {
@@ -27,6 +42,18 @@ impl HPresolve {
         };
         let mut lower_finite = lp.col_upper_[c] == kHighsInf || upper < lp.col_upper_[c] - margin;
         let mut upper_finite = lp.col_lower_[c] == -kHighsInf || lower > lp.col_lower_[c] + margin;
+        let mip_side = !self.mipsolver.is_null() && self.colsize[c] > 1 && (lo == -kHighsInf || hi == kHighsInf);
+        let mut weak_upper = mip_side
+            && self.col_upper_source[c] == r as HighsInt
+            && upper <= lp.col_upper_[c] + self.primal_feastol
+            && lp.col_cost_[c] <= 0.;
+        let mut weak_lower = mip_side
+            && self.col_lower_source[c] == r as HighsInt
+            && lower >= lp.col_lower_[c] - self.primal_feastol
+            && lp.col_cost_[c] >= 0.;
+        if !lower_finite && !upper_finite && !weak_lower && !weak_upper {
+            return None;
+        }
         let mut pivot = 0.0;
         for nz in self.get_column_vector(c) {
             let i = nz.index() as usize;
@@ -34,23 +61,41 @@ impl HPresolve {
                 pivot = nz.value();
                 continue;
             }
-            lower_finite &= if nz.value() > 0. {
+            let permits_up = if nz.value() > 0. {
                 lp.row_upper_[i] == kHighsInf
             } else {
                 lp.row_lower_[i] == -kHighsInf
             };
-            upper_finite &= if nz.value() > 0. {
+            let permits_down = if nz.value() > 0. {
                 lp.row_lower_[i] == -kHighsInf
             } else {
                 lp.row_upper_[i] == kHighsInf
             };
-            if !lower_finite && !upper_finite {
+            lower_finite &= permits_up;
+            upper_finite &= permits_down;
+            weak_upper &= permits_up;
+            weak_lower &= permits_down;
+            if !lower_finite && !upper_finite && !weak_lower && !weak_upper {
                 return None;
             }
         }
         if pivot == 0. {
             return None;
         }
+        if lp.integrality_[c] == HighsVarType::kInteger {
+            if !(weak_lower || weak_upper)
+                || !self
+                    .get_row_vector(r)
+                    .all(|v| lp.integrality_[v.index() as usize] == HighsVarType::kInteger)
+                || !self.row_coefficients_integral(r, 1. / pivot)
+            {
+                return None;
+            }
+            lower_finite = false;
+            upper_finite = false;
+        }
+        lower_finite |= weak_upper;
+        upper_finite |= weak_lower;
         let dual = (HighsCDouble::from(lp.col_cost_[c]) / pivot).to_f64();
         if pivot < 0. {
             std::mem::swap(&mut lower_finite, &mut upper_finite);

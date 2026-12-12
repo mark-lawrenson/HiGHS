@@ -4,7 +4,7 @@ use crate::lp_data::h_const::*;
 use crate::util::highs_utils::fractionality;
 
 impl HPresolve {
-    fn row_coefficients_integral(&self, row: usize, scale: f64) -> bool {
+    pub(super) fn row_coefficients_integral(&self, row: usize, scale: f64) -> bool {
         // SAFETY: set_input retains the caller's immutable options for this solve.
         let small = unsafe { (*self.options).small_matrix_value };
         self.get_row_positions(row)
