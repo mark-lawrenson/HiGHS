@@ -14,7 +14,7 @@ use crate::lp_data::{
     h_const::{hipo::ParallelTechnique::*, kHighsChooseString, kHighsIInf},
     highs_options::*,
 };
-use crate::util::highs_available_memory::available_memory_bytes;
+use crate::util::highs_available_memory::{available_memory_bytes, available_memory_bytes_set_for_testing};
 
 #[derive(Default)]
 pub struct FactorHighsSolver {
@@ -108,7 +108,7 @@ impl FactorHighsSolver {
             kMemoryMarginSerial
         };
         let required = margin * kkt.s.storage();
-        if required < kMemoryCheckMinBytes {
+        if required < kMemoryCheckMinBytes && !available_memory_bytes_set_for_testing() {
             return kOk;
         }
         let available = available_memory_bytes();
