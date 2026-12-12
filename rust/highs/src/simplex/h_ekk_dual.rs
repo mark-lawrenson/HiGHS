@@ -2,9 +2,8 @@
 //!
 //! The C++ keeps pointers into the HEkk's arrays (jMove, workDual,
 //! baseValue, ...); here they are read through the HEkk each time, which
-//! reads the same memory. The parallel variants (iterateTasks with slices,
-//! iterateMulti / HEkkDualMulti) are not ported yet: they run only for
-//! simplex_strategy DualTasks or DualMulti.
+//! reads the same memory. SIP and PAMI share the sliced pricing step.
+use crate::parallel::highs_parallel::TaskGroup;
 use crate::io::highs_io::{c_format_g, highs_log_dev, highs_log_user};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
@@ -20,11 +19,56 @@ use crate::util::highs_int::HighsInt;
 use crate::util::highs_utils::highs_is_infinity;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::util::highs_c_double::HighsCDouble;
-use crate::util::highs_sparse_matrix::kDebugReportOff;
+use crate::util::highs_sparse_matrix::{kDebugReportOff, kHyperPriceDensity, HighsSparseMatrix};
 use crate::util::h_factor_const::kNumericalTroubleTolerance;
 use crate::lp_data::highs_lp_utils::is_less_infeasible_dse_candidate;
 
 pub const kHighsSlicedLimit: HighsInt = kSimplexConcurrencyLimit;
+
+/// The C++ `HEkkDual::MChoice`: multiple CHUZR data
+#[derive(Default)]
+pub struct MChoice {
+    pub row_out: HighsInt,
+    pub baseValue: f64,
+    pub baseLower: f64,
+    pub baseUpper: f64,
+    pub infeasValue: f64,
+    pub infeasEdWt: f64,
+    pub infeasLimit: f64,
+    pub row_ep: HVector,
+    pub col_aq: HVector,
+    pub col_BFRT: HVector,
+}
+
+/// The C++ `HEkkDual::MFinish`: multiple minor iteration data. The C++
+/// `row_ep`, `col_aq` and `col_BFRT` pointers always point at the vectors
+/// of one `multi_choice` entry, so `choice` holds its index instead.
+#[derive(Default, Clone)]
+pub struct MFinish {
+    pub move_in: i8,
+    pub shiftOut: f64,
+    pub flipList: Vec<HighsInt>,
+    pub row_out: HighsInt,
+    pub variable_out: HighsInt,
+    pub variable_in: HighsInt,
+    pub alpha_row: f64,
+    pub theta_primal: f64,
+    pub basicBound: f64,
+    pub basicValue: f64,
+    pub EdWt: f64,
+    pub choice: usize,
+}
+
+struct PricingRow<'a>(&'a mut HEkkDualRow);
+// SAFETY: pack only reads the owning HEkk through the row's back-pointer.
+// Each task has an exclusive row and joins before any change to HEkk.
+unsafe impl Send for PricingRow<'_> {}
+impl PricingRow<'_> {
+    fn pack(self, row: &HVector, offset: HighsInt) {
+        self.0.choose_makepack(row, offset);
+        self.0.choose_possible();
+    }
+}
 
 pub struct HEkkDual {
     pub algorithm: SimplexAlgorithm,
@@ -70,7 +114,22 @@ pub struct HEkkDual {
     pub numericalTrouble: f64,
     pub computed_edge_weight: f64,
     pub check_invert_condition: bool,
+    // Partitioned coefficient matrix
+    pub slice_num: HighsInt,
+    pub slice_PRICE: HighsInt,
+    pub slice_start: [HighsInt; kHighsSlicedLimit as usize + 1],
+    pub slice_a_matrix: Vec<HighsSparseMatrix>,
+    pub slice_ar_matrix: Vec<HighsSparseMatrix>,
+    pub slice_row_ap: Vec<HVector>,
+    pub slice_dualRow: Vec<HEkkDualRow>,
+    pub multi_num: HighsInt,
+    pub multi_chosen: HighsInt,
+    pub multi_iChoice: HighsInt,
+    pub multi_nFinish: HighsInt,
+    pub multi_iteration: HighsInt,
     pub multi_chooseAgain: HighsInt,
+    pub multi_choice: Vec<MChoice>,
+    pub multi_finish: Vec<MFinish>,
 }
 
 impl HEkkDual {
@@ -119,7 +178,21 @@ impl HEkkDual {
             numericalTrouble: 0.0,
             computed_edge_weight: 0.0,
             check_invert_condition: false,
+            slice_num: 0,
+            slice_PRICE: 0,
+            slice_start: [0; kHighsSlicedLimit as usize + 1],
+            slice_a_matrix: Vec::new(),
+            slice_ar_matrix: Vec::new(),
+            slice_row_ap: Vec::new(),
+            slice_dualRow: Vec::new(),
+            multi_num: 0,
+            multi_chosen: 0,
+            multi_iChoice: 0,
+            multi_nFinish: 0,
+            multi_iteration: 0,
             multi_chooseAgain: 0,
+            multi_choice: Vec::new(),
+            multi_finish: Vec::new(),
         };
         dual.initialise_instance();
         dual.dualRow.setup();
@@ -131,18 +204,18 @@ impl HEkkDual {
     }
 
     #[allow(clippy::mut_from_ref)]
-    fn ekk<'a>(&self) -> &'a mut HEkk {
+    pub(crate) fn ekk<'a>(&self) -> &'a mut HEkk {
         // SAFETY: see ekk_instance_.
         unsafe { &mut *self.ekk_instance_ }
     }
 
-    fn options<'a>(&self) -> &'a HighsOptions {
+    pub(crate) fn options<'a>(&self) -> &'a HighsOptions {
         // SAFETY: see ekk_instance_; the options outlive the solve.
         unsafe { &*(*self.ekk_instance_).options_ }
     }
 
     #[allow(clippy::mut_from_ref)]
-    fn analysis<'a>(&self) -> &'a mut HighsSimplexAnalysis {
+    pub(crate) fn analysis<'a>(&self) -> &'a mut HighsSimplexAnalysis {
         // SAFETY: points at the analysis_ of the HEkk (see ekk_instance_).
         unsafe { &mut *self.analysis }
     }
@@ -410,7 +483,127 @@ impl HEkkDual {
     }
 
     pub fn initialise_instance_parallel(&mut self) {
-        todo!("HEkkDual::initialiseInstanceParallel: parallel dual simplex (DualTasks/DualMulti) is not ported yet")
+        let ekk = self.ekk();
+        // No need to call this with kSimplexStrategyDualPlain
+        if ekk.info_.simplex_strategy == kSimplexStrategyDualPlain {
+            return;
+        }
+        // Identify the (current) number of HiGHS tasks to be used
+        let num_concurrency = ekk.info_.num_concurrency;
+        let pass_num_slice;
+        if ekk.info_.simplex_strategy == kSimplexStrategyDualTasks {
+            // Initialize for tasks
+            pass_num_slice = num_concurrency - 2;
+            debug_assert!(pass_num_slice > 0);
+            if pass_num_slice <= 0 {
+                highs_log_dev(
+                    &self.options().log_options,
+                    HighsLogType::kWarning,
+                    &format!(
+                        "SIP trying to use using {} slices due to concurrency ({}) being too small: results unpredictable\n",
+                        pass_num_slice, num_concurrency
+                    ),
+                );
+            }
+        } else {
+            // Initialize for multi
+            self.multi_num = num_concurrency;
+            if self.multi_num < 1 {
+                self.multi_num = 1;
+            }
+            if self.multi_num > kSimplexConcurrencyLimit {
+                self.multi_num = kSimplexConcurrencyLimit;
+            }
+            self.multi_choice.resize_with(self.multi_num as usize, MChoice::default);
+            self.multi_finish.resize_with(self.multi_num as usize, MFinish::default);
+            for i in 0..self.multi_num as usize {
+                self.multi_choice[i].row_out = -1;
+                self.multi_choice[i].row_ep.setup(self.solver_num_row);
+                self.multi_choice[i].col_aq.setup(self.solver_num_row);
+                self.multi_choice[i].col_BFRT.setup(self.solver_num_row);
+            }
+            pass_num_slice = (self.multi_num - 1).max(1);
+            debug_assert!(pass_num_slice > 0);
+            if pass_num_slice <= 0 {
+                highs_log_dev(
+                    &self.options().log_options,
+                    HighsLogType::kWarning,
+                    &format!(
+                        "PAMI trying to use using {} slices due to concurrency ({}) being too small: results unpredictable\n",
+                        pass_num_slice, num_concurrency
+                    ),
+                );
+            }
+        }
+        // Create the multiple HEkkDualRow instances: one for each column
+        // slice
+        self.slice_dualRow.resize_with(pass_num_slice as usize, || HEkkDualRow::new(self.ekk_instance_));
+        // Initialise the column slices
+        self.init_slice(pass_num_slice);
+        self.multi_iteration = 0;
+    }
+
+    pub fn init_slice(&mut self, initial_num_slice: HighsInt) {
+        let ekk = self.ekk();
+        // Number of slices
+        self.slice_num = initial_num_slice;
+        if self.slice_num < 1 {
+            self.slice_num = 1;
+        }
+        debug_assert!(self.slice_num <= kHighsSlicedLimit);
+        if self.slice_num > kHighsSlicedLimit {
+            highs_log_dev(
+                &self.options().log_options,
+                HighsLogType::kWarning,
+                &format!(
+                    "WARNING: {} = slice_num > kHighsSlicedLimit = {} so truncating slice_num\n",
+                    self.slice_num, kHighsSlicedLimit
+                ),
+            );
+            self.slice_num = kHighsSlicedLimit;
+        }
+
+        // Alias to the matrix
+        let a_start = &ekk.lp_.a_matrix_.start_;
+        let solver_num_col = self.solver_num_col;
+        let a_count_x = a_start[solver_num_col as usize];
+
+        // Figure out partition weight
+        let sliced_count_x = a_count_x as f64 / self.slice_num as f64;
+        self.slice_start[0] = 0;
+        for i in 0..(self.slice_num - 1).max(0) {
+            let mut end_column = self.slice_start[i as usize] + 1; // At least one column
+            let mut end_x = a_start[end_column as usize];
+            let stop_x = ((i + 1) as f64 * sliced_count_x) as HighsInt;
+            while end_x < stop_x {
+                end_column += 1;
+                end_x = a_start[end_column as usize];
+            }
+            self.slice_start[(i + 1) as usize] = end_column;
+            if end_column >= solver_num_col {
+                self.slice_num = i; // SHRINK
+                break;
+            }
+        }
+        self.slice_start[self.slice_num as usize] = solver_num_col;
+
+        // Partition the matrix, row_ap and related packet
+        self.slice_a_matrix.resize_with(self.slice_num as usize, HighsSparseMatrix::default);
+        self.slice_ar_matrix.resize_with(self.slice_num as usize, HighsSparseMatrix::default);
+        self.slice_row_ap.resize_with(self.slice_num as usize, HVector::default);
+        for i in 0..self.slice_num as usize {
+            // The matrix
+            let from_col = self.slice_start[i];
+            let to_col = self.slice_start[i + 1] - 1;
+            let slice_num_col = self.slice_start[i + 1] - from_col;
+            self.slice_a_matrix[i].create_slice(&ekk.lp_.a_matrix_, from_col, to_col);
+            let (a, ar) = (&self.slice_a_matrix[i], &mut self.slice_ar_matrix[i]);
+            ar.create_rowwise(a);
+
+            // The row_ap and its packages
+            self.slice_row_ap[i].setup(slice_num_col);
+            self.slice_dualRow[i].setup_slice(slice_num_col);
+        }
     }
 
     pub fn initialise_solve(&mut self) {
@@ -846,11 +1039,67 @@ impl HEkkDual {
     }
 
     pub fn iterate_tasks(&mut self) {
-        todo!("HEkkDual::iterateTasks: parallel dual simplex is not ported yet")
-    }
+        self.slice_PRICE = 1;
 
-    pub fn iterate_multi(&mut self) {
-        todo!("HEkkDual::iterateMulti (HEkkDualMulti.cpp) is not ported yet")
+        // Group 1
+        self.choose_row();
+
+        // Disable slice when too sparse
+        if 1.0 * self.row_ep.count as f64 * self.inv_solver_num_row < 0.01 {
+            self.slice_PRICE = 0;
+        }
+
+        let analysis = self.analysis();
+        analysis.simplex_timer_start(Group1Clock);
+        let mut row_ep = std::mem::take(&mut self.row_ep);
+        if self.slice_PRICE != 0 {
+            self.choose_column_slice(&row_ep);
+        } else {
+            self.choose_column(&mut row_ep);
+        }
+        self.row_ep = row_ep;
+        self.col_DSE.copy(&self.row_ep);
+        if self.rebuild_reason == 0 {
+            // Prepare the flips before sharing the factor. Only the three
+            // independent solves run concurrently, never writes to HEkk.
+            self.dualRow.update_flip(&mut self.col_BFRT);
+            let ekk = self.ekk();
+            let info = &mut ekk.info_;
+            let nla = &ekk.simplex_nla_;
+            self.col_aq.clear();
+            self.col_aq.pack_flag = true;
+            ekk.lp_.a_matrix_.collect_aj(&mut self.col_aq, self.variable_in, 1.0);
+            {
+                let group = TaskGroup::new();
+                group.spawn(|| {
+                    nla.unapply_basis_matrix_row_scale(&mut self.col_DSE);
+                    nla.ftran_in_scaled_space(&mut self.col_DSE, info.row_DSE_density, None);
+                });
+                if self.col_BFRT.count != 0 {
+                    group.spawn(|| nla.ftran(&mut self.col_BFRT, info.col_BFRT_density, None));
+                }
+                nla.ftran(&mut self.col_aq, info.col_aq_density, None);
+                group.task_wait();
+            }
+            self.alpha_col = self.col_aq.array[self.row_out as usize];
+            let mut aq = info.col_aq_density;
+            let mut bfrt = info.col_BFRT_density;
+            let mut dse = info.row_DSE_density;
+            ekk.update_operation_result_density(self.col_aq.count as f64 * self.inv_solver_num_row, &mut aq);
+            ekk.update_operation_result_density(self.col_BFRT.count as f64 * self.inv_solver_num_row, &mut bfrt);
+            ekk.update_operation_result_density(self.col_DSE.count as f64 * self.inv_solver_num_row, &mut dse);
+            ekk.info_.col_aq_density = aq;
+            ekk.info_.col_BFRT_density = bfrt;
+            ekk.info_.row_DSE_density = dse;
+        }
+        analysis.simplex_timer_stop(Group1Clock);
+
+        self.update_verify();
+        self.update_dual();
+        let mut col_dse = std::mem::take(&mut self.col_DSE);
+        self.update_primal(&mut col_dse);
+        self.col_DSE = col_dse;
+        self.update_pivots();
     }
 
     pub fn iteration_analysis_data(&mut self) {
@@ -1111,6 +1360,153 @@ impl HEkkDual {
         }
     }
 
+    pub fn choose_column_slice(&mut self, row_ep: &HVector) {
+        // Choose the index of a column to enter the basis (CHUZC) by
+        // exploiting slices of the pivotal row - for SIP and PAMI
+        //
+        // If reinversion is needed then skip this method
+        if self.rebuild_reason != 0 {
+            return;
+        }
+        let ekk = self.ekk();
+        let analysis = self.analysis();
+
+        analysis.simplex_timer_start(Chuzc0Clock);
+        self.dualRow.clear();
+        self.dualRow.work_delta = self.delta_primal;
+        self.dualRow.create_freemove(row_ep);
+        analysis.simplex_timer_stop(Chuzc0Clock);
+
+        let local_density = 1.0 * row_ep.count as f64 * self.inv_solver_num_row;
+        let mut use_col_price = false;
+        let mut use_row_price_w_switch = false;
+        ekk.choose_price_technique(ekk.info_.price_strategy, local_density, &mut use_col_price, &mut use_row_price_w_switch);
+
+        if analysis.analyse_simplex_summary_data {
+            let row_ep_count = row_ep.count;
+            if use_col_price {
+                analysis.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, 0.0);
+                analysis.num_col_price += 1;
+            } else if use_row_price_w_switch {
+                analysis.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, ekk.info_.row_ep_density);
+                analysis.num_row_price_with_switch += 1;
+            } else {
+                analysis.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, ekk.info_.row_ep_density);
+                analysis.num_row_price += 1;
+            }
+        }
+        analysis.simplex_timer_start(PriceChuzc1Clock);
+        // Row_ep:         PACK + CC1
+        {
+            let group = TaskGroup::new();
+            let row = PricingRow(&mut self.dualRow);
+            let offset = self.solver_num_col;
+            group.spawn(move || row.pack(row_ep, offset));
+            // Row_ap: PRICE + PACK + CC1
+            let density = ekk.info_.row_ap_density;
+            for (i, (ap, row)) in self.slice_row_ap.iter_mut().zip(&mut self.slice_dualRow).enumerate().rev() {
+                let a = &self.slice_a_matrix[i];
+                let ar = &self.slice_ar_matrix[i];
+                let start = self.slice_start[i];
+                row.clear();
+                row.work_delta = self.delta_primal;
+                let row = PricingRow(row);
+                group.spawn(move || {
+                    ap.clear();
+                    if use_col_price {
+                        a.price_by_column(false, ap, row_ep, kDebugReportOff);
+                    } else if use_row_price_w_switch {
+                        ar.price_by_row_with_switch(false, ap, row_ep, density, 0, kHyperPriceDensity, kDebugReportOff);
+                    } else {
+                        ar.price_by_row(false, ap, row_ep, kDebugReportOff);
+                    }
+                    row.pack(ap, start);
+                });
+            }
+            group.task_wait();
+        }
+
+        if analysis.analyse_simplex_summary_data {
+            // Determine the nonzero count of the whole row
+            let mut row_ap_count: HighsInt = 0;
+            for i in 0..self.slice_num as usize {
+                row_ap_count += self.slice_row_ap[i].count;
+            }
+            analysis.operation_record_after_count(kSimplexNlaPriceAp, row_ap_count);
+        }
+
+        // Join CC1 results here
+        for i in 0..self.slice_num as usize {
+            self.dualRow.choose_joinpack(&self.slice_dualRow[i]);
+        }
+
+        analysis.simplex_timer_stop(PriceChuzc1Clock);
+
+        // Infeasible we created before
+        self.variable_in = -1;
+        if self.dualRow.work_theta <= 0.0 || self.dualRow.work_count == 0 {
+            self.rebuild_reason = kRebuildReasonPossiblyDualUnbounded;
+            return;
+        }
+
+        // Choose column 2, This only happens if didn't go out
+        let return_code = self.dualRow.choose_final();
+        if return_code != 0 {
+            // Only returns -1, if not zero
+            debug_assert!(return_code == -1);
+            if return_code < 0 {
+                self.rebuild_reason = kRebuildReasonChooseColumnFail;
+            } else {
+                self.rebuild_reason = kRebuildReasonPossiblyDualUnbounded;
+            }
+            return;
+        }
+
+        if self.slice_num == 0 {
+            // This check is only done for serial code - since
+            // packIndex/Value is distributed
+            let num_infeasibility = self.dualRow.debug_choose_column_infeasibilities();
+            if num_infeasibility != 0 {
+                highs_log_dev(
+                    &self.options().log_options,
+                    HighsLogType::kError,
+                    &format!("chooseFinal would create {} dual infeasibilities\n", num_infeasibility),
+                );
+                analysis.simplex_timer_stop(Chuzc4dClock);
+                self.rebuild_reason = kRebuildReasonChooseColumnFail;
+                return;
+            }
+        }
+
+        analysis.simplex_timer_start(Chuzc5Clock);
+        self.dualRow.delete_freemove();
+        analysis.simplex_timer_stop(Chuzc5Clock);
+
+        self.variable_in = self.dualRow.work_pivot;
+        self.alpha_row = self.dualRow.work_alpha;
+        self.theta_dual = self.dualRow.work_theta;
+
+        if self.edge_weight_mode == EdgeWeightMode::kDevex && !self.new_devex_framework {
+            // When using Devex, unless a new framework is to be used, get
+            // the exact weight for the pivotal row
+            analysis.simplex_timer_start(DevexWtClock);
+            // Determine the partial sums of the exact Devex weight. First
+            // the partial sum for row_ep
+            self.dualRow.compute_devex_weight(-1);
+            // Second the partial sums for the slices of row_ap
+            for i in 0..self.slice_num as usize {
+                self.slice_dualRow[i].compute_devex_weight(i as HighsInt);
+            }
+            // Accumulate the partial sums
+            self.computed_edge_weight = self.dualRow.computed_edge_weight;
+            for i in 0..self.slice_num as usize {
+                self.computed_edge_weight += self.slice_dualRow[i].computed_edge_weight;
+            }
+            self.computed_edge_weight = f64_max(1.0, self.computed_edge_weight);
+            analysis.simplex_timer_stop(DevexWtClock);
+        }
+    }
+
     pub fn improve_choose_column_row(&mut self, row_ep: &mut HVector) {
         let ekk = self.ekk();
         let a = self.analysis();
@@ -1235,8 +1631,12 @@ impl HEkkDual {
             self.shift_cost(self.variable_in, amount);
         } else {
             self.dualRow.update_dual(self.theta_dual);
-            // The sliced rows (parallel strategies) are not ported
-            debug_assert!(ekk.info_.simplex_strategy == kSimplexStrategyDualPlain);
+            if ekk.info_.simplex_strategy != kSimplexStrategyDualPlain && self.slice_PRICE != 0 {
+                // Update the slice-by-slice copy of dual variables
+                for i in 0..self.slice_num as usize {
+                    self.slice_dualRow[i].update_dual(self.theta_dual);
+                }
+            }
         }
         let variable_in_delta_dual = ekk.info_.workDual_[vi];
         let variable_in_value = ekk.info_.workValue_[vi];
@@ -2061,4 +2461,3 @@ impl HEkkDual {
         }
     }
 }
-

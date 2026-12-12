@@ -105,7 +105,9 @@ impl HEkkDualRow {
     }
 
     pub fn choose_possible(&mut self) {
-        let ekk = self.ekk();
+        // SAFETY: all slices read the same HEkk during pricing. Only their
+        // own packs change until the task group has joined.
+        let ekk = unsafe { &*self.ekk_instance_ };
         let uc = ekk.info_.update_count;
         let ta = if uc < 10 {
             1e-9
@@ -397,6 +399,29 @@ impl HEkkDualRow {
                 }
             }
         }
+    }
+
+    pub fn debug_choose_column_infeasibilities(&self) -> HighsInt {
+        let ekk = self.ekk();
+        if ekk.options().highs_debug_level < kHighsDebugLevelCheap {
+            return 0;
+        }
+        let mut unpack_value = vec![0.0; (ekk.lp_.num_col_ + ekk.lp_.num_row_) as usize];
+        for ix in 0..self.pack_count as usize {
+            unpack_value[self.pack_index[ix] as usize] = self.pack_value[ix];
+        }
+        let td = ekk.options().dual_feasibility_tolerance;
+        let mut num_infeasibility = 0;
+        for &(i_col, _) in &self.work_data[..self.work_count as usize] {
+            let c = i_col as usize;
+            let new_dual = ekk.info_.workDual_[c] - self.work_theta * unpack_value[c];
+            let infeasibility_after_flip = -(ekk.basis_.nonbasicMove_[c] as f64) * new_dual;
+            if infeasibility_after_flip < -td {
+                num_infeasibility += 1;
+            }
+        }
+        debug_assert!(num_infeasibility == 0);
+        num_infeasibility
     }
 
     pub fn delete_freemove(&mut self) {
