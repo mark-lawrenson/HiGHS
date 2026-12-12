@@ -1,7 +1,6 @@
 //! Port of `highs/simplex/SimplexTimer.h`.
 //!
-//! The clock indices of enum iClockSimplex and their definitions. The report
-//! methods only print, so they are not ported until something reads them.
+//! The clock indices of enum iClockSimplex and their definitions.
 use crate::util::highs_int::HighsInt;
 use crate::lp_data::highs_analysis::HighsTimerClock;
 
@@ -95,6 +94,24 @@ pub const SimplexNumClock: HighsInt = 83;
 pub struct SimplexTimer;
 
 impl SimplexTimer {
+    pub fn report_simplex_inner_clock(&self, clocks: &HighsTimerClock, tolerance: f64) -> bool {
+        let list = [
+            initialiseSimplexLpBasisAndFactorClock, allocateSimplexArraysClock, initialiseSimplexCostBoundsClock,
+            setNonbasicMoveClock, DevexIzClock, DseIzClock, ComputeDualClock, CorrectDualClock, ComputePrimalClock,
+            CollectPrIfsClock, ComputePrIfsClock, ComputeDuIfsClock, ComputeDuObjClock, ComputePrObjClock, InvertClock,
+            ReportRebuildClock, PermWtClock, ChuzcPrimalClock, ChuzcHyperInitialiselClock, ChuzcHyperBasicFeasibilityChangeClock,
+            ChuzcHyperDualClock, ChuzcHyperClock, Chuzc0Clock, Chuzc1Clock, Chuzc2Clock, Chuzc3Clock, Chuzc4Clock, Chuzc5Clock,
+            FtranClock, ChuzrDualClock, Chuzr1Clock, Chuzr2Clock, BtranClock, PriceClock, BtranBasicFeasibilityChangeClock,
+            PriceBasicFeasibilityChangeClock, UpdateDualBasicFeasibilityChangeClock, FtranBfrtClock, FtranDseClock, BtranPseClock,
+            BtranFullClock, PriceFullClock, DevexWtClock, DevexUpdateWeightClock, DseUpdateWeightClock, UpdatePrimalClock,
+            UpdateDualClock, UpdatePivotsClock, UpdateFactorClock, UpdateMatrixClock,
+        ].map(|i| clocks.clock_[i as usize]);
+        // SAFETY: Highs owns the timer for the lifetime of these clocks.
+        let timer = unsafe { &*clocks.timer_pointer_ };
+        let total = timer.clock_time[clocks.clock_[SimplexTotalClock as usize] as usize];
+        timer.report_on_tolerance("SimplexInner", &list, total, if tolerance >= 0.0 { tolerance } else { 1e-8 })
+    }
+
     pub fn initialise_simplex_clocks(&self, simplex_timer_clock: &mut HighsTimerClock) {
         // SAFETY: timer_pointer_ points at the solver's HighsTimer, which outlives its clocks.
         let timer_pointer = unsafe { &mut *simplex_timer_clock.timer_pointer_ };

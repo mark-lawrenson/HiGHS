@@ -532,6 +532,91 @@ pub fn compute_scatter_data_regression_error(d: &mut HighsScatterData, print: bo
     true
 }
 
+pub fn print_scatter_data(name: &str, d: &HighsScatterData) -> bool {
+    use crate::io::highs_io::c_format_g;
+    if d.num_point_ == 0 { return true; }
+    let g = |x| c_format_g(x, 4);
+    println!("{name} scatter data");
+    let end = d.num_point_.min(d.max_num_point_) as usize;
+    let next = (d.last_point_ + 1) as usize;
+    for (n, i) in (next..end).chain(0..next).enumerate() {
+        println!("{i},{:>10},{:>10},{}", g(d.value0_[i]), g(d.value1_[i]), n + 1);
+    }
+    println!("Linear regression coefficients,{:>10},{:>10}", g(d.linear_coeff0_), g(d.linear_coeff1_));
+    println!("Log    regression coefficients,{:>10},{:>10}", g(d.log_coeff0_), g(d.log_coeff1_));
+    true
+}
+
+pub fn print_scatter_data_regression_comparison(name: &str, d: &HighsScatterData) {
+    if d.num_error_comparison_ == 0 { return; }
+    println!("\n{name} scatter data regression");
+    println!("{:10} regression error comparisons", d.num_error_comparison_);
+    for (grade, limit, linear, log) in [
+        ("awful", 2.0, d.num_awful_linear_, d.num_awful_log_),
+        ("bad", 0.2, d.num_bad_linear_, d.num_bad_log_),
+        ("fair", 0.02, d.num_fair_linear_, d.num_fair_log_),
+    ] {
+        println!("{linear:10} regression {grade:<6} linear (>{limit:10})");
+        println!("{log:10} regression {grade:<6} log    (>{limit:10})");
+    }
+    println!("{:10} regression better linear", d.num_better_linear_);
+    println!("{:10} regression better log", d.num_better_log_);
+}
+
+pub fn log_value_distribution(options: &crate::io::highs_io::HighsLogOptions, d: &HighsValueDistribution, mu: HighsInt) -> bool {
+    use crate::io::highs_io::{c_format_g, highs_log_dev};
+    use crate::lp_data::h_const::HighsLogType;
+    if d.sum_count_ <= 0 || d.num_count_ < 0 { return false; }
+    let log = |s: &str| highs_log_dev(options, HighsLogType::kInfo, s);
+    if !d.distribution_name_.is_empty() {
+        log(&format!("\n{}\n", d.distribution_name_));
+    }
+    let total = d.num_zero_ + d.num_one_ + d.count_.iter().sum::<HighsInt>();
+    if total == 0 { return false; }
+    let name = &d.value_name_;
+    let g = |x| c_format_g(x, 4);
+    let scale = |x: f64| (x * mu as f64) as HighsInt;
+    log(&format!("Min value = {}\n", c_format_g(d.min_value_, 6)));
+    for (label, v) in [("Minimum", d.min_value_), ("Maximum", d.max_value_)] {
+        log(&format!("     {label} {name}value is {:>10}", g(v)));
+        if mu > 0 { log(&format!("  corresponding to  {:10} / {mu:10}", scale(v))); }
+        log("\n");
+    }
+    let prefix = |n| format!("{n:12} {name}values ({:3}%)", double_percentage(n, total) as HighsInt);
+    if d.num_zero_ != 0 { log(&format!("{} are {:>10}\n", prefix(d.num_zero_), 0)); }
+    let mut ones = d.num_one_;
+    for (i, &count) in d.count_.iter().enumerate() {
+        let lower = if i == 0 { 0.0 } else { d.limit_[i - 1] };
+        let last = i == d.limit_.len();
+        let report_ones = |n| {
+            log(&format!("{} are             {:>10}", prefix(n), 1));
+            if mu > 0 {
+                let space = if last { "  " } else { " " };
+                log(&format!("{space}corresponding to{space}{mu:10}"));
+            }
+            log("\n");
+        };
+        if ones != 0 && lower >= 1.0 {
+            report_ones(ones);
+            ones = 0;
+        }
+        if count > 0 {
+            let open = if i == 0 { '(' } else { '[' };
+            let upper = d.limit_.get(i).copied();
+            let high = upper.map(g).unwrap_or_else(|| "inf".into());
+            log(&format!("{} in {open}{:>10}, {high:>10})", prefix(count), g(lower)));
+            if mu > 0 {
+                let high = upper.map(|v| scale(v).to_string()).unwrap_or_else(|| "inf".into());
+                log(&format!(" corresponding to {open}{:10}, {high:>10})", scale(lower)));
+            }
+            log("\n");
+        }
+        if last && ones != 0 { report_ones(ones); }
+    }
+    log(&format!("{total:12} {name}values\n"));
+    true
+}
+
 pub fn double_percentage(of: HighsInt, in_: HighsInt) -> f64 {
     ((100.0 * of as f64) / in_ as f64)
 }
