@@ -1,1 +1,431 @@
 //! Port of `highs/ipm/hipo/ipm/Iterate.cpp`, `highs/ipm/hipo/ipm/Iterate.h`.
+use super::super::auxiliary::{int_config::Int, vector_operations::*};
+use super::{
+    info::Info, ipm_data::IpmData, model::Model, parameters::*, pre_process::PreprocessorPoint,
+};
+use std::f64::INFINITY as INF;
+pub type NewtonDir = PreprocessorPoint;
+impl NewtonDir {
+    pub fn new(m: usize, n: usize) -> Self {
+        Self {
+            x: vec![0.; n],
+            xl: vec![0.; n],
+            xu: vec![0.; n],
+            y: vec![0.; m],
+            zl: vec![0.; n],
+            zu: vec![0.; n],
+            slack: vec![],
+        }
+    }
+    pub fn vectors(&self) -> [&[f64]; 6] {
+        [&self.x, &self.xl, &self.xu, &self.y, &self.zl, &self.zu]
+    }
+    pub fn add(&mut self, d: &Self, ap: f64, ad: f64) {
+        vector_add(&mut self.x, 1., &d.x, ap);
+        vector_add(&mut self.xl, 1., &d.xl, ap);
+        vector_add(&mut self.xu, 1., &d.xu, ap);
+        vector_add(&mut self.y, 1., &d.y, ad);
+        vector_add(&mut self.zl, 1., &d.zl, ad);
+        vector_add(&mut self.zu, 1., &d.zu, ad);
+    }
+}
+#[derive(Clone, Default)]
+pub struct Residuals {
+    pub r1: Vec<f64>,
+    pub r2: Vec<f64>,
+    pub r3: Vec<f64>,
+    pub r4: Vec<f64>,
+    pub r5: Vec<f64>,
+    pub r6: Vec<f64>,
+}
+impl Residuals {
+    pub fn new(m: usize, n: usize) -> Self {
+        Self {
+            r1: vec![0.; m],
+            r2: vec![0.; n],
+            r3: vec![0.; n],
+            r4: vec![0.; n],
+            r5: vec![0.; n],
+            r6: vec![0.; n],
+        }
+    }
+    pub fn clear(&mut self) {
+        for v in [
+            &mut self.r1,
+            &mut self.r2,
+            &mut self.r3,
+            &mut self.r4,
+            &mut self.r5,
+            &mut self.r6,
+        ] {
+            v.fill(0.);
+        }
+    }
+}
+#[derive(Default)]
+pub struct Iterate {
+    pub data: IpmData,
+    pub point: PreprocessorPoint,
+    pub res: Residuals,
+    pub delta: NewtonDir,
+    pub pobj: f64,
+    pub dobj: f64,
+    pub pinf: f64,
+    pub dinf: f64,
+    pub pdgap: f64,
+    pub mu: f64,
+    pub scaling: Vec<f64>,
+    pub best_mu: f64,
+    pub total_reg: Vec<f64>,
+    pub ires: Residuals,
+    pub bad_iter_: Int,
+    pub largest_dx_x_: f64,
+    pub largest_dy_y_: f64,
+    pub best_pinf_: f64,
+    pub best_dinf_: f64,
+    pub best_violation: f64,
+    pub best_iter: Int,
+    pub best: PreprocessorPoint,
+}
+impl Iterate {
+    pub fn new(model: &Model) -> Self {
+        let (m, n) = (model.m_ as usize, model.n_ as usize);
+        Self {
+            point: NewtonDir::new(m, n),
+            res: Residuals::new(m, n),
+            delta: NewtonDir::new(m, n),
+            ires: Residuals::new(m, n),
+            best_pinf_: INF,
+            best_dinf_: INF,
+            best_violation: INF,
+            best_iter: -1,
+            ..Default::default()
+        }
+    }
+    pub fn compute_mu(&mut self, m: &Model) {
+        let p = &self.point;
+        self.mu = 0.;
+        let mut count = 0;
+        for i in 0..p.x.len() {
+            if m.has_lb(i) {
+                self.mu += p.xl[i] * p.zl[i];
+                count += 1;
+            }
+            if m.has_ub(i) {
+                self.mu += p.xu[i] * p.zu[i];
+                count += 1;
+            }
+        }
+        self.mu /= count as f64;
+        self.best_mu = if self.best_mu > 0. {
+            self.best_mu.min(self.mu)
+        } else {
+            self.mu
+        };
+    }
+    pub fn compute_scaling(&mut self, m: &Model) {
+        let p = &self.point;
+        self.scaling = vec![0.; p.x.len()];
+        for (i, d) in self.scaling.iter_mut().enumerate() {
+            if m.has_lb(i) {
+                *d += p.zl[i] / p.xl[i];
+            }
+            if m.has_ub(i) {
+                *d += p.zu[i] / p.xu[i];
+            }
+            if *d < 1e-12 {
+                *d = (1e-12 * *d).sqrt();
+            }
+        }
+        let data = self.data.back();
+        data.min_theta = INF;
+        data.max_theta = 0.;
+        for &d in &self.scaling {
+            if d != 0. {
+                data.min_theta = data.min_theta.min(1. / d);
+                data.max_theta = data.max_theta.max(1. / d);
+            }
+        }
+    }
+    fn products(&mut self, m: &Model) {
+        let data = self.data.back();
+        let p = &self.point;
+        data.min_prod = INF;
+        data.max_prod = 0.;
+        data.num_small_prod = 0;
+        data.num_large_prod = 0;
+        for i in 0..p.x.len() {
+            for (bound, x, z) in [
+                (m.has_lb(i), p.xl[i], p.zl[i]),
+                (m.has_ub(i), p.xu[i], p.zu[i]),
+            ] {
+                if !bound {
+                    continue;
+                }
+                let prod = x * z / self.mu;
+                data.min_prod = data.min_prod.min(prod);
+                data.max_prod = data.max_prod.max(prod);
+                if prod < kSmallProduct {
+                    data.num_small_prod += 1;
+                }
+                if prod > kLargeProduct {
+                    data.num_large_prod += 1;
+                }
+            }
+        }
+    }
+    fn unscaled(&self, m: &Model) -> (f64, f64) {
+        let (mut primal, mut dual) = (0_f64, 0_f64);
+        let r = &self.res;
+        for i in 0..r.r1.len() {
+            primal = primal.max(r.r1[i].abs() / m.row_scale(i));
+        }
+        for i in 0..r.r2.len() {
+            primal = primal.max(r.r2[i].abs() * m.col_scale(i));
+            primal = primal.max(r.r3[i].abs() * m.col_scale(i));
+            dual = dual.max(r.r4[i].abs() / m.col_scale(i));
+        }
+        (primal, dual)
+    }
+    pub fn indicators(&mut self, m: &Model) {
+        let p = &self.point;
+        self.pobj = m.offset_ + dot_prod(&p.x, &m.c_);
+        if m.qp() {
+            self.pobj += m.q_.objective_value(&p.x);
+        }
+        self.dobj = m.offset_ + dot_prod(&p.y, &m.b_);
+        for i in 0..p.x.len() {
+            if m.has_lb(i) {
+                self.dobj += m.lower_[i] * p.zl[i];
+            }
+            if m.has_ub(i) {
+                self.dobj -= m.upper_[i] * p.zu[i];
+            }
+        }
+        if m.qp() {
+            self.dobj -= m.q_.objective_value(&p.x);
+        }
+        let (primal, dual) = self.unscaled(m);
+        self.pinf = primal / (1. + m.norm_unscaled_rhs_);
+        self.dinf = dual / (1. + m.norm_unscaled_obj_);
+        self.pdgap = (self.pobj - self.dobj).abs()
+            / (1. + 0.5 * (self.pobj + self.dobj - 2. * m.offset_).abs());
+        self.products(m);
+    }
+    pub fn final_residuals(&self, m: &Model, info: &mut Info) {
+        if !info.ipx_used {
+            info.p_obj = self.pobj;
+            info.d_obj = self.dobj;
+            info.pd_gap = self.pdgap;
+            (info.p_res_abs, info.d_res_abs) = self.unscaled(m);
+            info.p_res_rel = info.p_res_abs / (1. + m.norm_unscaled_rhs_);
+            info.d_res_rel = info.d_res_abs / (1. + m.norm_unscaled_obj_);
+        } else {
+            let ipx = &info.ipx_info;
+            info.p_res_abs = ipx.abs_presidual;
+            info.p_res_rel = ipx.rel_presidual;
+            info.d_res_abs = ipx.abs_dresidual;
+            info.d_res_rel = ipx.rel_dresidual;
+            info.p_obj = ipx.pobjval;
+            info.d_obj = ipx.dobjval;
+            info.pd_gap = ipx.rel_objgap.abs();
+        }
+    }
+    pub fn residual1234(&mut self, m: &Model) {
+        let r = &mut self.res;
+        let p = &self.point;
+        r.r1.clone_from(&m.b_);
+        m.a_.alpha_product_plus_y(-1., &p.x, &mut r.r1, false);
+        for i in 0..p.x.len() {
+            r.r2[i] = if m.has_lb(i) {
+                m.lower_[i] - p.x[i] + p.xl[i]
+            } else {
+                0.
+            };
+            r.r3[i] = if m.has_ub(i) {
+                m.upper_[i] - p.x[i] - p.xu[i]
+            } else {
+                0.
+            };
+        }
+        r.r4.clone_from(&m.c_);
+        m.a_.alpha_product_plus_y(-1., &p.y, &mut r.r4, true);
+        for i in 0..p.x.len() {
+            if m.has_lb(i) {
+                r.r4[i] -= p.zl[i];
+            }
+            if m.has_ub(i) {
+                r.r4[i] += p.zu[i];
+            }
+        }
+        if m.qp() {
+            m.q_.alpha_product_plus_y(1., &p.x, &mut r.r4);
+        }
+    }
+    pub fn residual56(&mut self, m: &Model, sigma: f64) {
+        let p = &self.point;
+        for i in 0..p.x.len() {
+            self.res.r5[i] = if m.has_lb(i) {
+                sigma * self.mu - p.xl[i] * p.zl[i]
+            } else {
+                0.
+            };
+            self.res.r6[i] = if m.has_ub(i) {
+                sigma * self.mu - p.xu[i] * p.zu[i]
+            } else {
+                0.
+            };
+        }
+    }
+    pub fn residual7(&self, m: &Model, r: &Residuals) -> Vec<f64> {
+        let p = &self.point;
+        let mut v = r.r4.clone();
+        for i in 0..v.len() {
+            if m.has_lb(i) {
+                v[i] -= (r.r5[i] + p.zl[i] * r.r2[i]) / p.xl[i];
+            }
+            if m.has_ub(i) {
+                v[i] += (r.r6[i] - p.zu[i] * r.r3[i]) / p.xu[i];
+            }
+        }
+        v
+    }
+    pub fn residual8(
+        &self,
+        m: &Model,
+        r: &Residuals,
+        res7: &[f64],
+        reg: &Regularisation,
+    ) -> Vec<f64> {
+        let mut v = r.r1.clone();
+        let mut temp = res7.to_vec();
+        for i in 0..temp.len() {
+            let mut denom = self.scaling[i] + reg.primal;
+            if m.qp() {
+                denom += m.q_.diag(i as Int);
+            }
+            temp[i] /= denom;
+        }
+        m.a_.alpha_product_plus_y(1., &temp, &mut v, false);
+        v
+    }
+    pub fn infeas_after_dropping(&self, m: &Model) -> f64 {
+        let p = &self.point;
+        let (mut pinf, mut dinf) = (0_f64, 0_f64);
+        for j in 0..p.x.len() {
+            let (l, u) = (m.has_lb(j), m.has_ub(j));
+            let lower = l && (!u || p.zl[j] * p.xu[j] >= p.zu[j] * p.xl[j]);
+            let (xdrop, zdrop) = if lower && p.zl[j] >= p.xl[j] {
+                (p.x[j] - m.lower_[j], 0.)
+            } else if !lower && u && p.zu[j] >= p.xu[j] {
+                (p.x[j] - m.upper_[j], 0.)
+            } else {
+                (
+                    0.,
+                    (if l { p.zl[j] } else { 0. }) - (if u { p.zu[j] } else { 0. }),
+                )
+            };
+            pinf = pinf.max(xdrop.abs() * m.inf_norm_cols_[j]);
+            dinf = dinf.max(zdrop.abs());
+        }
+        (pinf / (1. + m.norm_scaled_rhs_)).max(dinf / (1. + m.norm_scaled_obj_))
+    }
+    pub fn residuals6x6(&mut self, m: &Model, d: &NewtonDir, reg: &Regularisation) {
+        let (r, t, p) = (&self.res, &mut self.ires, &self.point);
+        let (rp, rd) = self.total_reg.split_at(self.total_reg.len() - d.y.len());
+        t.r1.clone_from(&r.r1);
+        m.a_.alpha_product_plus_y(-1., &d.x, &mut t.r1, false);
+        for i in 0..d.y.len() {
+            t.r1[i] -= rd[i] * d.y[i];
+        }
+        t.r4.clone_from(&r.r4);
+        for i in 0..d.x.len() {
+            t.r2[i] = if m.has_lb(i) {
+                r.r2[i] - d.x[i] + d.xl[i]
+            } else {
+                0.
+            };
+            t.r3[i] = if m.has_ub(i) {
+                r.r3[i] - d.x[i] - d.xu[i]
+            } else {
+                0.
+            };
+            if m.has_lb(i) {
+                t.r4[i] -= d.zl[i];
+            }
+            if m.has_ub(i) {
+                t.r4[i] += d.zu[i];
+            }
+        }
+        m.a_.alpha_product_plus_y(-1., &d.y, &mut t.r4, true);
+        for i in 0..d.x.len() {
+            t.r4[i] += rp.get(i).copied().unwrap_or(reg.primal) * d.x[i];
+        }
+        if m.qp() {
+            m.q_.alpha_product_plus_y(1., &d.x, &mut t.r4);
+        }
+        for i in 0..d.x.len() {
+            t.r5[i] = if m.has_lb(i) {
+                r.r5[i] - p.zl[i] * d.xl[i] - p.xl[i] * d.zl[i]
+            } else {
+                0.
+            };
+            t.r6[i] = if m.has_ub(i) {
+                r.r6[i] - p.zu[i] * d.xu[i] - p.xu[i] * d.zu[i]
+            } else {
+                0.
+            };
+        }
+    }
+    pub fn make_step(&mut self, ap: f64, ad: f64) {
+        if ap.min(ad) < 0.05 {
+            self.bad_iter_ += 1;
+        } else {
+            self.bad_iter_ = 0;
+        }
+        self.point.add(&self.delta, ap, ad);
+    }
+    pub fn save_best(&mut self, m: &mut Model, feas_tol: f64, opt_tol: f64, iter: Int) {
+        let violation = (self.pinf / feas_tol)
+            .max(self.dinf / feas_tol)
+            .max(self.pdgap / opt_tol);
+        if violation < self.best_violation {
+            self.best.clone_from(&self.point);
+            self.best_violation = violation;
+            self.best_iter = iter;
+            m.save_bounds();
+        }
+    }
+    pub fn reset_best(&mut self, m: &mut Model, iter: Int) -> bool {
+        if iter == self.best_iter {
+            return false;
+        }
+        self.point.clone_from(&self.best);
+        m.reset_bounds();
+        self.compute_mu(m);
+        self.residual1234(m);
+        self.indicators(m);
+        true
+    }
+    pub fn stagnation(&mut self) -> bool {
+        let mut dx = self.delta.x.clone();
+        vector_divide(&mut dx, &self.point.x);
+        let dx = inf_norm(&dx);
+        let mut dy = self.delta.y.clone();
+        vector_divide(&mut dy, &self.point.y);
+        let dy = inf_norm(&dy);
+        self.largest_dx_x_ = self.largest_dx_x_.max(dx);
+        self.largest_dy_y_ = self.largest_dy_y_.max(dy);
+        if self.pinf > 0. {
+            self.best_pinf_ = self.best_pinf_.min(self.pinf);
+        }
+        if self.dinf > 0. {
+            self.best_dinf_ = self.best_dinf_.min(self.dinf);
+        }
+        self.bad_iter_ >= kMaxBadIter
+            || dx < self.largest_dx_x_ * 1e-30
+            || dy < self.largest_dy_y_ * 1e-30
+            || self.pinf > 1e12 * self.best_pinf_
+            || self.dinf > 1e12 * self.best_dinf_
+    }
+}
