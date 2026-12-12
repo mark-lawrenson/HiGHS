@@ -481,12 +481,65 @@ impl Highs {
     }
 
     pub fn pass_hessian(&mut self, hessian: impl Into<HighsHessian>) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.model_.hessian_ = hessian.into();
+        let log = &self.options_.log_options;
+        if self.model_.lp_hessian_dimensions_compatible(log) == HighsStatus::kError {
+            self.model_.hessian_.clear();
+            return HighsStatus::kError;
+        }
+        let hessian = &mut self.model_.hessian_;
+        let status = interpret_call_status(log, hessian.assess(&self.options_, None), HighsStatus::kOk, "assessHessian");
+        if status == HighsStatus::kError {
+            hessian.clear();
+            return status;
+        }
+        if hessian.dim_ != 0 && hessian.num_nz() == 0 {
+            highs_log_user(log, HighsLogType::kInfo,
+                &format!("Hessian has dimension {} but no nonzeros, so is ignored\n", hessian.dim_));
+            hessian.clear();
+        }
+        if hessian.dim_ != 0 {
+            crate::model::highs_hessian_utils::complete_hessian(self.model_.lp_.num_col_, hessian);
+        }
+        let call_status = self.clear_solver();
+        self.return_from_highs(interpret_call_status(&self.options_.log_options, call_status, status, "clearSolver"))
     }
 
     /// `passHessian(dim, num_nz, format, start, index, value)` (the C API's `Highs_passHessian`).
     pub fn pass_hessian_arrays(&mut self, dim: HighsInt, num_nz: HighsInt, format: HighsInt, start: &[HighsInt], index: &[HighsInt], value: &[f64]) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if dim < 0 {
+            return self.negative_argument_error("passHessian", "dim");
+        }
+        if num_nz < 0 {
+            return self.negative_argument_error("passHessian", "num_nz");
+        }
+        let nz = num_nz as usize;
+        if start.len() < dim as usize {
+            return self.null_argument_error("passHessian", "start");
+        }
+        if index.len() < nz {
+            return self.null_argument_error("passHessian", "index");
+        }
+        if value.len() < nz {
+            return self.null_argument_error("passHessian", "value");
+        }
+        let mut hessian = HighsHessian::default();
+        if format == HessianFormat::kSquare as HighsInt {
+            hessian.format_ = HessianFormat::kSquare;
+        } else if nz != 0 && format != HessianFormat::kTriangular as HighsInt {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "Model has illegal Hessian matrix format\n");
+            return HighsStatus::kError;
+        }
+        hessian.dim_ = dim;
+        if dim > 0 {
+            hessian.start_ = start[..dim as usize].to_vec();
+            hessian.start_.push(num_nz);
+        }
+        hessian.index_ = index[..nz].to_vec();
+        hessian.value_ = value[..nz].to_vec();
+        self.pass_hessian(hessian)
     }
 
     pub fn pass_hessian_oracle(
@@ -496,7 +549,36 @@ impl Highs {
         oracle_data: *mut c_void,
         c_oracle_call: Option<HighsCHessianFunctionType>,
     ) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let log = &self.options_.log_options;
+        if dim <= 0 {
+            highs_log_user(log, HighsLogType::kWarning, &format!("Ignoring Hessian oracle data since dimension is {dim}\n"));
+            return HighsStatus::kWarning;
+        }
+        let num_col = self.model_.lp_.num_col_;
+        if dim != num_col {
+            highs_log_user(log, HighsLogType::kError,
+                &format!("Hessian oracle dimension is {dim}, but must be HighsLp::num_col_ = {num_col}\n"));
+            return HighsStatus::kError;
+        }
+        let mut hessian = HighsHessian::default();
+        let oracle = &mut hessian.oracle_;
+        oracle.dim_ = dim;
+        oracle.call_ = if let Some(call) = c_oracle_call.flatten() {
+            Some(std::sync::Arc::new(move |kind, n, i, x, m, j, y, data| {
+                // SAFETY: forward the oracle buffers unchanged to the caller's C callback.
+                unsafe { call(kind, n, i, x, m, j, y, data) }
+            }))
+        } else {
+            oracle_call
+        };
+        oracle.data_ = oracle_data;
+        if oracle.call_.is_none() || !oracle.is_valid() {
+            highs_log_user(log, HighsLogType::kError, "Cannot solve QP when Hessian oracle has no product call\n");
+            return HighsStatus::kError;
+        }
+        self.model_.hessian_ = hessian;
+        HighsStatus::kOk
     }
 
     pub fn set_callback(&mut self, user_callback: HighsCallbackFunctionType, user_callback_data: *mut c_void) -> HighsStatus {
@@ -697,7 +779,8 @@ impl Highs {
     }
 
     pub fn check_hessian_oracle(&self, exit_on_first_error: bool) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.model_.hessian_.check_oracle(&self.options_.log_options, exit_on_first_error)
     }
 
     pub fn pass_linear_objectives(&mut self, num_linear_objective: HighsInt, linear_objective: &HighsLinearObjective) -> HighsStatus {
@@ -1830,11 +1913,15 @@ impl Highs {
     }
 
     pub fn write_model(&mut self, filename: &str) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let status = Self::write_local_model_file(&self.options_, &mut self.model_, filename);
+        self.return_from_highs(status)
     }
 
     pub fn write_presolved_model(&mut self, filename: &str) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let status = Self::write_local_model_file(&self.options_, &mut self.presolved_model_, filename);
+        self.return_from_highs(status)
     }
 
     pub fn write_iis_model(&mut self, filename: &str) -> HighsStatus {
@@ -1842,7 +1929,69 @@ impl Highs {
     }
 
     pub fn write_local_model(&mut self, model: &mut HighsModel, filename: &str) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let status = Self::write_local_model_file(&self.options_, model, filename);
+        self.return_from_highs(status)
+    }
+
+    fn write_local_model_file(options: &HighsOptions, model: &mut HighsModel, filename: &str) -> HighsStatus {
+        let log = &options.log_options;
+        let lp = &mut model.lp_;
+        lp.set_matrix_dimensions();
+        let ext = get_filename_ext(filename);
+        let file_type = match ext.to_ascii_lowercase().as_str() {
+            "mps" => HighsFileType::kMps,
+            "lp" => HighsFileType::kLp,
+            _ => HighsFileType::kMinimal,
+        };
+        let status = interpret_call_status(log, crate::lp_data::highs_model_utils::normalise_names(log, lp, file_type),
+            HighsStatus::kOk, "normaliseNames");
+        debug_assert!(status != HighsStatus::kError);
+        lp.ensure_colwise();
+        let q = &model.hessian_;
+        if !lp.legal_dimensions("writeLocalModel", log)
+            || (q.dim_ > 0 && !q.legal_dimensions(log))
+            || lp.a_matrix_.assess_start(log) == HighsStatus::kError
+            || lp.a_matrix_.assess_index_bounds(log) == HighsStatus::kError
+        {
+            return HighsStatus::kError;
+        }
+        if lp.col_hash_.has_duplicate(&lp.col_names_) {
+            highs_log_user(log, HighsLogType::kError, "Model has repeated column names\n");
+            return HighsStatus::kError;
+        }
+        if lp.row_hash_.has_duplicate(&lp.row_names_) {
+            highs_log_user(log, HighsLogType::kError, "Model has repeated row names\n");
+            return HighsStatus::kError;
+        }
+        if filename.is_empty() {
+            crate::lp_data::highs_lp_utils::report_lp(log, lp, HighsLogType::kVerbose);
+            if q.dim_ > 0 {
+                debug_assert!(q.format_ == HessianFormat::kTriangular);
+                highs_log_user(log, HighsLogType::kInfo, "Hessian Index              Value\n");
+                for col in 0..q.dim_ as usize {
+                    highs_log_user(log, HighsLogType::kInfo, &format!("    {col:8} Start   {:10}\n", q.start_[col]));
+                    for el in q.start_[col] as usize..q.start_[col + 1] as usize {
+                        highs_log_user(log, HighsLogType::kInfo, &format!("          {:8} {:>12}\n", q.index_[el], c_format_g(q.value_[el], 6)));
+                    }
+                }
+                highs_log_user(log, HighsLogType::kInfo, &format!("             Start   {:10}\n", q.num_nz()));
+            } else if q.is_oracle() {
+                highs_log_user(log, HighsLogType::kInfo, "Hessian is represented via an oracle\n");
+            }
+            return status;
+        }
+        if q.is_oracle() {
+            highs_log_user(log, HighsLogType::kError,
+                &format!("Cannot write QP to an {ext} file with Hessian represented via an oracle\n"));
+            return HighsStatus::kError;
+        }
+        let Some(mut writer) = crate::io::filereader::get_filereader(log, filename) else {
+            highs_log_user(log, HighsLogType::kError, &format!("Model file {filename} not supported\n"));
+            return HighsStatus::kError;
+        };
+        highs_log_user(log, HighsLogType::kInfo, &format!("Writing the model to {filename}\n"));
+        interpret_call_status(log, writer.write_model_to_file(options, filename, model), status, "writeModelToFile")
     }
 
     pub fn write_basis(&mut self, filename: &str) -> HighsStatus {
@@ -3704,11 +3853,13 @@ impl Highs {
     }
 
     pub fn open_log_file(&mut self, log_file: &str) -> HighsStatus {
-        todo!()
+        crate::io::highs_io::highs_open_log_file(&mut self.options_, log_file);
+        HighsStatus::kOk
     }
 
     pub fn close_log_file(&mut self) -> HighsStatus {
-        todo!()
+        self.options_.log_options.log_stream = None;
+        HighsStatus::kOk
     }
 
     pub fn highs_status_to_string(&self, status: HighsStatus) -> String {

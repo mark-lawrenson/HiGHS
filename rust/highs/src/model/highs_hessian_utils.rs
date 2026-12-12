@@ -10,7 +10,41 @@ use crate::util::highs_matrix_utils::assess_matrix;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 
 pub fn extract_triangular_hessian(options: &HighsOptions, hessian: &mut HighsHessian) -> HighsStatus {
-    todo!()
+    debug_assert!(!hessian.is_oracle());
+    if hessian.is_oracle() {
+        return HighsStatus::kError;
+    }
+    let dim = hessian.dim_ as usize;
+    let mut nnz = 0;
+    for col in 0..dim {
+        let first = nnz;
+        for el in hessian.start_[col] as usize..hessian.start_[col + 1] as usize {
+            let row = hessian.index_[el];
+            if row < col as HighsInt {
+                continue;
+            }
+            hessian.index_[nnz] = row;
+            hessian.value_[nnz] = hessian.value_[el];
+            if row == col as HighsInt && nnz > first {
+                hessian.index_[nnz] = hessian.index_[first];
+                hessian.value_[nnz] = hessian.value_[first];
+                hessian.index_[first] = row;
+                hessian.value_[first] = hessian.value_[el];
+            }
+            nnz += 1;
+        }
+        hessian.start_[col] = first as HighsInt;
+    }
+    let ignored = hessian.start_[dim] - nnz as HighsInt;
+    let mut status = HighsStatus::kOk;
+    if ignored != 0 && hessian.format_ == HessianFormat::kTriangular {
+        highs_log_user(&options.log_options, HighsLogType::kWarning,
+            &format!("Ignored {ignored} entries of Hessian in opposite triangle\n"));
+        status = HighsStatus::kWarning;
+    }
+    hessian.start_[dim] = nnz as HighsInt;
+    hessian.format_ = HessianFormat::kTriangular;
+    status
 }
 
 /// `assessHessian`
