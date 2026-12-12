@@ -1398,8 +1398,8 @@ impl HPresolve {
         if lower != upper && source != -1 {
             let c = source as usize;
             // A substitution or bound change since the column pass can invalidate the source.
-            if self.colsize[c] == 1 && self.a_row[self.colhead[c] as usize] == row {
-                if let Some(at_lower) = self.singleton_implied_equation(c) {
+            if !self.col_deleted[c] {
+                if let Some((_, at_lower)) = self.implied_equation(c).filter(|&(source, _)| source == r) {
                     if (at_lower && lower == -kHighsInf) || (!at_lower && upper == kHighsInf) {
                         return Result::kDualInfeasible;
                     }
@@ -1422,7 +1422,7 @@ impl HPresolve {
                         }
                     }
                     stack.implied_equation(row, at_lower, self.get_row_vector(r).map(|nz| (nz.index(), nz.value())));
-                    if self.mipsolver.is_null() {
+                    if self.mipsolver.is_null() && self.colsize[c] == 1 {
                         let lp = self.model();
                         if lp.col_cost_[c] > 0. && lp.col_lower_[c] > lo - self.primal_feastol {
                             checked!(self.change_col_bound(c, -kHighsInf, true));
@@ -1685,23 +1685,52 @@ impl HPresolve {
         Result::kOk
     }
 
-    fn singleton_implied_equation(&self, c: usize) -> Option<bool> {
+    fn implied_equation(&self, c: usize) -> Option<(usize, bool)> {
         let lp = self.model();
         if lp.integrality_[c] == HighsVarType::kInteger || lp.col_cost_[c] == 0. {
             return None;
         }
         let (lo, hi) = (self.impl_col_lower[c], self.impl_col_upper[c]);
         let cost = lp.col_cost_[c];
-        if cost > 0. && lp.col_lower_[c] != -kHighsInf && lo <= lp.col_lower_[c] - self.primal_feastol {
+        let margin = if self.colsize[c] == 1 {
+            -self.primal_feastol
+        } else {
+            self.primal_feastol
+        };
+        if cost > 0. && lp.col_lower_[c] != -kHighsInf && lo <= lp.col_lower_[c] + margin {
             return None;
         }
-        if cost < 0. && lp.col_upper_[c] != kHighsInf && hi >= lp.col_upper_[c] + self.primal_feastol {
+        if cost < 0. && lp.col_upper_[c] != kHighsInf && hi >= lp.col_upper_[c] - margin {
             return None;
         }
-        let dual = (HighsCDouble::from(cost) / self.a_value[self.colhead[c] as usize]).to_f64();
+        // A strictly implied bound gives a finite dual constraint. The residual
+        // has bound zero exactly when every other row permits the improving move.
+        let mut lock = None;
+        for nz in self.get_column_vector(c) {
+            let r = nz.index() as usize;
+            let at_lower = (cost > 0.) == (nz.value() > 0.);
+            if (at_lower && lp.row_lower_[r] == -kHighsInf) || (!at_lower && lp.row_upper_[r] == kHighsInf) {
+                continue;
+            }
+            if lock.is_some() {
+                return None;
+            }
+            lock = Some((r, nz.value()));
+        }
+        let (r, a) = lock?;
+        let dual = (HighsCDouble::from(cost) / a).to_f64();
         // SAFETY: the caller retains options during presolve.
         let tol = unsafe { (*self.options).dual_feasibility_tolerance };
-        (dual.abs() > tol && dual.abs() * kHighsTiny <= tol).then_some(dual > 0.)
+        (dual.abs() > tol && dual.abs() * kHighsTiny <= tol).then_some((r, dual > 0.))
+    }
+
+    fn update_row_dual_implication(&mut self, c: usize) {
+        if let Some((r, _)) = self.implied_equation(c) {
+            if self.model().row_lower_[r] != self.model().row_upper_[r] {
+                self.row_dual_source[r] = c as HighsInt;
+                self.mark_changed_row(r);
+            }
+        }
     }
 
     fn singleton_col(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
@@ -1733,10 +1762,7 @@ impl HPresolve {
             }
         }
         checked!(self.update_col_implied_bounds(stack, p));
-        if self.model().row_lower_[r] != self.model().row_upper_[r] && self.singleton_implied_equation(c).is_some() {
-            self.row_dual_source[r] = c as HighsInt;
-            self.mark_changed_row(r);
-        }
+        self.update_row_dual_implication(c);
         if self.allow_rule_[kPresolveRuleFreeColSubstitution as usize] {
             if let Some(kind) = self.aggregation_side(r, c) {
                 if self.model().integrality_[c] == HighsVarType::kInteger {
@@ -1795,6 +1821,9 @@ impl HPresolve {
             }
             if self.allow_rule_[kPresolveRuleDualFixing as usize] {
                 checked!(self.dual_fixing(stack, c));
+            }
+            if !self.col_deleted[c] {
+                self.update_row_dual_implication(c);
             }
             return Result::kOk;
         }
