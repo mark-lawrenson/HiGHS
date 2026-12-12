@@ -20,6 +20,14 @@
 
 class HighsLpSolverObject;
 
+struct HEkkDualWorkspace {
+  HVector row_ep{};
+  HVector row_ap{};
+  HVector col_aq{};
+  HVector col_BFRT{};
+  HVector col_DSE{};
+};
+
 class HEkk {
  public:
   HEkk()
@@ -275,6 +283,9 @@ class HEkk {
   HVector compute_primal_col_;
   HVector compute_dual_col_;
   HVector compute_dual_row_;
+  HVector factor_btran_rhs_{};
+  HVector factor_ftran_rhs_{};
+  HEkkDualWorkspace dual_workspace_;
 
   HighsSimplexStats simplex_stats_;
 

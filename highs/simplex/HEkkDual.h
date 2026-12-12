@@ -31,16 +31,20 @@ const HighsInt kHighsSlicedLimit = kSimplexConcurrencyLimit;
 /**
  * @brief Dual simplex solver for HiGHS
  */
-class HEkkDual {
+class HEkkDual : private HEkkDualWorkspace {
  public:
+  // Take ownership so a nested cleanup solve gets its own buffers.
   HEkkDual(HEkk& simplex)
-      : ekk_instance_(simplex), dualRow(simplex), dualRHS(simplex) {
+      : HEkkDualWorkspace(std::move(simplex.dual_workspace_)),
+        ekk_instance_(simplex), dualRow(simplex), dualRHS(simplex) {
     initialiseInstance();
     dualRow.setup();
     dualRHS.setup();
     if (!(ekk_instance_.info_.simplex_strategy == kSimplexStrategyDualPlain))
       initialiseInstanceParallel(simplex);
   }
+
+  ~HEkkDual() { ekk_instance_.dual_workspace_ = std::move(*this); }
 
   /**
    * @brief Solve a model instance
@@ -422,15 +426,6 @@ class HEkkDual {
   HighsInt solve_phase;
   HighsInt rebuild_reason;
   HighsInt num_exact_objective_bound_call_;
-
-  HVector row_ep;
-  HVector row_ap;
-  HVector col_aq;
-  HVector col_BFRT;
-  HVector col_DSE;
-
-  HVector dev_row_ep;
-  HVector dev_col_DSE;
 
   HEkkDualRow dualRow;
 

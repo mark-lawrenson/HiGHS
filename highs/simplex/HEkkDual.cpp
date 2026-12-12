@@ -415,14 +415,11 @@ void HEkkDual::initialiseInstance() {
   baseValue = ekk_instance_.info_.baseValue_.data();
 
   // Setup local vectors
-  col_DSE.setup(solver_num_row);
-  col_BFRT.setup(solver_num_row);
-  col_aq.setup(solver_num_row);
-  row_ep.setup(solver_num_row);
-  row_ap.setup(solver_num_col);
-
-  dev_row_ep.setup(solver_num_row);
-  dev_col_DSE.setup(solver_num_row);
+  col_DSE.setupFresh(solver_num_row);
+  col_BFRT.setupFresh(solver_num_row);
+  col_aq.setupFresh(solver_num_row);
+  row_ep.setupFresh(solver_num_row);
+  row_ap.setupFresh(solver_num_col);
 
   // Setup other buffers
   dualRow.setup();
