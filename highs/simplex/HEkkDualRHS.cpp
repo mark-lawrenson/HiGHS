@@ -15,6 +15,10 @@
 #include <iostream>
 #include <set>
 
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
+
 #include "../extern/pdqsort/pdqsort.h"
 #include "simplex/SimplexTimer.h"
 
@@ -308,18 +312,48 @@ bool HEkkDualRHS::updatePrimal(HVector* column, double theta) {
   const double Tp = ekk_instance_.options_->primal_feasibility_tolerance;
   double* baseValue = ekk_instance_.info_.baseValue_.data();
 
-  HighsInt num_excessive_primal = 0;
-  bool updatePrimal_inDense = columnCount < 0 || columnCount > 0.4 * numRow;
   // Read into locals: a store into baseValue or work_infeasibility might
   // otherwise change the flag as far as the compiler knows
   const bool store_squared =
       ekk_instance_.info_.store_squared_primal_infeasibility;
   double* infeasibility = work_infeasibility.data();
 
-  const HighsInt to_entry = updatePrimal_inDense ? numRow : columnCount;
-  for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
-    const HighsInt iRow =
-        updatePrimal_inDense ? iEntry : variable_index[iEntry];
+#ifdef __SSE2__
+  // Dense updates use both lanes. Indexed updates use just the low lane so
+  // that rows are still read and written in index order.
+  const __m128d tolerance = _mm_set1_pd(Tp);
+  const __m128d limit = _mm_set1_pd(kExcessivePrimalValue);
+  const __m128d sign = _mm_set1_pd(-0.0);
+  __m128d excessive = _mm_setzero_pd();
+  auto update = [&](HighsInt iRow, bool pair) {
+    auto load = [=](const double* p) {
+      return pair ? _mm_loadu_pd(p + iRow) : _mm_load_sd(p + iRow);
+    };
+    const __m128d value = _mm_sub_pd(
+        load(baseValue), _mm_mul_pd(_mm_set1_pd(theta), load(columnArray)));
+    const __m128d lower = load(baseLower);
+    const __m128d upper = load(baseUpper);
+    const __m128d below = _mm_cmplt_pd(value, _mm_sub_pd(lower, tolerance));
+    const __m128d above = _mm_cmpgt_pd(value, _mm_add_pd(upper, tolerance));
+    // Keep the lower bound's precedence even if the bounds cross.
+    const __m128d violation = _mm_or_pd(
+        _mm_and_pd(below, _mm_sub_pd(lower, value)),
+        _mm_and_pd(_mm_andnot_pd(below, above), _mm_sub_pd(value, upper)));
+    const __m128d result = store_squared ? _mm_mul_pd(violation, violation)
+                                        : _mm_andnot_pd(sign, violation);
+    excessive = _mm_or_pd(excessive,
+                          _mm_cmpge_pd(_mm_andnot_pd(sign, value), limit));
+    if (pair) {
+      _mm_storeu_pd(baseValue + iRow, value);
+      _mm_storeu_pd(infeasibility + iRow, result);
+    } else {
+      _mm_store_sd(baseValue + iRow, value);
+      _mm_store_sd(infeasibility + iRow, result);
+    }
+  };
+#else
+  bool excessive = false;
+  auto update = [&](HighsInt iRow, bool) {
     // @primal_infeasibility calculation
     const double value = baseValue[iRow] - theta * columnArray[iRow];
     baseValue[iRow] = value;
@@ -335,13 +369,24 @@ bool HEkkDualRHS::updatePrimal(HVector* column, double theta) {
       infeasibility[iRow] = primal_infeasibility * primal_infeasibility;
     else
       infeasibility[iRow] = fabs(primal_infeasibility);
-    if (value <= -kExcessivePrimalValue || value >= kExcessivePrimalValue)
-      num_excessive_primal++;
+    excessive |= fabs(value) >= kExcessivePrimalValue;
+  };
+#endif
+  if (columnCount < 0 || columnCount > 0.4 * numRow) {
+    HighsInt i = 0;
+#ifdef __SSE2__
+    for (; i + 1 < numRow; i += 2) update(i, true);
+#endif
+    for (; i < numRow; ++i) update(i, false);
+  } else {
+    for (HighsInt i = 0; i < columnCount; ++i) update(variable_index[i], false);
   }
   analysis->simplexTimerStop(UpdatePrimalClock);
-  // Flag detection of excessive values in return
-  if (num_excessive_primal) return false;
-  return true;
+#ifdef __SSE2__
+  return !_mm_movemask_pd(excessive);
+#else
+  return !excessive;
+#endif
 }
 
 void HEkkDualRHS::updatePivots(const HighsInt iRow, const double value) {
