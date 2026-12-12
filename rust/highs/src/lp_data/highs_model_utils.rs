@@ -1,7 +1,113 @@
 //! Port of `highs/lp_data/HighsModelUtils.cpp`, `highs/lp_data/HighsModelUtils.h`.
 
-use crate::lp_data::h_const::HighsBasisStatus;
-use crate::lp_data::h_struct::StatusString;
+use crate::io::highs_io::{HighsOutput, c_format_g, highs_double_to_string, highs_fprintf_string, highs_gap_to_string};
+use crate::lp_data::h_const::*;
+use crate::lp_data::h_struct::{HighsBasis, HighsSolution, StatusString};
+use crate::lp_data::highs_info::HighsInfo;
+use crate::lp_data::highs_options::HighsOptions;
+use crate::model::highs_model::HighsModel;
+
+pub fn write_solution_file(
+    file: &mut HighsOutput, options: &HighsOptions, model: &HighsModel, basis: &HighsBasis,
+    solution: &HighsSolution, info: &HighsInfo, model_status: HighsModelStatus, style: HighsInt,
+) {
+    let lp = &model.lp_;
+    let mut print = |s: &str| highs_fprintf_string(Some(file), &options.log_options, s);
+    let number = |x| highs_double_to_string(x, kHighsSolutionValueToStringTolerance);
+    let mip_gap = model.is_mip() && solution.value_valid && info.mip_gap < kHighsInf;
+    let parts = [
+        ("Columns", &lp.col_names_, &lp.col_lower_, &lp.col_upper_, &solution.col_value, &solution.col_dual, &basis.col_status),
+        ("Rows", &lp.row_names_, &lp.row_lower_, &lp.row_upper_, &solution.row_value, &solution.row_dual, &basis.row_status),
+    ];
+    if style == kSolutionStyleOldRaw {
+        if !solution.value_valid && !solution.dual_valid && !basis.valid { return; }
+        print(&format!("{} {} : Number of columns and rows for primal or dual solution or basis\n", lp.num_col_, lp.num_row_));
+        for (valid, name) in [(solution.value_valid, "Primal solution"), (solution.dual_valid, "Dual solution"), (basis.valid, "Basis")] {
+            print(&format!("{} {name}\n", if valid { 'T' } else { 'F' }));
+        }
+        for (title, names, _, _, primal, dual, status) in parts {
+            print(&format!("{title}\n"));
+            for i in 0..names.len() {
+                let mut line = String::new();
+                if solution.value_valid { line += &format!("{} ", c_format_g(primal[i], 15)); }
+                if solution.dual_valid { line += &format!("{} ", c_format_g(dual[i], 15)); }
+                if basis.valid { line += &(status[i] as HighsInt).to_string(); }
+                print(&(line + "\n"));
+            }
+        }
+    } else if style == kSolutionStylePretty {
+        for (title, names, lower, upper, primal, dual, status) in parts {
+            let types = title == "Columns" && !lp.integrality_.is_empty();
+            print(&format!("{title}\n"));
+            print(&format!("    Index Status        Lower        Upper       Primal         Dual{}  Name\n",
+                           if types { "  Type      " } else { "" }));
+            for i in 0..names.len() {
+                let bs = if basis.valid { status_to_string(status[i], lower[i], upper[i]) } else { String::new() };
+                let x = if solution.value_valid { c_format_g(primal[i], 6) } else { String::new() };
+                let y = if solution.dual_valid { c_format_g(dual[i], 6) } else { String::new() };
+                let kind = if types {
+                    match lp.integrality_[i] {
+                        HighsVarType::kContinuous => "  Continuous",
+                        HighsVarType::kInteger => "  Integer   ",
+                        HighsVarType::kSemiContinuous => "  Semi-conts",
+                        HighsVarType::kSemiInteger => "  Semi-int  ",
+                        HighsVarType::kImplicitInteger => "  ImpliedInt",
+                    }
+                } else { "" };
+                print(&format!("{i:9}   {bs:>4} {:>12} {:>12} {x:>12} {y:>12}{kind}  {}\n",
+                               c_format_g(lower[i], 6), c_format_g(upper[i], 6), names[i]));
+            }
+        }
+        print(&format!("\nModel status: {}\n\nObjective value: {}\n", util_model_status_to_string(model_status), number(info.objective_function_value)));
+        if mip_gap {
+            print(&format!("Objective bound: {}\nMIP rel gap: {}%\n", number(info.mip_dual_bound), highs_gap_to_string(info.mip_gap)));
+        }
+    } else if style == kSolutionStyleGlpsolRaw || style == kSolutionStyleGlpsolPretty {
+        if model.is_qp() {
+            crate::io::highs_io::highs_log_user(&options.log_options, HighsLogType::kError, "Cannot write QP solution in Glpsol format\n");
+            return;
+        }
+        todo!("writeGlpsolSolution")
+    } else {
+        let sparse = style == kSolutionStyleSparse;
+        let partial = style == kSolutionStylePartial;
+        debug_assert!(style == kSolutionStyleRaw || sparse || partial);
+        print(&format!("Model status\n{}\n", util_model_status_to_string(model_status)));
+        for (primal, valid, status) in [(true, solution.value_valid, info.primal_solution_status),
+                                       (false, solution.dual_valid, info.dual_solution_status)] {
+            print(if primal { "\n# Primal solution values\n" } else { "\n# Dual solution values\n" });
+            if !valid || status == kSolutionStatusNone {
+                print("None\n");
+                continue;
+            }
+            print(if status == kSolutionStatusFeasible { "Feasible\n" } else { "Infeasible\n" });
+            if primal {
+                let mut obj = lp.objective_c_double_value(&solution.col_value);
+                obj += model.hessian_.objective_c_double_value(&solution.col_value);
+                print(&format!("Objective {}\n", number(obj.to_f64())));
+                if mip_gap {
+                    print(&format!("Objective_bound {}\nMIP_rel_gap {}\n", number(info.mip_dual_bound), number(info.mip_gap)));
+                }
+            }
+            for (title, names, _, _, x, y, _) in parts {
+                let values = if primal { x } else { y };
+                let compact = primal && (sparse || partial);
+                if compact {
+                    let count = values[..names.len()].iter().filter(|&&v| v != 0.0).count() as HighsInt;
+                    print(&format!("# Columns {} {}\n", -count, if sparse { kHighsSparseString } else { kHighsPartialString }));
+                } else {
+                    print(&format!("# {title} {}\n", names.len()));
+                }
+                for (i, name) in names.iter().enumerate() {
+                    if compact && values[i] == 0.0 { continue; }
+                    let index = if compact { format!(" {i}") } else { String::new() };
+                    print(&format!("{name} {}{index}\n", number(values[i])));
+                }
+                if compact { return; }
+            }
+        }
+    }
+}
 
 pub fn util_basis_status_to_string(basis_status: HighsBasisStatus) -> StatusString {
     let (full, s2) = match basis_status {

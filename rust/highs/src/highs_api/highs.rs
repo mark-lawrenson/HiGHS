@@ -1071,7 +1071,51 @@ impl Highs {
     }
 
     pub fn write_solution(&mut self, filename: &str, style: HighsInt) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut file = None;
+        let mut file_type = HighsFileType::kFull;
+        let mut status = self.open_write_file(filename, "writeSolution", &mut file, &mut file_type);
+        if status == HighsStatus::kError { return status; }
+        let call = crate::lp_data::highs_model_utils::normalise_names(
+            &self.options_.log_options, &mut self.model_.lp_, HighsFileType::kMps,
+        );
+        status = interpret_call_status(&self.options_.log_options, call, status, "normaliseNames");
+        if !filename.is_empty() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo,
+                           &format!("Writing the solution to {filename}\n"));
+        }
+        let mut output = match file.as_mut() {
+            Some(f) => HighsOutput::File(f),
+            None => HighsOutput::Stdout,
+        };
+        crate::lp_data::highs_model_utils::write_solution_file(
+            &mut output, &self.options_, &self.model_, &self.basis_, &self.solution_, &self.info_, self.model_status_, style,
+        );
+        if style == kSolutionStyleSparse { return status; }
+        if style == kSolutionStyleRaw {
+            highs_fprintf_string(Some(&mut output), &self.options_.log_options, "\n# Basis\n");
+            crate::lp_data::highs_lp_utils::write_basis_file(&mut output, &self.options_, &self.model_.lp_, &self.basis_);
+        }
+        if self.options_.ranging == kHighsOnString {
+            if self.model_.is_mip() || self.model_.is_qp() {
+                highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                               "Cannot determine ranging information for MIP or QP\n");
+                return HighsStatus::kError;
+            }
+            let call = self.get_ranging_interface();
+            status = interpret_call_status(&self.options_.log_options, call, status, "getRangingInterface");
+            if status == HighsStatus::kError { return status; }
+            highs_fprintf_string(Some(&mut output), &self.options_.log_options, "\n# Ranging\n");
+            let mut stdout = std::io::stdout();
+            let writer: &mut dyn std::io::Write = match output {
+                HighsOutput::File(f) => f,
+                HighsOutput::Stdout => &mut stdout,
+            };
+            crate::lp_data::highs_ranging::write_ranging_file(
+                writer, &self.model_.lp_, self.info_.objective_function_value, &self.basis_, &self.solution_, &self.ranging_, style,
+            );
+        }
+        status
     }
 
     pub fn read_solution(&mut self, filename: &str, style: HighsInt) -> HighsStatus {
