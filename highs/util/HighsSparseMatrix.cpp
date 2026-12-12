@@ -13,6 +13,9 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "util/HighsCDouble.h"
 #include "util/HighsMatrixUtils.h"
@@ -1710,20 +1713,35 @@ void HighsSparseMatrix::priceByRowDenseResult(
   // Assumes that result is zeroed beforehand - in case continuing
   // priceByRow after switch from sparse
   assert(this->isRowwise());
+  const HighsInt* row_end = format_ == MatrixFormat::kRowwisePartitioned
+                                ? p_end_.data()
+                                : start_.data() + 1;
   for (HighsInt ix = from_index; ix < column.count; ix++) {
     HighsInt iRow = column.index[ix];
     double multiplier = column.array[iRow];
-    // Determine whether p_end_ or the next start_ should be used to end the
-    // loop
-    HighsInt to_iEl;
-    if (this->format_ == MatrixFormat::kRowwisePartitioned) {
-      to_iEl = this->p_end_[iRow];
-    } else {
-      to_iEl = this->start_[iRow + 1];
-    }
+    const HighsInt to_iEl = row_end[iRow];
     if (debug_report == kDebugReportAll || debug_report == iRow)
       debugReportRowPrice(iRow, multiplier, to_iEl, result);
-    for (HighsInt iEl = this->start_[iRow]; iEl < to_iEl; iEl++) {
+    HighsInt iEl = start_[iRow];
+#if defined(__SSE2__)
+    // A row has distinct columns. Pair updates within it so each column
+    // still sees the same row order and tiny-value test after every add.
+    const __m128d scale = _mm_set1_pd(multiplier);
+    for (; iEl <= to_iEl - 2; iEl += 2) {
+      const HighsInt a = index_[iEl], b = index_[iEl + 1];
+      assert(a != b);
+      const __m128d old = _mm_set_pd(result[b], result[a]);
+      const __m128d product = _mm_mul_pd(scale, _mm_loadu_pd(&value_[iEl]));
+      const __m128d sum = _mm_add_pd(old, product);
+      const __m128d magnitude = _mm_andnot_pd(_mm_set1_pd(-0.0), sum);
+      const __m128d tiny = _mm_cmplt_pd(magnitude, _mm_set1_pd(kHighsTiny));
+      const __m128d updated = _mm_or_pd(_mm_and_pd(tiny, _mm_set1_pd(kHighsZero)),
+                                        _mm_andnot_pd(tiny, sum));
+      _mm_storel_pd(&result[a], updated);
+      _mm_storeh_pd(&result[b], updated);
+    }
+#endif
+    for (; iEl < to_iEl; iEl++) {
       HighsInt iCol = this->index_[iEl];
       double value0 = result[iCol];
       double value1 = value0 + multiplier * this->value_[iEl];
