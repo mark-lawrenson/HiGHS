@@ -804,15 +804,49 @@ impl Highs {
     }
 
     pub fn pass_col_name(&mut self, col: HighsInt, name: &str) -> HighsStatus {
-        todo!()
+        self.pass_col_or_row_name(true, col, name)
     }
 
     pub fn pass_row_name(&mut self, row: HighsInt, name: &str) -> HighsStatus {
-        todo!()
+        self.pass_col_or_row_name(false, row, name)
+    }
+
+    fn pass_col_or_row_name(&mut self, is_col: bool, index: HighsInt, name: &str) -> HighsStatus {
+        self.log_header();
+        let lp = &mut self.model_.lp_;
+        let (kind, short, count, names, hash) = if is_col {
+            ("column", "col", lp.num_col_, &mut lp.col_names_, &mut lp.col_hash_)
+        } else {
+            ("row", "row", lp.num_row_, &mut lp.row_names_, &mut lp.row_hash_)
+        };
+        let log = &self.options_.log_options;
+        if index < 0 || index >= count {
+            highs_log_user(log, HighsLogType::kError,
+                &format!("Index {index} for {kind} name \"{name}\" is outside the range [0, num_{short} = {count})\n"));
+            return HighsStatus::kError;
+        }
+        if name.is_empty() {
+            highs_log_user(log, HighsLogType::kError, &format!("Cannot define empty {kind} names\n"));
+            return HighsStatus::kError;
+        }
+        names.resize(count as usize, String::new());
+        if hash.size() == 0 {
+            hash.form(names);
+        }
+        let duplicate = hash.update_finds_duplicate(index, &names[index as usize], name);
+        if duplicate {
+            highs_log_user(log, HighsLogType::kWarning,
+                &format!("Name \"{name}\" passed for {kind} {index} is a duplicate, but accepted\n"));
+        }
+        names[index as usize] = name.to_owned();
+        debug_assert!(hash.ok(names));
+        if duplicate { HighsStatus::kWarning } else { HighsStatus::kOk }
     }
 
     pub fn pass_model_name(&mut self, name: &str) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.model_.lp_.model_name_ = name.to_owned();
+        HighsStatus::kOk
     }
 
     pub fn read_model(&mut self, filename: &str) -> HighsStatus {
@@ -1828,11 +1862,21 @@ impl Highs {
     }
 
     pub fn get_col_name(&self, col: HighsInt, name: &mut String) -> HighsStatus {
-        todo!()
+        self.get_col_or_row_name(&self.model_.lp_, true, col, name)
     }
 
     pub fn get_col_by_name(&mut self, name: &str, col: &mut HighsInt) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let lp = &mut self.model_.lp_;
+        if lp.col_names_.is_empty() {
+            return HighsStatus::kError;
+        }
+        if lp.col_hash_.size() == 0 {
+            lp.col_hash_.form(&lp.col_names_);
+        }
+        crate::lp_data::highs_lp_utils::get_index_from_name(
+            &self.options_.log_options, "Highs::getColByName", true, name, &mut lp.col_hash_, col, &lp.col_names_,
+        )
     }
 
     pub fn get_col_integrality(&self, col: HighsInt, integrality: &mut HighsVarType) -> HighsStatus {
@@ -1901,11 +1945,21 @@ impl Highs {
     }
 
     pub fn get_row_name(&self, row: HighsInt, name: &mut String) -> HighsStatus {
-        todo!()
+        self.get_col_or_row_name(&self.model_.lp_, false, row, name)
     }
 
     pub fn get_row_by_name(&mut self, name: &str, row: &mut HighsInt) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let lp = &mut self.model_.lp_;
+        if lp.row_names_.is_empty() {
+            return HighsStatus::kError;
+        }
+        if lp.row_hash_.size() == 0 {
+            lp.row_hash_.form(&lp.row_names_);
+        }
+        crate::lp_data::highs_lp_utils::get_index_from_name(
+            &self.options_.log_options, "Highs::getRowByName", false, name, &mut lp.row_hash_, row, &lp.row_names_,
+        )
     }
 
     pub fn get_coeff(&self, row: HighsInt, col: HighsInt, value: &mut f64) -> HighsStatus {
@@ -4405,7 +4459,21 @@ impl Highs {
     }
 
     pub fn get_col_or_row_name(&self, lp: &HighsLp, is_col: bool, index: HighsInt, name: &mut String) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let (kind, short, count, names) = if is_col {
+            ("column", "col", lp.num_col_, &lp.col_names_)
+        } else {
+            ("row", "row", lp.num_row_, &lp.row_names_)
+        };
+        for (suffix, limit) in [("", count), ("_name", names.len() as HighsInt)] {
+            if index < 0 || index >= limit {
+                highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                    &format!("Index {index} for {kind} name is outside the range [0, num_{short}{suffix} = {limit})\n"));
+                return HighsStatus::kError;
+            }
+        }
+        name.clone_from(&names[index as usize]);
+        HighsStatus::kOk
     }
 
     pub fn define_clock(&mut self, name: &str) -> HighsInt {
