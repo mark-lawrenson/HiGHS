@@ -1978,6 +1978,52 @@ fn with_mip_solver<T>(lp: HighsLp, test: impl FnOnce(&mut HighsMipSolver) -> T) 
     test(&mut solver)
 }
 
+#[test]
+fn propagate_both_row_sides_and_cuts_in_batches() {
+    use HighsBoundType::{kLower, kUpper};
+    // 4 <= x - y <= 6, x + z <= 11. Cuts: x + w <= 9, w + v >= 12.
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 5;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![0.; 5];
+    lp.col_lower_ = vec![0.; 5];
+    lp.col_upper_ = vec![10., 2., 10., 10., 10.];
+    lp.integrality_ = vec![HighsVarType::kInteger; 5];
+    lp.row_lower_ = vec![4., -INF];
+    lp.row_upper_ = vec![6., 11.];
+    lp.a_matrix_.start_ = vec![0, 2, 3, 4, 4, 4];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1];
+    lp.a_matrix_.value_ = vec![1., 1., -1., 1.];
+    lp.set_matrix_dimensions();
+    let mut pool = HighsCutPool::new(5, 10, 100, 0);
+    with_mip_solver(lp, |solver| {
+        solver.mipdata_mut().setup_domain_propagation();
+        solver.mipdata_mut().domains[0].add_cutpool(&mut pool);
+        pool.add_cut(solver, &mut [0, 3], &mut [1., 1.], 9., true, true, false, false);
+        pool.add_cut(solver, &mut [3, 4], &mut [-1., -1.], -12., true, true, false, false);
+        let domain = &mut solver.mipdata_mut().domains[0];
+        domain.propagate();
+        assert!(!domain.infeasible());
+        // The second row and second cut see x >= 4 and w <= 5 respectively
+        // only on the next pass through their batch.
+        let changes: Vec<_> = domain.get_domain_change_stack().iter()
+            .zip(domain.get_domain_change_reason())
+            .map(|(c, &reason)| (c.column, c.boundtype, c.boundval, reason))
+            .collect();
+        assert_eq!(changes, [
+            (0, kUpper, 8., Reason::model_row_upper(0)),
+            (0, kLower, 4., Reason::model_row_lower(0)),
+            (3, kUpper, 5., Reason::cut(0, 0)),
+            (3, kLower, 2., Reason::cut(0, 1)),
+            (4, kLower, 2., Reason::cut(0, 1)),
+            (2, kUpper, 7., Reason::model_row_upper(1)),
+            (4, kLower, 7., Reason::cut(0, 1)),
+            // w >= 2 now implies x <= 7 in the first cut.
+            (0, kUpper, 7., Reason::cut(0, 0)),
+        ]);
+    });
+}
+
 fn equality_clique_fixing(val: HighsInt) {
     let mut lp = HighsLp::default();
     lp.num_col_ = 5;
