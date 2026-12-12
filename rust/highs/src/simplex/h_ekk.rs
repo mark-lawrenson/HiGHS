@@ -611,7 +611,7 @@ impl HEkk {
         debug_assert!(self.status_.has_nla);
         debug_assert!(self.status_.has_basis);
         self.simplex_nla_.set_lp_and_scale_pointers(lp);
-        self.simplex_nla_.basic_index_ = self.basis_.basicIndex_.as_mut_ptr();
+        self.simplex_nla_.set_basic_index_pointers(self.basis_.basicIndex_.as_mut_ptr());
     }
 
     pub fn set_nla_refactor_info(&mut self) {
@@ -1586,7 +1586,9 @@ impl HEkk {
         if !self.info_.valid_backtracking_basis_ {
             return false;
         }
+        // Unlike assignment to a same-sized C++ vector, cloning replaces the index storage.
         self.basis_ = self.info_.backtracking_basis_.clone();
+        self.simplex_nla_.set_basic_index_pointers(self.basis_.basicIndex_.as_mut_ptr());
         self.info_.costs_shifted = self.info_.backtracking_basis_costs_shifted_ != 0;
         self.info_.costs_perturbed = self.info_.backtracking_basis_costs_perturbed_ != 0;
         self.info_.bounds_shifted = self.info_.backtracking_basis_bounds_shifted_ != 0;
@@ -3727,6 +3729,7 @@ mod nla_facing {
             }
             self.simplex_nla_.get_invert();
             self.basis_ = self.simplex_nla_.simplex_iterate_.basis_.clone();
+            self.simplex_nla_.set_basic_index_pointers(self.basis_.basicIndex_.as_mut_ptr());
             if !self.simplex_nla_.simplex_iterate_.dual_edge_weight_.is_empty() {
                 self.dual_edge_weight_ = self.simplex_nla_.simplex_iterate_.dual_edge_weight_.clone();
             } else {

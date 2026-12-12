@@ -157,7 +157,7 @@ impl HSimplexNla {
             self.factor_.setup_matrix(factor_a_matrix);
         }
         if !basic_index.is_null() {
-            self.basic_index_ = basic_index;
+            self.set_basic_index_pointers(basic_index);
         }
         if !options.is_null() {
             self.options_ = options;
@@ -380,8 +380,7 @@ impl HSimplexNla {
     }
     pub fn add_rows(&mut self, updated_lp: *const HighsLp, basic_index: *mut HighsInt, scaled_ar_matrix: &HighsSparseMatrix) {
         self.set_lp_and_scale_pointers(updated_lp);
-        self.basic_index_ = basic_index;
-        self.factor_.basic_index = basic_index;
+        self.set_basic_index_pointers(basic_index);
         self.factor_.add_rows(scaled_ar_matrix);
     }
     pub fn sparse_loop_style(&self, count: HighsInt, dim: HighsInt, to_entry: &mut HighsInt) -> bool {
