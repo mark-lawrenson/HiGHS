@@ -43,6 +43,94 @@ impl LpSolver {
     pub fn get_info(&self) -> Info {
         self.info_
     }
+    pub fn get_iterate(
+        &self,
+        x: Option<&mut [f64]>,
+        y: Option<&mut [f64]>,
+        zl: Option<&mut [f64]>,
+        zu: Option<&mut [f64]>,
+        xl: Option<&mut [f64]>,
+        xu: Option<&mut [f64]>,
+    ) -> Int {
+        let Some(pt) = &self.iterate_ else {
+            return -1;
+        };
+        for (out, v) in [
+            (x, pt.x()),
+            (y, pt.y()),
+            (zl, pt.zl()),
+            (zu, pt.zu()),
+            (xl, pt.xl()),
+            (xu, pt.xu()),
+        ] {
+            if let Some(out) = out {
+                out[..v.len()].copy_from_slice(v);
+            }
+        }
+        0
+    }
+    pub fn get_basis(&self, cbasis: Option<&mut [Int]>, vbasis: Option<&mut [Int]>) -> Int {
+        let Some(basis) = &self.basis_ else {
+            return -1;
+        };
+        if self.basic_statuses_.is_empty() {
+            let model = &self.model_;
+            let statuses: Vec<_> = (0..model.cols() + model.rows())
+                .map(|j| {
+                    if basis.is_basic(j) {
+                        IPX_basic
+                    } else if model.lb()[j as usize].is_finite() {
+                        IPX_nonbasic_lb
+                    } else if model.ub()[j as usize].is_finite() {
+                        IPX_nonbasic_ub
+                    } else {
+                        IPX_superbasic
+                    }
+                })
+                .collect();
+            model.postsolve_basis(&statuses, cbasis, vbasis);
+        } else {
+            self.model_
+                .postsolve_basis(&self.basic_statuses_, cbasis, vbasis);
+        }
+        0
+    }
+    pub fn get_kkt_matrix(
+        &self,
+        ap: Option<&mut [Int]>,
+        ai: Option<&mut [Int]>,
+        ax: Option<&mut [f64]>,
+        g: Option<&mut [f64]>,
+    ) -> Int {
+        use super::iterate::State;
+        let Some(pt) = &self.iterate_ else {
+            return -1;
+        };
+        let a = self.model_.ai();
+        if let (Some(ap), Some(ai), Some(ax)) = (ap, ai, ax) {
+            let nnz = a.entries() as usize;
+            ap[..a.colptr_.len()].copy_from_slice(&a.colptr_);
+            ai[..nnz].copy_from_slice(&a.rowidx_[..nnz]);
+            ax[..nnz].copy_from_slice(&a.values_[..nnz]);
+        }
+        if let Some(g) = g {
+            for j in 0..a.cols() as usize {
+                g[j] = match pt.state_of(j as Int) {
+                    State::fixed => f64::INFINITY,
+                    State::free => 0.,
+                    State::barrier => pt.zl()[j] / pt.xl()[j] + pt.zu()[j] / pt.xu()[j],
+                };
+            }
+        }
+        0
+    }
+    pub fn symbolic_invert(&self, rows: Option<&mut [Int]>, cols: Option<&mut [Int]>) -> Int {
+        let Some(basis) = &self.basis_ else {
+            return -1;
+        };
+        basis.symbolic_invert(rows, cols);
+        0
+    }
     pub fn clear_solution(&mut self) {
         self.iterate_ = None;
         self.basis_ = None;
