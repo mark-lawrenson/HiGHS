@@ -272,10 +272,11 @@ impl HighsImplications {
 
         let stackimplicstart = globaldomain.get_domain_change_stack().len() as HighsInt + 1;
         let mut num_implications = -stackimplicstart;
+        // Backtrack must stop at the probe, preserving earlier global bounds.
         if val {
-            globaldomain.change_bound_col(HighsBoundType::kLower, col, 1.0, Reason::unspecified());
+            globaldomain.change_bound_col(HighsBoundType::kLower, col, 1.0, Reason::branching());
         } else {
-            globaldomain.change_bound_col(HighsBoundType::kUpper, col, 0.0, Reason::unspecified());
+            globaldomain.change_bound_col(HighsBoundType::kUpper, col, 0.0, Reason::branching());
         }
 
         let self_ptr: *mut HighsImplications = self;
