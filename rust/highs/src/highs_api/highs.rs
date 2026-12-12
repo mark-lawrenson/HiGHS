@@ -918,24 +918,66 @@ impl Highs {
         self.model_.hessian_.check_oracle(&self.options_.log_options, exit_on_first_error)
     }
 
-    pub fn pass_linear_objectives(&mut self, num_linear_objective: HighsInt, linear_objective: &HighsLinearObjective) -> HighsStatus {
-        todo!()
+    pub fn pass_linear_objectives(&mut self, num_linear_objective: HighsInt, objectives: &[HighsLinearObjective]) -> HighsStatus {
+        self.log_header();
+        if num_linear_objective < 0 {
+            return HighsStatus::kOk;
+        }
+        let Some(objectives) = objectives.get(..num_linear_objective as usize) else {
+            return self.null_argument_error("passLinearObjectives", "linear_objective");
+        };
+        self.multi_linear_objective_.clear();
+        for (i, objective) in objectives.iter().enumerate() {
+            if self.add_linear_objective(objective, i as HighsInt) != HighsStatus::kOk {
+                return HighsStatus::kError;
+            }
+        }
+        HighsStatus::kOk
     }
 
     pub fn add_linear_objective(&mut self, linear_objective: &HighsLinearObjective, i_obj: HighsInt) -> HighsStatus {
-        todo!()
+        self.log_header();
+        if self.model_.is_qp() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError, "Cannot define additional linear objective for QP\n");
+            return HighsStatus::kError;
+        }
+        let n = linear_objective.coefficients.len();
+        if n != self.model_.lp_.num_col_ as usize {
+            let label = if i_obj >= 0 { i_obj.to_string() } else { String::new() };
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                &format!("Coefficient vector for linear objective {label} has size {n} != {} = lp.num_col_\n", self.model_.lp_.num_col_));
+            return HighsStatus::kError;
+        }
+        if !self.options_.blend_multi_objectives && self.has_repeated_linear_objective_priorities(Some(linear_objective)) {
+            return HighsStatus::kError;
+        }
+        self.multi_linear_objective_.push(linear_objective.clone());
+        HighsStatus::kOk
+    }
+
+    fn has_repeated_linear_objective_priorities(&self, additional: Option<&HighsLinearObjective>) -> bool {
+        for (i, objective) in self.multi_linear_objective_.iter().enumerate() {
+            if self.multi_linear_objective_[i + 1..].iter().chain(additional).any(|other| other.priority == objective.priority) {
+                highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                    "Repeated priorities for lexicographic optimization is illegal\n");
+                return true;
+            }
+        }
+        false
     }
 
     pub fn get_num_linear_objectives(&self) -> HighsInt {
-        todo!()
+        self.multi_linear_objective_.len() as HighsInt
     }
 
     pub fn get_linear_objective(&self, idx: HighsInt) -> &HighsLinearObjective {
-        todo!()
+        &self.multi_linear_objective_[idx as usize]
     }
 
     pub fn clear_linear_objectives(&mut self) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.multi_linear_objective_.clear();
+        HighsStatus::kOk
     }
 
     pub fn pass_col_name(&mut self, col: HighsInt, name: &str) -> HighsStatus {
@@ -6526,7 +6568,146 @@ impl Highs {
     }
 
     pub fn multiobjective_solve(&mut self) -> HighsStatus {
-        todo!()
+        use HighsStatus::{kError, kOk, kWarning};
+        let count = self.multi_linear_objective_.len();
+        debug_assert!(count > 0);
+        let n = self.model_.lp_.num_col_ as usize;
+        for (i, objective) in self.multi_linear_objective_.iter().enumerate() {
+            if objective.coefficients.len() != n {
+                highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                    &format!("Multiple linear objective coefficient vector {i} has size incompatible with model\n"));
+                return kError;
+            }
+        }
+        let mode = if self.options_.blend_multi_objectives {
+            "blending objectives by weight"
+        } else {
+            "using lexicographic optimization by priority"
+        };
+        highs_log_user(&self.options_.log_options, HighsLogType::kInfo,
+            &format!("Solving with {count} multiple linear objectives, {mode}\n"));
+        self.clear_solver_dual_data();
+        if self.options_.blend_multi_objectives {
+            let lp = &mut self.model_.lp_;
+            lp.offset_ = 0.0;
+            lp.col_cost_ = vec![0.0; n];
+            for objective in &self.multi_linear_objective_ {
+                lp.offset_ += objective.weight * objective.offset;
+                for (cost, &coefficient) in lp.col_cost_.iter_mut().zip(&objective.coefficients) {
+                    *cost += objective.weight * coefficient;
+                }
+            }
+            lp.sense_ = ObjSense::kMinimize;
+            lp.has_infinite_cost_ = lp.has_infinite_cost(self.options_.infinite_cost);
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Solving with blended objective\n");
+            return self.optimize_model();
+        }
+        if self.model_.is_qp() && count > 1 {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                "Cannot perform non-trivial lexicographic optimization for QP\n");
+            return kError;
+        }
+        if self.has_repeated_linear_objective_priorities(None) {
+            return kError;
+        }
+        let mut order: Vec<_> = self.multi_linear_objective_.iter().enumerate().map(|(i, o)| (o.priority, i)).collect();
+        crate::util::std_algo::sort_by(&mut order, |a, b| a.0 > b.0);
+        let original_rows = self.model_.lp_.num_row_;
+        let mut index = Vec::with_capacity(n);
+        let mut value = Vec::with_capacity(n);
+        let mut solution = HighsSolution::default();
+        for (position, (priority, i)) in order.into_iter().enumerate() {
+            let objective = &self.multi_linear_objective_[i];
+            let lp = &mut self.model_.lp_;
+            lp.offset_ = objective.offset;
+            lp.col_cost_.clone_from(&objective.coefficients);
+            lp.has_infinite_cost_ = lp.has_infinite_cost(self.options_.infinite_cost);
+            lp.sense_ = if objective.weight > 0.0 { ObjSense::kMinimize } else { ObjSense::kMaximize };
+            if lp.is_mip() && solution.value_valid {
+                if self.set_solution(&solution) == kError {
+                    highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                        "Failure to use one MIP to provide an integer feasible solution of the next\n");
+                    return self.return_from_lexicographic_optimization(kError, original_rows);
+                }
+                let (mut valid, mut integral, mut feasible) = (false, false, false);
+                self.assess_primal_solution(&mut valid, &mut integral, &mut feasible);
+                if !valid || !integral || !feasible {
+                    highs_log_user(&self.options_.log_options, HighsLogType::kWarning,
+                        &format!("Failure to use one MIP to provide an integer feasible solution of the next: status is valid = {valid}, integral = {integral}, feasible = {feasible}\n"));
+                }
+            }
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, &format!("Solving with objective {i}\n"));
+            if self.optimize_model() == kError {
+                return self.return_from_lexicographic_optimization(kError, original_rows);
+            }
+            if self.model_status_ != HighsModelStatus::kOptimal {
+                highs_log_user(&self.options_.log_options, HighsLogType::kWarning,
+                    &format!("After priority {priority} solve, model status is {}\n", self.model_status_to_string(self.model_status_)));
+                return self.return_from_lexicographic_optimization(kWarning, original_rows);
+            }
+            if position + 1 == count {
+                break;
+            }
+            let lp = &self.model_.lp_;
+            if lp.is_mip() {
+                solution.col_value.clone_from(&self.solution_.col_value);
+                solution.value_valid = true;
+            }
+            index.clear();
+            value.clear();
+            for (j, &cost) in lp.col_cost_.iter().enumerate() {
+                if cost != 0.0 {
+                    index.push(j as HighsInt);
+                    value.push(cost);
+                }
+            }
+            let objective = self.info_.objective_function_value;
+            let abs = self.multi_linear_objective_[i].abs_tolerance;
+            let rel = self.multi_linear_objective_[i].rel_tolerance;
+            let (mut lower, mut upper) = (-kHighsInf, kHighsInf);
+            if lp.sense_ == ObjSense::kMinimize {
+                if abs >= 0.0 {
+                    upper = objective + abs;
+                }
+                if rel >= 0.0 {
+                    upper = (objective * if objective >= 0.0 { 1.0 + rel } else { 1.0 - rel }).min(upper);
+                }
+                upper -= lp.offset_;
+            } else {
+                if abs >= 0.0 {
+                    lower = objective - abs;
+                }
+                if rel >= 0.0 {
+                    lower = (objective * if objective >= 0.0 { 1.0 - rel } else { 1.0 + rel }).max(lower);
+                }
+                lower -= lp.offset_;
+            }
+            if lower == -kHighsInf && upper == kHighsInf {
+                highs_log_user(&self.options_.log_options, HighsLogType::kWarning,
+                    &format!("After priority {priority} solve, no objective constraint due to absolute tolerance being {abs} < 0, and relative tolerance being {rel} < 0\n"));
+            }
+            let status = self.add_row(lower, upper, index.len() as HighsInt, &index, &value);
+            debug_assert_eq!(status, kOk);
+        }
+        self.return_from_lexicographic_optimization(kOk, original_rows)
+    }
+
+    fn return_from_lexicographic_optimization(&mut self, status: HighsStatus, original_rows: HighsInt) -> HighsStatus {
+        if self.multi_linear_objective_.len() > 1 {
+            // Row deletion invalidates solver data. Keep the last primal result but no dual certificate.
+            let model_status = self.model_status_;
+            let info = self.info_.clone();
+            self.delete_rows_by_range(original_rows, self.model_.lp_.num_row_ - 1);
+            self.model_status_ = model_status;
+            self.info_ = info;
+            self.info_.objective_function_value = 0.0;
+            self.info_.basis_validity = kBasisValidityInvalid;
+            self.info_.invalidate_dual_kkt();
+            self.solution_.value_valid = true;
+            self.model_.lp_.col_cost_.fill(0.0);
+            self.model_.lp_.has_infinite_cost_ = false;
+        }
+        status
     }
 
     pub fn return_from_optimize_model(&mut self, context: &mut OptimizeModelContext) -> HighsStatus {

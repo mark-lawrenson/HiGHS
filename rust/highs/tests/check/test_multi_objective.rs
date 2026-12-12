@@ -81,7 +81,7 @@ fn multi_objective() {
             linear_objectives.push(linear_objective.clone());
 
             assert!(h.clear_linear_objectives() == HighsStatus::kOk);
-            assert!(h.pass_linear_objectives(2, &linear_objectives[0]) == HighsStatus::kOk);
+            assert!(h.pass_linear_objectives(2, &linear_objectives) == HighsStatus::kOk);
             assert!(h.run() == HighsStatus::kOk);
             h.write_solution("", kSolutionStylePretty);
             assert!(small_double_difference(h.get_solution().col_value[0], 2.0));
@@ -91,7 +91,7 @@ fn multi_objective() {
             // blend_multi_objectives = true
             linear_objectives[0].priority = 0;
             linear_objectives[1].priority = 0;
-            assert!(h.pass_linear_objectives(2, &linear_objectives[0]) == HighsStatus::kOk);
+            assert!(h.pass_linear_objectives(2, &linear_objectives) == HighsStatus::kOk);
 
             // Now test lexicographic optimization
             h.set_option_value("blend_multi_objectives", false);
@@ -100,11 +100,11 @@ fn multi_objective() {
             assert!(h.run() == HighsStatus::kError);
 
             // Priorities are illegal now blend_multi_objectives = false
-            assert!(h.pass_linear_objectives(2, &linear_objectives[0]) == HighsStatus::kError);
+            assert!(h.pass_linear_objectives(2, &linear_objectives) == HighsStatus::kError);
 
             // Legal priorities for blend_multi_objectives = false
             linear_objectives[0].priority = 10;
-            assert!(h.pass_linear_objectives(2, &linear_objectives[0]) == HighsStatus::kOk);
+            assert!(h.pass_linear_objectives(2, &linear_objectives) == HighsStatus::kOk);
 
             // Lexicographic using existing multi objective data
             assert!(h.run() == HighsStatus::kOk);
@@ -121,12 +121,12 @@ fn multi_objective() {
             linear_objectives[1].weight = obj_mu * 1e-3;
             // Blending: first solve objective just giving unique optimal
             // solution
-            assert!(h.pass_linear_objectives(1, &linear_objectives[0]) == HighsStatus::kOk);
+            assert!(h.pass_linear_objectives(1, &linear_objectives) == HighsStatus::kOk);
 
             assert!(h.run() == HighsStatus::kOk);
             h.write_solution("", kSolutionStylePretty);
 
-            assert!(h.pass_linear_objectives(2, &linear_objectives[0]) == HighsStatus::kOk);
+            assert!(h.pass_linear_objectives(2, &linear_objectives) == HighsStatus::kOk);
 
             assert!(h.run() == HighsStatus::kOk);
             h.write_solution("", kSolutionStylePretty);
@@ -148,7 +148,7 @@ fn multi_objective() {
 
             linear_objectives[0].abs_tolerance = kHighsInf;
 
-            assert!(h.pass_linear_objectives(2, &linear_objectives[0]) == HighsStatus::kOk);
+            assert!(h.pass_linear_objectives(2, &linear_objectives) == HighsStatus::kOk);
 
             assert!(h.run() == HighsStatus::kOk);
             h.write_solution("", kSolutionStylePretty);
