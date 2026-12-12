@@ -196,6 +196,7 @@ mod hipo {
             time_limit: Some(options.time_limit),
         };
         let mut hipo = Solver::new(lp, options, model, control);
+        hipo.ipx_lps_.set_timer_offset(timer.read(0));
         hipo.solve();
         let h = &hipo.info_;
         let solve_status = h.status;
