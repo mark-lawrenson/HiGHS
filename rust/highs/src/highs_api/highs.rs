@@ -1094,7 +1094,18 @@ impl Highs {
     }
 
     pub fn matrix_image(&self, matrix_image_filename: &str, hessian_image_filename: &str) -> HighsStatus {
-        todo!()
+        use crate::util::highs_matrix_pic::{write_hessian_pic_to_file, write_lp_matrix_pic_to_file};
+        self.log_header();
+        if !matrix_image_filename.is_empty() {
+            let status = write_lp_matrix_pic_to_file(&self.options_, matrix_image_filename, &self.model_.lp_);
+            if status != HighsStatus::kOk {
+                return status;
+            }
+        }
+        if !hessian_image_filename.is_empty() {
+            return write_hessian_pic_to_file(&self.options_, hessian_image_filename, &self.model_.hessian_);
+        }
+        HighsStatus::kOk
     }
 
     pub fn presolve(&mut self) -> HighsStatus {
@@ -1805,7 +1816,41 @@ impl Highs {
     }
 
     pub fn get_fixed_lp(&self, lp: &mut HighsLp) -> HighsStatus {
-        todo!()
+        use HighsVarType::{kInteger, kSemiContinuous, kSemiInteger};
+        self.log_header();
+        if !self.model_.lp_.is_mip() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                "Incumbent model is not a MIP, so cannot form fixed LP\n");
+            return HighsStatus::kError;
+        }
+        if !self.solution_.value_valid {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                "Incumbent model does not have a valid solution, so cannot form fixed LP\n");
+            return HighsStatus::kError;
+        }
+        *lp = self.model_.lp_.clone();
+        lp.integrality_.clear();
+        let mut count = 0;
+        let mut max_fractional = 0.0_f64;
+        for i in 0..lp.num_col_ as usize {
+            let value = self.solution_.col_value[i];
+            let kind = self.model_.lp_.integrality_[i];
+            if matches!(kind, kInteger | kSemiInteger) || (kind == kSemiContinuous && value < lp.col_lower_[i] - value) {
+                let fractional = crate::util::highs_utils::fractionality(value, None);
+                if fractional > self.options_.mip_feasibility_tolerance {
+                    count += 1;
+                    max_fractional = max_fractional.max(fractional);
+                }
+                lp.col_lower_[i] = value;
+                lp.col_upper_[i] = value;
+            }
+        }
+        if count > 0 {
+            highs_log_user(&self.options_.log_options, HighsLogType::kWarning,
+                &format!("Fixed LP has {count} variables fixed at max fractional value of {max_fractional}\n"));
+            return HighsStatus::kWarning;
+        }
+        HighsStatus::kOk
     }
 
     pub fn get_lp(&self) -> &HighsLp {
@@ -2751,7 +2796,8 @@ impl Highs {
     }
 
     pub fn clear_integrality(&mut self) -> HighsStatus {
-        todo!()
+        self.model_.lp_.integrality_.clear();
+        HighsStatus::kOk
     }
 
     pub fn change_col_cost(&mut self, col: HighsInt, cost: f64) -> HighsStatus {
@@ -4635,15 +4681,20 @@ impl Highs {
     }
 
     pub fn solution_status_to_string(&self, solution_status: HighsInt) -> String {
-        todo!()
+        match solution_status {
+            kSolutionStatusNone => "None",
+            kSolutionStatusInfeasible => "Infeasible",
+            kSolutionStatusFeasible => "Feasible",
+            _ => "Unrecognised solution status",
+        }.into()
     }
 
     pub fn basis_status_to_string(&self, basis_status: HighsBasisStatus) -> String {
-        todo!()
+        crate::lp_data::highs_model_utils::util_basis_status_to_string(basis_status).full_
     }
 
     pub fn basis_validity_to_string(&self, basis_validity: HighsInt) -> String {
-        todo!()
+        if basis_validity != 0 { "Valid" } else { "Not valid" }.into()
     }
 
     pub fn presolve_rule_type_to_string(&self, presolve_rule: HighsInt) -> String {
