@@ -5,8 +5,252 @@ use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::*;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
+use crate::util::highs_integers::HighsIntegers;
 
 impl HPresolve {
+    fn change_mip_sides(&mut self, r: usize, lower: f64, upper: f64) {
+        // SAFETY: this MIP owns both the LP and the implications cache.
+        let lp = unsafe { &mut *self.model };
+        if lower == lp.row_lower_[r] && upper == lp.row_upper_[r] {
+            return;
+        }
+        if lower < lp.row_lower_[r] || upper > lp.row_upper_[r] {
+            self.reset_bounds_from_row(r);
+        }
+        lp.row_lower_[r] = lower;
+        lp.row_upper_[r] = upper;
+        unsafe {
+            (*self.mipsolver).mipdata_mut().implications.row_modified(r as HighsInt);
+        }
+        self.mark_changed_row(r);
+    }
+
+    fn round_integer_row(&mut self, r: usize, positions: &[usize]) -> Result {
+        let lp = self.model();
+        let (lower, upper) = (lp.row_lower_[r], lp.row_upper_[r]);
+        // SAFETY: options are held by the solver until presolve returns.
+        let small = unsafe { (*self.options).small_matrix_value };
+        let tol = self.primal_feastol;
+        let mut vals = positions.iter().map(|&p| self.a_value[p]).collect::<Vec<_>>();
+        let scale = HighsIntegers::integral_scale(
+            &vals,
+            if lower == -kHighsInf { tol } else { small },
+            if upper == kHighsInf { tol } else { small },
+        );
+        if scale == 0. {
+            if lower == -kHighsInf || upper == kHighsInf {
+                self.round_shifted_row(r, positions, &vals, small);
+            }
+            return Result::kOk;
+        }
+        let mut lhs = HighsCDouble::from(lower);
+        let mut rhs = HighsCDouble::from(upper);
+        if lower.is_finite() {
+            lhs *= scale;
+        }
+        if upper.is_finite() {
+            rhs *= scale;
+        }
+        let (mut min_l, mut min_u, mut max) = (0f64, 0f64, 0f64);
+        for (&p, v) in positions.iter().zip(&mut vals) {
+            let scaled = HighsCDouble::from(*v) * scale;
+            let rounded = (scaled + 0.5).floor();
+            let delta = rounded - scaled;
+            *v = rounded.to_f64();
+            max = max.max(v.abs());
+            let ub = lp.col_upper_[self.a_col[p] as usize];
+            if delta < -small {
+                if lower.is_finite() {
+                    if ub == kHighsInf {
+                        return Result::kOk;
+                    }
+                    lhs += ub * delta;
+                }
+                min_u = min_u.max(-delta.to_f64());
+            } else if delta > small {
+                if upper.is_finite() {
+                    if ub == kHighsInf {
+                        return Result::kOk;
+                    }
+                    rhs += ub * delta;
+                }
+                min_l = min_l.max(delta.to_f64());
+            }
+        }
+        let lo = if lower.is_finite() { (lhs - tol).ceil() } else { lhs };
+        let hi = if upper.is_finite() { (rhs + tol).floor() } else { rhs };
+        if lower.is_finite() && upper.is_finite() && hi < lo - 0.5 {
+            return Result::kPrimalInfeasible;
+        }
+        let l = lower.is_finite() && lo - lhs >= min_l - small;
+        let u = upper.is_finite() && rhs - hi >= min_u - small;
+        if !(l && u || l && upper == kHighsInf || u && lower == -kHighsInf) {
+            return Result::kOk;
+        }
+        let large = max > 1000. && scale > 100.;
+        if large && l && u {
+            let (lo, hi) = (lo / scale, hi / scale);
+            self.change_mip_sides(
+                r,
+                if lo > lower + tol { lo.to_f64() } else { lower },
+                if hi < upper - tol { hi.to_f64() } else { upper },
+            );
+            return Result::kOk;
+        }
+        if large && !(u && rhs - hi < min_u - tol || l && lo - lhs < min_l - tol) {
+            return Result::kOk;
+        }
+        let scalar = if large { scale } else { 1. };
+        self.change_mip_sides(
+            r,
+            if lower.is_finite() {
+                (lo / scalar).to_f64()
+            } else {
+                lower
+            },
+            if upper.is_finite() {
+                (hi / scalar).to_f64()
+            } else {
+                upper
+            },
+        );
+        for (&p, v) in positions.iter().zip(vals) {
+            let delta = (HighsCDouble::from(v) / scalar - self.a_value[p]).to_f64();
+            if !large || delta.abs() > small {
+                self.add_to_matrix(r as HighsInt, self.a_col[p], delta);
+            }
+        }
+        Result::kOk
+    }
+
+    fn round_shifted_row(&mut self, r: usize, positions: &[usize], vals: &[f64], small: f64) {
+        let lp = self.model();
+        let (lower, upper) = (lp.row_lower_[r], lp.row_upper_[r]);
+        let dir = if upper.is_finite() { -1. } else { 1. };
+        let mut rhs = HighsCDouble::from(if dir < 0. { -upper } else { lower });
+        let (mut min, mut max) = (kHighsInf, 0f64);
+        let mut shifts = Vec::new();
+        for (&p, &a) in positions.iter().zip(vals) {
+            let c = self.a_col[p] as usize;
+            let bound = if dir * a < 0. {
+                lp.col_upper_[c]
+            } else {
+                lp.col_lower_[c]
+            };
+            if !bound.is_finite() {
+                return;
+            }
+            min = min.min(a.abs());
+            max = max.max(a.abs());
+            shifts.push(bound);
+            rhs -= dir * a * HighsCDouble::from(bound);
+        }
+        let mut scales = vec![1.];
+        if max / min <= 1e5 {
+            for t in 1..=5 {
+                let t = t as f64;
+                scales.extend([t / max, t / min, (2. * t - 1.) / (2. * min)]);
+            }
+        }
+        scales.sort_by(f64::total_cmp);
+        scales.dedup();
+        let mut rounded = vec![0.; vals.len()];
+        'scales: for scale in scales {
+            let scale = HighsCDouble::from(scale);
+            let mut side = (rhs * scale - self.primal_feastol).ceil();
+            if side <= self.primal_feastol {
+                continue;
+            }
+            let ratio = rhs / side;
+            let mut accept = false;
+            for (v, &a) in rounded.iter_mut().zip(vals) {
+                *v = (a.abs() * scale - kHighsTiny).ceil().to_f64();
+                let threshold = (*v * ratio).to_f64();
+                if a.abs() < threshold - small {
+                    continue 'scales;
+                }
+                accept |= a.abs() > threshold + small;
+            }
+            if !accept {
+                continue;
+            }
+            for i in 0..vals.len() {
+                if dir * vals[i] < 0. {
+                    rounded[i] = -rounded[i];
+                }
+                side += rounded[i] * HighsCDouble::from(shifts[i]);
+                rounded[i] *= dir;
+            }
+            let side = (side * dir).to_f64();
+            if dir < 0. {
+                self.change_mip_sides(r, lower, side);
+            } else {
+                self.change_mip_sides(r, side, upper);
+            }
+            for (i, &p) in positions.iter().enumerate() {
+                let delta = (HighsCDouble::from(rounded[i]) - vals[i]).to_f64();
+                if delta.abs() > small {
+                    self.add_to_matrix(r as HighsInt, self.a_col[p], delta);
+                }
+            }
+            break;
+        }
+    }
+
+    pub(super) fn tighten_mip_row(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
+        let row = r as HighsInt;
+        let positions = self.get_row_positions(r);
+        let integers = positions
+            .iter()
+            .filter(|&&p| self.model().integrality_[self.a_col[p] as usize] != HighsVarType::kContinuous)
+            .count();
+        if integers == 0 {
+            return Result::kOk;
+        }
+        if integers == positions.len() {
+            checked!(self.round_integer_row(r, &positions));
+        }
+        let (lower, upper) = (self.model().row_lower_[r], self.model().row_upper_[r]);
+        let lo = self.implied_row_bounds.get_sum_lower(row, 0.);
+        let hi = self.implied_row_bounds.get_sum_upper(row, 0.);
+        if lo >= lower - self.primal_feastol && hi <= upper + self.primal_feastol {
+            let on = self.start_rule(kPresolveRuleRedundantRow);
+            stack.redundant_row(row);
+            self.remove_row(r);
+            self.stop_rule(kPresolveRuleRedundantRow, on);
+            return self.check_limits(stack);
+        }
+        let (dir, mut rhs, max) = if lower == -kHighsInf && hi.is_finite() {
+            (1., HighsCDouble::from(upper), HighsCDouble::from(hi) - upper)
+        } else if upper == kHighsInf && lo.is_finite() {
+            (-1., HighsCDouble::from(lower), lower - HighsCDouble::from(lo))
+        } else {
+            return Result::kOk;
+        };
+        for p in positions {
+            let col = self.a_col[p];
+            let v = dir * self.a_value[p];
+            if self.model().integrality_[col as usize] == HighsVarType::kContinuous {
+                continue;
+            }
+            let (delta, bound) = if v > max + self.primal_feastol {
+                (dir * (max - v), self.implied_row_bounds.get_impl_var_upper(row, col))
+            } else if v < -max - self.primal_feastol {
+                (-dir * (max + v), self.implied_row_bounds.get_impl_var_lower(row, col))
+            } else {
+                continue;
+            };
+            self.add_to_matrix(row, col, delta.to_f64());
+            rhs += delta * bound;
+        }
+        if dir > 0. {
+            self.change_mip_sides(r, lower, rhs.to_f64());
+        } else {
+            self.change_mip_sides(r, rhs.to_f64(), upper);
+        }
+        Result::kOk
+    }
+
     pub(super) fn strengthen_inequalities(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let mut terms = Vec::new();
         let mut costs = Vec::new();

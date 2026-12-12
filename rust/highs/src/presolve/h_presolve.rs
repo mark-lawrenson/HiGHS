@@ -1437,6 +1437,13 @@ impl HPresolve {
         if self.rowsize[r] == 2 && lower == upper && self.allow_rule_[kPresolveRuleDoubletonEquation as usize] {
             return self.doubleton_eq(stack, r, kind);
         }
+        if !self.mipsolver.is_null() && lower != upper {
+            checked!(self.tighten_mip_row(stack, r));
+            if self.row_deleted[r] {
+                return Result::kOk;
+            }
+        }
+        let (lower, upper) = (self.model().row_lower_[r], self.model().row_upper_[r]);
         if self.allow_rule_[kPresolveRuleForcingRow as usize] {
             let positions = self.get_row_positions(r);
             let (mut min, mut max) = (kHighsInf, -kHighsInf);
