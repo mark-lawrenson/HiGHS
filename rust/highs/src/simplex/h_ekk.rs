@@ -113,6 +113,7 @@ pub struct HEkk {
     pub debug_basis_report_: bool,
     pub debug_dual_feasible: bool,
     pub debug_max_relative_dual_steepest_edge_weight_error: f64,
+    pub debug_saved: crate::simplex::h_ekk_debug::DebugSaved,
 
     pub bad_basis_change_: Vec<HighsSimplexBadBasisChangeRecord>,
     pub primal_phase1_dual_: Vec<f64>,
@@ -187,6 +188,7 @@ impl Default for HEkk {
             debug_basis_report_: false,
             debug_dual_feasible: false,
             debug_max_relative_dual_steepest_edge_weight_error: 0.0,
+            debug_saved: Default::default(),
             bad_basis_change_: Vec::new(),
             primal_phase1_dual_: Vec::new(),
             compute_primal_col_: HVector::default(),
@@ -3282,9 +3284,19 @@ impl HEkk {
     }
 
     /// proofOfPrimalInfeasibility(row_ep, move_out, row_out): from inside HEkkDual.
-    /// The C++ debug reports are off unless debug_iteration_report_; they print only.
     pub fn proof_of_primal_infeasibility_with(&mut self, row_ep: &mut HVector, move_out: HighsInt, _row_out: HighsInt) -> bool {
         let debug_product_report = kDebugReportOff;
+        let debug = self.debug_iteration_report_;
+        let mut zeroed = [(0, 0.0); 3];
+        let mut report_zeroed = |kind: usize, row: usize, value: f64| {
+            let (count, max) = &mut zeroed[kind];
+            if debug && *count < 25 && *max < value.abs() {
+                let reason = ["being small in contribution", "infinite lower bound", "infinite upper bound"][kind];
+                println!("Zeroed row_ep.array[{row:6}] = {:>11} due to {reason}", c_format_g(value, 4));
+                *count += 1;
+                *max = value.abs();
+            }
+        };
         let use_row_wise_matrix = self.status_.has_ar_matrix;
         let small_matrix_value = self.options().small_matrix_value;
         let mut proof_lower = HighsCDouble::from(0.0);
@@ -3293,6 +3305,7 @@ impl HEkk {
             let row_ep_value = row_ep.array[i_row];
             debug_assert!(row_ep_value != 0.0);
             if (row_ep_value * self.get_max_abs_row_value(i_row as HighsInt)).abs() <= small_matrix_value {
+                report_zeroed(0, i_row, row_ep_value);
                 row_ep.array[i_row] = 0.0;
                 continue;
             }
@@ -3301,12 +3314,14 @@ impl HEkk {
             if row_ep.array[i_row] > 0.0 {
                 row_bound = self.lp_.row_lower_[i_row];
                 if highs_is_infinity(-row_bound) {
+                    report_zeroed(1, i_row, row_ep_value);
                     row_ep.array[i_row] = 0.0;
                     continue;
                 }
             } else {
                 row_bound = self.lp_.row_upper_[i_row];
                 if highs_is_infinity(row_bound) {
+                    report_zeroed(2, i_row, row_ep_value);
                     row_ep.array[i_row] = 0.0;
                     continue;
                 }
@@ -3323,6 +3338,20 @@ impl HEkk {
             self.lp_.a_matrix_.product_transpose_quad_sparse(&mut proof_value, &mut proof_index, row_ep, debug_product_report);
         }
         let proof_num_nz = proof_index.len();
+        if debug {
+            self.simplex_nla_.report_array_offset("Row e_p", self.lp_.num_col_, row_ep, true);
+            self.simplex_nla_.report_vector("Proof", proof_num_nz as HighsInt, &proof_value, &proof_index, true);
+            println!("HEkk::proofOfPrimalInfeasibility row_ep.count = {}; proof_num_nz = {proof_num_nz}; row_ep_scale = 0", row_ep.count);
+            let (mut count, mut max) = (0, 0.0);
+            for (i, &col) in proof_index.iter().enumerate() {
+                let value = proof_value[i];
+                if self.basis_.nonbasicFlag_[col as usize] == 0 && max < value.abs() && count < 25 {
+                    println!("Proof entry {i:6} (Column {col:6}) is basic with value {:>11}", c_format_g(value, 4));
+                    max = value.abs();
+                    count += 1;
+                }
+            }
+        }
         let mut implied_upper = HighsCDouble::from(0.0);
         let mut sum_inf = HighsCDouble::from(0.0);
         for i in 0..proof_num_nz {
@@ -3353,6 +3382,11 @@ impl HEkk {
         let infinite_implied_upper = sum_inf > small_matrix_value;
         let gap = f64::from(proof_lower - implied_upper);
         let gap_ok = gap > self.options().primal_feasibility_tolerance;
+        if debug {
+            print!("HEkk::proofOfPrimalInfeasibility has {}finite implied upper bound", if infinite_implied_upper { "in" } else { "" });
+            if !infinite_implied_upper { print!(" and gap = {}", c_format_g(gap, 6)); }
+            println!(" so proof is {}", !infinite_implied_upper && gap_ok);
+        }
         !infinite_implied_upper && gap_ok
     }
 
@@ -3703,4 +3737,3 @@ mod nla_facing {
         }
     }
 }
-

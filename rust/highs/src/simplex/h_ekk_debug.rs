@@ -1,11 +1,22 @@
 //! Port of `highs/simplex/HEkkDebug.cpp`.
-//!
-//! The methods the solve path calls. The rest of the file follows.
 use crate::io::highs_io::{c_format_g, highs_log_dev, kHighsLogDevLevelInfo, kHighsLogDevLevelVerbose};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::simplex::h_ekk::HEkk;
 use crate::util::highs_int::HighsInt;
+
+/// The C++ function statics are local to a solver here so simultaneous solves
+/// cannot restore each other's options or compare unrelated duals.
+#[derive(Default)]
+pub struct DebugSaved {
+    pub output_flag: bool,
+    pub log_dev_level: HighsInt,
+    pub highs_analysis_level: HighsInt,
+    pub highs_debug_level: HighsInt,
+    pub analyse_simplex_runtime_data: bool,
+    pub time_analysis_level: HighsInt,
+    pub previous_dual: Vec<f64>,
+}
 
 impl HEkk {
     pub fn debug_initialise(&mut self) {
@@ -42,16 +53,151 @@ impl HEkk {
         }
     }
 
-    /// Reached only when debug_solve_report_ is set, which the constants
-    /// in debug_initialise (from solve call -12) never do.
-    pub fn debug_reporting(&mut self, _save_mod_recover: HighsInt, _log_dev_level: HighsInt) {
-        unreachable!("HEkk::debugReporting: debug_solve_report_ is never set")
+    pub fn debug_report_initial_basis(&self) {
+        let log = &self.options().log_options;
+        let info = &self.info_;
+        let cols = self.lp_.num_col_ as usize;
+        let rows = self.lp_.num_row_ as usize;
+        let count = |label: &str, offset: usize, len: usize| {
+            let (mut basic, mut lower, mut upper, mut fixed, mut free) = (0, 0, 0, 0, 0);
+            for i in 0..len {
+                let v = i + offset;
+                if self.basis_.nonbasicFlag_[v] == 0 {
+                    basic += 1;
+                    continue;
+                }
+                if self.basis_.nonbasicMove_[v] > 0 {
+                    lower += 1;
+                } else if self.basis_.nonbasicMove_[v] < 0 {
+                    upper += 1;
+                } else if info.workLower_[v] == info.workUpper_[v] {
+                    fixed += 1;
+                } else {
+                    free += 1;
+                }
+                if cols + rows < 25 {
+                    highs_log_dev(log, HighsLogType::kInfo, &format!("{label} {i:3} [{:>11}, {:>11}, {:>11}] {lower:3} {upper:3} {fixed:3} {free:3}\n",
+                        c_format_g(info.workLower_[v], 4), c_format_g(info.workValue_[v], 4), c_format_g(info.workUpper_[v], 4)));
+                }
+            }
+            [lower + upper + fixed + free, lower, upper, fixed, free, basic]
+        };
+        let col = count("Col", 0, cols);
+        let row = count("Row", cols, rows);
+        let total: [HighsInt; 6] = std::array::from_fn(|i| col[i] + row[i]);
+        debug_assert_eq!(total[5], self.lp_.num_row_);
+        debug_assert_eq!(total[0], self.lp_.num_col_);
+        let line = |[n, l, u, x, f, b]: [HighsInt; 6]| format!("{n:7} |{l:7}{u:7}{x:7}{f:7} |  {b:7}\n");
+        highs_log_dev(log, HighsLogType::kInfo, &format!("For {cols} columns and {rows} rows\n   NonBasic |  Lower  Upper  Fixed   Free |    Basic\nCol {}Row {}----------------------------------------------------\n    {}", line(col), line(row), line(total)));
     }
 
-    /// Reached only when time_report_ is set, which the constants in
-    /// debug_initialise (solve call -1) never do.
-    pub fn time_reporting(&mut self, _save_mod_recover: HighsInt) {
-        unreachable!("HEkk::timeReporting: time_report_ is never set")
+    pub fn debug_reporting(&mut self, save_mod_recover: HighsInt, log_dev_level: HighsInt) {
+        // SAFETY: the owning Highs lends HEkk its options for the solve.
+        let options = unsafe { &mut *self.options_ };
+        let saved = &mut self.debug_saved;
+        if save_mod_recover == -1 {
+            saved.output_flag = options.output_flag;
+            saved.log_dev_level = options.log_dev_level;
+            saved.highs_analysis_level = options.highs_analysis_level;
+            saved.highs_debug_level = options.highs_debug_level;
+            saved.analyse_simplex_runtime_data = self.analysis_.analyse_simplex_runtime_data;
+            return;
+        } else if save_mod_recover == 0 {
+            options.output_flag = true;
+            options.log_dev_level = log_dev_level;
+            options.highs_analysis_level = kHighsAnalysisLevelSolverRuntimeData;
+            options.highs_debug_level = kHighsDebugLevelCostly;
+            if log_dev_level == kHighsLogDevLevelVerbose {
+                self.analysis_.analyse_simplex_runtime_data = true;
+            }
+        } else {
+            options.output_flag = saved.output_flag;
+            options.log_dev_level = saved.log_dev_level;
+            options.highs_analysis_level = saved.highs_analysis_level;
+            options.highs_debug_level = saved.highs_debug_level;
+            self.analysis_.analyse_simplex_runtime_data = saved.analyse_simplex_runtime_data;
+        }
+        options.set_log_options();
+        self.analysis_.messaging(&options.log_options);
+    }
+
+    pub fn time_reporting(&mut self, save_mod_recover: HighsInt) {
+        // SAFETY: the owning Highs lends HEkk its options for the solve.
+        let options = unsafe { &mut *self.options_ };
+        if save_mod_recover == -1 {
+            self.debug_saved.time_analysis_level = options.highs_analysis_level;
+        } else if save_mod_recover == 0 {
+            if self.debug_saved.time_analysis_level & kHighsAnalysisLevelSolverTime == 0 {
+                options.highs_analysis_level += kHighsAnalysisLevelSolverTime;
+            }
+        } else {
+            options.highs_analysis_level = self.debug_saved.time_analysis_level;
+            let report = crate::simplex::simplex_timer::SimplexTimer.report_simplex_inner_clock(&self.analysis_.thread_simplex_clocks[0], 20.0);
+            self.analysis_.analyse_simplex_time = options.highs_analysis_level & kHighsAnalysisLevelSolverTime != 0;
+            if report {
+                let log = crate::io::highs_io::HighsLogOptions {
+                    output_flag: true, log_to_console: true, log_dev_level: kHighsLogDevLevelVerbose, ..Default::default()
+                };
+                crate::simplex::h_simplex_report::report_simplex_phase_iterations(&log, self.iteration_count_, &mut self.info_, false);
+            }
+        }
+    }
+
+    pub fn debug_row_matrix(&self) -> HighsDebugStatus {
+        // The row checks are commented out in HEkkDebug.cpp.
+        HighsDebugStatus::kOk
+    }
+
+    pub fn debug_compute_dual(&mut self, initialise: bool) -> HighsDebugStatus {
+        let info = &self.info_;
+        if initialise {
+            self.debug_saved.previous_dual.clone_from(&info.workDual_);
+            return HighsDebugStatus::kOk;
+        }
+        let tol = self.options().dual_feasibility_tolerance;
+        let prev = &mut self.debug_saved.previous_dual;
+        let n = (self.lp_.num_col_ + self.lp_.num_row_) as usize;
+        let mut basic = 0.0_f64;
+        for &v in &self.basis_.basicIndex_[..self.lp_.num_row_ as usize] {
+            basic = basic.max((info.workCost_[v as usize] + info.workShift_[v as usize]).abs());
+        }
+        let mut nonbasic = 0.0_f64;
+        for v in 0..n {
+            if self.basis_.nonbasicFlag_[v] != 0 {
+                nonbasic = nonbasic.max((info.workCost_[v] + info.workShift_[v]).abs());
+            }
+        }
+        let zero = (0.5 * (basic + nonbasic) * 1e-16).max(1e-16);
+        let mut delta = vec![0.0; n];
+        let (mut changes, mut signs) = (0, 0);
+        for v in 0..n {
+            if self.basis_.nonbasicFlag_[v] == 0 {
+                prev[v] = 0.0;
+                continue;
+            }
+            let new = info.workDual_[v];
+            let diff = new - prev[v];
+            if diff.abs() < zero { continue; }
+            delta[v] = diff;
+            if prev[v].abs() > tol && new.abs() > tol && prev[v] * new < 0.0 { signs += 1; }
+            changes += 1;
+        }
+        if changes != 0 {
+            println!("\nHEkk::debugComputeDual Iteration {}: Number of dual sign changes = {signs}", self.iteration_count_);
+            println!("   |cB| = {}; |cN| = {}; zero delta dual = {}", c_format_g(basic, 6), c_format_g(nonbasic, 6), c_format_g(zero, 6));
+            crate::util::highs_utils::analyse_vector_values(Some(&self.options().log_options), "Delta duals", n as HighsInt, &delta, false, "");
+        }
+        HighsDebugStatus::kOk
+    }
+
+    pub fn debug_simplex_dual_infeasible(&mut self, message: &str, force_report: bool) -> HighsDebugStatus {
+        self.compute_simplex_dual_infeasible();
+        let info = &self.info_;
+        if info.num_dual_infeasibilities != 0 || force_report {
+            println!("Iteration {:6}: {message} num / max / sum dual infeasibilities is {} / {} / {}", self.iteration_count_,
+                info.num_dual_infeasibilities, c_format_g(info.max_dual_infeasibility, 6), c_format_g(info.sum_dual_infeasibilities, 6));
+        }
+        HighsDebugStatus::kOk
     }
 
     pub fn debug_nla_check_invert(&self, message: &str, alt_debug_level: HighsInt) -> HighsDebugStatus {
