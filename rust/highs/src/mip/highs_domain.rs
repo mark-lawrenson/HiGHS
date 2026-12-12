@@ -1226,8 +1226,6 @@ pub struct HighsDomain {
     pub changedcolsflags_: Vec<u8>,
     pub changedcols_: Vec<HighsInt>,
 
-    pub prop_row_num_changed_bounds_: Vec<(HighsInt, HighsInt)>,
-
     pub domchgstack_: Vec<HighsDomainChange>,
     pub domchgreason_: Vec<Reason>,
     pub prevboundval_: Vec<(f64, HighsInt)>,
@@ -1276,7 +1274,6 @@ impl HighsDomain {
         let mut d = Box::new(HighsDomain {
             changedcolsflags_: vec![0; ncol],
             changedcols_: Vec::with_capacity(ncol),
-            prop_row_num_changed_bounds_: Vec::new(),
             domchgstack_: Vec::new(),
             domchgreason_: Vec::new(),
             prevboundval_: Vec::new(),
@@ -1319,7 +1316,6 @@ impl HighsDomain {
         let mut d = Box::new(HighsDomain {
             changedcolsflags_: other.changedcolsflags_.clone(),
             changedcols_: other.changedcols_.clone(),
-            prop_row_num_changed_bounds_: Vec::new(),
             domchgstack_: other.domchgstack_.clone(),
             domchgreason_: other.domchgreason_.clone(),
             prevboundval_: other.prevboundval_.clone(),
@@ -1548,13 +1544,13 @@ impl HighsDomain {
         Rupper: f64,
         minactivity: &HighsCDouble,
         ninfmin: HighsInt,
-        boundchgs: &mut [HighsDomainChange],
-    ) -> HighsInt {
+        reason: Reason,
+        boundchgs: &mut Vec<(HighsDomainChange, Reason)>,
+    ) {
         debug_assert!(f64::from(*minactivity).is_finite());
         if ninfmin > 1 {
-            return 0;
+            return;
         }
-        let mut numchgs: HighsInt = 0;
         for i in 0..Rindex.len() {
             let col = Rindex[i] as usize;
             let minresact;
@@ -1575,18 +1571,15 @@ impl HighsDomain {
             if Rvalue[i] > 0.0 {
                 let bound = self.adjusted_ub(Rindex[i], bound_val, &mut accept);
                 if accept {
-                    boundchgs[numchgs as usize] = HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kUpper);
-                    numchgs += 1;
+                    boundchgs.push((HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kUpper), reason));
                 }
             } else {
                 let bound = self.adjusted_lb(Rindex[i], bound_val, &mut accept);
                 if accept {
-                    boundchgs[numchgs as usize] = HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kLower);
-                    numchgs += 1;
+                    boundchgs.push((HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kLower), reason));
                 }
             }
         }
-        numchgs
     }
 
     pub fn propagate_row_lower(
@@ -1596,13 +1589,13 @@ impl HighsDomain {
         Rlower: f64,
         maxactivity: &HighsCDouble,
         ninfmax: HighsInt,
-        boundchgs: &mut [HighsDomainChange],
-    ) -> HighsInt {
+        reason: Reason,
+        boundchgs: &mut Vec<(HighsDomainChange, Reason)>,
+    ) {
         debug_assert!(f64::from(*maxactivity).is_finite());
         if ninfmax > 1 {
-            return 0;
+            return;
         }
-        let mut numchgs: HighsInt = 0;
         for i in 0..Rindex.len() {
             let col = Rindex[i] as usize;
             let maxresact;
@@ -1623,18 +1616,15 @@ impl HighsDomain {
             if Rvalue[i] < 0.0 {
                 let bound = self.adjusted_ub(Rindex[i], bound_val, &mut accept);
                 if accept {
-                    boundchgs[numchgs as usize] = HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kUpper);
-                    numchgs += 1;
+                    boundchgs.push((HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kUpper), reason));
                 }
             } else {
                 let bound = self.adjusted_lb(Rindex[i], bound_val, &mut accept);
                 if accept {
-                    boundchgs[numchgs as usize] = HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kLower);
-                    numchgs += 1;
+                    boundchgs.push((HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kLower), reason));
                 }
             }
         }
-        numchgs
     }
 
     pub fn get_changed_cols(&self) -> &Vec<HighsInt> {
@@ -2933,11 +2923,9 @@ impl HighsDomain {
         }
 
         let md = d.md();
-        let mut changedboundsize = 2 * md.ar_value_.len();
-        for cutpoolprop in &d.cutpoolpropagation {
-            changedboundsize = changedboundsize.max(cutpoolprop.cp().get_matrix().nonzero_capacity());
-        }
-        let mut changedbounds = vec![HighsDomainChange::default(); changedboundsize];
+        // Each batch reads the same bounds. Collect only the changes it produces,
+        // in the order the C++ reads them back from its per-row scratch space.
+        let mut changedbounds = Vec::new();
 
         while d.have_propagation_rows() {
             if d.obj_prop_.is_active() {
@@ -2963,17 +2951,12 @@ impl HighsDomain {
             if !d.propagateinds_.is_empty() {
                 std::mem::swap(&mut propagateinds, &mut d.propagateinds_);
 
-                let numproprows = propagateinds.len();
                 for &row in &propagateinds {
                     d.propagateflags_[row as usize] = 0;
                 }
 
                 if !d.infeasible_ {
-                    d.prop_row_num_changed_bounds_.clear();
-                    d.prop_row_num_changed_bounds_.resize(numproprows, (0, 0));
-
-                    for k in 0..numproprows {
-                        let i = propagateinds[k];
+                    for &i in &propagateinds {
                         let iu = i as usize;
                         let start = md.ar_start_[iu] as usize;
                         let end = md.ar_start_[iu + 1] as usize;
@@ -2984,31 +2967,30 @@ impl HighsDomain {
                         if !d.is_row_upper_redundant(i) {
                             d.activitymin_[iu].renormalize();
                             let act = d.activitymin_[iu];
-                            let n = d.propagate_row_upper(
+                            d.propagate_row_upper(
                                 rindex,
                                 rvalue,
                                 d.mipsolver().row_upper(i),
                                 &act,
                                 d.activitymininf_[iu],
-                                &mut changedbounds[2 * start..],
+                                Reason::model_row_upper(i),
+                                &mut changedbounds,
                             );
-                            d.prop_row_num_changed_bounds_[k].0 = n;
                             recompute_cap_threshold = true;
                         }
 
                         if !d.is_row_lower_redundant(i) {
                             d.activitymax_[iu].renormalize();
                             let act = d.activitymax_[iu];
-                            let off = 2 * start + d.prop_row_num_changed_bounds_[k].0 as usize;
-                            let n = d.propagate_row_lower(
+                            d.propagate_row_lower(
                                 rindex,
                                 rvalue,
                                 d.mipsolver().row_lower(i),
                                 &act,
                                 d.activitymaxinf_[iu],
-                                &mut changedbounds[off..],
+                                Reason::model_row_lower(i),
+                                &mut changedbounds,
                             );
-                            d.prop_row_num_changed_bounds_[k].1 = n;
                             recompute_cap_threshold = true;
                         }
 
@@ -3017,33 +2999,10 @@ impl HighsDomain {
                         }
                     }
 
-                    for k in 0..numproprows {
-                        let i = propagateinds[k];
-                        let (first, second) = d.prop_row_num_changed_bounds_[k];
-
-                        if first != 0 {
-                            let start = 2 * md.ar_start_[i as usize];
-                            let end = start + first;
-                            let mut j = start;
-                            while j != end && !d.infeasible_ {
-                                d.change_bound(changedbounds[j as usize], Reason::model_row_upper(i));
-                                j += 1;
-                            }
-                            if d.infeasible_ {
-                                break;
-                            }
-                        }
-                        if second != 0 {
-                            let start = 2 * md.ar_start_[i as usize] + first;
-                            let end = start + second;
-                            let mut j = start;
-                            while j != end && !d.infeasible_ {
-                                d.change_bound(changedbounds[j as usize], Reason::model_row_lower(i));
-                                j += 1;
-                            }
-                            if d.infeasible_ {
-                                break;
-                            }
+                    for (change, reason) in changedbounds.drain(..) {
+                        d.change_bound(change, reason);
+                        if d.infeasible_ {
+                            break;
                         }
                     }
                 }
@@ -3061,18 +3020,13 @@ impl HighsDomain {
                 }
                 std::mem::swap(&mut propagateinds, &mut cutpoolprop.propagatecutinds_);
 
-                let numproprows = propagateinds.len();
                 for &cut in &propagateinds {
                     cutpoolprop.propagatecutflags_[cut as usize] &= 2;
                 }
 
                 if !d.infeasible_ {
-                    d.prop_row_num_changed_bounds_.clear();
-                    d.prop_row_num_changed_bounds_.resize(numproprows, (0, 0));
-
                     let pool = cutpoolprop.cp();
-                    for k in 0..numproprows {
-                        let i = propagateinds[k];
+                    for &i in &propagateinds {
                         let iu = i as usize;
                         // first check if cut is marked as deleted
                         if cutpoolprop.propagatecutflags_[iu] & 2 != 0 {
@@ -3081,32 +3035,25 @@ impl HighsDomain {
                         let (rindex, rvalue) = pool.get_cut(i);
                         cutpoolprop.activitycuts_[iu].renormalize();
                         let act = cutpoolprop.activitycuts_[iu];
-                        let off = pool.get_matrix().get_row_start(i) as usize;
-                        let n = d.propagate_row_upper(
+                        d.propagate_row_upper(
                             rindex,
                             rvalue,
                             pool.get_rhs()[iu],
                             &act,
                             cutpoolprop.activitycutsinf_[iu],
-                            &mut changedbounds[off..],
+                            Reason::cut(cutpool as HighsInt, i),
+                            &mut changedbounds,
                         );
-                        d.prop_row_num_changed_bounds_[k].0 = n;
                         cutpoolprop.recompute_capacity_threshold(i);
                     }
 
-                    for k in 0..numproprows {
-                        let i = propagateinds[k];
-                        let first = d.prop_row_num_changed_bounds_[k].0;
-                        if first != 0 {
-                            pool.reset_age(i, d.md().parallel_lock_active());
-                            let start = pool.get_matrix().get_row_start(i);
-                            let end = start + first;
-                            let mut j = start;
-                            while j != end && !d.infeasible_ {
-                                d.change_bound(changedbounds[j as usize], Reason::cut(cutpool as HighsInt, i));
-                                j += 1;
-                            }
+                    let mut last_cut = -1;
+                    for (change, reason) in changedbounds.drain(..) {
+                        if reason.index != last_cut {
+                            pool.reset_age(reason.index, d.md().parallel_lock_active());
+                            last_cut = reason.index;
                         }
+                        d.change_bound(change, reason);
                         if d.infeasible_ {
                             break;
                         }
