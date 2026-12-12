@@ -184,6 +184,7 @@ impl IPM<'_> {
         let mut step = Step::new(pt);
         let mut bad = 0;
         let c = self.control;
+        let initial_iter = info.iter;
         loop {
             if pt.term_crit_reached() {
                 info.status_ipm = IPX_STATUS_optimal;
@@ -278,7 +279,18 @@ impl IPM<'_> {
                 if prev.0 < c.centring_ratio_tolerance() {
                     break;
                 }
+                // After a basis switch the iterate can already be optimal, so
+                // no predictor step has prepared this KKT solver yet.
+                if info.iter == initial_iter {
+                    kkt.factorize(Some(pt), info);
+                    if info.errflag != 0 {
+                        return check_error(info);
+                    }
+                }
                 self.solve_newton_system(kkt, pt, info, &mut step, Direction::Centring(frozen));
+                if info.errflag != 0 {
+                    return check_error(info);
+                }
                 let (p, d) = step_sizes(pt, &step, Some(c.centring_alpha_scaling()), false);
                 let trial = centrality(pt, Some((&step, p, d)), trial_mu(pt, &step, p, d));
                 if !(trial.0 < c.centring_ratio_reduction() * prev.0 || trial.1 < prev.1) {
