@@ -236,7 +236,11 @@ impl HighsLp {
         self.a_matrix_.set_empty_colwise(num_col);
     }
     pub fn flip_objective_and_sense(&mut self) {
-        todo!()
+        self.offset_ *= -1.0;
+        for cost in &mut self.col_cost_[..self.num_col_ as usize] {
+            *cost *= -1.0;
+        }
+        self.sense_ = if self.sense_ == ObjSense::kMinimize { ObjSense::kMaximize } else { ObjSense::kMinimize };
     }
     pub fn is_colwise(&self) -> bool {
         self.a_matrix_.is_colwise()

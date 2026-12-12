@@ -527,27 +527,28 @@ impl Highs {
     }
 
     pub fn version(&self) -> String {
-        todo!()
+        highs_version()
     }
 
     pub fn version_major(&self) -> HighsInt {
-        todo!()
+        highs_version_major()
     }
 
     pub fn version_minor(&self) -> HighsInt {
-        todo!()
+        highs_version_minor()
     }
 
     pub fn version_patch(&self) -> HighsInt {
-        todo!()
+        highs_version_patch()
     }
 
     pub fn githash(&self) -> String {
-        todo!()
+        highs_githash().to_string()
     }
 
     pub fn get_third_party_notice(&self) -> String {
-        todo!()
+        use crate::highs_api::highs_external_api::{HighsExternalApi, highs_extras};
+        HighsExternalApi::get_third_party_notice::<highs_extras::all>()
     }
 
     pub fn clear(&mut self) -> HighsStatus {
@@ -802,7 +803,75 @@ impl Highs {
     }
 
     pub fn presolve(&mut self) -> HighsStatus {
-        todo!()
+        use HighsPresolveStatus::*;
+        self.log_header();
+        if self.model_.needs_mods(self.options_.infinite_cost) {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                "Model contains infinite costs or semi-variables, so cannot be presolved independently\n");
+            return HighsStatus::kError;
+        }
+        if self.model_.is_qp() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                "Model is a QP, for which no presolve techniques are implemented\n");
+            return HighsStatus::kError;
+        }
+        self.report_model_stats();
+        self.clear_presolve();
+        if self.model_.is_empty() {
+            self.model_presolve_status_ = kNotReduced;
+            crate::lp_data::highs_lp_utils::report_presolve_reductions(
+                &self.options_.log_options, kNotReduced, &self.model_.lp_, &self.presolve_.data_.reduced_lp_,
+            );
+        } else {
+            let status = self.initialize_multi_threading();
+            if status != HighsStatus::kOk {
+                return status;
+            }
+            let already_profiling = !self.profiling_.is_null();
+            let mut profiling = HighsProfiling::default();
+            if !already_profiling {
+                self.initialize_profiling(&mut profiling);
+            }
+            // Borrow the incumbent separately while run_presolve updates the component.
+            let mut lp = std::mem::take(&mut self.model_.lp_);
+            self.model_presolve_status_ = self.run_presolve(&mut lp, self.options_.solve_relaxation, true);
+            self.model_.lp_ = lp;
+            if !already_profiling {
+                self.clear_profiling();
+            }
+        }
+        let mut status = HighsStatus::kOk;
+        match self.model_presolve_status_ {
+            kNotPresolved => {
+                debug_assert!(false);
+                status = HighsStatus::kError;
+            }
+            kInfeasible => self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kInfeasible),
+            kNotReduced => self.presolved_model_ = self.model_.clone(),
+            kUnboundedOrInfeasible => {}
+            kReduced | kReducedToEmpty | kTimeout => {
+                if self.model_presolve_status_ == kTimeout {
+                    status = HighsStatus::kWarning;
+                }
+                self.presolved_model_.lp_ = self.presolve_.data_.reduced_lp_.clone();
+                self.presolved_model_.lp_.set_matrix_dimensions();
+                if self.presolved_model_.lp_.sense_ != self.model_.lp_.sense_ {
+                    self.presolved_model_.flip_objective_and_sense();
+                }
+            }
+            other => {
+                debug_assert!(matches!(other, kOutOfMemory | kException | kMatrixValueError));
+                self.set_highs_model_status_and_clear_solution_and_basis(if other == kOutOfMemory {
+                    HighsModelStatus::kMemoryLimit
+                } else {
+                    HighsModelStatus::kPresolveError
+                });
+                status = HighsStatus::kError;
+            }
+        }
+        highs_log_user(&self.options_.log_options, HighsLogType::kInfo,
+            &format!("Presolve status: {}\n", self.presolve_status_to_string(self.model_presolve_status_)));
+        self.return_from_highs(status)
     }
 
     pub fn run(&mut self) -> HighsStatus {
@@ -1059,7 +1128,27 @@ impl Highs {
     }
 
     pub fn write_info(&self, filename: &str) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let mut file = None;
+        let mut file_type = HighsFileType::kFull;
+        let status = interpret_call_status(
+            &self.options_.log_options,
+            self.open_write_file(filename, "writeInfo", &mut file, &mut file_type),
+            HighsStatus::kOk, "openWriteFile",
+        );
+        if status == HighsStatus::kError {
+            return status;
+        }
+        if !filename.is_empty() {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, &format!("Writing the info values to {filename}\n"));
+        }
+        let mut stdout = std::io::stdout();
+        let out: &mut dyn std::io::Write = match &mut file {
+            Some(f) => f,
+            None => &mut stdout,
+        };
+        interpret_call_status(&self.options_.log_options,
+            write_info_to_file(out, self.info_.valid, &self.info_, file_type), status, "writeInfoToFile")
     }
 
     pub fn get_infinity(&self) -> f64 {
@@ -1067,11 +1156,11 @@ impl Highs {
     }
 
     pub fn get_sizeof_highs_int(&self) -> HighsInt {
-        todo!()
+        std::mem::size_of::<HighsInt>() as HighsInt
     }
 
     pub fn get_run_time(&self) -> f64 {
-        todo!()
+        self.timer_.read(0)
     }
 
     pub fn get_standard_form_lp(&mut self, num_col: &mut HighsInt, num_row: &mut HighsInt, num_nz: &mut HighsInt, offset: &mut f64, cost: Option<&mut [f64]>, rhs: Option<&mut [f64]>, start: Option<&mut [HighsInt]>, index: Option<&mut [HighsInt]>, value: Option<&mut [f64]>) -> HighsStatus {
@@ -1091,11 +1180,11 @@ impl Highs {
     }
 
     pub fn get_presolve_orig_cols_index(&self) -> &[HighsInt] {
-        todo!()
+        self.presolve_.data_.post_solve_stack.get_orig_col_indices()
     }
 
     pub fn get_presolve_orig_rows_index(&self) -> &[HighsInt] {
-        todo!()
+        self.presolve_.data_.post_solve_stack.get_orig_row_indices()
     }
 
     pub fn get_fixed_lp(&self, lp: &mut HighsLp) -> HighsStatus {
@@ -1413,7 +1502,15 @@ impl Highs {
     }
 
     pub fn get_col_integrality(&self, col: HighsInt, integrality: &mut HighsVarType) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let lp = &self.model_.lp_;
+        if col < 0 || col >= lp.num_col_ {
+            highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                &format!("Index {col} for column integrality is outside the range [0, num_col = {})\n", lp.num_col_));
+            return HighsStatus::kError;
+        }
+        *integrality = lp.integrality_.get(col as usize).copied().unwrap_or(HighsVarType::kContinuous);
+        HighsStatus::kOk
     }
 
     pub fn get_rows_by_range(&self, from_row: HighsInt, to_row: HighsInt, num_row: &mut HighsInt, lower: &mut [f64], upper: &mut [f64], num_nz: &mut HighsInt, start: &mut [HighsInt], index: &mut [HighsInt], value: &mut [f64]) -> HighsStatus {
@@ -3869,7 +3966,7 @@ impl Highs {
     }
 
     pub fn compilation_date(&self) -> String {
-        todo!()
+        highs_compilation_date().to_string()
     }
 
     pub fn get_num_cols(&self) -> HighsInt {
@@ -3986,7 +4083,7 @@ pub fn highs_githash() -> &'static str {
     HIGHS_GITHASH
 }
 pub fn highs_compilation_date() -> &'static str {
-    todo!()
+    "deprecated"
 }
 
 // ---- optimizeModel and its phases (Highs.cpp 41-80, 1436-2500, 4296-4460, 4694-4760, 5063-5380) ----

@@ -451,7 +451,13 @@ impl HighsHessian {
         crate::model::highs_hessian_utils::assess_hessian(self, options, col_names)
     }
     pub fn negate(&mut self) {
-        todo!()
+        if self.is_oracle() {
+            self.oracle_.multiplier_ *= -1.0;
+        }
+        let n = self.num_nz() as usize;
+        for value in &mut self.value_[..n] {
+            *value *= -1.0;
+        }
     }
 }
 

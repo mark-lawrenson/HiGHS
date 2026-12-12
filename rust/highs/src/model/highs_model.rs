@@ -87,6 +87,7 @@ impl HighsModel {
         todo!()
     }
     pub fn flip_objective_and_sense(&mut self) {
-        todo!()
+        self.lp_.flip_objective_and_sense();
+        self.hessian_.negate();
     }
 }
