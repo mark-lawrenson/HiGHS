@@ -76,10 +76,351 @@ use crate::highs_api::highs::Highs;
 use crate::io::highs_io::{c_format_g, highs_int_to_plural, highs_log_dev, highs_log_user};
 use crate::lp_data::h_const::*;
 use crate::lp_data::h_struct::{HighsBasis, HighsUserScaleData};
+use crate::lp_data::highs_iis::*;
 use crate::lp_data::highs_status::HighsStatus;
 use crate::util::highs_int::HighsInt;
 
 impl Highs {
+    pub(crate) fn get_iis_interface(&mut self) -> HighsStatus {
+        use HighsModelStatus::*;
+        let lp = &self.model_.lp_;
+        if matches!(self.model_status_, kOptimal | kUnbounded) {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo,
+                "Calling Highs::getIis for a model that is known to be feasible\n");
+            self.iis_.clear();
+            self.iis_.valid_ = true;
+            self.iis_.status_ = kIisModelStatusFeasible;
+        }
+        if self.iis_.valid_ { return self.get_iis_interface_return(HighsStatus::kOk); }
+        self.iis_.clear();
+        if self.iis_.trivial(lp, &self.options_) { return self.get_iis_interface_return(HighsStatus::kOk); }
+        if lp.num_row_ == 0 {
+            self.iis_.valid_ = true;
+            return self.get_iis_interface_return(HighsStatus::kOk);
+        }
+        if self.iis_.row_value_bounds(lp, &self.options_) || self.options_.iis_strategy == kIisStrategyLight {
+            return self.get_iis_interface_return(HighsStatus::kOk);
+        }
+        self.iis_.clear();
+        let options = self.options_.clone();
+        let active = self.callback_.active.clone();
+        for (i, &enabled) in active.iter().enumerate() {
+            let kind = i as HighsInt;
+            if enabled != 0 && kind != kCallbackLogging && kind != kCallbackSimplexInterrupt {
+                self.stop_callback(kind);
+            }
+        }
+        self.zero_all_clocks();
+        self.set_option_value("time_limit", options.iis_time_limit);
+        self.set_option_value("simplex_iteration_limit", kHighsIInf);
+        self.set_option_value("objective_bound", kHighsInf);
+        self.set_option_value("allow_unbounded_or_infeasible", false);
+        if matches!(self.model_status_, kNotset | kIterationLimit | kObjectiveBound | kInterrupt | kTimeLimit | kUnboundedOrInfeasible) {
+            let name = self.model_status_to_string(self.model_status_);
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo,
+                &format!("Model status is {name}. Resolving to establish infeasibility before computing IIS\n\n"));
+            let time = self.get_run_time();
+            let iterations = self.info_.simplex_iteration_count;
+            self.optimize_model();
+            let elapsed = self.get_run_time() - time;
+            self.iis_.info_.update(elapsed, self.info_.simplex_iteration_count - iterations);
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "\n");
+        }
+        let strategy = options.iis_strategy;
+        let status = match self.model_status_ {
+            kOptimal | kUnbounded => {
+                highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Model became feasible\n");
+                self.iis_.valid_ = true;
+                self.iis_.status_ = kIisModelStatusFeasible;
+                self.iis_.strategy_ = strategy;
+                HighsStatus::kOk
+            }
+            kTimeLimit => {
+                highs_log_user(&self.options_.log_options, HighsLogType::kError, "Time limit reached prior to establishing infeasibility\n");
+                self.iis_.status_ = kIisModelStatusTimeLimit;
+                self.iis_.strategy_ = strategy;
+                HighsStatus::kError
+            }
+            kInfeasible => {
+                // The C++ ray option is disabled, even for kIisStrategyFromRay.
+                let mut status = HighsStatus::kOk;
+                if strategy & kIisStrategyFromLp != 0 {
+                    status = self.elasticity_filter(-1.0, -1.0, 1.0, None, None, None, true);
+                }
+                if strategy & kIisStrategyIrreducible != 0 {
+                    if !self.iis_.valid_ || self.iis_.status_ != kIisModelStatusReducible {
+                        self.iis_.valid_ = true;
+                        self.iis_.status_ = kIisModelStatusReducible;
+                        self.iis_.row_index_.extend(0..self.model_.lp_.num_row_);
+                    }
+                    self.model_.lp_.a_matrix_.ensure_colwise();
+                    status = self.iis_.deduce(&self.model_.lp_, &self.options_, &self.callback_, &self.basis_);
+                }
+                status
+            }
+            _ => {
+                let name = self.model_status_to_string(self.model_status_);
+                highs_log_user(&self.options_.log_options, HighsLogType::kError,
+                    &format!("Can not compute IIS for a model with status {name}\n"));
+                self.iis_.strategy_ = strategy;
+                HighsStatus::kError
+            }
+        };
+        self.options_ = options;
+        for (i, &enabled) in active.iter().enumerate() {
+            if enabled != 0 { self.start_callback(i as HighsInt); }
+        }
+        self.get_iis_interface_return(status)
+    }
+
+    fn get_iis_interface_return(&mut self, status: HighsStatus) -> HighsStatus {
+        let iis = &mut self.iis_;
+        if status == HighsStatus::kError {
+            iis.report_final(&self.options_);
+            return status;
+        }
+        if iis.status_ >= kIisModelStatusTimeLimit { self.model_status_ = HighsModelStatus::kInfeasible; }
+        let lp = &self.model_.lp_;
+        if !iis.col_index_.is_empty() || !iis.row_index_.is_empty() {
+            let mut opts = self.options_.clone();
+            opts.time_limit = kHighsInf;
+            opts.simplex_iteration_limit = kHighsIInf;
+            opts.objective_bound = kHighsInf;
+            iis.set_lp(lp);
+            if !iis.lp_data_ok(lp, &opts) {
+                iis.report_final(&self.options_);
+                return HighsStatus::kError;
+            }
+            if !iis.lp_ok(&opts) {
+                iis.valid_ = false;
+                if iis.status_ != kIisModelStatusTimeLimit { iis.status_ = kIisModelStatusUnknown; }
+                iis.report_final(&self.options_);
+                return HighsStatus::kWarning;
+            }
+        }
+        iis.set_status(lp);
+        let ok = iis.index_status_ok(lp);
+        iis.report_final(&self.options_);
+        if ok { status } else { HighsStatus::kError }
+    }
+
+    pub(crate) fn elasticity_filter(
+        &mut self, global_lower: f64, global_upper: f64, global_rhs: f64,
+        local_lower: Option<&[f64]>, local_upper: Option<&[f64]>, local_rhs: Option<&[f64]>, get_iis: bool,
+    ) -> HighsStatus {
+        let lp = &self.model_.lp_;
+        let name = lp.model_name_.clone();
+        let status = self.model_status_;
+        let sense = lp.sense_;
+        let (n, m) = (lp.num_col_, lp.num_row_);
+        let cost = lp.col_cost_.clone();
+        let lower = lp.col_lower_.clone();
+        let upper = lp.col_upper_.clone();
+        let integrality = lp.integrality_.clone();
+        let mut iis = self.iis_.clone();
+        self.invalidate_solver_data();
+        self.pass_model_name(&format!("{name}_elastic"));
+        self.change_cols_cost_by_range(0, n - 1, &vec![0.0; n as usize]);
+        self.change_objective_sense(ObjSense::kMinimize);
+        let relax = self.options_.iis_strategy & kIisStrategyRelaxation != 0;
+        if get_iis && self.model_.lp_.is_mip() && relax {
+            self.change_cols_integrality_by_range(0, n - 1, &vec![HighsVarType::kContinuous; n as usize]);
+        }
+
+        // Replace each relaxed column bound by a row with one or two nonnegative slacks.
+        if local_lower.is_some() || global_lower >= 0.0 || local_upper.is_some() || global_upper >= 0.0 {
+            let (mut lo, mut up) = (lower.clone(), upper.clone());
+            let (mut row_lo, mut row_up) = (Vec::new(), Vec::new());
+            let (mut starts, mut indices, mut values) = (vec![0], Vec::new(), Vec::new());
+            let (mut costs, mut col_names, mut row_names) = (Vec::new(), Vec::new(), Vec::new());
+            let names = &self.model_.lp_.col_names_;
+            for i in 0..n as usize {
+                if lower[i] <= -kHighsInf && upper[i] >= kHighsInf { continue; }
+                let l = local_lower.map_or(global_lower, |p| p[i]);
+                if l < 0.0 && upper[i] >= kHighsInf { continue; }
+                let u = local_upper.map_or(global_upper, |p| p[i]);
+                if lower[i] <= -kHighsInf && u < 0.0 { continue; }
+                row_lo.push(lower[i]);
+                row_up.push(upper[i]);
+                if !names.is_empty() { row_names.push(format!("row_{i}_{}_erow", names[i])); }
+                indices.push(i as HighsInt);
+                values.push(1.0);
+                if lower[i] > -kHighsInf && l >= 0.0 {
+                    if !names.is_empty() { col_names.push(format!("col_{i}_{}_lower", names[i])); }
+                    lo[i] = -kHighsInf;
+                    indices.push(n + costs.len() as HighsInt);
+                    values.push(1.0);
+                    costs.push(l);
+                }
+                if upper[i] < kHighsInf && u >= 0.0 {
+                    if !names.is_empty() { col_names.push(format!("col_{i}_{}_upper", names[i])); }
+                    up[i] = kHighsInf;
+                    indices.push(n + costs.len() as HighsInt);
+                    values.push(-1.0);
+                    costs.push(u);
+                }
+                starts.push(indices.len() as HighsInt);
+            }
+            self.change_cols_bounds_by_range(0, n - 1, &lo, &up);
+            let count = costs.len();
+            self.add_cols(count as HighsInt, &costs, &vec![0.0; count], &vec![kHighsInf; count], 0, &[], &[], &[]);
+            self.add_rows(row_lo.len() as HighsInt, &row_lo, &row_up, indices.len() as HighsInt, &starts, &indices, &values);
+            for (i, name) in col_names.iter().enumerate() { self.pass_col_name(n + i as HighsInt, name); }
+            for (i, name) in row_names.iter().enumerate() { self.pass_row_name(m + i as HighsInt, name); }
+        }
+
+        let offset = self.model_.lp_.num_col_;
+        let mut rows = Vec::new();
+        let mut signs = Vec::new();
+        if local_rhs.is_some() || global_rhs >= 0.0 {
+            let lp = &self.model_.lp_;
+            let (mut costs, mut names) = (Vec::new(), Vec::new());
+            for i in 0..m as usize {
+                let penalty = local_rhs.map_or(global_rhs, |p| p[i]);
+                if penalty < 0.0 { continue; }
+                if lp.row_lower_[i] > -kHighsInf {
+                    rows.push(i as HighsInt);
+                    if !lp.row_names_.is_empty() { names.push(format!("row_{i}_{}_lower", lp.row_names_[i])); }
+                    signs.push(1.0);
+                    costs.push(penalty);
+                }
+                if lp.row_upper_[i] < kHighsInf {
+                    rows.push(i as HighsInt);
+                    if !lp.row_names_.is_empty() { names.push(format!("row_{i}_{}_upper", lp.row_names_[i])); }
+                    signs.push(-1.0);
+                    costs.push(penalty);
+                }
+            }
+            let count = costs.len();
+            let starts: Vec<_> = (0..=count as HighsInt).collect();
+            self.add_cols(count as HighsInt, &costs, &vec![0.0; count], &vec![kHighsInf; count], count as HighsInt, &starts, &rows, &signs);
+            for (i, name) in names.iter().enumerate() { self.pass_col_name(offset + i as HighsInt, name); }
+        }
+        if get_iis {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo,
+                "Running elasticity filter to identify an infeasible subset of rows\n");
+            iis.report_iteration(&self.options_, 0, 0, true);
+        }
+        self.iis_.clear();
+        let result = self.solve_elastic_lp(&mut iis, get_iis, n, m, offset, &rows, &signs);
+        let objective = self.info_.objective_function_value;
+        self.delete_rows_by_range(m, self.model_.lp_.num_row_ - 1);
+        self.delete_cols_by_range(n, self.model_.lp_.num_col_ - 1);
+        self.basis_.valid = false;
+        self.change_cols_cost_by_range(0, n - 1, &cost);
+        self.change_objective_sense(sense);
+        self.change_cols_bounds_by_range(0, n - 1, &lower, &upper);
+        if relax && !integrality.is_empty() { self.change_cols_integrality_by_range(0, n - 1, &integrality); }
+        self.pass_model_name(&name);
+        self.invalidate_solver_data();
+        if result == HighsStatus::kOk {
+            self.model_.lp_.a_matrix_.product_quad(&mut self.solution_.row_value, &self.solution_.col_value, -1);
+            self.solution_.value_valid = true;
+            self.info_.objective_function_value = objective;
+            crate::lp_data::highs_solution::get_kkt_failures(
+                &self.options_, &self.model_, &self.solution_, &self.basis_, &mut self.info_, None, false,
+            );
+            self.info_.valid = true;
+        }
+        self.model_status_ = status;
+        self.iis_ = iis;
+        result
+    }
+
+    fn solve_elastic_lp(&mut self, iis: &mut HighsIis, get_iis: bool, n: HighsInt, m: HighsInt,
+                        offset: HighsInt, rows: &[HighsInt], signs: &[f64]) -> HighsStatus {
+        let mut pass = 0;
+        let mut row_set = std::collections::BTreeSet::new();
+        loop {
+            let output = std::mem::replace(&mut self.options_.output_flag, false);
+            let log_output = std::mem::replace(&mut self.options_.log_options.output_flag, false);
+            let time = self.get_run_time();
+            let iterations = self.info_.simplex_iteration_count;
+            let result = self.optimize_model();
+            iis.info_.update(self.get_run_time() - time, self.info_.simplex_iteration_count - iterations);
+            self.options_.output_flag = output;
+            self.options_.log_options.output_flag = log_output;
+            if result != HighsStatus::kOk {
+                iis.status_ = if self.model_status_ == HighsModelStatus::kTimeLimit { kIisModelStatusTimeLimit } else { kIisModelStatusUnknown };
+                iis.valid_ = false;
+                if get_iis { highs_log_user(&self.options_.log_options, HighsLogType::kError, "Elasticity filter solve failed\n"); }
+                return HighsStatus::kError;
+            }
+            if pass == 0 {
+                iis.valid_ = true;
+                iis.status_ = if self.info_.objective_function_value > 0.0 { kIisModelStatusReducible } else { kIisModelStatusFeasible };
+                if !get_iis { return HighsStatus::kOk; }
+            } else {
+                let terminate = self.model_status_ == HighsModelStatus::kInfeasible;
+                iis.report_iteration(&self.options_, pass, row_set.len() as HighsInt, terminate);
+                if terminate { break; }
+            }
+            pass += 1;
+            let mut fixed = 0;
+            for col in n..self.model_.lp_.num_col_ {
+                if self.solution_.col_value[col as usize] > self.options_.primal_feasibility_tolerance {
+                    self.change_col_bounds(col, 0.0, 0.0);
+                    fixed += 1;
+                    if col >= offset { row_set.insert(rows[(col - offset) as usize]); }
+                }
+            }
+            if fixed == 0 {
+                iis.status_ = kIisModelStatusFeasible;
+                iis.report_iteration(&self.options_, pass, row_set.len() as HighsInt, true);
+                break;
+            }
+        }
+        let lp = &self.model_.lp_;
+        for (i, &row) in rows.iter().enumerate() {
+            if lp.col_upper_[offset as usize + i] == 0.0 && iis.row_index_.last() != Some(&row) {
+                iis.row_index_.push(row);
+            }
+        }
+        iis.valid_ = true;
+        iis.strategy_ = self.options_.iis_strategy;
+        if iis.status_ == kIisModelStatusFeasible {
+            highs_log_user(&self.options_.log_options, HighsLogType::kInfo, "Elasticity filter failed to reproduce infeasibility\n");
+            return HighsStatus::kOk;
+        }
+        highs_log_user(&self.options_.log_options, HighsLogType::kInfo,
+            &format!("Elasticity filter after {pass} passes found an infeasible subset of {} rows\n", row_set.len()));
+        let mut position = vec![-1; m as usize];
+        for (i, &row) in iis.row_index_.iter().enumerate() { position[row as usize] = i as HighsInt; }
+        let mut nonzero = vec![false; n as usize];
+        let a = &lp.a_matrix_;
+        if a.is_colwise() {
+            for col in 0..n as usize {
+                for p in a.start_[col]..a.start_[col + 1] {
+                    if position[a.index_[p as usize] as usize] >= 0 { nonzero[col] = true; }
+                }
+            }
+        } else {
+            for &row in &iis.row_index_ {
+                for p in a.start_[row as usize]..a.start_[row as usize + 1] {
+                    nonzero[a.index_[p as usize] as usize] = true;
+                }
+            }
+        }
+        for (col, &used) in nonzero.iter().enumerate() {
+            if !used { continue; }
+            iis.col_index_.push(col as HighsInt);
+            iis.col_bound_.push(match (lp.col_lower_[col] > -kHighsInf, lp.col_upper_[col] < kHighsInf) {
+                (true, true) => kIisBoundStatusBoxed,
+                (true, false) => kIisBoundStatusLower,
+                (false, true) => kIisBoundStatusUpper,
+                (false, false) => kIisBoundStatusFree,
+            });
+        }
+        iis.row_bound_ = vec![-1; iis.row_index_.len()];
+        for (i, &row) in rows.iter().enumerate() {
+            if lp.col_upper_[offset as usize + i] == 0.0 {
+                let bound = &mut iis.row_bound_[position[row as usize] as usize];
+                *bound = if *bound != -1 { kIisBoundStatusBoxed } else if signs[i] > 0.0 { kIisBoundStatusLower } else { kIisBoundStatusUpper };
+            }
+        }
+        HighsStatus::kOk
+    }
+
     pub fn report_model_stats(&self) {
         let lp = &self.model_.lp_;
         let hessian = &self.model_.hessian_;

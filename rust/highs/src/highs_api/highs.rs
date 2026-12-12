@@ -1777,7 +1777,7 @@ impl Highs {
     }
 
     pub fn get_iis_lp(&self) -> &HighsLp {
-        todo!()
+        &self.iis_.model_.lp_
     }
 
     pub fn zero_all_clocks(&mut self) {
@@ -2034,7 +2034,9 @@ impl Highs {
     }
 
     pub fn feasibility_relaxation(&mut self, global_lower_penalty: f64, global_upper_penalty: f64, global_rhs_penalty: f64, local_lower_penalty: Option<&[f64]>, local_upper_penalty: Option<&[f64]>, local_rhs_penalty: Option<&[f64]>) -> HighsStatus {
-        todo!()
+        self.log_header();
+        self.elasticity_filter(global_lower_penalty, global_upper_penalty, global_rhs_penalty,
+                               local_lower_penalty, local_upper_penalty, local_rhs_penalty, false)
     }
 
     pub fn get_ill_conditioning(&mut self, ill_conditioning: &mut HighsIllConditioning, constraint: bool, method: HighsInt, ill_conditioning_bound: f64) -> HighsStatus {
@@ -2046,7 +2048,10 @@ impl Highs {
     }
 
     pub fn get_iis(&mut self, iis: &mut HighsIis) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let status = self.get_iis_interface();
+        *iis = self.iis_.clone();
+        status
     }
 
     pub fn get_objective_value(&self) -> f64 {
@@ -2459,7 +2464,11 @@ impl Highs {
     }
 
     pub fn write_iis_model(&mut self, filename: &str) -> HighsStatus {
-        todo!()
+        self.log_header();
+        let status = self.get_iis_interface();
+        if status == HighsStatus::kError { return status; }
+        let status = Self::write_local_model_file(&self.options_, &mut self.iis_.model_, filename);
+        self.return_from_highs(status)
     }
 
     pub fn write_local_model(&mut self, model: &mut HighsModel, filename: &str) -> HighsStatus {
@@ -4787,12 +4796,32 @@ impl Highs {
         status
     }
 
-    /// The C++ catches exceptions from calledOptimizeModel; the Rust
-    /// solvers do not throw, so this calls it.
+    /// Recover from a callback exception without leaving the solve active.
     pub fn optimize_model_try_catch(&mut self) -> HighsStatus {
         self.log_header();
         let mut context = OptimizeModelContext::default();
-        let status = self.called_optimize_model(&mut context);
+        // Only a user callback can throw a C++-style exception. Keep solver
+        // panics visible when no callback is registered.
+        let status = if self.callback_.user_callback.is_some() || self.options_.log_options.user_log_callback.is_some() {
+            let saved_solver = self.options_.solver.clone();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.called_optimize_model(&mut context))) {
+                Ok(status) => status,
+                Err(_) => {
+                    self.optimize_model_running_ = false;
+                    for i in 0..self.timer_.num_clock {
+                        if self.timer_.running(i) { self.timer_.stop(i); }
+                    }
+                    self.options_.solver = saved_solver;
+                    self.clear_solver();
+                    self.model_status_ = HighsModelStatus::kSolveError;
+                    let mut status = HighsStatus::kError;
+                    self.optimize_model_undo_mods(&mut context, &mut status);
+                    status
+                }
+            }
+        } else {
+            self.called_optimize_model(&mut context)
+        };
         // The C++ undoes context.options_undo when context is destroyed
         if let Some(level) = context.saved_highs_debug_level {
             self.options_.highs_debug_level = level;
