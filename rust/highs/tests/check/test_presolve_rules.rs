@@ -1109,6 +1109,56 @@ fn presolve_test_solver(
     mipsolver
 }
 
+#[test]
+fn restart_returns_cuts_to_pool_with_presolve_off() {
+    highs_parallel::initialize_scheduler(1);
+    let lp = mip_lp(
+        ObjSense::kMinimize,
+        &[-1., -1.],
+        &[0., 0.],
+        &[1., 1.],
+        &[I, I],
+        &[-kHighsInf],
+        &[3.],
+        &[0, 1, 2],
+        &[0, 0],
+        &[2., 2.],
+    );
+    let mut highs = Highs::default();
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value("output_flag", false);
+    let mut callback = HighsCallback::new(&mut highs);
+    let options = highs.get_options().clone();
+    let solution = HighsSolution::default();
+    let mut profiling = HighsProfiling::default();
+    let mut solver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, false);
+    let data = mipdata(&mut solver);
+    data.run_mip_presolve(-1);
+
+    // As in perform_restart, the root LP includes the cut x + y <= 1.
+    data.num_restarts += 1;
+    data.post_solve_stack.append_cuts_to_model(1);
+    data.presolved_model = mip_lp(
+        lp.sense_,
+        &lp.col_cost_,
+        &lp.col_lower_,
+        &lp.col_upper_,
+        &lp.integrality_,
+        &[-kHighsInf; 2],
+        &[3., 1.],
+        &[0, 2, 4],
+        &[0, 1, 0, 1],
+        &[2., 1., 2., 1.],
+    );
+    data.run_mip_presolve(-1);
+    data.post_solve_stack.remove_cuts_from_model(1);
+    assert_eq!(data.presolved_model.num_row_, 1);
+    assert_eq!(data.presolved_model.row_upper_, [3.]);
+    assert_eq!(data.post_solve_stack.get_orig_row_indices(), &[0]);
+    assert_eq!(data.get_cut_pool().get_num_cuts(), 1);
+    HighsTaskExecutor::shutdown(true);
+}
+
 fn add_clique(mipsolver: &mut HighsMipSolver, clique: &mut [CliqueVar]) {
     let mipsolver_ptr: *mut HighsMipSolver = mipsolver;
     // SAFETY: addClique reads the solver that owns the clique table, as the
