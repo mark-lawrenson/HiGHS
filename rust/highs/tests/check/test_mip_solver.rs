@@ -2018,8 +2018,8 @@ fn propagate_both_row_sides_and_cuts_in_batches() {
         solver.mipdata_mut().domains[0].add_cutpool(&mut pool);
         pool.add_cut(solver, &mut [0, 3], &mut [1., 1.], 9., true, true, false, false);
         pool.add_cut(solver, &mut [3, 4], &mut [-1., -1.], -12., true, true, false, false);
-        let domain = &mut solver.mipdata_mut().domains[0];
-        domain.propagate();
+        let (domain, ctx) = solver.mipdata_mut().domain_for_propagation();
+        domain.propagate(ctx);
         assert!(!domain.infeasible());
         // The second row and second cut see x >= 4 and w <= 5 respectively
         // only on the next pass through their batch.
@@ -2054,13 +2054,14 @@ fn equality_clique_fixing(val: HighsInt) {
     with_mip_solver(lp, |solver| {
         let data = solver.mipdata_mut();
         data.setup_domain_propagation();
+        let state = data.implications.state(data.upper_limit, data.parallel_lock_active());
         let domain = &mut data.domains[0];
         let clique = [0, 1, 2, 3, 4].map(|col| CliqueVar::new(col, val));
         data.cliquetable.do_add_clique(&clique, true, kHighsIInf);
         // Removing the clique must first fix its last active variable.
         for i in 0..4 {
-            domain.fix_col(i, (1 - val) as f64, Reason::unspecified());
-            data.cliquetable.vertex_infeasible(domain, i, val);
+            domain.fix_col(state.with_cliques(&data.cliquetable), i, (1 - val) as f64, Reason::unspecified());
+            data.cliquetable.vertex_infeasible(state, domain, i, val);
         }
         assert!(domain.is_fixed(4));
         if val == 1 {
@@ -2298,9 +2299,9 @@ fn dual_fix_probing(mut lp: HighsLp, check: impl FnOnce(&HighsMipSolverData, Hig
         domain.set_dual_fix_probing_active(true);
         let mut num_bound_chgs = 0;
         data.implications.run_probing(0, &mut num_bound_chgs);
-        let domain = data.get_domain_mut();
+        let (domain, ctx) = data.domain_for_propagation();
         domain.set_dual_fix_probing_active(false);
-        domain.propagate();
+        domain.propagate(ctx);
         assert!(!domain.infeasible());
         check(data, num_bound_chgs);
         Highs::reset_thread_scheduler(true);

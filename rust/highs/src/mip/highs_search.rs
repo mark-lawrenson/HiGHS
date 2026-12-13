@@ -138,12 +138,12 @@ impl HighsSearch {
         let mipsolver: *const HighsMipSolver = mipworker.get_mip_solver();
         // SAFETY: the solver outlives the search.
         let ms = unsafe { &*mipsolver };
-        let mut localdom = HighsDomain::clone_boxed(mipworker.get_global_domain());
+        let mut localdom = HighsDomain::clone_boxed(mipworker.get_global_domain(), ms.mipdata().locked_pools());
         let childselrule = if ms.submip { ChildSelectionRule::kHybridInferenceCost } else { ChildSelectionRule::kRootSol };
         // the infeasibility flag is overwritten and lost when setDomainChangeStack
         // is called. therefore, assert that localdom is not infeasible here.
         debug_assert!(!localdom.infeasible());
-        localdom.set_domain_change_stack(&[]);
+        localdom.set_domain_change_stack(ms.mipdata().propagation(), &[]);
         HighsSearch {
             mipworker,
             mipsolver,
@@ -227,7 +227,7 @@ impl HighsSearch {
         let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
         let decision = self.nodestack.last().unwrap().branchingdecision;
         let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
-        self.localdom.change_bound(decision, Reason::branching());
+        self.localdom.change_bound(self.ms().mipdata().propagation(), decision, Reason::branching());
         let currnode = self.nodestack.last().unwrap();
         let mut child = NodeData::new(
             currnode.lower_bound,
@@ -263,11 +263,11 @@ impl HighsSearch {
             if (relaxsol[iu] - intval).abs() < feastol {
                 if ld.col_lower_[iu] < intval {
                     let v = if ld.col_upper_[iu] < intval { ld.col_upper_[iu] } else { intval };
-                    ld.change_bound_col(HighsBoundType::kLower, i, v, Reason::unspecified());
+                    ld.change_bound_col(ms.mipdata().propagation(), HighsBoundType::kLower, i, v, Reason::unspecified());
                 }
                 if ld.col_upper_[iu] > intval {
                     let v = if intval < ld.col_lower_[iu] { ld.col_lower_[iu] } else { intval };
-                    ld.change_bound_col(HighsBoundType::kUpper, i, v, Reason::unspecified());
+                    ld.change_bound_col(ms.mipdata().propagation(), HighsBoundType::kUpper, i, v, Reason::unspecified());
                 }
             }
         }
@@ -289,14 +289,14 @@ impl HighsSearch {
             let upval = (lpsol[iu] - feastol).ceil();
             if ld.col_lower_[iu] < downval {
                 let v = if ld.col_upper_[iu] < downval { ld.col_upper_[iu] } else { downval };
-                ld.change_bound_col(HighsBoundType::kLower, i, v, Reason::unspecified());
+                ld.change_bound_col(ms.mipdata().propagation(), HighsBoundType::kLower, i, v, Reason::unspecified());
                 if ld.infeasible() {
                     return;
                 }
             }
             if ld.col_upper_[iu] > upval {
                 let v = if upval < ld.col_lower_[iu] { ld.col_lower_[iu] } else { upval };
-                ld.change_bound_col(HighsBoundType::kUpper, i, v, Reason::unspecified());
+                ld.change_bound_col(ms.mipdata().propagation(), HighsBoundType::kUpper, i, v, Reason::unspecified());
                 if ld.infeasible() {
                     return;
                 }
@@ -378,7 +378,7 @@ impl HighsSearch {
 
     pub fn reset_local_domain(&mut self) {
         self.lpr().reset_to_global_domain(self.get_domain());
-        self.localdom.assign_from(self.get_domain());
+        self.localdom.assign_from(self.get_domain(), self.ms().mipdata().locked_pools());
     }
 
     pub fn get_heuristic_lp_iterations(&self) -> i64 {
@@ -482,7 +482,7 @@ impl HighsSearch {
     }
 
     pub fn install_node(&mut self, node: OpenNode) {
-        self.localdom.set_domain_change_stack_with_branching(&node.domchgstack, &node.branchings);
+        self.localdom.set_domain_change_stack_with_branching(self.ms().mipdata().propagation(), self.ms().mipdata().detect_symmetries, &node.domchgstack, &node.branchings);
         let md = self.md();
         let mut global_symmetries_valid = true;
         if md.global_orbits.is_some() {
@@ -642,7 +642,7 @@ impl HighsSearch {
             return NodeResult::kSubOptimal;
         }
 
-        self.localdom.propagate();
+        self.localdom.propagate(self.ms().mipdata().propagation());
 
         if !self.inheuristic && !self.localdom.infeasible() {
             let sym = &self.ms().mipdata().symmetries;
@@ -654,9 +654,9 @@ impl HighsSearch {
                 self.nodestack[top].stabilizer_orbits = Some(orbits);
             }
             if let Some(o) = self.nodestack[top].stabilizer_orbits.clone() {
-                o.orbital_fixing(sym, &mut self.localdom);
+                o.orbital_fixing(self.ms().mipdata().propagation(), sym, &mut self.localdom);
             } else {
-                sym.propagate_orbitopes(&mut self.localdom);
+                sym.propagate_orbitopes(self.ms().mipdata().propagation(), &mut self.localdom);
             }
         }
         if let Some(p) = &parent {
@@ -740,7 +740,7 @@ impl HighsSearch {
                             let pc = self.worker().get_pseudocost();
                             let ul = self.get_upper_limit();
                             HighsRedcostFixing::propagate_red_cost(self.ms(), &mut self.localdom, globaldom, lp, pool, pc, ul);
-                            self.localdom.propagate();
+                            self.localdom.propagate(self.ms().mipdata().propagation());
                             if self.localdom.infeasible() {
                                 result = NodeResult::kDomainInfeasible;
                                 self.node_domain_infeasible(&parent);
@@ -752,7 +752,7 @@ impl HighsSearch {
                             let pool = self.get_conflict_pool();
                             let pc = self.worker().get_pseudocost();
                             lp.compute_basic_degenerate_duals(kHighsInf, &mut self.localdom, globaldom, pool, pc, true);
-                            self.localdom.propagate();
+                            self.localdom.propagate(self.ms().mipdata().propagation());
                             if self.localdom.infeasible() {
                                 result = NodeResult::kDomainInfeasible;
                                 self.node_domain_infeasible(&parent);
@@ -766,7 +766,7 @@ impl HighsSearch {
                         // constraint as if the LP was bound exceeding and
                         // propagate the local domain again.
                         self.add_bound_exceeding_conflict();
-                        self.localdom.propagate();
+                        self.localdom.propagate(self.ms().mipdata().propagation());
                         if self.localdom.infeasible() {
                             result = NodeResult::kBoundExceeding;
                         }
@@ -1081,7 +1081,7 @@ impl HighsSearch {
         let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
         let decision = self.nodestack[top].branchingdecision;
         let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
-        self.localdom.change_bound(decision, Reason::branching());
+        self.localdom.change_bound(self.ms().mipdata().propagation(), decision, Reason::branching());
         let cn = &mut self.nodestack[top];
         cn.opensubtrees = 1;
         let mut child = NodeData::new(
@@ -1116,7 +1116,7 @@ impl HighsSearch {
         while self.nodestack.last().unwrap().opensubtrees == 0 {
             self.depthoffset += self.nodestack.last().unwrap().skip_depth_count as HighsInt;
             self.nodestack.pop();
-            self.localdom.backtrack();
+            self.localdom.backtrack(self.ms().mipdata().upper_limit);
             if self.nodestack.is_empty() {
                 self.lpr().flush_domain(&mut self.localdom, false);
                 return false;
@@ -1136,7 +1136,7 @@ impl HighsSearch {
         let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
         let decision = self.nodestack.last().unwrap().branchingdecision;
         let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
-        self.localdom.change_bound(decision, Reason::branching());
+        self.localdom.change_bound(self.ms().mipdata().propagation(), decision, Reason::branching());
         let c = self.nodestack.last().unwrap();
         let mut child = NodeData::new(
             c.lower_bound,
@@ -1362,7 +1362,7 @@ impl HighsSearch {
         let globaldom = self.worker().get_global_domain();
         let pool = self.get_conflict_pool();
         let pc = self.pc();
-        self.localdom.conflict_analysis_proof(&self.inds, &self.vals, rhs, pool, globaldom, pc);
+        self.localdom.conflict_analysis_proof(self.ms().mipdata().conflict_inputs(), &self.inds, &self.vals, rhs, pool, globaldom, pc);
         let mut cut_gen = HighsCutGeneration::new(self.lpr(), self.get_cut_pool());
         self.md().debug_solution.check_cut(&self.inds, &self.vals, rhs);
         let globaldom = self.worker().get_global_domain();
@@ -1375,14 +1375,14 @@ impl HighsSearch {
         let oldchangedcols = self.localdom.get_changed_cols().len();
         let mut prune = self.nodestack.last().unwrap().lower_bound > self.get_cutoff_bound();
         if !prune {
-            self.localdom.propagate();
+            self.localdom.propagate(self.ms().mipdata().propagation());
             self.localdom.clear_changed_cols_from(oldchangedcols);
             prune = self.localdom.infeasible();
             if prune {
                 let globaldom = self.worker().get_global_domain();
                 let pool = self.get_conflict_pool();
                 let pc = self.pc();
-                self.localdom.conflict_analysis(pool, globaldom, pc);
+                self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
             }
         }
         if !prune {
@@ -1421,7 +1421,7 @@ impl HighsSearch {
                         }
                     }
                     self.nodestack.pop();
-                    self.localdom.backtrack_to_global();
+                    self.localdom.backtrack_to_global(self.ms().mipdata().upper_limit);
                     self.lpr().flush_domain(&mut self.localdom, false);
                     if recover_basis {
                         self.lpr().recover_basis();
@@ -1430,7 +1430,7 @@ impl HighsSearch {
                 }
 
                 self.nodestack.pop();
-                self.localdom.backtrack();
+                self.localdom.backtrack(self.ms().mipdata().upper_limit);
 
                 if self.nodestack.last().unwrap().opensubtrees != 0 {
                     self.count_tree_weight = self.nodestack.last().unwrap().skip_depth_count == 0;
@@ -1438,14 +1438,14 @@ impl HighsSearch {
                     // to conflicts
                     let old_num_domchgs = self.localdom.get_num_domain_changes();
                     let old_num_changed_cols = self.localdom.get_changed_cols().len();
-                    self.localdom.propagate();
+                    self.localdom.propagate(self.ms().mipdata().propagation());
                     if !self.localdom.infeasible() && old_num_domchgs != self.localdom.get_num_domain_changes() {
                         let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
                         let sym = &self.ms().mipdata().symmetries;
                         if let Some(o) = orbits {
-                            o.orbital_fixing(sym, &mut self.localdom);
+                            o.orbital_fixing(self.ms().mipdata().propagation(), sym, &mut self.localdom);
                         } else {
-                            sym.propagate_orbitopes(&mut self.localdom);
+                            sym.propagate_orbitopes(self.ms().mipdata().propagation(), &mut self.localdom);
                         }
                     }
                     if self.localdom.infeasible() {
@@ -1468,7 +1468,7 @@ impl HighsSearch {
             let num_changed_cols = self.localdom.get_changed_cols().len();
             let decision = self.nodestack.last().unwrap().branchingdecision;
             let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
-            self.localdom.change_bound(decision, Reason::branching());
+            self.localdom.change_bound(self.ms().mipdata().propagation(), decision, Reason::branching());
             let (lower_bound, other_child_lb, estimate) = {
                 let c = self.nodestack.last().unwrap();
                 (c.lower_bound, c.other_child_lb, c.estimate)
@@ -1477,28 +1477,28 @@ impl HighsSearch {
             let mut nodelb = if lower_bound < other_child_lb { other_child_lb } else { lower_bound };
             let mut prune = nodelb > self.get_cutoff_bound() || self.localdom.infeasible();
             if !prune {
-                self.localdom.propagate();
+                self.localdom.propagate(self.ms().mipdata().propagation());
                 prune = self.localdom.infeasible();
                 if prune {
                     let globaldom = self.worker().get_global_domain();
                     let pool = self.get_conflict_pool();
                     let pc = self.pc();
-                    self.localdom.conflict_analysis(pool, globaldom, pc);
+                    self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
                 }
             }
             if !prune {
-                self.ms().mipdata().symmetries.propagate_orbitopes(&mut self.localdom);
+                self.ms().mipdata().symmetries.propagate_orbitopes(self.ms().mipdata().propagation(), &mut self.localdom);
                 prune = self.localdom.infeasible();
             }
             let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
             if !prune && pass_stabilizer {
                 if let Some(o) = &orbits {
-                    o.orbital_fixing(&self.ms().mipdata().symmetries, &mut self.localdom);
+                    o.orbital_fixing(self.ms().mipdata().propagation(), &self.ms().mipdata().symmetries, &mut self.localdom);
                     prune = self.localdom.infeasible();
                 }
             }
             if prune {
-                self.localdom.backtrack();
+                self.localdom.backtrack(self.ms().mipdata().upper_limit);
                 self.localdom.clear_changed_cols_from(num_changed_cols);
                 if self.count_tree_weight {
                     self.treeweight += std_ldexp(1.0, -self.get_current_depth());
@@ -1515,7 +1515,7 @@ impl HighsSearch {
                 if node_to_queue {
                     let depth = self.get_current_depth() + 1;
                     self.stash_node_to_processed(nodelb, estimate, depth);
-                    self.localdom.backtrack();
+                    self.localdom.backtrack(self.ms().mipdata().upper_limit);
                     self.localdom.clear_changed_cols_from(num_changed_cols);
                     continue;
                 }
@@ -1623,15 +1623,15 @@ impl HighsSearch {
 
         let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
         let orbital_fixing = orbits.is_some() && self.orbits_valid_in_child_node(&domchg);
-        self.localdom.change_bound(domchg, Reason::branching());
-        self.localdom.propagate();
+        self.localdom.change_bound(self.ms().mipdata().propagation(), domchg, Reason::branching());
+        self.localdom.propagate(self.ms().mipdata().propagation());
 
         if !self.localdom.infeasible() {
             let sym = &self.ms().mipdata().symmetries;
             if orbital_fixing {
-                orbits.as_ref().unwrap().orbital_fixing(sym, &mut self.localdom);
+                orbits.as_ref().unwrap().orbital_fixing(self.ms().mipdata().propagation(), sym, &mut self.localdom);
             } else {
-                sym.propagate_orbitopes(&mut self.localdom);
+                sym.propagate_orbitopes(self.ms().mipdata().propagation(), &mut self.localdom);
             }
         }
 
@@ -1640,9 +1640,9 @@ impl HighsSearch {
             let globaldom = self.worker().get_global_domain();
             let pool = self.get_conflict_pool();
             let pc = self.pc();
-            self.localdom.conflict_analysis(pool, globaldom, pc);
+            self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
             pc.add_cutoff_observation(col, upbranch);
-            self.localdom.backtrack();
+            self.localdom.backtrack(self.ms().mipdata().upper_limit);
             self.localdom.clear_changed_cols();
             self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
             return true;
@@ -1706,7 +1706,7 @@ impl HighsSearch {
                         self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
                     }
 
-                    self.localdom.backtrack();
+                    self.localdom.backtrack(self.ms().mipdata().upper_limit);
                     lp.flush_domain(&mut self.localdom, false);
 
                     self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, if pruned { 0 } else { 1 });
@@ -1716,9 +1716,9 @@ impl HighsSearch {
                 }
             } else if solobj > self.get_cutoff_bound() {
                 self.add_bound_exceeding_conflict();
-                self.localdom.propagate();
+                self.localdom.propagate(self.ms().mipdata().propagation());
                 if self.localdom.infeasible() {
-                    self.localdom.backtrack();
+                    self.localdom.backtrack(self.ms().mipdata().upper_limit);
                     lp.flush_domain(&mut self.localdom, false);
                     self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
                     return true;
@@ -1728,7 +1728,7 @@ impl HighsSearch {
             self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
             self.add_infeasible_conflict();
             self.pc().add_cutoff_observation(col, upbranch);
-            self.localdom.backtrack();
+            self.localdom.backtrack(self.ms().mipdata().upper_limit);
             lp.flush_domain(&mut self.localdom, false);
             self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
             return true;
@@ -1743,7 +1743,7 @@ impl HighsSearch {
             self.mark_branching_var_down_reliable_at_node(col);
         }
 
-        self.localdom.backtrack();
+        self.localdom.backtrack(self.ms().mipdata().upper_limit);
         lp.flush_domain(&mut self.localdom, false);
         false
     }
@@ -1757,16 +1757,16 @@ impl HighsSearch {
         let domchg_stack_size = self.localdom.get_domain_change_stack().len();
 
         // `changeBound(boundtype, col, val)`: the reason defaults to branching
-        self.localdom.change_bound_col(boundtype, col, bound, Reason::branching());
+        self.localdom.change_bound_col(self.ms().mipdata().propagation(), boundtype, col, bound, Reason::branching());
         if !self.localdom.infeasible() {
-            self.localdom.propagate();
+            self.localdom.propagate(self.ms().mipdata().propagation());
         }
         if self.localdom.infeasible() {
             let globaldom = self.worker().get_global_domain();
             let pool = self.get_conflict_pool();
             let pc = self.pc();
-            self.localdom.conflict_analysis(pool, globaldom, pc);
-            self.localdom.backtrack();
+            self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
+            self.localdom.backtrack(self.ms().mipdata().upper_limit);
             self.localdom.clear_changed_cols_from(num_changed_cols);
             return false;
         }
@@ -1787,7 +1787,7 @@ impl HighsSearch {
             }
         }
 
-        self.localdom.backtrack();
+        self.localdom.backtrack(self.ms().mipdata().upper_limit);
         self.localdom.clear_changed_cols_from(num_changed_cols);
         solution_valid
     }
@@ -1856,7 +1856,7 @@ impl HighsSearch {
         let globaldom = self.worker().get_global_domain();
         let pool = self.get_conflict_pool();
         let pc = self.pc();
-        self.localdom.conflict_analysis(pool, globaldom, pc);
+        self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
     }
 
     /// The lambda `lpUnbounded` of `branch` (fix 3bdad90): with all integer

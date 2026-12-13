@@ -7,6 +7,8 @@
 //! A domain owns its propagation state and pool subscriptions. The C++ copy
 //! constructor is [`HighsDomain::clone_boxed`], and `operator=` is
 //! [`HighsDomain::assign_from`]. Both create independent subscriptions.
+#![forbid(unsafe_code)]
+
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsInvMacheps, kHighsTiny};
 use crate::mip::highs_conflict_pool::{ConflictEvent, ConflictRows, HighsConflictPool};
@@ -16,6 +18,10 @@ use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::highs_mip_solver_data::HighsMipSolverData;
 use crate::mip::highs_objective_function::HighsObjectiveFunction;
 use crate::mip::highs_debug_sol::HighsDebugSol;
+use crate::mip::highs_clique_table::HighsCliqueTable;
+use crate::mip::highs_implications::Implication;
+use crate::mip::highs_node_queue::HighsNodeQueue;
+use crate::util::highs_hash_tree::HighsHashTree;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::util::highs_c_double::HighsCDouble;
@@ -152,6 +158,7 @@ impl ResolveCandidate {
 /// `HighsDomain::ConflictSet`. Borrows a local and the global domain for the
 /// time of one conflict analysis, as the C++ references do.
 pub struct ConflictSet<'a> {
+    inputs: ConflictInputs<'a>,
     pub localdom: &'a HighsDomain,
     pub globaldom: &'a HighsDomain,
 
@@ -545,7 +552,7 @@ impl HighsDomain {
         }
     }
 
-    fn propagate_dual_fix(&mut self) {
+    fn propagate_dual_fix(&mut self, ctx: Propagation<'_>) {
         // Restore the state before changing bounds: each change can mark more rows redundant.
         let mut probing = std::mem::take(&mut self.dual_fix_probing_propagation);
         probing.collect_candidates(self);
@@ -584,10 +591,10 @@ impl HighsDomain {
             } else {
                 if can_be_fixed_to_lower {
                     let v = dom.col_lower_[c];
-                    dom.change_bound_col(HighsBoundType::kUpper, col, v, Reason::unspecified());
+                    dom.change_bound_col(ctx, HighsBoundType::kUpper, col, v, Reason::unspecified());
                 } else if can_be_fixed_to_upper {
                     let v = dom.col_upper_[c];
-                    dom.change_bound_col(HighsBoundType::kLower, col, v, Reason::unspecified());
+                    dom.change_bound_col(ctx, HighsBoundType::kLower, col, v, Reason::unspecified());
                 }
                 if dom.infeasible() {
                     break;
@@ -603,7 +610,7 @@ impl HighsDomain {
         s.candidate_fixed_cols_.clear();
     }
 
-    fn propagate_zero_costs(&mut self, lifting: &mut Option<&mut dyn FnMut(&mut HighsDomain)>) {
+    fn propagate_zero_costs(&mut self, ctx: Propagation<'_>, lifting: &mut Option<&mut dyn FnMut(&mut HighsDomain)>) {
         if self.dual_fix_probing_propagation.fixed_zero_cost_columns_.is_empty() {
             return;
         }
@@ -632,10 +639,10 @@ impl HighsDomain {
             );
             if fixing.direction == DualFixProbingFixDirection::FixLowerBound {
                 let v = dom.col_lower_[c];
-                dom.change_bound_col(HighsBoundType::kUpper, fixing.col, v, Reason::unspecified());
+                dom.change_bound_col(ctx, HighsBoundType::kUpper, fixing.col, v, Reason::unspecified());
             } else {
                 let v = dom.col_upper_[c];
-                dom.change_bound_col(HighsBoundType::kLower, fixing.col, v, Reason::unspecified());
+                dom.change_bound_col(ctx, HighsBoundType::kLower, fixing.col, v, Reason::unspecified());
             }
             if !dom.infeasible() {
                 dom.dual_fix_probing_propagation.zero_cost_directions_[c] = fixing.direction;
@@ -770,7 +777,7 @@ impl ObjectivePropagation {
         self.active
     }
 
-    fn should_be_propagated(&self, dom: &HighsDomain) -> bool {
+    fn should_be_propagated(&self, dom: &HighsDomain, upper_limit: f64) -> bool {
         if self.is_propagated {
             return false;
         }
@@ -780,7 +787,6 @@ impl ObjectivePropagation {
         if dom.infeasible_ {
             return false;
         }
-        let upper_limit = dom.mipdata().upper_limit;
         if upper_limit == kHighsInf {
             return false;
         }
@@ -791,7 +797,7 @@ impl ObjectivePropagation {
     }
 
     /// Return the proof coefficients and RHS at the requested stack position.
-    fn get_propagation_constraint(&self, dom: &HighsDomain, domchgStackSize: HighsInt, domchgCol: HighsInt) -> (Vec<f64>, f64) {
+    fn get_propagation_constraint(&self, dom: &HighsDomain, upper_limit: f64, domchgStackSize: HighsInt, domchgCol: HighsInt) -> (Vec<f64>, f64) {
         let of = &dom.model.objective_function;
         let num_partitions = of.get_num_clique_partitions();
         let inds: &[HighsInt] = of.get_objective_nonzeros();
@@ -799,7 +805,7 @@ impl ObjectivePropagation {
         let cost = &dom.model.col_cost_;
         let partition_starts = of.get_clique_partition_starts();
 
-        let mut tmp_rhs = HighsCDouble::from(dom.mipdata().upper_limit);
+        let mut tmp_rhs = HighsCDouble::from(upper_limit);
         for i in 0..num_partitions as usize {
             let start = partition_starts[i] as usize;
             let end = partition_starts[i + 1] as usize;
@@ -883,7 +889,7 @@ impl HighsDomain {
     /// for a column of positive cost and its lower bound; for an upper bound the
     /// signs mirror: the cost is negative, the infinite bound is +inf, and in a
     /// clique partition the bound relaxes to 1 and tightens to 0.
-    fn update_objective_activity(&mut self, col: HighsInt, oldbound: f64, newbound: f64, lower: bool) {
+    fn update_objective_activity(&mut self, upper_limit: f64, col: HighsInt, oldbound: f64, newbound: f64, lower: bool) {
         let dom = self;
         let cu = col as usize;
         let cst = dom.model.col_cost_[cu];
@@ -903,7 +909,6 @@ impl HighsDomain {
 
         let feastol = dom.feastol();
         let vartype = dom.variable_type(col);
-        let upper_limit = dom.mipdata().upper_limit;
         let partition_pos = dom.model.objective_function.get_col_clique_partition(col);
         let s = &mut dom.obj_prop_;
         s.is_propagated = false;
@@ -926,7 +931,7 @@ impl HighsDomain {
                 s.capacity_threshold = dmax(s.capacity_threshold, if lower { cst * range } else { -cst * range });
             } else if s.num_inf_obj_lower == 0 && s.objective_lower > upper_limit {
                 dom.set_objective_infeasible();
-                dom.update_objective_activity(col, newbound, oldbound, lower);
+                dom.update_objective_activity(upper_limit, col, newbound, oldbound, lower);
             }
         } else {
             let ppu = partition_pos as usize;
@@ -984,21 +989,21 @@ impl HighsDomain {
 
                 if s.num_inf_obj_lower == 0 && s.objective_lower > upper_limit {
                     dom.set_objective_infeasible();
-                    dom.update_objective_activity(col, newbound, oldbound, lower);
+                    dom.update_objective_activity(upper_limit, col, newbound, oldbound, lower);
                 }
             }
         }
     }
 
-    fn propagate_objective(&mut self) {
+    fn propagate_objective(&mut self, ctx: Propagation<'_>) {
         let dom = self;
         let s = &dom.obj_prop_;
-        if !s.should_be_propagated(dom) {
+        let upper_limit = ctx.state.upper_limit;
+        if !s.should_be_propagated(dom, upper_limit) {
             return;
         }
         let of = &dom.model.objective_function;
 
-        let upper_limit = dom.mipdata().upper_limit;
         if s.num_inf_obj_lower == 0 && s.objective_lower > upper_limit {
             dom.set_objective_infeasible();
             return;
@@ -1019,6 +1024,7 @@ impl HighsDomain {
                     continue;
                 }
                 dom.check_change_bound(
+                    ctx,
                     if cst > 0.0 { HighsBoundType::kUpper } else { HighsBoundType::kLower },
                     col,
                     capacity / cst,
@@ -1054,14 +1060,14 @@ impl HighsDomain {
                         if dom.model.col_cost_[cu] > 0.0 {
                             if dom.col_upper_[cu] > 0.0 {
                                 num_bound_changes += 1;
-                                dom.change_bound_col(HighsBoundType::kUpper, col, 0.0, Reason::objective());
+                                dom.change_bound_col(ctx, HighsBoundType::kUpper, col, 0.0, Reason::objective());
                                 if dom.infeasible_ {
                                     break;
                                 }
                             }
                         } else if dom.col_lower_[cu] < 1.0 {
                             num_bound_changes += 1;
-                            dom.change_bound_col(HighsBoundType::kLower, col, 1.0, Reason::objective());
+                            dom.change_bound_col(ctx, HighsBoundType::kLower, col, 1.0, Reason::objective());
                             if dom.infeasible_ {
                                 break;
                             }
@@ -1090,14 +1096,14 @@ impl HighsDomain {
                                 if dom.model.col_cost_[col as usize] > 0.0 {
                                     debug_assert!(dom.col_lower_[col as usize] < 1.0);
                                     num_bound_changes += 1;
-                                    dom.change_bound_col(HighsBoundType::kLower, col, 1.0, Reason::objective());
+                                    dom.change_bound_col(ctx, HighsBoundType::kLower, col, 1.0, Reason::objective());
                                     if dom.infeasible_ {
                                         break;
                                     }
                                 } else {
                                     debug_assert!(dom.col_upper_[col as usize] > 0.0);
                                     num_bound_changes += 1;
-                                    dom.change_bound_col(HighsBoundType::kUpper, col, 0.0, Reason::objective());
+                                    dom.change_bound_col(ctx, HighsBoundType::kUpper, col, 0.0, Reason::objective());
                                     if dom.infeasible_ {
                                         break;
                                     }
@@ -1124,12 +1130,12 @@ impl HighsDomain {
                     let cst = dom.model.col_cost_[cu];
                     if cst > 0.0 {
                         let bound = (capacity + HighsCDouble::from(dom.col_lower_[cu]) * cst) / cst;
-                        if dom.check_change_bound(HighsBoundType::kUpper, col, bound, Reason::objective()) {
+                        if dom.check_change_bound(ctx, HighsBoundType::kUpper, col, bound, Reason::objective()) {
                             num_bound_changes += 1;
                         }
                     } else {
                         let bound = (capacity + HighsCDouble::from(dom.col_upper_[cu]) * cst) / cst;
-                        if dom.check_change_bound(HighsBoundType::kLower, col, bound, Reason::objective()) {
+                        if dom.check_change_bound(ctx, HighsBoundType::kLower, col, bound, Reason::objective()) {
                             num_bound_changes += 1;
                         }
                     }
@@ -1153,6 +1159,34 @@ impl HighsDomain {
         s.is_propagated = true;
         dom.obj_prop_ = s;
     }
+}
+
+/// A clique edit can trigger propagation. Borrow the rest of the inputs for
+/// the edit and reborrow the table only while applying the implied bounds.
+#[derive(Clone, Copy)]
+pub struct ImplicationState<'a> {
+    pub(super) bounds: &'a [HighsHashTree<HighsInt, Implication>],
+    pub(super) upper_limit: f64,
+    pub(super) parallel: bool,
+}
+
+impl<'a> ImplicationState<'a> {
+    pub fn with_cliques(self, cliques: &'a HighsCliqueTable) -> Propagation<'a> {
+        Propagation { cliques, state: self }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Propagation<'a> {
+    cliques: &'a HighsCliqueTable,
+    pub(super) state: ImplicationState<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ConflictInputs<'a> {
+    pub(super) propagation: Propagation<'a>,
+    pub(super) nodequeue: &'a HighsNodeQueue,
+    pub(super) num_integral: usize,
 }
 
 /// The immutable part of a reduced model. A restart or a presolve reduction
@@ -1222,10 +1256,6 @@ pub struct HighsDomain {
     pub propagateinds_: Vec<HighsInt>,
     pub obj_prop_: ObjectivePropagation,
 
-    // SAFETY: the MIP solver owns `mipdata_`, which owns (or outlives) every
-    // domain of the solve.
-    pub mipsolver: *mut HighsMipSolver,
-
     pub cutpoolpropagation: Vec<CutpoolPropagation>,
     pub conflict_pool_propagation: Vec<ConflictPoolPropagation>,
     pub dual_fix_probing_propagation: DualFixProbingPropagation,
@@ -1247,9 +1277,7 @@ pub struct HighsDomain {
 
 impl HighsDomain {
     /// `HighsDomain(HighsMipSolver& mipsolver)`.
-    pub fn new(mipsolver: *mut HighsMipSolver) -> Box<Self> {
-        // SAFETY: see the field `mipsolver`.
-        let m = unsafe { &*mipsolver };
+    pub fn new(m: &HighsMipSolver) -> Box<Self> {
         let ncol = m.num_col() as usize;
         Box::new(HighsDomain {
             model: Arc::new(DomainModel::new(m)),
@@ -1267,7 +1295,6 @@ impl HighsDomain {
             propagateflags_: Vec::new(),
             propagateinds_: Vec::new(),
             obj_prop_: ObjectivePropagation::default(),
-            mipsolver,
             cutpoolpropagation: Vec::new(),
             conflict_pool_propagation: Vec::new(),
             dual_fix_probing_propagation: DualFixProbingPropagation::default(),
@@ -1289,7 +1316,7 @@ impl HighsDomain {
     /// The C++ copy constructor: a copy with its own pool registrations. As in the C++, the
     /// dual-fix probing state, the redundant rows and their flags are not
     /// copied but start empty.
-    pub fn clone_boxed(other: &HighsDomain) -> Box<HighsDomain> {
+    pub fn clone_boxed(other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>) -> Box<HighsDomain> {
         let mut d = Box::new(HighsDomain {
             model: other.model.clone(),
             global: false,
@@ -1306,7 +1333,6 @@ impl HighsDomain {
             propagateflags_: other.propagateflags_.clone(),
             propagateinds_: other.propagateinds_.clone(),
             obj_prop_: other.obj_prop_.clone(),
-            mipsolver: other.mipsolver,
             cutpoolpropagation: Vec::new(),
             conflict_pool_propagation: Vec::new(),
             dual_fix_probing_propagation: DualFixProbingPropagation::default(),
@@ -1322,14 +1348,14 @@ impl HighsDomain {
             col_lower_: other.col_lower_.clone(),
             col_upper_: other.col_upper_.clone(),
         });
-        d.copy_propagations_from(other);
+        d.copy_propagations_from(other, locked);
         d
     }
 
     /// `operator=`. As in the C++, `infeasible_pos`, the redundant rows and the
     /// dual-fix probing state stay; probing ends.
-    pub fn assign_from(&mut self, other: &HighsDomain) {
-        if std::ptr::eq(self as *const HighsDomain, other) {
+    pub fn assign_from(&mut self, other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>) {
+        if std::ptr::eq(self, other) {
             return;
         }
         self.changedcolsflags_ = other.changedcolsflags_.clone();
@@ -1346,7 +1372,6 @@ impl HighsDomain {
         self.propagateinds_ = other.propagateinds_.clone();
         self.obj_prop_ = other.obj_prop_.clone();
         self.model = other.model.clone();
-        self.mipsolver = other.mipsolver;
         // the old objects unregister from their pools when dropped
         self.cutpoolpropagation.clear();
         self.conflict_pool_propagation.clear();
@@ -1357,20 +1382,9 @@ impl HighsDomain {
         self.branch_pos_ = other.branch_pos_.clone();
         self.col_lower_ = other.col_lower_.clone();
         self.col_upper_ = other.col_upper_.clone();
-        self.copy_propagations_from(other);
+        self.copy_propagations_from(other, locked);
         self.dual_fix_probing_active_ = false;
         self.dual_fix_probing_propagation.end_probing();
-    }
-
-    #[inline]
-    pub fn mipsolver(&self) -> &HighsMipSolver {
-        // SAFETY: see the field.
-        unsafe { &*self.mipsolver }
-    }
-
-    #[inline]
-    pub fn mipdata(&self) -> &HighsMipSolverData {
-        self.mipsolver().mipdata()
     }
 
     pub fn compute_min_activity(
@@ -1784,7 +1798,7 @@ impl HighsDomain {
         self.infeasible_
     }
 
-    pub fn change_bound(&mut self, mut boundchg: HighsDomainChange, reason: Reason) {
+    pub fn change_bound(&mut self, ctx: Propagation<'_>, mut boundchg: HighsDomainChange, reason: Reason) {
         self.flush_pool_events();
         debug_assert!(boundchg.column >= 0);
         debug_assert!((boundchg.column as usize) < self.col_upper_.len());
@@ -1857,7 +1871,7 @@ impl HighsDomain {
 
         let binary = self.is_binary(boundchg.column);
 
-        let oldbound = self.do_change_bound(&boundchg);
+        let oldbound = self.do_change_bound(ctx.state.upper_limit, &boundchg);
 
         self.prevboundval_.push((oldbound, prev_pos));
         self.domchgstack_.push(boundchg);
@@ -1865,23 +1879,20 @@ impl HighsDomain {
 
         if binary && !self.infeasible_ && self.is_fixed(boundchg.column) {
             let val = (self.col_lower_[c] > 0.5) as HighsInt;
-            // SAFETY: `mipdata_` outlives the domain; the clique table and the
-            // implications are fields of it, separate from this domain.
-            let md = unsafe { (*self.mipsolver).mipdata_ };
-            unsafe { (*md).cliquetable.add_implications(self, boundchg.column, val) };
+            ctx.cliques.add_implications(ctx.state, self, boundchg.column, val);
             if !self.infeasible_ {
                 let val = (self.col_lower_[c] > 0.5) as HighsInt;
-                unsafe { (*md).implications.apply_implications(self, boundchg.column, val) };
+                ctx.apply_implications(self, boundchg.column, val);
             }
         }
     }
 
     /// `changeBound(boundtype, col, boundval, reason)`.
-    pub fn change_bound_col(&mut self, boundtype: HighsBoundType, col: HighsInt, boundval: f64, reason: Reason) {
-        self.change_bound(HighsDomainChange::new(boundval, col, boundtype), reason);
+    pub fn change_bound_col(&mut self, ctx: Propagation<'_>, boundtype: HighsBoundType, col: HighsInt, boundval: f64, reason: Reason) {
+        self.change_bound(ctx, HighsDomainChange::new(boundval, col, boundtype), reason);
     }
 
-    pub fn check_change_bound(&mut self, boundtype: HighsBoundType, col: HighsInt, boundval: HighsCDouble, reason: Reason) -> bool {
+    pub fn check_change_bound(&mut self, ctx: Propagation<'_>, boundtype: HighsBoundType, col: HighsInt, boundval: HighsCDouble, reason: Reason) -> bool {
         if boundval.abs() * kHighsTiny > self.feastol() {
             return false;
         }
@@ -1894,26 +1905,26 @@ impl HighsDomain {
         if !accept {
             return false;
         }
-        self.change_bound_col(boundtype, col, bound, reason);
+        self.change_bound_col(ctx, boundtype, col, bound, reason);
         true
     }
 
     /// `fixCol(col, val, Reason reason = Reason::unspecified())`.
-    pub fn fix_col(&mut self, col: HighsInt, val: f64, reason: Reason) {
+    pub fn fix_col(&mut self, ctx: Propagation<'_>, col: HighsInt, val: f64, reason: Reason) {
         let c = col as usize;
         if self.col_lower_[c] < val {
-            self.change_bound(HighsDomainChange::new(val, col, HighsBoundType::kLower), reason);
+            self.change_bound(ctx, HighsDomainChange::new(val, col, HighsBoundType::kLower), reason);
             if !self.infeasible_ {
-                self.propagate();
+                self.propagate(ctx);
             }
         }
 
         if !self.infeasible_ && self.col_upper_[c] > val {
-            self.change_bound(HighsDomainChange::new(val, col, HighsBoundType::kUpper), reason);
+            self.change_bound(ctx, HighsDomainChange::new(val, col, HighsBoundType::kUpper), reason);
         }
     }
 
-    pub fn backtrack_to_global(&mut self) {
+    pub fn backtrack_to_global(&mut self, upper_limit: f64) {
         self.flush_pool_events();
         let mut k = self.domchgstack_.len() as HighsInt - 1;
         let old_infeasible = self.infeasible_;
@@ -1941,7 +1952,7 @@ impl HighsDomain {
 
             if prevbound != ch.boundval {
                 // change back to global bound
-                self.do_change_bound(&HighsDomainChange::new(prevbound, ch.column, ch.boundtype));
+                self.do_change_bound(upper_limit, &HighsDomainChange::new(prevbound, ch.column, ch.boundtype));
             }
 
             if self.infeasible_ && self.infeasible_pos == k {
@@ -1970,7 +1981,7 @@ impl HighsDomain {
         self.branch_pos_.clear();
     }
 
-    pub fn backtrack(&mut self) -> HighsDomainChange {
+    pub fn backtrack(&mut self, upper_limit: f64) -> HighsDomainChange {
         self.flush_pool_events();
         let mut k = self.domchgstack_.len() as HighsInt - 1;
         let old_infeasible = self.infeasible_;
@@ -1996,7 +2007,7 @@ impl HighsDomain {
             }
 
             // change back to global bound
-            self.do_change_bound(&HighsDomainChange::new(prevbound, ch.column, ch.boundtype));
+            self.do_change_bound(upper_limit, &HighsDomainChange::new(prevbound, ch.column, ch.boundtype));
 
             if self.infeasible_ && self.infeasible_pos == k {
                 self.infeasible_ = false;
@@ -2074,9 +2085,9 @@ impl HighsDomain {
     }
 
     /// `getCutoffConstraint(vals, inds, len, rhs)`: returns (vals, inds, rhs).
-    pub fn get_cutoff_constraint(&mut self) -> (&[f64], &[HighsInt], f64) {
+    pub fn get_cutoff_constraint(&mut self, upper_limit: f64) -> (&[f64], &[HighsInt], f64) {
         let n = self.domchgstack_.len() as HighsInt;
-        let (vals, rhs) = self.obj_prop_.get_propagation_constraint(self, n, -1);
+        let (vals, rhs) = self.obj_prop_.get_propagation_constraint(self, upper_limit, n, -1);
         self.obj_prop_.propagation_cons_buffer = vals;
         (&self.obj_prop_.propagation_cons_buffer, self.model.objective_function.get_objective_nonzeros(), rhs)
     }
@@ -2163,7 +2174,7 @@ impl HighsDomain {
     }
 
     /// `setDomainChangeStack(domchgstack)`.
-    pub fn set_domain_change_stack(&mut self, domchgstack: &[HighsDomainChange]) {
+    pub fn set_domain_change_stack(&mut self, ctx: Propagation<'_>, domchgstack: &[HighsDomainChange]) {
         self.flush_pool_events();
         self.infeasible_ = false;
         HighsDebugSol.reset_domain(self);
@@ -2178,7 +2189,7 @@ impl HighsDomain {
             if ch.boundtype == HighsBoundType::kUpper && ch.boundval >= self.col_upper_[c] {
                 continue;
             }
-            self.change_bound(ch, Reason::unspecified());
+            self.change_bound(ctx, ch, Reason::unspecified());
             if self.infeasible_ {
                 break;
             }
@@ -2186,11 +2197,11 @@ impl HighsDomain {
     }
 
     /// `setDomainChangeStack(domchgstack, branchingPositions)`.
-    pub fn set_domain_change_stack_with_branching(&mut self, domchgstack: &[HighsDomainChange], branchingPositions: &[HighsInt]) {
+    pub fn set_domain_change_stack_with_branching(&mut self, ctx: Propagation<'_>, detect_symmetries: bool, domchgstack: &[HighsDomainChange], branchingPositions: &[HighsInt]) {
         self.flush_pool_events();
         self.infeasible_ = false;
         HighsDebugSol.reset_domain(self);
-        let no_symmetry = !self.mipdata().detect_symmetries;
+        let no_symmetry = !detect_symmetries;
 
         self.reset_stack_positions();
         let stacksize = domchgstack.len() as HighsInt;
@@ -2206,9 +2217,9 @@ impl HighsDomain {
                 if ch.boundtype == HighsBoundType::kUpper && ch.boundval >= self.col_upper_[c] {
                     continue;
                 }
-                self.change_bound(ch, Reason::unspecified());
+                self.change_bound(ctx, ch, Reason::unspecified());
                 if !self.infeasible_ {
-                    self.propagate();
+                    self.propagate(ctx);
                 }
                 if self.infeasible_ {
                     return;
@@ -2242,9 +2253,9 @@ impl HighsDomain {
                 }
             }
 
-            self.change_bound(ch, Reason::branching());
+            self.change_bound(ctx, ch, Reason::branching());
             if !self.infeasible_ {
-                self.propagate();
+                self.propagate(ctx);
             }
             if self.infeasible_ {
                 return;
@@ -2262,9 +2273,9 @@ impl HighsDomain {
                 continue;
             }
             HighsDebugSol.bound_change_added(self, &ch, true);
-            self.change_bound(ch, Reason::unspecified());
+            self.change_bound(ctx, ch, Reason::unspecified());
             if !self.infeasible_ {
-                self.propagate();
+                self.propagate(ctx);
             }
             if self.infeasible_ {
                 break;
@@ -2272,8 +2283,8 @@ impl HighsDomain {
         }
     }
 
-    pub fn propagate(&mut self) -> bool {
-        self.propagate_with_lifting(None)
+    pub fn propagate(&mut self, ctx: Propagation<'_>) -> bool {
+        self.propagate_with_lifting(ctx, None)
     }
 
     pub fn get_col_lower_pos(&self, col: HighsInt, stackpos: HighsInt, pos: &mut HighsInt) -> f64 {
@@ -2296,23 +2307,24 @@ impl HighsDomain {
         ub
     }
 
-    pub fn conflict_analysis(&mut self, conflictPool: &mut HighsConflictPool, globaldom: &mut HighsDomain, pseudocost: &mut HighsPseudocost) {
-        if std::ptr::eq(globaldom as *const HighsDomain, self) {
+    pub fn conflict_analysis(&mut self, inputs: ConflictInputs<'_>, conflictPool: &mut HighsConflictPool, globaldom: &mut HighsDomain, pseudocost: &mut HighsPseudocost) {
+        if std::ptr::eq(globaldom, self) {
             return;
         }
         if globaldom.infeasible() || !self.infeasible_ {
             return;
         }
-        globaldom.propagate();
+        globaldom.propagate(inputs.propagation);
         if globaldom.infeasible() {
             return;
         }
-        let mut conflict_set = ConflictSet::new(self, globaldom);
+        let mut conflict_set = ConflictSet::new(inputs, self, globaldom);
         conflict_set.conflict_analysis(conflictPool, pseudocost);
     }
 
     pub fn conflict_analysis_proof(
         &mut self,
+        inputs: ConflictInputs<'_>,
         proofinds: &[HighsInt],
         proofvals: &[f64],
         proofrhs: f64,
@@ -2320,22 +2332,23 @@ impl HighsDomain {
         globaldom: &mut HighsDomain,
         pseudocost: &mut HighsPseudocost,
     ) {
-        if std::ptr::eq(globaldom as *const HighsDomain, self) {
+        if std::ptr::eq(globaldom, self) {
             return;
         }
         if globaldom.infeasible() {
             return;
         }
-        globaldom.propagate();
+        globaldom.propagate(inputs.propagation);
         if globaldom.infeasible() {
             return;
         }
-        let mut conflict_set = ConflictSet::new(self, globaldom);
+        let mut conflict_set = ConflictSet::new(inputs, self, globaldom);
         conflict_set.conflict_analysis_proof(proofinds, proofvals, proofrhs, conflictPool, pseudocost);
     }
 
     pub fn conflict_analyze_reconvergence(
         &mut self,
+        inputs: ConflictInputs<'_>,
         domchg: &HighsDomainChange,
         proofinds: &[HighsInt],
         proofvals: &[f64],
@@ -2344,18 +2357,18 @@ impl HighsDomain {
         globaldom: &mut HighsDomain,
         pseudocost: &mut HighsPseudocost,
     ) {
-        if std::ptr::eq(globaldom as *const HighsDomain, self) {
+        if std::ptr::eq(globaldom, self) {
             return;
         }
         if globaldom.infeasible() {
             return;
         }
-        globaldom.propagate();
+        globaldom.propagate(inputs.propagation);
         if globaldom.infeasible() {
             return;
         }
 
-        let mut conflict_set = ConflictSet::new(self, globaldom);
+        let mut conflict_set = ConflictSet::new(inputs, self, globaldom);
 
         let mut ninfmin: HighsInt = 0;
         let mut activitymin = HighsCDouble::default();
@@ -2378,7 +2391,7 @@ impl HighsDomain {
             return;
         }
 
-        if 10 * conflict_set.resolved_domain_changes.len() > 1000 + 3 * self.mipdata().integral_cols.len() {
+        if 10 * conflict_set.resolved_domain_changes.len() > 1000 + 3 * inputs.num_integral {
             return;
         }
 
@@ -2609,14 +2622,6 @@ impl HighsDomain {
 
     // private in the C++
 
-    pub fn update_activity_lb_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        self.update_activity(col, oldbound, newbound, true)
-    }
-
-    pub fn update_activity_ub_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        self.update_activity(col, oldbound, newbound, false)
-    }
-
     pub fn update_threshold_lb_change(&self, col: HighsInt, newbound: f64, val: f64, threshold: &mut f64) {
         let c = col as usize;
         if newbound != self.col_upper_[c] {
@@ -2663,7 +2668,7 @@ impl HighsDomain {
         self.redundant_rows_.insert_key(row);
     }
 
-    pub fn do_change_bound(&mut self, boundchg: &HighsDomainChange) -> f64 {
+    fn do_change_bound(&mut self, upper_limit: f64, boundchg: &HighsDomainChange) -> f64 {
         self.flush_pool_events();
         let c = boundchg.column as usize;
         let oldbound;
@@ -2672,7 +2677,7 @@ impl HighsDomain {
             self.col_lower_[c] = boundchg.boundval;
             if oldbound != boundchg.boundval {
                 if !self.infeasible_ {
-                    self.update_activity_lb_change(boundchg.column, oldbound, boundchg.boundval);
+                    self.update_activity(upper_limit, boundchg.column, oldbound, boundchg.boundval, true);
                 }
                 if !self.is_changed_col(boundchg.column) {
                     self.changedcolsflags_[c] = 1;
@@ -2684,7 +2689,7 @@ impl HighsDomain {
             self.col_upper_[c] = boundchg.boundval;
             if oldbound != boundchg.boundval {
                 if !self.infeasible_ {
-                    self.update_activity_ub_change(boundchg.column, oldbound, boundchg.boundval);
+                    self.update_activity(upper_limit, boundchg.column, oldbound, boundchg.boundval, false);
                 }
                 if !self.is_changed_col(boundchg.column) {
                     self.changedcolsflags_[c] = 1;
@@ -2695,7 +2700,7 @@ impl HighsDomain {
         oldbound
     }
 
-    fn update_activity(&mut self, col: HighsInt, mut oldbound: f64, mut newbound: f64, lower: bool) {
+    fn update_activity(&mut self, upper_limit: f64, col: HighsInt, mut oldbound: f64, mut newbound: f64, lower: bool) {
         let d = self;
         let mip = &d.model;
         let start = mip.a_matrix_.start_[col as usize];
@@ -2704,7 +2709,7 @@ impl HighsDomain {
         debug_assert!(!d.infeasible_);
 
         if d.obj_prop_.is_active() {
-            d.update_objective_activity(col, oldbound, newbound, lower);
+            d.update_objective_activity(upper_limit, col, oldbound, newbound, lower);
             if d.infeasible_ {
                 return;
             }
@@ -2843,7 +2848,7 @@ impl HighsDomain {
                 }
             }
             if d.obj_prop_.is_active() {
-                d.update_objective_activity(col, oldbound, newbound, lower);
+                d.update_objective_activity(upper_limit, col, oldbound, newbound, lower);
             }
         } else {
             debug_assert!(!d.infeasible_);
@@ -2874,12 +2879,12 @@ impl HighsDomain {
         self.branch_pos_.clear();
     }
 
-    fn have_propagation_rows(&self) -> bool {
+    fn have_propagation_rows(&self, upper_limit: f64) -> bool {
         self.flush_pool_events();
         if !self.propagateinds_.is_empty() {
             return true;
         }
-        if self.obj_prop_.is_active() && self.obj_prop_.should_be_propagated(self) {
+        if self.obj_prop_.is_active() && self.obj_prop_.should_be_propagated(self, upper_limit) {
             return true;
         }
         for cutpoolprop in &self.cutpoolpropagation {
@@ -2898,11 +2903,11 @@ impl HighsDomain {
         false
     }
 
-    pub(super) fn propagate_with_lifting(&mut self, mut lifting: Option<&mut dyn FnMut(&mut HighsDomain)>) -> bool {
+    pub(super) fn propagate_with_lifting(&mut self, ctx: Propagation<'_>, mut lifting: Option<&mut dyn FnMut(&mut HighsDomain)>) -> bool {
         let d = self;
         let mut propagateinds: Vec<HighsInt> = Vec::new();
 
-        if !d.have_propagation_rows() {
+        if !d.have_propagation_rows(ctx.state.upper_limit) {
             return false;
         }
 
@@ -2910,9 +2915,9 @@ impl HighsDomain {
         // in the order the C++ reads them back from its per-row scratch space.
         let mut changedbounds = Vec::new();
 
-        while d.have_propagation_rows() {
+        while d.have_propagation_rows(ctx.state.upper_limit) {
             if d.obj_prop_.is_active() {
-                d.propagate_objective();
+                d.propagate_objective(ctx);
             }
 
             let num_conflict_pools = d.conflict_pool_propagation.len();
@@ -2925,7 +2930,7 @@ impl HighsDomain {
                     }
                     std::mem::swap(&mut propagateinds, &mut watches.propagate_conflict_inds_);
                     for &conflict in &propagateinds {
-                        d.propagate_conflict(conflict_pool, conflict);
+                        d.propagate_conflict(ctx, conflict_pool, conflict);
                     }
                     propagateinds.clear();
                 }
@@ -2981,7 +2986,7 @@ impl HighsDomain {
                     }
 
                     for (change, reason) in changedbounds.drain(..) {
-                        d.change_bound(change, reason);
+                        d.change_bound(ctx, change, reason);
                         if d.infeasible_ {
                             break;
                         }
@@ -3034,10 +3039,10 @@ impl HighsDomain {
                     for (change, reason) in changedbounds.drain(..) {
                         if reason.index != last_cut {
                             let pool = d.cutpoolpropagation[cutpool].rows.read().unwrap();
-                            pool.resets.lock().unwrap().push((reason.index, d.mipdata().parallel_lock_active()));
+                            pool.resets.lock().unwrap().push((reason.index, ctx.state.parallel));
                             last_cut = reason.index;
                         }
-                        d.change_bound(change, reason);
+                        d.change_bound(ctx, change, reason);
                         if d.infeasible_ {
                             break;
                         }
@@ -3048,10 +3053,10 @@ impl HighsDomain {
             }
 
             if !d.infeasible_ && d.dual_fix_probing_propagation.is_active() {
-                d.propagate_dual_fix();
+                d.propagate_dual_fix(ctx);
             }
-            if !d.infeasible_ && d.dual_fix_probing_propagation.is_enabled() && !d.have_propagation_rows() {
-                d.propagate_zero_costs(&mut lifting);
+            if !d.infeasible_ && d.dual_fix_probing_propagation.is_enabled() && !d.have_propagation_rows(ctx.state.upper_limit) {
+                d.propagate_zero_costs(ctx, &mut lifting);
             }
         }
 
@@ -3061,11 +3066,10 @@ impl HighsDomain {
     /// Consume pending events on the source: a global domain keeps activity
     /// for unlinked cuts even when its copy is local. While workers run, their
     /// copies of global pool state must not subscribe to new events.
-    fn copy_propagations_from(&mut self, other: &HighsDomain) {
+    fn copy_propagations_from(&mut self, other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>) {
         other.flush_pool_events();
         for cp in &other.cutpoolpropagation {
-            let md = self.mipdata();
-            let register = !md.parallel_lock_active() || !Arc::ptr_eq(&cp.rows, &md.get_cut_pool().rows);
+            let register = locked.is_none_or(|(pool, _)| !Arc::ptr_eq(&cp.rows, &pool.rows));
             self.cutpoolpropagation.push(CutpoolPropagation {
                 rows: cp.rows.clone(),
                 events: cp.events.registrations.subscribe(register),
@@ -3073,8 +3077,7 @@ impl HighsDomain {
             });
         }
         for cp in &other.conflict_pool_propagation {
-            let md = self.mipdata();
-            let register = !md.parallel_lock_active() || !Arc::ptr_eq(&cp.rows, &md.get_conflict_pool().rows);
+            let register = locked.is_none_or(|(_, pool)| !Arc::ptr_eq(&cp.rows, &pool.rows));
             self.conflict_pool_propagation.push(ConflictPoolPropagation {
                 rows: cp.rows.clone(),
                 events: cp.events.registrations.subscribe(register),
@@ -3497,7 +3500,7 @@ impl ConflictWatches {
 }
 
 impl HighsDomain {
-    fn propagate_conflict(&mut self, index: usize, conflict: HighsInt) {
+    fn propagate_conflict(&mut self, ctx: Propagation<'_>, index: usize, conflict: HighsInt) {
         self.flush_pool_events();
         let prop = &self.conflict_pool_propagation[index];
         let reason = Reason::cut((self.cutpoolpropagation.len() + index) as HighsInt, conflict);
@@ -3514,7 +3517,7 @@ impl HighsDomain {
                 HighsDebugSol.node_pruned(self, kHighsInf);
                 self.mark_infeasible(reason);
             }
-            ConflictAction::Change(change) => self.change_bound(change, reason),
+            ConflictAction::Change(change) => self.change_bound(ctx, change, reason),
         }
         ConflictRows::request_age_reset(&self.conflict_pool_propagation[index].rows, conflict);
     }
@@ -3546,33 +3549,35 @@ mod pool_tests {
         solver.set_mipdata(Some(data));
         let data = solver.mipdata_mut();
         data.feastol = 1e-6;
-        let mut copy = HighsDomain::clone_boxed(data.get_domain());
+        let mut copy = HighsDomain::clone_boxed(data.get_domain(), data.locked_pools());
         let pool = &mut data.conflictpools[0];
         pool.add_conflict_from_other_pool(&[HighsDomainChange::new(3., 0, HighsBoundType::kLower)]);
         pool.remove_conflict(0);
         pool.add_conflict_from_other_pool(&[HighsDomainChange::new(2., 1, HighsBoundType::kLower)]);
         assert_eq!(pool.get_modification_count(0), 3);
 
-        copy.propagate();
+        copy.propagate(data.propagation());
         assert_eq!(copy.col_upper_, [4., 1.]);
         assert_eq!(data.get_domain().col_upper_, [4., 4.]);
-        copy.assign_from(data.get_domain());
+        copy.assign_from(data.get_domain(), data.locked_pools());
         assert_eq!(data.conflictpools[0].propagation_domains.len(), 2);
         assert_eq!(data.cutpools[0].propagation_domains.len(), 2);
-        copy.propagate();
+        copy.propagate(data.propagation());
         assert_eq!(copy.col_upper_, [4., 1.]);
         drop(copy);
         assert_eq!(data.conflictpools[0].propagation_domains.len(), 1);
         assert_eq!(data.cutpools[0].propagation_domains.len(), 1);
-        data.get_domain_mut().propagate();
+        let (domain, ctx) = data.domain_for_propagation();
+        domain.propagate(ctx);
         assert_eq!(data.get_domain().col_upper_, [4., 1.]);
     }
 }
 
 impl<'a> ConflictSet<'a> {
     /// `ConflictSet(HighsDomain& localdom, const HighsDomain& globaldom)`.
-    pub fn new(localdom: &'a HighsDomain, globaldom: &'a HighsDomain) -> Self {
+    pub fn new(inputs: ConflictInputs<'a>, localdom: &'a HighsDomain, globaldom: &'a HighsDomain) -> Self {
         ConflictSet {
+            inputs,
             localdom,
             globaldom,
             reason_side_frontier: Frontier::new(),
@@ -3690,7 +3695,7 @@ impl<'a> ConflictSet<'a> {
         let mut domchg_val = 0.0;
         self.resolve_buffer.reserve(inds.len());
         self.resolve_buffer.clear();
-        let nodequeue = &ld.mipdata().nodequeue;
+        let nodequeue = self.inputs.nodequeue;
         let mut m = HighsCDouble::from(maxAct);
         for i in 0..inds.len() {
             let col = inds[i];
@@ -3778,7 +3783,7 @@ impl<'a> ConflictSet<'a> {
         let mut domchg_val = 0.0;
         self.resolve_buffer.reserve(inds.len());
         self.resolve_buffer.clear();
-        let nodequeue = &ld.mipdata().nodequeue;
+        let nodequeue = self.inputs.nodequeue;
         let mut m = HighsCDouble::from(minAct);
         for i in 0..inds.len() {
             let col = inds[i];
@@ -4079,7 +4084,7 @@ impl<'a> ConflictSet<'a> {
                 self.explain_infeasibility_leq(inds, vals, ld.model.row_upper_[row as usize], min_act)
             }
             Reason::kObjective => {
-                let (vals, rhs) = ld.obj_prop_.get_propagation_constraint(ld, ld.infeasible_pos, -1);
+                let (vals, rhs) = ld.obj_prop_.get_propagation_constraint(ld, self.inputs.propagation.state.upper_limit, ld.infeasible_pos, -1);
                 let inds = ld.model.objective_function.get_objective_nonzeros();
                 let vals = vals.as_slice();
                 let mut ninfmin: HighsInt = 0;
@@ -4158,7 +4163,7 @@ impl<'a> ConflictSet<'a> {
         }
         self.resolve_buffer.reserve(inds.len());
         self.resolve_buffer.clear();
-        let nodequeue = &ld.mipdata().nodequeue;
+        let nodequeue = self.inputs.nodequeue;
         for i in 0..inds.len() {
             let col = inds[i];
             let cu = col as usize;
@@ -4204,7 +4209,7 @@ impl<'a> ConflictSet<'a> {
         }
         self.resolve_buffer.reserve(inds.len());
         self.resolve_buffer.clear();
-        let nodequeue = &ld.mipdata().nodequeue;
+        let nodequeue = self.inputs.nodequeue;
         for i in 0..inds.len() {
             let col = inds[i];
             let cu = col as usize;
@@ -4271,7 +4276,7 @@ impl<'a> ConflictSet<'a> {
                 self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, ld.model.row_upper_[row as usize], min_act)
             }
             Reason::kObjective => {
-                let (vals, rhs) = ld.obj_prop_.get_propagation_constraint(ld, domchg.pos, domchg.domchg.column);
+                let (vals, rhs) = ld.obj_prop_.get_propagation_constraint(ld, self.inputs.propagation.state.upper_limit, domchg.pos, domchg.domchg.column);
                 let inds = ld.model.objective_function.get_objective_nonzeros();
                 let vals = vals.as_slice();
                 let mut ninfmin: HighsInt = 0;
@@ -4548,7 +4553,7 @@ impl<'a> ConflictSet<'a> {
                 pseudocost.increase_conflict_score_down(locdomchg.domchg.column);
             }
         }
-        10 * self.resolved_domain_changes.len() <= 1000 + 3 * self.ld().mipdata().integral_cols.len()
+        10 * self.resolved_domain_changes.len() <= 1000 + 3 * self.inputs.num_integral
     }
 }
 

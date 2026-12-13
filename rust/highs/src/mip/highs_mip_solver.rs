@@ -835,15 +835,15 @@ impl HighsMipSolver {
                 profiling.start(kMipClockDomainPropagate, false);
                 st.sync_pools(&search_indices);
                 st.sync_global_domain(&search_indices);
-                md!().get_domain_mut().propagate();
+                md!().propagate_global();
                 profiling.stop(kMipClockDomainPropagate);
 
                 profiling.start(kMipClockPruneInfeasibleNodes, false);
                 {
                     let d = md!();
-                    let dom: *mut HighsDomain = d.get_domain_mut();
+                    let ctx = d.implications.state(d.upper_limit, d.parallel_lock_active()).with_cliques(&d.cliquetable);
                     let feastol = d.feastol;
-                    let pruned = d.nodequeue.prune_infeasible_nodes(unsafe { &mut *dom }, feastol);
+                    let pruned = d.nodequeue.prune_infeasible_nodes(ctx, &mut d.domains[0], feastol);
                     d.pruned_treeweight += pruned;
                 }
                 profiling.stop(kMipClockPruneInfeasibleNodes);
@@ -1678,7 +1678,7 @@ impl RunState {
                 let copy = HighsLpRelaxation::clone_from_other(md.lps.last().unwrap());
                 md.lps.push(Box::new(copy));
             }
-            md.domains.push(HighsDomain::clone_boxed(md.get_domain()));
+            md.domains.push(HighsDomain::clone_boxed(md.get_domain(), md.locked_pools()));
             let index = md.cutpools.len() as HighsInt;
             md.cutpools.push(Box::new(HighsCutPool::new(
                 ms.num_col(),
@@ -1734,7 +1734,7 @@ impl RunState {
             options.mip_pool_soft_limit,
         )));
         worker.set_conflict_pool(&mut **md.conflictpools.last_mut().unwrap());
-        md.domains.push(HighsDomain::clone_boxed(md.get_domain()));
+        md.domains.push(HighsDomain::clone_boxed(md.get_domain(), md.locked_pools()));
         worker.set_global_domain(&mut **md.domains.last_mut().unwrap());
         worker.get_global_domain().add_cutpool(worker.get_cut_pool());
         debug_assert!(worker.get_global_domain().get_domain_change_stack().is_empty());
@@ -1788,7 +1788,8 @@ impl RunState {
                 if (domchg.boundtype == HighsBoundType::kLower && domchg.boundval > md.get_domain().col_lower_[c])
                     || (domchg.boundtype == HighsBoundType::kUpper && domchg.boundval < md.get_domain().col_upper_[c])
                 {
-                    md.get_domain_mut().change_bound(*domchg, Reason::unspecified());
+                    let (domain, ctx) = md.domain_for_propagation();
+                    domain.change_bound(ctx, *domchg, Reason::unspecified());
                 }
             }
         }
@@ -1798,7 +1799,7 @@ impl RunState {
         let md = self.md();
         let worker = self.worker(i);
         for domchg in md.get_domain().get_domain_change_stack().iter() {
-            worker.get_global_domain().change_bound(*domchg, Reason::unspecified());
+            worker.get_global_domain().change_bound(md.propagation(), *domchg, Reason::unspecified());
             if worker.get_global_domain().infeasible() {
                 return;
             }
@@ -1809,7 +1810,7 @@ impl RunState {
                 debug_assert!(md.get_domain().col_upper_[col] == worker.get_global_domain().col_upper_[col]);
             }
         }
-        worker.get_global_domain().set_domain_change_stack(&[]);
+        worker.get_global_domain().set_domain_change_stack(md.propagation(), &[]);
         // Warning: Resetting local domain cannot be done in parallel
         // (changes propagationDomains of main pool)
         worker.search_mut().reset_local_domain();
@@ -1826,7 +1827,8 @@ impl RunState {
                 HighsLogType::kInfo,
                 &format!("added {} global bound changes\n", md.get_domain().get_changed_cols().len() as HighsInt),
             );
-            md.cliquetable.cleanup_fixed(&mut md.domains[0]);
+            let state = md.implications.state(md.upper_limit, md.parallel_lock_active());
+            md.cliquetable.cleanup_fixed(state, &mut md.domains[0]);
             if md.has_multiple_workers() && reset_workers {
                 // Sync worker domains here. cleanupFixed might have found
                 // extra changes
@@ -1839,7 +1841,8 @@ impl RunState {
                 md.implications.cleanup_varbounds(col);
             }
 
-            md.get_domain_mut().set_domain_change_stack(&[]);
+            let (domain, ctx) = md.domain_for_propagation();
+            domain.set_domain_change_stack(ctx, &[]);
             if !md.has_multiple_workers() {
                 // SAFETY: see the struct.
                 unsafe { &mut *self.master }.search_mut().reset_local_domain();
@@ -2064,7 +2067,7 @@ impl RunState {
         let worker = self.worker(i);
         if worker.search().current_node_pruned() {
             worker.search_mut().backtrack(true);
-            worker.get_global_domain().propagate();
+            worker.get_global_domain().propagate(worker.get_mip_solver().mipdata().propagation());
             pruned = true;
             *worker.search_mut().get_local_nodes() += 1;
             *worker.search_mut().get_local_leaves() += 1;

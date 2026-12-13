@@ -2,7 +2,7 @@
 use crate::lp_data::h_const::kHighsInf;
 use crate::lp_data::h_struct::HighsSolution;
 use crate::mip::highs_cut_pool::HighsCutPool;
-use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_domain::{HighsDomain, ImplicationState, Propagation};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange, HighsSubstitution};
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_solver::HighsMipSolver;
@@ -246,9 +246,11 @@ impl HighsImplications {
     fn compute_implications(&mut self, col: HighsInt, val: bool) -> bool {
         let ms = self.ms();
         let md = self.md();
+        let state = ImplicationState { bounds: &self.implications, upper_limit: md.upper_limit, parallel: md.parallel_lock_active() };
         let globaldomain = &mut *md.domains[0];
         let cliquetable = &mut md.cliquetable;
-        globaldomain.propagate();
+        let ctx = state.with_cliques(cliquetable);
+        globaldomain.propagate(ctx);
         if globaldomain.infeasible() || globaldomain.is_fixed(col) {
             return true;
         }
@@ -270,9 +272,9 @@ impl HighsImplications {
         let mut num_implications = -stackimplicstart;
         // Backtrack must stop at the probe, preserving earlier global bounds.
         if val {
-            globaldomain.change_bound_col(HighsBoundType::kLower, col, 1.0, Reason::branching());
+            globaldomain.change_bound_col(ctx, HighsBoundType::kLower, col, 1.0, Reason::branching());
         } else {
-            globaldomain.change_bound_col(HighsBoundType::kUpper, col, 0.0, Reason::branching());
+            globaldomain.change_bound_col(ctx, HighsBoundType::kUpper, col, 0.0, Reason::branching());
         }
 
         let mut store_lifting_opportunities = |globaldomain: &mut HighsDomain| {
@@ -287,12 +289,12 @@ impl HighsImplications {
         };
 
         let do_backtrack = |globaldomain: &mut HighsDomain| {
-            globaldomain.backtrack();
+            globaldomain.backtrack(state.upper_limit);
             globaldomain.clear_changed_cols_from(changedend);
         };
 
         if !globaldomain.infeasible() {
-            globaldomain.propagate_with_lifting(Some(&mut store_lifting_opportunities));
+            globaldomain.propagate_with_lifting(ctx, Some(&mut store_lifting_opportunities));
         }
         if dual_fix_probing_active {
             globaldomain.get_dual_fix_probing_propagation().end_probing();
@@ -301,7 +303,7 @@ impl HighsImplications {
         if globaldomain.infeasible() {
             store_lifting_opportunities(globaldomain);
             do_backtrack(globaldomain);
-            cliquetable.vertex_infeasible(globaldomain, col, val as HighsInt);
+            cliquetable.vertex_infeasible(state, globaldomain, col, val as HighsInt);
             return true;
         }
 
@@ -866,6 +868,7 @@ impl HighsImplications {
 
             if dual_fix_probing_active && !self.dual_fix_probing_bin_inds_.is_empty() {
                 let ms = self.ms();
+                let state = self.state(md.upper_limit, md.parallel_lock_active());
                 let cliquetable = &mut md.cliquetable;
                 let mut clique = [CliqueVar::default(); 2];
                 for &k in self.dual_fix_probing_bin_inds_.iter() {
@@ -882,10 +885,10 @@ impl HighsImplications {
                     }
                     if f.down_probe == Direction::FixLower && f.up_probe == Direction::FixLower {
                         let v = globaldomain.col_lower_[ku];
-                        globaldomain.fix_col(k, v, Reason::unspecified());
+                        globaldomain.fix_col(state.with_cliques(cliquetable), k, v, Reason::unspecified());
                     } else if f.down_probe == Direction::FixUpper && f.up_probe == Direction::FixUpper {
                         let v = globaldomain.col_upper_[ku];
-                        globaldomain.fix_col(k, v, Reason::unspecified());
+                        globaldomain.fix_col(state.with_cliques(cliquetable), k, v, Reason::unspecified());
                     } else if f.down_probe == Direction::FixUpper && f.up_probe == Direction::FixLower && !cliquetable.is_full() {
                         clique[0] = CliqueVar::new(col, 1);
                         clique[1] = CliqueVar::new(k, 1);
@@ -966,9 +969,10 @@ impl HighsImplications {
                     } else if !md.parallel_lock_active() {
                         let lb = min_f(lb_down, lb_up);
                         let ub = max_f(ub_down, ub_up);
+                        let ctx = self.state(md.upper_limit, false).with_cliques(&md.cliquetable);
 
                         if lb > globaldomain.col_lower_[ic] {
-                            globaldomain.change_bound_col(HighsBoundType::kLower, implcol, lb, Reason::unspecified());
+                            globaldomain.change_bound_col(ctx, HighsBoundType::kLower, implcol, lb, Reason::unspecified());
                             *num_reductions += 1;
                             if globaldomain.infeasible() {
                                 return true;
@@ -976,7 +980,7 @@ impl HighsImplications {
                         }
 
                         if ub < globaldomain.col_upper_[ic] {
-                            globaldomain.change_bound_col(HighsBoundType::kUpper, implcol, ub, Reason::unspecified());
+                            globaldomain.change_bound_col(ctx, HighsBoundType::kUpper, implcol, ub, Reason::unspecified());
                             *num_reductions += 1;
                             if globaldomain.infeasible() {
                                 return true;
@@ -1185,7 +1189,7 @@ impl HighsImplications {
 
             if self.next_cleanup_call < 0 {
                 if !md.parallel_lock_active() {
-                    md.cliquetable.run_clique_merging(globaldom);
+                    md.cliquetable.run_clique_merging(self.state(md.upper_limit, false), globaldom);
                 }
 
                 self.next_cleanup_call = md.num_clique_entries_after_first_presolve.min(md.cliquetable.get_num_entries());
@@ -1384,7 +1388,8 @@ impl HighsImplications {
             // check tightened variable lower bound
             md.debug_solution.check_vlb(col, vlb_col, vlb.coef, vlb.constant);
         } else if allow_bound_changes && vlb.min_value() > lb + md.epsilon {
-            md.get_domain_mut().change_bound_col(HighsBoundType::kLower, col, vlb.min_value(), Reason::unspecified());
+            let ctx = self.state(md.upper_limit, md.parallel_lock_active()).with_cliques(&md.cliquetable);
+            md.domains[0].change_bound_col(ctx, HighsBoundType::kLower, col, vlb.min_value(), Reason::unspecified());
             *infeasible = md.get_domain().infeasible();
         }
     }
@@ -1421,15 +1426,22 @@ impl HighsImplications {
             // check tightened variable upper bound
             md.debug_solution.check_vub(col, vub_col, vub.coef, vub.constant);
         } else if allow_bound_changes && vub.max_value() < ub - md.epsilon {
-            md.get_domain_mut().change_bound_col(HighsBoundType::kUpper, col, vub.max_value(), Reason::unspecified());
+            let ctx = self.state(md.upper_limit, md.parallel_lock_active()).with_cliques(&md.cliquetable);
+            md.domains[0].change_bound_col(ctx, HighsBoundType::kUpper, col, vub.max_value(), Reason::unspecified());
             *infeasible = md.get_domain().infeasible();
         }
     }
 
-    pub fn apply_implications(&mut self, domain: &mut HighsDomain, col: HighsInt, val: HighsInt) {
+    pub fn state(&self, upper_limit: f64, parallel: bool) -> ImplicationState<'_> {
+        ImplicationState { bounds: &self.implications, upper_limit, parallel }
+    }
+}
+
+impl Propagation<'_> {
+    pub(super) fn apply_implications(self, domain: &mut HighsDomain, col: HighsInt, val: HighsInt) {
         debug_assert!(domain.is_fixed(col));
 
-        self.implications[ImplIdx { col, val }.index()].for_each_until(|&implcol, implic| {
+        self.state.bounds[ImplIdx { col, val }.index()].for_each_until(|&implcol, implic| {
             debug_assert!(!domain.infeasible());
             if domain.is_fixed(implcol) {
                 return false;
@@ -1442,18 +1454,20 @@ impl HighsImplications {
             // change [0, 100] -> [0, 50], propagation could tighten to [0, 48], but
             // such a tightening would not be applied due to min boundRange improvement.
             if (!isint && implic.lb > domain.col_upper_[ic] - domain.feastol()) || (isint && implic.lb > domain.col_lower_[ic] + domain.feastol()) {
-                domain.change_bound_col(HighsBoundType::kLower, implcol, implic.lb, Reason::clique_table(col, val));
+                domain.change_bound_col(self, HighsBoundType::kLower, implcol, implic.lb, Reason::clique_table(col, val));
                 if domain.infeasible() {
                     return true;
                 }
             }
             if (!isint && implic.ub < domain.col_lower_[ic] + domain.feastol()) || (isint && implic.ub < domain.col_upper_[ic] - domain.feastol()) {
-                domain.change_bound_col(HighsBoundType::kUpper, implcol, implic.ub, Reason::clique_table(col, val));
+                domain.change_bound_col(self, HighsBoundType::kUpper, implcol, implic.ub, Reason::clique_table(col, val));
             }
             domain.infeasible()
         });
     }
+}
 
+impl HighsImplications {
     pub fn record_tentative_cliques(&mut self, val: HighsInt, domchg: &HighsDomainChange) {
         let col = domchg.column;
         let fixing = &mut self.dual_fix_probing_bin_flags_[col as usize];

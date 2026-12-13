@@ -108,7 +108,8 @@ impl<'a> SeparationRound<'a> {
             return -1;
         }
 
-        propdomain.propagate();
+        let state = self.implications.state(self.global_limit, self.serial_iters.is_none());
+        propdomain.propagate(state.with_cliques(self.cliques));
         if propdomain.infeasible() {
             *status = Status::kInfeasible;
             propdomain.clear_changed_cols();
@@ -117,7 +118,7 @@ impl<'a> SeparationRound<'a> {
 
         // only modify cliquetable for master worker.
         if local.is_none() {
-            self.cliques.cleanup_fixed(self.global);
+            self.cliques.cleanup_fixed(state, self.global);
         }
 
         let global_infeasible = self.global.infeasible();

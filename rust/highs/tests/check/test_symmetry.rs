@@ -214,12 +214,12 @@ fn symmetry_orbital_fixing() {
     // Branch on columns in two different rows of the orbitope.
     // Row 0 at column position 0, row 1 at column position 1.
     // This creates a scenario where orbital fixing can deduce cross-row fixings.
-    let domain = mipdata.get_domain_mut();
-    domain.change_bound_col(HighsBoundType::kLower, orb.entry(0, 0), 1.0, Reason::branching());
-    domain.change_bound_col(HighsBoundType::kLower, orb.entry(1, 1), 1.0, Reason::branching());
+    let (domain, ctx) = mipdata.domain_for_propagation();
+    domain.change_bound_col(ctx, HighsBoundType::kLower, orb.entry(0, 0), 1.0, Reason::branching());
+    domain.change_bound_col(ctx, HighsBoundType::kLower, orb.entry(1, 1), 1.0, Reason::branching());
 
     // Call the public orbitalFixing method
-    let num_fixed = orb.orbital_fixing(domain);
+    let num_fixed = orb.orbital_fixing(ctx, domain);
 
     if dev_run {
         println!("numFixed = {num_fixed}");
@@ -263,12 +263,12 @@ fn symmetry_orbital_fixing_full_orbitope() {
 
     // Branch by fixing entries to zero — this leaves free entries for the
     // full orbitope algorithm to resolve via lexicographic reasoning.
-    let domain = mipsolver.mipdata_mut().get_domain_mut();
-    domain.change_bound_col(HighsBoundType::kUpper, orb.entry(0, 0), 0.0, Reason::branching());
-    domain.change_bound_col(HighsBoundType::kUpper, orb.entry(1, 0), 0.0, Reason::branching());
+    let (domain, ctx) = mipsolver.mipdata_mut().domain_for_propagation();
+    domain.change_bound_col(ctx, HighsBoundType::kUpper, orb.entry(0, 0), 0.0, Reason::branching());
+    domain.change_bound_col(ctx, HighsBoundType::kUpper, orb.entry(1, 0), 0.0, Reason::branching());
 
     // Call orbitalFixing — should dispatch to orbitalFixingForFullOrbitope
-    let num_fixed = orb.orbital_fixing(domain);
+    let num_fixed = orb.orbital_fixing(ctx, domain);
 
     if dev_run {
         println!("numFixed (full orbitope) = {num_fixed}");
@@ -314,12 +314,12 @@ fn symmetry_propagate_orbitopes() {
     };
 
     // Branch on two rows
-    let domain = mipdata.get_domain_mut();
-    domain.change_bound(HighsDomainChange::new(1.0, c00, HighsBoundType::kLower), Reason::branching());
-    domain.change_bound(HighsDomainChange::new(1.0, c11, HighsBoundType::kLower), Reason::branching());
+    let (domain, ctx) = mipdata.domain_for_propagation();
+    domain.change_bound(ctx, HighsDomainChange::new(1.0, c00, HighsBoundType::kLower), Reason::branching());
+    domain.change_bound(ctx, HighsDomainChange::new(1.0, c11, HighsBoundType::kLower), Reason::branching());
 
     // Call propagateOrbitopes on HighsSymmetries
-    let num_fixed = symmetries.propagate_orbitopes(domain);
+    let num_fixed = symmetries.propagate_orbitopes(ctx, domain);
 
     if dev_run {
         println!("numFixed (propagateOrbitopes) = {num_fixed}");

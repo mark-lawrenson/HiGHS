@@ -15,11 +15,12 @@ pub struct HighsQpSolverObject<'a> {
     pub callback_: &'a mut HighsCallback,
     pub options_: &'a HighsOptions,
     pub timer_: &'a HighsTimer,
-    pub profiling_: *mut HighsProfiling,
+    pub profiling_: &'a mut HighsProfiling,
     pub model_status_: HighsModelStatus,
 }
 
 impl<'a> HighsQpSolverObject<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: &'a mut HighsModel,
         basis: &'a mut HighsBasis,
@@ -28,6 +29,7 @@ impl<'a> HighsQpSolverObject<'a> {
         callback: &'a mut HighsCallback,
         options: &'a HighsOptions,
         timer: &'a HighsTimer,
+        profiling: &'a mut HighsProfiling,
     ) -> Self {
         Self {
             model_: model,
@@ -37,13 +39,8 @@ impl<'a> HighsQpSolverObject<'a> {
             callback_: callback,
             options_: options,
             timer_: timer,
-            profiling_: std::ptr::null_mut(),
+            profiling_: profiling,
             model_status_: HighsModelStatus::kNotset,
         }
-    }
-
-    pub fn set_profiling(&mut self, profiling: *mut HighsProfiling) {
-        assert!(!profiling.is_null());
-        self.profiling_ = profiling;
     }
 }

@@ -13,7 +13,7 @@ use crate::mip::highs_clique_table::HighsCliqueTable;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_debug_sol::HighsDebugSol;
-use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_domain::{ConflictInputs, HighsDomain, ImplicationState, Propagation};
 use crate::mip::highs_implications::HighsImplications;
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Status as LpStatus};
 use crate::mip::highs_mip_solver::{HighsMipSolver, MipViolation};
@@ -294,7 +294,7 @@ impl HighsMipSolverData {
             debug_solution: HighsDebugSol::new(),
         });
         d.lps.push(Box::new(HighsLpRelaxation::new(ms)));
-        d.domains.push(HighsDomain::new(mipsolver));
+        d.domains.push(HighsDomain::new(ms));
         let opts = ms.options();
         d.conflictpools.push(Box::new(HighsConflictPool::new(5 * opts.mip_pool_age_limit, opts.mip_pool_soft_limit)));
         d.cutpools.push(Box::new(HighsCutPool::new(ms.num_col(), opts.mip_pool_age_limit, opts.mip_pool_soft_limit, 0)));
@@ -568,6 +568,7 @@ impl HighsMipSolverData {
             let model = ms.model();
             let mut nfixed: HighsInt = 0;
             let mut nintfixed: HighsInt = 0;
+            let ctx = self.implications.state(self.upper_limit, self.parallel_lock_active()).with_cliques(&self.cliquetable);
             for i in 0..ms.num_col() {
                 let iu = i as usize;
                 let dom = &mut self.domains[0];
@@ -579,7 +580,7 @@ impl HighsMipSolverData {
                 let tolerance = (self.feastol / 10.0) * dmin(bound_range, 1.0);
 
                 if self.analytic_center[iu] <= model.col_lower_[iu] + tolerance {
-                    dom.change_bound_col(HighsBoundType::kUpper, i, model.col_lower_[iu], Reason::unspecified());
+                    dom.change_bound_col(ctx, HighsBoundType::kUpper, i, model.col_lower_[iu], Reason::unspecified());
                     if dom.infeasible() {
                         return;
                     }
@@ -588,7 +589,7 @@ impl HighsMipSolverData {
                         nintfixed += 1;
                     }
                 } else if self.analytic_center[iu] >= model.col_upper_[iu] - tolerance {
-                    dom.change_bound_col(HighsBoundType::kLower, i, model.col_upper_[iu], Reason::unspecified());
+                    dom.change_bound_col(ctx, HighsBoundType::kLower, i, model.col_upper_[iu], Reason::unspecified());
                     if dom.infeasible() {
                         return;
                     }
@@ -605,7 +606,7 @@ impl HighsMipSolverData {
                     &format!("Fixing {} columns ({} integers) sitting at bound at analytic center\n", nfixed, nintfixed),
                 );
             }
-            self.domains[0].propagate();
+            self.domains[0].propagate(ctx);
             if self.domains[0].infeasible() {
                 return;
             }
@@ -1027,8 +1028,8 @@ impl HighsMipSolverData {
             self.max_abs_row_coef[i] = maxabsval;
         }
 
-        let fresh = HighsDomain::new(self.mipsolver);
-        self.domains[0].assign_from(&fresh);
+        let fresh = HighsDomain::new(ms);
+        self.domains[0].assign_from(&fresh, None);
         self.domains[0].setup_propagation(ms, &self.ar_start_, &self.ar_index_, &self.ar_value_, None);
     }
     pub fn save_report_mip_solution(&mut self, new_upper_limit: f64) {
@@ -1418,7 +1419,7 @@ impl HighsMipSolverData {
         // compute row activities and propagate all rows once
         self.objective_function.setup_clique_partition(&model.col_cost_, &mut self.cliquetable);
         self.domains[0].setup_propagation(ms, &self.ar_start_, &self.ar_index_, &self.ar_value_, Some(&self.objective_function));
-        self.domains[0].propagate();
+        self.propagate_global();
         if self.domains[0].infeasible() {
             ms.modelstatus_ = HighsModelStatus::kInfeasible;
 
@@ -2046,10 +2047,11 @@ impl HighsMipSolverData {
         // SAFETY: the solver owns this data for the duration of the solve.
         let ms = unsafe { &mut *self.mipsolver };
         loop {
-            self.get_domain_mut().propagate();
+            self.propagate_global();
             if let Some(orbits) = &self.global_orbits {
                 if !self.domains[0].infeasible() {
-                    orbits.orbital_fixing(&self.symmetries, &mut self.domains[0]);
+                    let ctx = self.implications.state(self.upper_limit, self.parallel_lock_active()).with_cliques(&self.cliquetable);
+                    orbits.orbital_fixing(ctx, &self.symmetries, &mut self.domains[0]);
                 }
             }
             if self.get_domain().infeasible() {
@@ -2429,7 +2431,7 @@ impl HighsMipSolverData {
                     worker.optimality_limit = ol;
                 }
                 self.debug_solution.new_incumbent_found();
-                self.domains[0].propagate();
+                self.propagate_global();
                 if !self.domains[0].infeasible() {
                     self.redcostfixing.propagate_root_redcost(ms);
                 }
@@ -2855,6 +2857,32 @@ impl HighsMipSolverData {
 
     pub fn parallel_lock_active(&self) -> bool {
         self.parallel_lock && self.has_multiple_workers()
+    }
+
+    pub fn locked_pools(&self) -> Option<(&HighsCutPool, &HighsConflictPool)> {
+        self.parallel_lock_active().then(|| (self.get_cut_pool(), self.get_conflict_pool()))
+    }
+
+    pub fn implication_state(&self) -> ImplicationState<'_> {
+        self.implications.state(self.upper_limit, self.parallel_lock_active())
+    }
+
+    pub fn propagation(&self) -> Propagation<'_> {
+        self.implication_state().with_cliques(&self.cliquetable)
+    }
+
+    pub fn conflict_inputs(&self) -> ConflictInputs<'_> {
+        ConflictInputs { propagation: self.propagation(), nodequeue: &self.nodequeue, num_integral: self.integral_cols.len() }
+    }
+
+    pub fn domain_for_propagation(&mut self) -> (&mut HighsDomain, Propagation<'_>) {
+        let state = self.implications.state(self.upper_limit, self.parallel_lock_active());
+        (&mut self.domains[0], state.with_cliques(&self.cliquetable))
+    }
+
+    pub fn propagate_global(&mut self) -> bool {
+        let (domain, ctx) = self.domain_for_propagation();
+        domain.propagate(ctx)
     }
 
     pub fn update_worker_early_termination(&self, worker: &mut HighsMipWorker) {

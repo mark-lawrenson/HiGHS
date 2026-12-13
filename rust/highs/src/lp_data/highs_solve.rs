@@ -876,13 +876,9 @@ pub fn solve_qp(
         None
     };
     let (clock, name) = if hipo { (kSubSolverHipo, "HiPO(QP)") } else { (kSubSolverQpAsm, "active set QP solver") };
-    let profiling = solver_object.profiling_;
     let log_options = options.log_options.clone();
     let mut model_status = solver_object.model_status_;
-    // SAFETY: the calling Highs keeps its profiling object alive until solve_qp returns.
-    if !profiling.is_null() {
-        unsafe { (*profiling).start(clock, false) };
-    }
+    solver_object.profiling_.start(clock, false);
     let status = solve_catch_call(&log_options, name, &mut model_status, || {
         if hipo {
             crate::ipm::ipx_wrapper::solve_qp_hipo(solver_object)
@@ -890,9 +886,7 @@ pub fn solve_qp(
             crate::qpsolver::qp_asm_wrapper::solve_qp_asm(solver_object)
         }
     });
-    if !profiling.is_null() {
-        unsafe { (*profiling).stop(clock) };
-    }
+    solver_object.profiling_.stop(clock);
     let model = &mut *solver_object.model_;
     if hipo {
         model.hessian_.oracle_.call_ = oracle_call;
@@ -974,14 +968,13 @@ pub fn solve_mip(
     _message: &str,
 ) -> HighsStatus {
     use crate::mip::highs_mip_solver::HighsMipSolver;
-    // SAFETY: see HighsMipSolverObject
-    let lp = unsafe { &mut *solver_object.lp_ };
-    let solution = unsafe { &mut *solver_object.solution_ };
-    let saved_objective_and_solution = unsafe { &mut *solver_object.saved_objective_and_solution_ };
-    let info = unsafe { &mut *solver_object.highs_info_ };
-    let callback = unsafe { &mut *solver_object.callback_ };
-    let options = unsafe { &mut *solver_object.options_ };
-    let profiling = solver_object.profiling_;
+    let lp = solver_object.lp_;
+    let solution = &mut *solver_object.solution_;
+    let saved_objective_and_solution = &mut *solver_object.saved_objective_and_solution_;
+    let info = &mut *solver_object.highs_info_;
+    let callback = &mut *solver_object.callback_;
+    let options = &mut *solver_object.options_;
+    let profiling = &mut *solver_object.profiling_;
 
     debug_assert!(lp.a_matrix_.format_ != crate::lp_data::h_const::MatrixFormat::kRowwise);
     let has_semi_variables = lp.has_semi_variables();
@@ -1024,19 +1017,13 @@ pub fn solve_mip(
             None => lp,
         };
         let mut solver = HighsMipSolver::new(callback, options, mip, solution, false, 0);
-        if !profiling.is_null() {
-            solver.set_profiling(profiling);
-            // SAFETY: profiling is the caller's, alive for the solve
-            unsafe { (*profiling).start(crate::lp_data::h_const::kSubSolverMip, false) };
-        }
+        profiling.start(kSubSolverMip, false);
+        solver.set_profiling(profiling);
         let mut modelstatus = solver.modelstatus_;
         solve_catch_call(&options.log_options, "MIP solver", &mut modelstatus, || {
             solver.run();
             HighsStatus::kOk
         });
-        if !profiling.is_null() {
-            unsafe { (*profiling).stop(crate::lp_data::h_const::kSubSolverMip) };
-        }
         (
             solver.modelstatus_,
             solver.solution_objective_,
@@ -1052,6 +1039,7 @@ pub fn solve_mip(
             solver.integrality_violation_,
         )
     };
+    profiling.stop(kSubSolverMip);
     if objective_bound_changed {
         options.objective_bound = saved_objective_bound;
     }

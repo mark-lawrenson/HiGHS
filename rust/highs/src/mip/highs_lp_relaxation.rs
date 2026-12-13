@@ -818,6 +818,7 @@ impl HighsLpRelaxation {
                 };
 
                 localdom.conflict_analyze_reconvergence(
+                    mipdata.conflict_inputs(),
                     &domchg,
                     &self.row_ap.nonzeroinds,
                     &self.dualproofvals,
@@ -1554,7 +1555,7 @@ impl HighsLpRelaxation {
                                 let rcol = sb.replace.col() as usize;
                                 if lp.col_lower_[rcol] == lp.col_upper_[rcol] {
                                     if let Some(d) = domain.as_deref_mut() {
-                                        d.fix_col(col, sb.replace.weight(&lp.col_lower_), Reason::unspecified());
+                                        d.fix_col(mipdata.propagation(), col, sb.replace.weight(&lp.col_lower_), Reason::unspecified());
                                         if d.infeasible() {
                                             self.objective = kHighsInf;
                                             self.status = Status::kInfeasible;

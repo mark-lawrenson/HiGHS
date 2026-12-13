@@ -5,7 +5,7 @@
 //! `BTreeSet` with the same order. An `OpenNode`'s `domchglinks` (iterators
 //! into those sets) are the keys of its entries, which are unique.
 use crate::lp_data::h_const::{kHighsIInf, kHighsInf};
-use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_domain::{HighsDomain, Propagation};
 use crate::mip::highs_domain_change::HighsDomainChange;
 use crate::mip::highs_redcost_fixing::OrdF64;
 use crate::util::highs_c_double::HighsCDouble;
@@ -327,7 +327,7 @@ impl HighsNodeQueue {
         &self.col_upper_nodes_ptr[col as usize]
     }
 
-    pub fn prune_infeasible_nodes(&mut self, globaldomain: &mut HighsDomain, feastol: f64) -> f64 {
+    pub fn prune_infeasible_nodes(&mut self, ctx: Propagation<'_>, globaldomain: &mut HighsDomain, feastol: f64) -> f64 {
         let mut treeweight = HighsCDouble::from(0.0);
         loop {
             if globaldomain.infeasible() {
@@ -351,7 +351,7 @@ impl HighsNodeQueue {
                 if self.col_lower_nodes_ptr[iu].len() == numopennodes {
                     let globallb = self.col_lower_nodes_ptr[iu].first().unwrap().0 .0;
                     if globallb > globaldomain.col_lower_[iu] {
-                        globaldomain.change_bound_col(HighsBoundType::kLower, i, globallb, Reason::unspecified());
+                        globaldomain.change_bound_col(ctx, HighsBoundType::kLower, i, globallb, Reason::unspecified());
                         if globaldomain.infeasible() {
                             break;
                         }
@@ -360,7 +360,7 @@ impl HighsNodeQueue {
                 if self.col_upper_nodes_ptr[iu].len() == numopennodes {
                     let globalub = self.col_upper_nodes_ptr[iu].last().unwrap().0 .0;
                     if globalub < globaldomain.col_upper_[iu] {
-                        globaldomain.change_bound_col(HighsBoundType::kUpper, i, globalub, Reason::unspecified());
+                        globaldomain.change_bound_col(ctx, HighsBoundType::kUpper, i, globalub, Reason::unspecified());
                         if globaldomain.infeasible() {
                             break;
                         }
@@ -368,7 +368,7 @@ impl HighsNodeQueue {
                 }
             }
 
-            globaldomain.propagate();
+            globaldomain.propagate(ctx);
             if numchgs == globaldomain.get_domain_change_stack().len() {
                 break;
             }

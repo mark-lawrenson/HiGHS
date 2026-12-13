@@ -964,8 +964,9 @@ fn test_clique_no_delete_ranged_row() {
     // SAFETY: extractCliques takes the solver whose clique table it fills, as
     // the C++ does; mipsolver outlives the call.
     mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, &mipdata.post_solve_stack, true);
+    let state = mipdata.implications.state(mipdata.upper_limit, mipdata.parallel_lock_active());
     let domain = &mut mipdata.domains[0];
-    mipdata.cliquetable.run_clique_merging(domain);
+    mipdata.cliquetable.run_clique_merging(state, domain);
 
     let deleted = mipdata.cliquetable.get_deleted_rows();
     assert!(deleted.is_empty());
@@ -998,9 +999,9 @@ fn test_clique_implied_equality() {
     // SAFETY: as in test_clique_no_delete_ranged_row.
     mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, &mipdata.post_solve_stack, true);
 
-    let domain = mipdata.get_domain_mut();
-    domain.fix_col(0, 0.0, highs::mip::highs_domain::Reason::unspecified());
-    domain.propagate();
+    let (domain, ctx) = mipdata.domain_for_propagation();
+    domain.fix_col(ctx, 0, 0.0, highs::mip::highs_domain::Reason::unspecified());
+    domain.propagate(ctx);
     assert!(!domain.infeasible());
     assert!(domain.is_fixed(1));
     assert_eq!(domain.col_lower_[1], 1.0);

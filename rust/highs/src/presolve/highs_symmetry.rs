@@ -13,7 +13,7 @@ use crate::ext::pdqsort::pdqsort::{pdqsort, pdqsort_by};
 use crate::lp_data::h_const::{kHighsInf, HighsVarType};
 use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
-use crate::mip::highs_domain::{HighsDomain, Reason};
+use crate::mip::highs_domain::{HighsDomain, Propagation, Reason};
 use crate::mip::highs_domain_change::HighsBoundType;
 use crate::parallel::highs_task_executor::HighsTaskExecutor;
 use crate::util::highs_disjoint_sets::HighsDisjointSets;
@@ -69,8 +69,8 @@ pub struct StabilizerOrbits {
 }
 
 impl StabilizerOrbits {
-    pub fn orbital_fixing(&self, symmetries: &HighsSymmetries, domain: &mut HighsDomain) -> HighsInt {
-        let mut num_fixed = symmetries.propagate_orbitopes(domain);
+    pub fn orbital_fixing(&self, ctx: Propagation<'_>, symmetries: &HighsSymmetries, domain: &mut HighsDomain) -> HighsInt {
+        let mut num_fixed = symmetries.propagate_orbitopes(ctx, domain);
         if domain.infeasible() || self.orbit_cols.is_empty() {
             return num_fixed;
         }
@@ -97,7 +97,7 @@ impl StabilizerOrbits {
                             continue;
                         }
                         num_fixed += 1;
-                        domain.change_bound_col(HighsBoundType::kLower, c, 1.0, Reason::unspecified());
+                        domain.change_bound_col(ctx, HighsBoundType::kLower, c, 1.0, Reason::unspecified());
                         if domain.infeasible() {
                             return num_fixed;
                         }
@@ -109,7 +109,7 @@ impl StabilizerOrbits {
                             continue;
                         }
                         num_fixed += 1;
-                        domain.change_bound_col(HighsBoundType::kUpper, c, 0.0, Reason::unspecified());
+                        domain.change_bound_col(ctx, HighsBoundType::kUpper, c, 0.0, Reason::unspecified());
                         if domain.infeasible() {
                             return num_fixed;
                         }
@@ -119,7 +119,7 @@ impl StabilizerOrbits {
                 let new_fixed = num_fixed - old_num_fixed;
 
                 if new_fixed != 0 {
-                    domain.propagate();
+                    domain.propagate(ctx);
                     if domain.infeasible() {
                         return num_fixed;
                     }
@@ -268,7 +268,7 @@ impl HighsOrbitopeMatrix {
 
 // Orbital fixing on an orbitope.
 impl HighsOrbitopeMatrix {
-    pub fn orbital_fixing(&self, domain: &mut HighsDomain) -> HighsInt {
+    pub fn orbital_fixing(&self, ctx: Propagation<'_>, domain: &mut HighsDomain) -> HighsInt {
         let mut rows: Vec<HighsInt> = Vec::with_capacity(self.num_rows as usize);
         let mut row_used = vec![false; self.num_rows as usize];
 
@@ -292,10 +292,10 @@ impl HighsOrbitopeMatrix {
         }
 
         if is_packing {
-            return self.orbital_fixing_for_packing_orbitope(&rows, domain);
+            return self.orbital_fixing_for_packing_orbitope(ctx, &rows, domain);
         }
 
-        self.orbital_fixing_for_full_orbitope(&rows, domain)
+        self.orbital_fixing_for_full_orbitope(ctx, &rows, domain)
     }
 
     /// The C++ lambda `fixColumnsToZero`: fixes the entries of rows 0 to
@@ -303,6 +303,7 @@ impl HighsOrbitopeMatrix {
     /// became infeasible.
     fn fix_columns_to_zero(
         &self,
+        ctx: Propagation<'_>,
         rows: &[HighsInt],
         domain: &mut HighsDomain,
         num_fixed: &mut HighsInt,
@@ -316,12 +317,12 @@ impl HighsOrbitopeMatrix {
                 if domain.col_lower_[col_kj as usize] > 0.5 {
                     continue;
                 }
-                domain.change_bound_col(HighsBoundType::kLower, col_kj, 1.0, Reason::unspecified());
+                domain.change_bound_col(ctx, HighsBoundType::kLower, col_kj, 1.0, Reason::unspecified());
             } else {
                 if domain.col_upper_[col_kj as usize] < 0.5 {
                     continue;
                 }
-                domain.change_bound_col(HighsBoundType::kUpper, col_kj, 0.0, Reason::unspecified());
+                domain.change_bound_col(ctx, HighsBoundType::kUpper, col_kj, 0.0, Reason::unspecified());
             }
             *num_fixed += 1;
             if domain.infeasible() {
@@ -331,7 +332,7 @@ impl HighsOrbitopeMatrix {
         false
     }
 
-    fn orbital_fixing_for_packing_orbitope(&self, rows: &[HighsInt], domain: &mut HighsDomain) -> HighsInt {
+    fn orbital_fixing_for_packing_orbitope(&self, ctx: Propagation<'_>, rows: &[HighsInt], domain: &mut HighsDomain) -> HighsInt {
         let num_dynamic_rows = rows.len() as HighsInt;
 
         let mut first_one_in_row: Vec<HighsInt> = vec![-1; num_dynamic_rows as usize];
@@ -388,9 +389,9 @@ impl HighsOrbitopeMatrix {
                 for k in i + 1..num_dynamic_rows {
                     if first_one_in_row[k as usize] > j0 {
                         if negate_i {
-                            domain.change_bound_col(HighsBoundType::kUpper, col_ij, 0.0, Reason::unspecified());
+                            domain.change_bound_col(ctx, HighsBoundType::kUpper, col_ij, 0.0, Reason::unspecified());
                         } else {
-                            domain.change_bound_col(HighsBoundType::kLower, col_ij, 1.0, Reason::unspecified());
+                            domain.change_bound_col(ctx, HighsBoundType::kLower, col_ij, 1.0, Reason::unspecified());
                         }
 
                         num_fixed += 1;
@@ -418,7 +419,7 @@ impl HighsOrbitopeMatrix {
                     break;
                 }
 
-                if self.fix_columns_to_zero(rows, domain, &mut num_fixed, i + 1, j) {
+                if self.fix_columns_to_zero(ctx, rows, domain, &mut num_fixed, i + 1, j) {
                     return num_fixed;
                 }
             }
@@ -430,19 +431,19 @@ impl HighsOrbitopeMatrix {
             if j >= self.row_length {
                 break;
             }
-            if self.fix_columns_to_zero(rows, domain, &mut num_fixed, num_dynamic_rows, j) {
+            if self.fix_columns_to_zero(ctx, rows, domain, &mut num_fixed, num_dynamic_rows, j) {
                 return num_fixed;
             }
         }
 
         if !domain.infeasible() && num_fixed != 0 {
-            domain.propagate();
+            domain.propagate(ctx);
         }
 
         num_fixed
     }
 
-    fn orbital_fixing_for_full_orbitope(&self, rows: &[HighsInt], domain: &mut HighsDomain) -> HighsInt {
+    fn orbital_fixing_for_full_orbitope(&self, ctx: Propagation<'_>, rows: &[HighsInt], domain: &mut HighsDomain) -> HighsInt {
         let ndr = rows.len();
         let row_length = self.row_length as usize;
         let num_rows = self.num_rows as usize;
@@ -570,9 +571,9 @@ impl HighsOrbitopeMatrix {
 
                 num_fixed += 1;
                 if m_minimal[col + i] == 1 {
-                    domain.change_bound_col(HighsBoundType::kLower, colrj, 1.0, Reason::unspecified());
+                    domain.change_bound_col(ctx, HighsBoundType::kLower, colrj, 1.0, Reason::unspecified());
                 } else {
-                    domain.change_bound_col(HighsBoundType::kUpper, colrj, 0.0, Reason::unspecified());
+                    domain.change_bound_col(ctx, HighsBoundType::kUpper, colrj, 0.0, Reason::unspecified());
                 }
                 if domain.infeasible() {
                     break;
@@ -584,7 +585,7 @@ impl HighsOrbitopeMatrix {
         }
 
         if !domain.infeasible() {
-            domain.propagate();
+            domain.propagate(ctx);
         }
 
         num_fixed
@@ -696,7 +697,7 @@ impl HighsSymmetries {
         Self::get_orbit_in(&self.column_position, col, &mut self.orbit_partition, &mut self.link_compression_stack)
     }
 
-    pub fn propagate_orbitopes(&self, domain: &mut HighsDomain) -> HighsInt {
+    pub fn propagate_orbitopes(&self, ctx: Propagation<'_>, domain: &mut HighsDomain) -> HighsInt {
         if self.column_to_orbitope.size() == 0 || domain.get_branch_depth() == 0 {
             return 0;
         }
@@ -713,7 +714,7 @@ impl HighsSymmetries {
 
         let mut num_fixed: HighsInt = 0;
         for &i in propagation_orbitopes.iter() {
-            num_fixed += self.orbitopes[i as usize].orbital_fixing(domain);
+            num_fixed += self.orbitopes[i as usize].orbital_fixing(ctx, domain);
             if domain.infeasible() {
                 break;
             }

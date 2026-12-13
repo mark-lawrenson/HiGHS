@@ -2,7 +2,7 @@
 use crate::lp_data::h_const::kHighsIInf;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_cut_pool::HighsCutPool;
-use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_domain::{HighsDomain, ImplicationState};
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
 use crate::util::highs_hash::{HighsHashTable, HighsHashable};
@@ -294,13 +294,13 @@ impl HighsCliqueTable {
         r
     }
 
-    pub fn process_infeasible_vertices(&mut self, globaldom: &mut HighsDomain) {
+    pub fn process_infeasible_vertices(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain) {
         while !self.infeasvertexstack.is_empty() && !globaldom.infeasible() {
             let mut v = self.infeasvertexstack.pop().unwrap().complement();
 
             self.resolve_substitution(&mut v);
             let wasfixed = globaldom.is_fixed(v.col());
-            globaldom.fix_col(v.col(), v.val() as f64, Reason::unspecified());
+            globaldom.fix_col(state.with_cliques(self), v.col(), v.val() as f64, Reason::unspecified());
             if globaldom.infeasible() {
                 return;
             }
@@ -324,7 +324,7 @@ impl HighsCliqueTable {
                     if e.col() == v.col() || t.col_deleted[e.col() as usize] != 0 {
                         continue;
                     }
-                    if !t.fix_col(globaldom, e, false) {
+                    if !t.fix_col(state, globaldom, e, false) {
                         return true;
                     }
                 }
@@ -348,7 +348,7 @@ impl HighsCliqueTable {
 
             v_hash_lists_size_two.for_each(|&cliqueid, _| {
                 self.cliques[cliqueid as usize].num_zero_fixed += 1;
-                self.fix_last_active_and_remove(globaldom, cliqueid);
+                self.fix_last_active_and_remove(state, globaldom, cliqueid);
             });
 
             debug_assert!(self.cliquehitinds.is_empty());
@@ -358,7 +358,7 @@ impl HighsCliqueTable {
                 let cid = cliqueid as usize;
                 self.cliques[cid].num_zero_fixed += 1;
                 if self.cliques[cid].num_active() <= 1 {
-                    self.fix_last_active_and_remove(globaldom, cliqueid);
+                    self.fix_last_active_and_remove(state, globaldom, cliqueid);
                 } else if !in_presolve_probing
                     && self.cliques[cid].num_zero_fixed >= HighsInt::max(10, (self.cliques[cid].end - self.cliques[cid].start) >> 1)
                 {
@@ -384,19 +384,19 @@ impl HighsCliqueTable {
                         if clq.is_empty() || globaldom.is_fixed_to_val(clq[0].col(), 1 - clq[0].val()) {
                             globaldom.mark_infeasible(Reason::unspecified());
                         } else if !globaldom.is_fixed(clq[0].col()) {
-                            self.fix_col(globaldom, clq[0].complement(), false);
+                            self.fix_col(state, globaldom, clq[0].complement(), false);
                         }
                     }
                 }
             });
         }
 
-        self.propagate_and_cleanup(globaldom);
+        self.propagate_and_cleanup(state, globaldom);
     }
 
-    pub fn propagate_and_cleanup(&mut self, globaldom: &mut HighsDomain) {
+    pub fn propagate_and_cleanup(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain) {
         let mut start = globaldom.get_domain_change_stack().len();
-        globaldom.propagate();
+        globaldom.propagate(state.with_cliques(self));
         let mut end = globaldom.get_domain_change_stack().len();
 
         while !globaldom.infeasible() && start != end {
@@ -413,14 +413,14 @@ impl HighsCliqueTable {
                 let fixval = lb as HighsInt;
                 let v = CliqueVar::new(col, 1 - fixval);
                 if self.num_cliques_var(v) != 0 {
-                    self.vertex_infeasible(globaldom, col, 1 - fixval);
+                    self.vertex_infeasible(state, globaldom, col, 1 - fixval);
                     if globaldom.infeasible() {
                         return;
                     }
                 }
             }
             start = globaldom.get_domain_change_stack().len();
-            globaldom.propagate();
+            globaldom.propagate(state.with_cliques(self));
             end = globaldom.get_domain_change_stack().len();
         }
     }
@@ -541,9 +541,9 @@ impl HighsCliqueTable {
     }
 
     /// `fixCol(globaldom, v, doProcessInfeasibleVertices = false)`.
-    pub fn fix_col(&mut self, globaldom: &mut HighsDomain, v: CliqueVar, do_process_infeasible_vertices: bool) -> bool {
+    pub fn fix_col(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain, v: CliqueVar, do_process_infeasible_vertices: bool) -> bool {
         let wasfixed = globaldom.is_fixed(v.col());
-        globaldom.fix_col(v.col(), (1 - v.val()) as f64, Reason::unspecified());
+        globaldom.fix_col(state.with_cliques(self), v.col(), (1 - v.val()) as f64, Reason::unspecified());
         if globaldom.infeasible() {
             return false;
         }
@@ -551,37 +551,37 @@ impl HighsCliqueTable {
             self.nfixings += 1;
             self.infeasvertexstack.push(v);
             if do_process_infeasible_vertices {
-                self.process_infeasible_vertices(globaldom);
+                self.process_infeasible_vertices(state, globaldom);
             }
         }
         true
     }
 
-    pub fn process_new_edge(&mut self, globaldom: &mut HighsDomain, mut v1: CliqueVar, mut v2: CliqueVar) -> bool {
+    pub fn process_new_edge(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain, mut v1: CliqueVar, mut v2: CliqueVar) -> bool {
         if v1.col() == v2.col() {
             if v1.val() == v2.val() {
-                self.fix_col(globaldom, v1, true);
+                self.fix_col(state, globaldom, v1, true);
                 return false;
             }
             return true;
         }
 
         if self.have_common_clique(v1.complement(), v2) {
-            self.fix_col(globaldom, v2, true);
+            self.fix_col(state, globaldom, v2, true);
             false
         } else if self.have_common_clique(v2.complement(), v1) {
-            self.fix_col(globaldom, v1, true);
+            self.fix_col(state, globaldom, v1, true);
             false
         } else {
             // return if complements are not in a clique
-            if !self.found_cover(globaldom, v1.complement(), v2.complement()) {
+            if !self.found_cover(state, globaldom, v1.complement(), v2.complement()) {
                 return false;
             }
             if globaldom.infeasible() {
                 return true;
             }
 
-            self.found_cover(globaldom, v1, v2);
+            self.found_cover(state, globaldom, v1, v2);
             if globaldom.is_fixed(v1.col()) || globaldom.is_fixed(v2.col()) || globaldom.infeasible() {
                 return true;
             }
@@ -755,6 +755,7 @@ impl HighsCliqueTable {
         // the clique table is a different member of it.
         let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
         mipsolver.mipdata().debug_solution.check_clique(cliquevars);
+        let state = mipsolver.mipdata().implication_state();
 
         // lambda for checking the (complemented) clique
         let check_clique = |t: &mut HighsCliqueTable, cv: &mut [CliqueVar], gd: &mut HighsDomain, has_new_edge: &mut bool, complement: bool| {
@@ -763,7 +764,7 @@ impl HighsCliqueTable {
                     *v = v.complement();
                 }
             }
-            let done = t.fix_all_vars_in_clique(mipsolver, gd, cv, has_new_edge);
+            let done = t.fix_all_vars_in_clique(mipsolver, state, gd, cv, has_new_edge);
             if complement {
                 for v in cv.iter_mut() {
                     *v = v.complement();
@@ -806,7 +807,7 @@ impl HighsCliqueTable {
         // column and its complement after resolving substitutions). then every
         // other entry is zero, and dropping the fixed entries below would leave a
         // wrong equality clique
-        if self.fix_others_if_one_is_set(globaldom, cliquevars) {
+        if self.fix_others_if_one_is_set(state, globaldom, cliquevars) {
             return;
         }
 
@@ -816,7 +817,7 @@ impl HighsCliqueTable {
         }
 
         self.do_add_clique(&cliquevars[..numcliquevars], equality, origin);
-        self.process_infeasible_vertices(globaldom);
+        self.process_infeasible_vertices(state, globaldom);
     }
 
     /// `removeClique(cliqueid, recordDeletedRow = true)`.
@@ -844,7 +845,7 @@ impl HighsCliqueTable {
         self.num_entries -= len;
     }
 
-    pub fn fix_last_active_and_remove(&mut self, globaldom: &mut HighsDomain, cliqueid: HighsInt) {
+    pub fn fix_last_active_and_remove(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain, cliqueid: HighsInt) {
         let cid = cliqueid as usize;
         if self.cliques[cid].equality && self.cliques[cid].num_active() == 1 {
             for i in self.cliques[cid].start..self.cliques[cid].end {
@@ -853,7 +854,7 @@ impl HighsCliqueTable {
                     continue;
                 }
                 if !globaldom.is_fixed(e.col()) {
-                    self.fix_col(globaldom, e.complement(), false);
+                    self.fix_col(state, globaldom, e.complement(), false);
                 } else if globaldom.col_lower_[e.col() as usize] != e.val() as f64 {
                     globaldom.mark_infeasible(Reason::unspecified());
                 }
@@ -1063,7 +1064,7 @@ impl HighsCliqueTable {
         cover.truncate(kept);
     }
 
-    pub fn found_cover(&mut self, globaldom: &mut HighsDomain, v1: CliqueVar, v2: CliqueVar) -> bool {
+    pub fn found_cover(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain, v1: CliqueVar, v2: CliqueVar) -> bool {
         let mut commonclique = self.find_common_clique_id(v1, v2);
         if commonclique == -1 {
             return false;
@@ -1078,7 +1079,7 @@ impl HighsCliqueTable {
                 if e == v1 || e == v2 || self.col_deleted[e.col() as usize] != 0 {
                     continue;
                 }
-                if !self.fix_col(globaldom, e, false) {
+                if !self.fix_col(state, globaldom, e, false) {
                     return true;
                 }
             }
@@ -1087,7 +1088,7 @@ impl HighsCliqueTable {
             commonclique = self.find_common_clique_id(v1, v2);
         }
 
-        self.process_infeasible_vertices(globaldom);
+        self.process_infeasible_vertices(state, globaldom);
         true
     }
 
@@ -1263,7 +1264,9 @@ impl HighsCliqueTable {
 
         // SAFETY: see extract_cliques_row.
         let md = unsafe { &mut *mipsolver.mipdata_ptr() };
+        let parallel = md.parallel_lock_active();
         let implics = &mut md.implications;
+        let state = implics.state(md.upper_limit, parallel);
         let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
 
         let feastol = md.feastol;
@@ -1303,13 +1306,13 @@ impl HighsCliqueTable {
             let bound_tol = dmax(globaldom.feastol(), globaldom.epsilon() / vals[i].abs());
             if vals[i] > 0.0 {
                 let bound_val = f64::from(implied_bound + globaldom.col_lower_[c] + bound_tol).floor();
-                globaldom.change_bound_col(HighsBoundType::kUpper, inds[i], bound_val, Reason::unspecified());
+                globaldom.change_bound_col(state.with_cliques(self), HighsBoundType::kUpper, inds[i], bound_val, Reason::unspecified());
                 if globaldom.infeasible() {
                     return;
                 }
             } else {
                 let bound_val = f64::from(implied_bound + globaldom.col_upper_[c] - bound_tol).ceil();
-                globaldom.change_bound_col(HighsBoundType::kLower, inds[i], bound_val, Reason::unspecified());
+                globaldom.change_bound_col(state.with_cliques(self), HighsBoundType::kLower, inds[i], bound_val, Reason::unspecified());
                 if globaldom.infeasible() {
                     return;
                 }
@@ -1467,7 +1470,7 @@ impl HighsCliqueTable {
         }
 
         let (vals, inds, rhs) = {
-            let (v, i, r) = globaldom.get_cutoff_constraint();
+            let (v, i, r) = globaldom.get_cutoff_constraint(md.upper_limit);
             (v.to_vec(), i.to_vec(), r)
         };
         let len = inds.len() as HighsInt;
@@ -1539,9 +1542,9 @@ impl HighsCliqueTable {
         }
     }
 
-    pub fn vertex_infeasible(&mut self, globaldom: &mut HighsDomain, col: HighsInt, val: HighsInt) {
+    pub fn vertex_infeasible(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain, col: HighsInt, val: HighsInt) {
         let wasfixed = globaldom.is_fixed(col);
-        globaldom.fix_col(col, (1 - val) as f64, Reason::unspecified());
+        globaldom.fix_col(state.with_cliques(self), col, (1 - val) as f64, Reason::unspecified());
         if globaldom.infeasible() {
             return;
         }
@@ -1549,7 +1552,7 @@ impl HighsCliqueTable {
             self.nfixings += 1;
         }
         self.infeasvertexstack.push(CliqueVar::new(col, val));
-        self.process_infeasible_vertices(globaldom);
+        self.process_infeasible_vertices(state, globaldom);
     }
 
     pub fn have_common_clique(&mut self, v1: CliqueVar, v2: CliqueVar) -> bool {
@@ -1750,7 +1753,7 @@ impl HighsCliqueTable {
         std::mem::take(&mut data.cliques)
     }
 
-    pub fn cleanup_fixed(&mut self, globaldom: &mut HighsDomain) {
+    pub fn cleanup_fixed(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain) {
         let numcol = globaldom.col_upper_.len() as HighsInt;
         let oldnfixings = self.nfixings;
         for i in 0..numcol {
@@ -1765,20 +1768,20 @@ impl HighsCliqueTable {
             let fixval = lb as HighsInt;
             let v = CliqueVar::new(i, 1 - fixval);
 
-            self.vertex_infeasible(globaldom, v.col(), v.val());
+            self.vertex_infeasible(state, globaldom, v.col(), v.val());
             if globaldom.infeasible() {
                 return;
             }
         }
 
         if self.nfixings != oldnfixings {
-            self.propagate_and_cleanup(globaldom);
+            self.propagate_and_cleanup(state, globaldom);
         }
     }
 
     // fixes the other column of each substitution with one fixed column. the
     // domain must be feasible and set up for propagation
-    pub fn fix_substituted_cols(&mut self, globaldom: &mut HighsDomain) {
+    pub fn fix_substituted_cols(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain) {
         // a substituted column no longer occurs in any clique (see
         // recordSubstitution), so a fixing of one column of a substitution is not
         // propagated to the other one by the cliques. hence, fix the other column
@@ -1803,7 +1806,7 @@ impl HighsCliqueTable {
                 }
                 // fixes the other column, or detects the infeasibility if it is
                 // fixed to the other value
-                globaldom.fix_col(other_col, other_val as f64, Reason::unspecified());
+                globaldom.fix_col(state.with_cliques(self), other_col, other_val as f64, Reason::unspecified());
                 if globaldom.infeasible() {
                     return;
                 }
@@ -1812,7 +1815,7 @@ impl HighsCliqueTable {
         }
     }
 
-    pub fn add_implications(&mut self, domain: &mut HighsDomain, col: HighsInt, val: HighsInt) {
+    pub fn add_implications(&self, state: ImplicationState<'_>, domain: &mut HighsDomain, col: HighsInt, val: HighsInt) {
         let mut v = CliqueVar::new(col, val);
 
         while self.colsubstituted[v.col() as usize] != 0 {
@@ -1822,7 +1825,7 @@ impl HighsCliqueTable {
                 if domain.col_lower_[v.col() as usize] == 1.0 {
                     continue;
                 }
-                domain.change_bound_col(HighsBoundType::kLower, v.col(), 1.0, Reason::clique_table(col, val));
+                domain.change_bound_col(state.with_cliques(self), HighsBoundType::kLower, v.col(), 1.0, Reason::clique_table(col, val));
                 if domain.infeasible() {
                     return;
                 }
@@ -1830,7 +1833,7 @@ impl HighsCliqueTable {
                 if domain.col_upper_[v.col() as usize] == 0.0 {
                     continue;
                 }
-                domain.change_bound_col(HighsBoundType::kUpper, v.col(), 0.0, Reason::clique_table(col, val));
+                domain.change_bound_col(state.with_cliques(self), HighsBoundType::kUpper, v.col(), 0.0, Reason::clique_table(col, val));
                 if domain.infeasible() {
                     return;
                 }
@@ -1851,7 +1854,7 @@ impl HighsCliqueTable {
                     if domain.col_upper_[e.col() as usize] == 0.0 {
                         continue;
                     }
-                    domain.change_bound_col(HighsBoundType::kUpper, e.col(), 0.0, Reason::clique_table(col, val));
+                    domain.change_bound_col(state.with_cliques(self), HighsBoundType::kUpper, e.col(), 0.0, Reason::clique_table(col, val));
                     if domain.infeasible() {
                         return true;
                     }
@@ -1859,7 +1862,7 @@ impl HighsCliqueTable {
                     if domain.col_lower_[e.col() as usize] == 1.0 {
                         continue;
                     }
-                    domain.change_bound_col(HighsBoundType::kLower, e.col(), 1.0, Reason::clique_table(col, val));
+                    domain.change_bound_col(state.with_cliques(self), HighsBoundType::kLower, e.col(), 1.0, Reason::clique_table(col, val));
                     if domain.infeasible() {
                         return true;
                     }
@@ -1917,7 +1920,7 @@ impl HighsCliqueTable {
         numimplics
     }
 
-    pub fn run_clique_merging(&mut self, globaldomain: &mut HighsDomain) {
+    pub fn run_clique_merging(&mut self, state: ImplicationState<'_>, globaldomain: &mut HighsDomain) {
         let mut extensionvars: Vec<CliqueVar> = Vec::new();
         self.iscandidate.resize(self.inverted_hash_list.len(), 0);
         let mut neighbourhood_inds: Vec<HighsInt> = Vec::with_capacity(self.inverted_hash_list.len());
@@ -2003,7 +2006,7 @@ impl HighsCliqueTable {
             if self.cliques[ku].equality {
                 for idx in 0..extensionvars.len() {
                     let v = extensionvars[idx];
-                    self.vertex_infeasible(globaldomain, v.col(), v.val());
+                    self.vertex_infeasible(state, globaldomain, v.col(), v.val());
                 }
             } else {
                 let originrow = self.cliques[ku].origin;
@@ -2056,7 +2059,7 @@ impl HighsCliqueTable {
             }
 
             extensionvars.clear();
-            self.process_infeasible_vertices(globaldomain);
+            self.process_infeasible_vertices(state, globaldomain);
 
             if self.num_entries >= max_new_entries {
                 break;
@@ -2077,7 +2080,7 @@ impl HighsCliqueTable {
                 let (s, e) = (self.cliques[ku].start as usize, self.cliques[ku].end as usize);
                 extensionvars.extend_from_slice(&self.cliqueentries[s..e]);
                 self.remove_clique(k, true);
-                self.run_clique_merging_clique(globaldomain, &mut extensionvars, false);
+                self.run_clique_merging_clique(state, globaldomain, &mut extensionvars, false);
 
                 if extensionvars.len() > 1 {
                     self.do_add_clique(&extensionvars, false, kHighsIInf);
@@ -2087,7 +2090,7 @@ impl HighsCliqueTable {
     }
 
     /// `runCliqueMerging(globaldomain, clique, equation = false)`.
-    pub fn run_clique_merging_clique(&mut self, globaldomain: &mut HighsDomain, clique: &mut Vec<CliqueVar>, equation: bool) {
+    pub fn run_clique_merging_clique(&mut self, state: ImplicationState<'_>, globaldomain: &mut HighsDomain, clique: &mut Vec<CliqueVar>, equation: bool) {
         let mut extensionstart = CliqueVar::default();
         let mut numcliques = kHighsIInf;
         self.iscandidate.resize(self.inverted_hash_list.len(), 0);
@@ -2157,7 +2160,7 @@ impl HighsCliqueTable {
         if equation {
             let mut i = initial_clique_size;
             while i < clique.len() {
-                self.vertex_infeasible(globaldomain, clique[i].col(), clique[i].val());
+                self.vertex_infeasible(state, globaldomain, clique[i].col(), clique[i].val());
                 i += 1;
             }
         } else {
@@ -2169,7 +2172,7 @@ impl HighsCliqueTable {
             }
         }
 
-        self.process_infeasible_vertices(globaldomain);
+        self.process_infeasible_vertices(state, globaldomain);
     }
 
     pub fn rebuild(&mut self, ncols: HighsInt, post_solve_stack: &HighsPostsolveStack, globaldomain: &HighsDomain, c_index: &[HighsInt], _r_index: &[HighsInt]) {
@@ -2608,7 +2611,7 @@ impl HighsCliqueTable {
     /// The lambda `fixOthersIfOneIsSet` of `addClique` (fix d6a9d7d): fixes
     /// every other entry to zero if an entry is fixed to one; returns true if it
     /// did, or if it detected infeasibility.
-    fn fix_others_if_one_is_set(&mut self, globaldom: &mut HighsDomain, cliquevars: &[CliqueVar]) -> bool {
+    fn fix_others_if_one_is_set(&mut self, state: ImplicationState<'_>, globaldom: &mut HighsDomain, cliquevars: &[CliqueVar]) -> bool {
         let n = cliquevars.len();
         for i in 0..n {
             if !globaldom.is_fixed_to_val(cliquevars[i].col(), cliquevars[i].val()) {
@@ -2619,11 +2622,11 @@ impl HighsCliqueTable {
                 if k == i {
                     continue;
                 }
-                if !self.fix_col(globaldom, cliquevars[k], false) {
+                if !self.fix_col(state, globaldom, cliquevars[k], false) {
                     return true;
                 }
             }
-            self.process_infeasible_vertices(globaldom);
+            self.process_infeasible_vertices(state, globaldom);
             return true;
         }
         false
@@ -2633,12 +2636,13 @@ impl HighsCliqueTable {
     fn fix_all_vars_in_clique(
         &mut self,
         mipsolver: &HighsMipSolver,
+        state: ImplicationState<'_>,
         globaldom: &mut HighsDomain,
         cliquevars: &[CliqueVar],
         has_new_edge: &mut bool,
     ) -> bool {
         const MAX_NUM_CLIQUE_VARS: usize = 100;
-        if self.fix_others_if_one_is_set(globaldom, cliquevars) {
+        if self.fix_others_if_one_is_set(state, globaldom, cliquevars) {
             return !globaldom.infeasible();
         }
 
@@ -2673,7 +2677,7 @@ impl HighsCliqueTable {
 
                 *has_new_edge = true;
 
-                let iscover = self.process_new_edge(globaldom, cliquevars[i], cliquevars[j]);
+                let iscover = self.process_new_edge(state, globaldom, cliquevars[i], cliquevars[j]);
                 if globaldom.infeasible() {
                     return false;
                 }
@@ -2740,11 +2744,11 @@ impl HighsCliqueTable {
                         if k == i || k == j {
                             continue;
                         }
-                        if !self.fix_col(globaldom, cliquevars[k], false) {
+                        if !self.fix_col(state, globaldom, cliquevars[k], false) {
                             return false;
                         }
                     }
-                    self.process_infeasible_vertices(globaldom);
+                    self.process_infeasible_vertices(state, globaldom);
                     return true;
                 }
             }

@@ -1,4 +1,6 @@
 //! Port of the C++ in `lp_data`: see rust/PORTING.md.
+#![forbid(unsafe_code)]
+
 pub mod h_const;
 pub mod h_struct;
 pub mod highs;

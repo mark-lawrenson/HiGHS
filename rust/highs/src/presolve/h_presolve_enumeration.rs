@@ -29,6 +29,7 @@ impl HPresolve<'_> {
         // modify the row matrix or replace the domain until finalisation.
         let solver = self.input.solver();
         let data = unsafe { &mut *solver.mipdata_ };
+        let state = data.implications.state(data.upper_limit, data.parallel_lock_active());
         let domain = &mut data.domains[0];
         let table = &mut data.cliquetable;
         let binary_row = |row: HighsInt, dom: &HighsDomain| {
@@ -128,10 +129,10 @@ impl HPresolve<'_> {
                 if !domain.infeasible() {
                     if let Some(&col) = vars.iter().find(|&&j| !domain.is_fixed(j)) {
                         branches.push((domain.get_domain_change_stack().len(), domain.get_changed_cols().len()));
-                        domain.change_bound_col(kUpper, col, 0., Reason::branching());
+                        domain.change_bound_col(state.with_cliques(table), kUpper, col, 0., Reason::branching());
                         continue;
                     }
-                    domain.propagate();
+                    domain.propagate(state.with_cliques(table));
                     if !domain.infeasible() {
                         if count == 0 {
                             changed.extend_from_slice(domain.get_changed_cols());
@@ -164,10 +165,10 @@ impl HPresolve<'_> {
                 }
                 while let Some(&(pos, len)) = branches.last() {
                     let chg = domain.get_domain_change_stack()[pos];
-                    domain.backtrack();
+                    domain.backtrack(data.upper_limit);
                     domain.clear_changed_cols_from(len);
                     if chg.boundtype == kUpper {
-                        domain.change_bound_col(kLower, chg.column, 1., Reason::branching());
+                        domain.change_bound_col(state.with_cliques(table), kLower, chg.column, 1., Reason::branching());
                         continue 'search;
                     }
                     branches.pop();
@@ -196,13 +197,13 @@ impl HPresolve<'_> {
                 let c = col as usize;
                 let (lo, hi) = worst[c];
                 if lo > domain.col_lower_[c] {
-                    domain.change_bound_col(kLower, col, lo, Reason::unspecified());
+                    domain.change_bound_col(state.with_cliques(table), kLower, col, lo, Reason::unspecified());
                     if domain.infeasible() {
                         return Result::kPrimalInfeasible;
                     }
                 }
                 if hi < domain.col_upper_[c] {
-                    domain.change_bound_col(kUpper, col, hi, Reason::unspecified());
+                    domain.change_bound_col(state.with_cliques(table), kUpper, col, hi, Reason::unspecified());
                     if domain.infeasible() {
                         return Result::kPrimalInfeasible;
                     }

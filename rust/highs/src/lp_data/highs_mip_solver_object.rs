@@ -1,37 +1,31 @@
 //! Port of `highs/lp_data/HighsMipSolverObject.h`.
-//!
-//! As HighsLpSolverObject: the C++ references are raw pointers to members
-//! of the Highs that builds the object on the stack for one solve.
 use crate::lp_data::h_const::HighsModelStatus;
 use crate::lp_data::h_struct::{HighsObjectiveSolution, HighsProfiling, HighsSolution};
 use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_info::HighsInfo;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
-use crate::util::highs_timer::HighsTimer;
 
-pub struct HighsMipSolverObject {
-    pub lp_: *mut HighsLp,
-    pub solution_: *mut HighsSolution,
-    pub saved_objective_and_solution_: *mut Vec<HighsObjectiveSolution>,
-    pub highs_info_: *mut HighsInfo,
-    pub callback_: *mut HighsCallback,
-    pub options_: *mut HighsOptions,
-    pub timer_: *mut HighsTimer,
-    pub profiling_: *mut HighsProfiling,
+pub struct HighsMipSolverObject<'a> {
+    pub lp_: &'a HighsLp,
+    pub solution_: &'a mut HighsSolution,
+    pub saved_objective_and_solution_: &'a mut Vec<HighsObjectiveSolution>,
+    pub highs_info_: &'a mut HighsInfo,
+    pub callback_: &'a mut HighsCallback,
+    pub options_: &'a mut HighsOptions,
+    pub profiling_: &'a mut HighsProfiling,
     pub model_status_: HighsModelStatus,
 }
 
-impl HighsMipSolverObject {
-    #[allow(clippy::too_many_arguments)]
+impl<'a> HighsMipSolverObject<'a> {
     pub fn new(
-        lp: &mut HighsLp,
-        solution: &mut HighsSolution,
-        saved_objective_and_solution: &mut Vec<HighsObjectiveSolution>,
-        highs_info: &mut HighsInfo,
-        callback: &mut HighsCallback,
-        options: &mut HighsOptions,
-        timer: &mut HighsTimer,
+        lp: &'a HighsLp,
+        solution: &'a mut HighsSolution,
+        saved_objective_and_solution: &'a mut Vec<HighsObjectiveSolution>,
+        highs_info: &'a mut HighsInfo,
+        callback: &'a mut HighsCallback,
+        options: &'a mut HighsOptions,
+        profiling: &'a mut HighsProfiling,
     ) -> Self {
         HighsMipSolverObject {
             lp_: lp,
@@ -40,14 +34,8 @@ impl HighsMipSolverObject {
             highs_info_: highs_info,
             callback_: callback,
             options_: options,
-            timer_: timer,
-            profiling_: std::ptr::null_mut(),
+            profiling_: profiling,
             model_status_: HighsModelStatus::kNotset,
         }
-    }
-
-    pub fn set_profiling(&mut self, profiling: *mut HighsProfiling) {
-        assert!(!profiling.is_null());
-        self.profiling_ = profiling;
     }
 }

@@ -86,9 +86,8 @@ impl HighsRedcostFixing {
         let mipdata = unsafe { &mut *mipsolver.mipdata_ptr() };
         let lower_bound = mipdata.lower_bound;
         let upper_limit = mipdata.upper_limit;
-        let domain: *mut HighsDomain = mipdata.get_domain_mut();
-        // SAFETY: see above.
-        let domain = unsafe { &mut *domain };
+        let ctx = mipdata.implications.state(upper_limit, mipdata.parallel_lock_active()).with_cliques(&mipdata.cliquetable);
+        let domain = &mut mipdata.domains[0];
 
         for &col in &mipdata.integral_cols {
             let c = col as usize;
@@ -99,7 +98,7 @@ impl HighsRedcostFixing {
             for (_, vals) in self.lurking_col_lower[c].range(OrdF64(upper_limit)..) {
                 for &v in vals {
                     if (v as f64) > domain.col_lower_[c] {
-                        domain.change_bound_col(HighsBoundType::kLower, col, v as f64, Reason::unspecified());
+                        domain.change_bound_col(ctx, HighsBoundType::kLower, col, v as f64, Reason::unspecified());
                         if domain.infeasible() {
                             return;
                         }
@@ -110,7 +109,7 @@ impl HighsRedcostFixing {
             for (_, vals) in self.lurking_col_upper[c].range(OrdF64(upper_limit)..) {
                 for &v in vals {
                     if (v as f64) < domain.col_upper_[c] {
-                        domain.change_bound_col(HighsBoundType::kUpper, col, v as f64, Reason::unspecified());
+                        domain.change_bound_col(ctx, HighsBoundType::kUpper, col, v as f64, Reason::unspecified());
                         if domain.infeasible() {
                             return;
                         }
@@ -119,7 +118,7 @@ impl HighsRedcostFixing {
             }
         }
 
-        domain.propagate();
+        domain.propagate(ctx);
     }
 
     pub fn propagate_red_cost(
@@ -161,7 +160,7 @@ impl HighsRedcostFixing {
                 if globaldom.is_binary(col) {
                     bound_changes.push(HighsDomainChange { boundval: newub, column: col, boundtype: HighsBoundType::kUpper });
                 } else {
-                    localdomain.change_bound_col(HighsBoundType::kUpper, col, newub, Reason::unspecified());
+                    localdomain.change_bound_col(mipdata.propagation(), HighsBoundType::kUpper, col, newub, Reason::unspecified());
                     if localdomain.infeasible() {
                         return;
                     }
@@ -178,7 +177,7 @@ impl HighsRedcostFixing {
                 if globaldom.is_binary(col) {
                     bound_changes.push(HighsDomainChange { boundval: newlb, column: col, boundtype: HighsBoundType::kLower });
                 } else {
-                    localdomain.change_bound_col(HighsBoundType::kLower, col, newlb, Reason::unspecified());
+                    localdomain.change_bound_col(mipdata.propagation(), HighsBoundType::kLower, col, newlb, Reason::unspecified());
                     if localdomain.infeasible() {
                         return;
                     }
@@ -197,12 +196,12 @@ impl HighsRedcostFixing {
                     if localdomain.is_active(domchg) {
                         continue;
                     }
-                    localdomain.conflict_analyze_reconvergence(domchg, &inds, &vals, rhs, conflictpool, globaldom, pseudocost);
+                    localdomain.conflict_analyze_reconvergence(mipdata.conflict_inputs(), domchg, &inds, &vals, rhs, conflictpool, globaldom, pseudocost);
                 }
                 let added_constraints = conflictpool.get_num_conflicts() != old_num_conflicts;
 
                 if added_constraints {
-                    localdomain.propagate();
+                    localdomain.propagate(mipdata.propagation());
                     if localdomain.infeasible() {
                         return;
                     }
@@ -212,26 +211,26 @@ impl HighsRedcostFixing {
 
                 if !bound_changes.is_empty() {
                     for domchg in &bound_changes {
-                        localdomain.change_bound(*domchg, Reason::unspecified());
+                        localdomain.change_bound(mipdata.propagation(), *domchg, Reason::unspecified());
                         if localdomain.infeasible() {
                             break;
                         }
                     }
 
                     if !localdomain.infeasible() {
-                        localdomain.propagate();
+                        localdomain.propagate(mipdata.propagation());
                     }
                 }
             } else {
                 for domchg in &bound_changes {
-                    localdomain.change_bound(*domchg, Reason::unspecified());
+                    localdomain.change_bound(mipdata.propagation(), *domchg, Reason::unspecified());
                     if localdomain.infeasible() {
                         break;
                     }
                 }
 
                 if !localdomain.infeasible() {
-                    localdomain.propagate();
+                    localdomain.propagate(mipdata.propagation());
                 }
             }
         }
@@ -403,4 +402,3 @@ fn min_f(a: f64, b: f64) -> f64 {
 fn max_f(a: f64, b: f64) -> f64 {
     if a < b { b } else { a }
 }
-

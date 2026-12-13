@@ -48,14 +48,14 @@ fn max_f(a: f64, b: f64) -> f64 {
 /// Fixes `col` to `val` in `localdom` and propagates; on infeasibility runs
 /// conflict analysis and returns false (the repeated block of the C++).
 fn fix_and_propagate(localdom: &mut HighsDomain, worker: &mut HighsMipWorker, col: HighsInt, val: f64) -> bool {
-    localdom.fix_col(col, val, Reason::branching());
+    localdom.fix_col(worker.get_mip_solver().mipdata().propagation(), col, val, Reason::branching());
     if localdom.infeasible() {
-        localdom.conflict_analysis(worker.get_conflict_pool(), worker.get_global_domain(), worker.get_pseudocost());
+        localdom.conflict_analysis(worker.get_mip_solver().mipdata().conflict_inputs(), worker.get_conflict_pool(), worker.get_global_domain(), worker.get_pseudocost());
         return false;
     }
-    localdom.propagate();
+    localdom.propagate(worker.get_mip_solver().mipdata().propagation());
     if localdom.infeasible() {
-        localdom.conflict_analysis(worker.get_conflict_pool(), worker.get_global_domain(), worker.get_pseudocost());
+        localdom.conflict_analysis(worker.get_mip_solver().mipdata().conflict_inputs(), worker.get_conflict_pool(), worker.get_global_domain(), worker.get_pseudocost());
         return false;
     }
     true
@@ -196,9 +196,9 @@ const kDepthFirstNodeLimit: i64 = 1000;
 /// Propagates `localdom` after a branching; on infeasibility runs conflict
 /// analysis and returns false.
 fn propagate_or_conflict(localdom: &mut HighsDomain, worker: &mut HighsMipWorker) -> bool {
-    localdom.propagate();
+    localdom.propagate(worker.get_mip_solver().mipdata().propagation());
     if localdom.infeasible() {
-        localdom.conflict_analysis(worker.get_conflict_pool(), worker.get_global_domain(), worker.get_pseudocost());
+        localdom.conflict_analysis(worker.get_mip_solver().mipdata().conflict_inputs(), worker.get_conflict_pool(), worker.get_global_domain(), worker.get_pseudocost());
         return false;
     }
     true
@@ -560,7 +560,7 @@ impl HighsPrimalHeuristics {
         }
         pdqsort_by(&mut lurking_bounds, |a, b| a.0 > b.0);
 
-        let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain());
+        let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain(), worker.get_mip_solver().mipdata().locked_pools());
 
         let mut neighbourhood = HeuristicNeighbourhood::new(mipsolver, &*localdom);
 
@@ -577,12 +577,13 @@ impl HighsPrimalHeuristics {
             if localdom.is_active(&domchg.1) {
                 continue;
             }
-            localdom.change_bound(domchg.1, Reason::branching());
+            localdom.change_bound(worker.get_mip_solver().mipdata().propagation(), domchg.1, Reason::branching());
 
             loop {
-                localdom.propagate();
+                localdom.propagate(worker.get_mip_solver().mipdata().propagation());
                 if localdom.infeasible() {
                     localdom.conflict_analysis(
+                        worker.get_mip_solver().mipdata().conflict_inputs(),
                         worker.get_conflict_pool(),
                         worker.get_global_domain(),
                         worker.get_pseudocost(),
@@ -596,7 +597,7 @@ impl HighsPrimalHeuristics {
                         data.update_lower_bound(newlb, true, true);
                     }
 
-                    localdom.backtrack();
+                    localdom.backtrack(worker.get_mip_solver().mipdata().upper_limit);
                     if localdom.get_branch_depth() == 0 {
                         break;
                     }
@@ -1124,6 +1125,7 @@ impl HighsPrimalHeuristics {
                     heur.branch_upwards(fracint.0, fixval, fracint.1);
                     if localdom!().infeasible() {
                         localdom!().conflict_analysis(
+                            worker.get_mip_solver().mipdata().conflict_inputs(),
                             worker.get_conflict_pool(),
                             worker.get_global_domain(),
                             worker.get_pseudocost(),
@@ -1139,6 +1141,7 @@ impl HighsPrimalHeuristics {
                     heur.branch_downwards(fracint.0, fixval, fracint.1);
                     if localdom!().infeasible() {
                         localdom!().conflict_analysis(
+                            worker.get_mip_solver().mipdata().conflict_inputs(),
                             worker.get_conflict_pool(),
                             worker.get_global_domain(),
                             worker.get_pseudocost(),
@@ -1260,7 +1263,7 @@ impl HighsPrimalHeuristics {
 
             let mut referencepoint: Vec<HighsInt> = Vec::with_capacity(mipdata.integer_cols.len());
 
-            let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain());
+            let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain(), worker.get_mip_solver().mipdata().locked_pools());
             for &i in &mipdata.integer_cols {
                 debug_assert!(mipsolver.is_col_integer(i));
                 let iu = i as usize;
@@ -1382,7 +1385,7 @@ impl HighsPrimalHeuristics {
     pub fn try_rounded_point(&mut self, worker: &mut HighsMipWorker, point: &[f64], solution_source: i32) -> bool {
         let mipsolver = self.mipsolver();
         let feastol = mipsolver.mipdata().feastol;
-        let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain());
+        let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain(), worker.get_mip_solver().mipdata().locked_pools());
         let mut integer_feasible = true;
 
         let numintcols = self.intcols.len();
@@ -1506,7 +1509,7 @@ impl HighsPrimalHeuristics {
         let mipdata = mipsolver.mipdata();
         let feastol = mipdata.feastol;
 
-        let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain());
+        let mut localdom = HighsDomain::clone_boxed(worker.get_global_domain(), worker.get_mip_solver().mipdata().locked_pools());
         let use_worker_randgen = mipdata.parallel_lock_active();
 
         for k in 0..self.intcols.len() {
