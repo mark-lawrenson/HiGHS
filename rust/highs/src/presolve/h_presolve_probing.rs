@@ -6,10 +6,9 @@ use crate::lp_data::h_const::*;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_random::HighsRandom;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn compute_probing_score(&self, col: HighsInt) -> (i64, HighsInt) {
-        // SAFETY: used only between preparation and finalisation of a MIP probe.
-        let table = unsafe { &(*(*self.mipsolver).mipdata_).cliquetable };
+        let table = &self.input.solver().mipdata().cliquetable;
         let up = table.get_num_implications_val(col, true);
         let down = table.get_num_implications_val(col, false);
         (
@@ -19,20 +18,13 @@ impl HPresolve {
     }
 
     pub(super) fn run_probing(&mut self, stack: &mut HighsPostsolveStack, enumerate: bool) -> Result {
-        // SAFETY: the solver retains its table across shrink. Restore its flag
-        // even on early exit for a limit or an infeasible domain.
-        let data = unsafe { (*self.mipsolver).mipdata_ };
-        unsafe {
-            (*data).cliquetable.set_in_presolve_probing_flag(true);
-        }
+        self.input.solver_mut().mipdata_mut().cliquetable.set_in_presolve_probing_flag(true);
         let result = if enumerate {
             self.enumerate_solutions(stack)
         } else {
             self.probe_binaries(stack)
         };
-        unsafe {
-            (*data).cliquetable.set_in_presolve_probing_flag(false);
-        }
+        self.input.solver_mut().mipdata_mut().cliquetable.set_in_presolve_probing_flag(false);
         result
     }
 
@@ -42,12 +34,12 @@ impl HPresolve {
         let mut first = false;
         checked!(self.prepare_probing(stack, &mut first));
         let options = self.options;
-        // SAFETY: solver data remains live and probing does not shrink again.
-        let solver = unsafe { &*self.mipsolver };
-        let data = unsafe { &mut *solver.mipdata_ };
-        let domain = &mut data.domains[0];
+        let solver = self.input.solver();
+        let submip = solver.submip;
+        let data = solver.mipdata();
+        let domain = data.get_domain();
         let table = &data.cliquetable;
-        let impls = &mut data.implications;
+        let impls = &data.implications;
         let mut binaries = Vec::new();
         if !table.is_full() {
             let mut random = HighsRandom::new(options.random_seed as u32);
@@ -75,14 +67,17 @@ impl HPresolve {
         let implications = impls.get_num_implications();
         let mut deleted = (impls.substitutions.len() + table.get_substitutions().len()) as HighsInt;
         let nz = (self.a_value.len() - self.freeslots.len()) as i64;
-        let mut budget = table.num_neighbourhood_queries + (10 * nz).max(if solver.submip { 0 } else { 100000 });
+        let mut budget = table.num_neighbourhood_queries + (10 * nz).max(if submip { 0 } else { 100000 });
         let mut fail = 0;
-        let dual = self.allow_rule_[kPresolveRuleDualFixProbing as usize] && !solver.submip;
+        let dual = self.allow_rule_[kPresolveRuleDualFixProbing as usize] && !submip;
         if dual {
-            domain.get_dual_fix_probing_propagation().recompute_locks();
+            let domain = self.input.solver_mut().mipdata_mut().get_domain_mut();
+            domain.recompute_locks();
         }
         for (_, _, _, col) in binaries {
-            if table.get_substitution(col).is_some() || !domain.is_binary(col) {
+            let data = self.input.solver().mipdata();
+            let table = &data.cliquetable;
+            if table.get_substitution(col).is_some() || !data.get_domain().is_binary(col) {
                 continue;
             }
             checked!(self.check_time_limit());
@@ -93,7 +88,7 @@ impl HPresolve {
             if self.probing_early_abort
                 || table.is_full()
                 || i64::from(table.num_cliques() - cliques) > limit
-                || i64::from(impls.get_num_implications() - implications) > limit
+                || i64::from(data.implications.get_num_implications() - implications) > limit
                 || table.num_neighbourhood_queries > budget
                 || self.probing_contingent < self.num_probed
             {
@@ -101,25 +96,28 @@ impl HPresolve {
             }
             let mut changes = 0;
             let before = table.num_cliques();
-            domain.set_dual_fix_probing_active(dual);
-            let probed = impls.run_probing(col, &mut changes);
+            let data = self.input.solver_mut().mipdata_mut();
+            data.get_domain_mut().set_dual_fix_probing_active(dual);
+            let probed = data.implications.run_probing(col, &mut changes);
+            let domain = &mut data.domains[0];
             domain.set_dual_fix_probing_active(false);
             if !probed {
                 continue;
             }
             self.probing_contingent += i64::from(changes);
+            let table = &data.cliquetable;
             let added = i64::from((table.num_cliques() - before).max(0));
             self.probing_num_del_col += count_fixed(domain);
             let new_deleted = self.probing_num_del_col - start
-                + (impls.substitutions.len() + table.get_substitutions().len()) as HighsInt;
+                + (data.implications.substitutions.len() + table.get_substitutions().len()) as HighsInt;
             if new_deleted > deleted {
                 self.probing_contingent += i64::from(deleted);
-                if !solver.submip {
+                if !submip {
                     budget += 100 * i64::from(new_deleted + start) + 1000 * added;
                 }
                 deleted = new_deleted;
                 fail = 0;
-            } else if solver.submip || added == 0 {
+            } else if submip || added == 0 {
                 budget -= if tight { 250 } else { 100 } * fail;
                 fail += 1;
             } else {

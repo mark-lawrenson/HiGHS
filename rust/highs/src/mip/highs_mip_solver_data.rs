@@ -5,7 +5,7 @@
 //! pointers into them (a domain's propagation objects into the pools, a
 //! worker into all of them), so an element must not move when one is added.
 use crate::lp_data::h_const::{kHighsInf, HighsModelStatus, HighsPresolveStatus};
-use crate::lp_data::h_struct::{HighsBasis, HighsProfiling, HighsProfilingRecord};
+use crate::lp_data::h_struct::{HighsBasis, HighsProfiling};
 use crate::lp_data::highs_callback::ExternalMipSolutionQueryOrigin;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::h_struct::HighsSolution;
@@ -26,7 +26,7 @@ use crate::lp_data::h_const::{kCallbackMipImprovingSolution, kCallbackMipLogging
 use crate::lp_data::h_struct::HighsObjectiveSolution;
 use crate::lp_data::h_const::kCallbackMipInterrupt;
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
-use crate::mip::highs_separation::HighsSeparation;
+use crate::mip::highs_separation::{HighsSeparation, SeparationRound};
 use crate::parallel::highs_parallel::TaskGroup;
 use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
 use crate::presolve::highs_symmetry::{HighsSymmetries, HighsSymmetryDetection, StabilizerOrbits};
@@ -98,7 +98,7 @@ struct AnalyticCenter {
     status: HighsModelStatus,
     point: Vec<f64>,
     thread: usize,
-    profile: HighsProfilingRecord,
+    profile: HighsProfiling,
 }
 
 pub struct HighsMipSolverData {
@@ -494,18 +494,11 @@ impl HighsMipSolverData {
     fn start_analytic_center_computation(&self, task_group: &TaskGroup) -> mpsc::Receiver<AnalyticCenter> {
         let ms = self.mipsolver();
         let mut lpmodel = ms.model().clone();
-        let mut timer = ms.timer_.clone();
-        let (sub_solver, mip, multi_threaded, submip) = ms.profiling()
-            .map(|p| (p.sub_solver_, p.mip_, p.multi_threaded, p.submip.clone()))
-            .unwrap_or_default();
+        let mut profile = ms.profiling().expect("MIP profile").for_worker(ms.submip);
         let (send, result) = mpsc::channel();
         task_group.spawn(move || {
-            let thread = if multi_threaded { crate::parallel::highs_parallel::thread_num() as usize } else { 0 };
-            let mut profiling = HighsProfiling { multi_threaded: false, ..HighsProfiling::default() };
-            profiling.initialize(&mut timer, sub_solver, mip);
-            profiling.set_sub_mip(submip.get(thread).copied().unwrap_or(0) != 0);
+            let thread = crate::parallel::highs_parallel::thread_num() as usize;
             let mut ipm = Highs::new();
-            ipm.set_profiling(&mut profiling);
             ipm.set_option_value("output_flag", false);
             // Don't use presolve - because this can lead to postsolve putting
             // integer variables onto bounds. This is not just a "less good"
@@ -523,9 +516,9 @@ impl HighsMipSolverData {
             lpmodel.integrality_.clear();
             ipm.pass_model(lpmodel);
             let profiling_clock = if use_hipo { kSubSolverHipoAc } else { kSubSolverIpxAc };
-            profiling.start(profiling_clock, false);
-            ipm.optimize_lp();
-            profiling.stop(profiling_clock);
+            profile.start(profiling_clock, false);
+            ipm.optimize_lp_with_profile(&mut profile);
+            profile.stop(profiling_clock);
             // The model status only indicates that the LP is solved, which is
             // true for any feasible point since the costs are zero. Fixing
             // variables in finishAnalyticCenterComputation requires the point to
@@ -537,7 +530,6 @@ impl HighsMipSolverData {
             };
             let point = ipm.get_solution().col_value.clone();
             drop(ipm);
-            let profile = std::mem::take(profiling.get_highs_profiling_record(crate::lp_data::h_const::kChooseRecord));
             let _ = send.send(AnalyticCenter { status, point, thread, profile });
         });
         result
@@ -555,18 +547,8 @@ impl HighsMipSolverData {
             );
         }
         task_group.sync();
-        let centre = result.recv().expect("analytic centre task completed");
-        if let Some(p) = ms.profiling() {
-            let record = if p.submip[centre.thread] != 0 {
-                &mut p.submip_record[centre.thread]
-            } else {
-                &mut p.record[centre.thread]
-            };
-            for (clock, calls) in centre.profile.num_call.into_iter().enumerate() {
-                record.num_call[clock] += calls;
-                record.run_time[clock] += centre.profile.run_time[clock];
-            }
-        }
+        let mut centre = result.recv().expect("analytic centre task completed");
+        ms.profiling().expect("MIP profile").merge_worker(&mut centre.profile, centre.thread);
         if centre.point.len() == ms.num_col() as usize {
             self.analytic_center_status = centre.status;
             self.analytic_center = centre.point;
@@ -997,12 +979,16 @@ impl HighsMipSolverData {
         ms.timer_.start(ms.timer_.presolve_clock);
         // Even with reductions off, HPresolve returns restart cuts to the pool
         // before perform_restart removes their postsolve indices.
+        let mut stack = std::mem::take(&mut self.post_solve_stack);
         let mut presolve = HPresolve::default();
         presolve.set_input_mip(ms, presolve_reduction_limit);
-        ms.modelstatus_ = presolve.run(&mut self.post_solve_stack);
+        let status = presolve.run(&mut stack);
+        let failed = presolve.failed();
         self.presolve_status = presolve.get_presolve_status();
+        self.post_solve_stack = stack;
+        ms.modelstatus_ = status;
         ms.timer_.stop(ms.timer_.presolve_clock);
-        if !presolve.failed() && ms.options().presolve != kHighsOffString && self.num_restarts == 0 {
+        if !failed && ms.options().presolve != kHighsOffString && self.num_restarts == 0 {
             report_presolve_reductions(&ms.options().log_options, self.presolve_status, ms.orig_model(), ms.model());
         }
     }
@@ -1638,7 +1624,7 @@ impl HighsMipSolverData {
                 let time_available = dmax(opts.time_limit - ms.timer_.read(0), 0.1);
                 // Highs instantiation
                 let mut tmp_solver = Highs::new();
-                tmp_solver.set_profiling(ms.profiling_);
+                let profile = ms.profiling().expect("MIP profile");
                 tmp_solver.set_option_value("output_flag", false);
                 tmp_solver.set_option_value("time_limit", time_available);
                 // Set primal feasibility tolerance for LP solves according to
@@ -1654,10 +1640,10 @@ impl HighsMipSolverData {
                 // Until a good decision can be made on whether to use simplex,
                 // HiPO or IPX to solve an LP without a basis, use simplex
                 tmp_solver.set_option_value("solver", kSimplexString);
-                tmp_solver.optimize_lp();
+                tmp_solver.optimize_lp_with_profile(profile);
                 if use_presolve && *tmp_solver.get_model_status() == HighsModelStatus::kSolveError {
                     tmp_solver.set_option_value("presolve", kHighsOffString);
-                    tmp_solver.optimize_lp();
+                    tmp_solver.optimize_lp_with_profile(profile);
                 }
                 self.total_repair_lp_iterations += tmp_solver.get_info().simplex_iteration_count as i64;
                 if tmp_solver.get_info().primal_solution_status == kSolutionStatusFeasible {
@@ -2026,7 +2012,10 @@ impl HighsMipSolverData {
 
     pub fn root_separation_round(&mut self, worker: &mut HighsMipWorker, sepa: &mut HighsSeparation, ncuts: &mut HighsInt, status: &mut LpStatus) -> bool {
         let before = self.get_lp().get_num_lp_iterations();
-        *ncuts = sepa.separation_round(self.get_domain_mut(), status);
+        // SAFETY: the solver owns this data for the duration of the solve.
+        let ms = unsafe { &mut *self.mipsolver };
+        *ncuts = SeparationRound::new(ms, self, 0, worker.upper_limit, true)
+            .separation_round(sepa, None, &mut worker.randgen, &mut worker.sepa_stats, status);
         let iters = self.get_lp().get_num_lp_iterations() - before;
         self.avgrootlpiters = self.get_lp().get_avg_solve_iters();
         self.total_lp_iterations += iters;
@@ -2035,8 +2024,6 @@ impl HighsMipSolverData {
         *status = self.evaluate_root_lp(worker);
         if *status == LpStatus::kInfeasible { return true; }
 
-        // SAFETY: the solver owns this data for the duration of the solve.
-        let ms = unsafe { &mut *self.mipsolver };
         if ms.submip || self.incumbent.is_empty() {
             let solvals = &self.lps[0].get_solution().col_value;
             self.heuristics.randomized_rounding(worker, solvals);
@@ -2233,8 +2220,7 @@ impl HighsMipSolverData {
             let mut stall = 0;
             let mut smoothprogress = 0.0;
             let mut rounds = 0;
-            let mut sepa = HighsSeparation::new(worker);
-            sepa.set_lp_relaxation(self.get_lp_mut());
+            let mut sepa = HighsSeparation::new(ms);
             while HighsLpRelaxation::scaled_optimal(status) && !self.get_lp().get_fractional_integers().is_empty() && stall < 3 {
                 self.print_display_line(kSolutionSourceNone);
                 if self.check_limits(0) { return; }
@@ -3024,7 +3010,7 @@ fn abandoned_root_does_not_publish_its_centre() {
     let mut profiling = HighsProfiling::default();
     let mut solver = Box::new(HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &solution, false, 0));
     solver.timer_.start(0);
-    profiling.initialize(&mut solver.timer_, true, false);
+    profiling.initialize(true, false);
     solver.set_profiling(&mut profiling);
     let mut data = HighsMipSolverData::new(&mut *solver);
     {

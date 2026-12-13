@@ -6,17 +6,17 @@ pub fn solve_lp_ipx(
     use super::ipx::{ipx_internal::Parameters, ipx_status::*, lp_solver::LpSolver};
     use crate::io::highs_io::{highs_log_user, kHighsLogDevLevelInfo, kHighsLogDevLevelVerbose};
     use crate::lp_data::{h_const::*, highs_solution::*, highs_status::HighsStatus::*};
-    let options = s.options();
-    let lp = s.lp();
-    let basis = s.basis();
-    let solution = s.solution();
+    let options = &*s.options_;
+    let lp = &*s.lp_;
+    let basis = &mut *s.basis_;
+    let solution = &mut *s.solution_;
     basis.valid = false;
     solution.value_valid = false;
     solution.dual_valid = false;
-    reset_model_status_and_highs_info(s);
-    let info = s.highs_info();
+    let info = &mut *s.highs_info_;
+    reset_model_status_and_highs_info_parts(&mut s.model_status_, info);
     let mut lps = LpSolver::new();
-    lps.set_timer_offset(s.timer().read(0));
+    lps.set_timer_offset(s.timer_.read(0));
     let mut p = Parameters::default();
     p.display = (options.output_flag && options.log_to_console) as i32;
     p.debug = match options.log_dev_level {
@@ -358,20 +358,17 @@ mod hipo {
     use crate::util::highs_timer::HighsTimer;
 
     pub fn solve_lp_hipo(s: &mut HighsLpSolverObject) -> HighsStatus {
-        // SAFETY: Highs owns the distinct solver-object members for this solve.
-        unsafe {
-            solve_hipo(
-                &*s.options_,
-                &*s.timer_,
-                &*s.lp_,
-                &HighsHessian::default(),
-                &mut *s.basis_,
-                &mut *s.solution_,
-                &mut s.model_status_,
-                &mut *s.highs_info_,
-                &mut *s.callback_,
-            )
-        }
+        solve_hipo(
+            s.options_,
+            s.timer_,
+            s.lp_,
+            &HighsHessian::default(),
+            s.basis_,
+            s.solution_,
+            &mut s.model_status_,
+            s.highs_info_,
+            s.callback_,
+        )
     }
     pub fn solve_qp_hipo(s: &mut HighsQpSolverObject) -> HighsStatus {
         solve_hipo(

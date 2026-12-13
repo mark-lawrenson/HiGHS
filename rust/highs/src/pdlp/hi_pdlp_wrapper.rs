@@ -8,15 +8,14 @@ use crate::lp_data::{
 
 pub fn solve_lp_hi_pdlp(s: &mut HighsLpSolverObject) -> HighsStatus {
     reset_model_status_and_highs_info(s);
-    let mut solver = PDLPSolver::preprocess_lp(s.lp(), s.options());
-    // SAFETY: the calling Highs owns the callback for this solve.
-    let status = solver.solve(s.options(), s.timer(), unsafe { &mut *s.callback_ });
-    let Some(sol) = solver.postprocess(s.lp()) else {
+    let mut solver = PDLPSolver::preprocess_lp(s.lp_, s.options_);
+    let status = solver.solve(s.options_, s.timer_, s.callback_);
+    let Some(sol) = solver.postprocess(s.lp_) else {
         return HighsStatus::kError;
     };
-    s.highs_info().pdlp_iteration_count = solver.iter;
+    s.highs_info_.pdlp_iteration_count = solver.iter;
     s.model_status_ = status;
-    *s.solution() = sol;
-    s.basis().valid = false;
+    *s.solution_ = sol;
+    s.basis_.valid = false;
     HighsStatus::kOk
 }

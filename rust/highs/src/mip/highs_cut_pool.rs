@@ -312,15 +312,14 @@ impl HighsCutPool {
         self.num_lps_[cut as usize].fetch_add(n as i16, Ordering::Relaxed);
     }
 
-    /// `separate(sol, domprop, cutset, feastol, cutpools, thread_safe = false)`.
-    /// `cutpools` is read only for the pools other than this one.
+    /// The global pass also checks cuts selected by this worker's first pass.
     pub fn separate(
         &mut self,
         sol: &[f64],
         domprop: &HighsDomain,
         cutset: &mut HighsCutSet,
         feastol: f64,
-        cutpools: &[Box<HighsCutPool>],
+        worker_pool: Option<&HighsCutPool>,
         thread_safe: bool,
     ) {
         if !thread_safe {
@@ -497,9 +496,13 @@ impl HighsCutPool {
                         discard = true;
                         break;
                     }
-                } else if self.get_parallelism_pool(p.1, cutset.cutindices[i], &cutpools[cutset.cutpools[i] as usize]) > maxpar {
-                    discard = true;
-                    break;
+                } else {
+                    let pool = worker_pool.expect("worker cuts precede global cuts");
+                    debug_assert_eq!(cutset.cutpools[i], pool.index_);
+                    if self.get_parallelism_pool(p.1, cutset.cutindices[i], pool) > maxpar {
+                        discard = true;
+                        break;
+                    }
                 }
             }
 

@@ -7,7 +7,7 @@ use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash::HighsHashHelpers;
 use crate::util::highs_int::HighsInt;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn aggregation_side(&self, r: usize, c: usize) -> Option<RowType> {
         let (lower, upper) = (self.impl_col_lower[c], self.impl_col_upper[c]);
         let lp = self.model();
@@ -42,7 +42,7 @@ impl HPresolve {
         };
         let mut lower_finite = lp.col_upper_[c] == kHighsInf || upper < lp.col_upper_[c] - margin;
         let mut upper_finite = lp.col_lower_[c] == -kHighsInf || lower > lp.col_lower_[c] + margin;
-        let mip_side = !self.mipsolver.is_null() && self.colsize[c] > 1 && (lo == -kHighsInf || hi == kHighsInf);
+        let mip_side = self.input.is_mip() && self.colsize[c] > 1 && (lo == -kHighsInf || hi == kHighsInf);
         let mut weak_upper = mip_side
             && self.col_upper_source[c] == r as HighsInt
             && upper <= lp.col_upper_[c] + self.primal_feastol
@@ -236,8 +236,7 @@ impl HPresolve {
             let eq = self.equations.remove(&(self.rowsize[i], i));
             self.unlink(p);
             let shift = HighsCDouble::from(factor) * rhs;
-            // SAFETY: only the external LP's sides change before updating the triplets.
-            let lp = unsafe { &mut *self.model };
+            let lp = self.input.model_mut();
             if lp.row_lower_[i] != -kHighsInf {
                 lp.row_lower_[i] = (lp.row_lower_[i] + shift).to_f64();
             }
@@ -256,8 +255,7 @@ impl HPresolve {
         if cost != 0.0 {
             let objscale = HighsCDouble::from(cost) * scale;
             let small = self.options.small_matrix_value;
-            // SAFETY: set_input keeps the LP live during presolve.
-            let lp = unsafe { &mut *self.model };
+            let lp = self.input.model_mut();
             lp.offset_ = (lp.offset_ - objscale * rhs).to_f64();
             for p in positions {
                 let price = &mut lp.col_cost_[self.a_col[p] as usize];

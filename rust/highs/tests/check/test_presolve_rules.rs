@@ -36,7 +36,7 @@ fn new_mip_solver(
     let mut mipsolver = Box::new(HighsMipSolver::new(callback, options, lp, solution, submip, submip_level));
     if let Some(profiling) = profiling {
         mipsolver.timer_.start(0);
-        profiling.initialize(&mut mipsolver.timer_, true, true);
+        profiling.initialize(true, true);
         mipsolver.set_profiling(profiling);
     }
     let mipdata = HighsMipSolverData::new(&mut *mipsolver);
@@ -187,12 +187,14 @@ fn implied_bound_aggregation(
 
     add_bounds(mipdata(&mut mipsolver));
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    let status = presolve.run(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let status = presolve.run(&mut stack);
     assert_eq!(status, HighsModelStatus::kNotset);
     drop(presolve);
+    mipdata(&mut mipsolver).post_solve_stack = stack;
 
     let postsolve_stack = &mipsolver.mipdata().post_solve_stack;
     let presolved = mipsolver.model();
@@ -704,11 +706,13 @@ fn run_mip_presolve(lp: &HighsLp, rule_test: Option<HighsInt>) -> (Highs, Box<Hi
     mipdata(&mut mipsolver).init();
     mipdata(&mut mipsolver).setup_domain_propagation();
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    let status = presolve.run(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let status = presolve.run(&mut stack);
     drop(presolve);
+    mipdata(&mut mipsolver).post_solve_stack = stack;
     (highs, mipsolver, status)
 }
 
@@ -846,11 +850,13 @@ fn normalise_clique_rows(lp: &HighsLp, num_reductions: Option<usize>) -> Box<Hig
     mipdata(&mut mipsolver).init();
     mipdata(&mut mipsolver).setup_domain_propagation();
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    let result = presolve.normalise_clique_rows(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let result = presolve.normalise_clique_rows(&mut stack);
     drop(presolve);
+    mipdata(&mut mipsolver).post_solve_stack = stack;
     mipsolver.timer_.stop(0);
     assert_eq!(result as i32, 0);
     if let Some(n) = num_reductions {
@@ -957,7 +963,7 @@ fn test_clique_no_delete_ranged_row() {
     let mipdata = mipdata(&mut mipsolver);
     // SAFETY: extractCliques takes the solver whose clique table it fills, as
     // the C++ does; mipsolver outlives the call.
-    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, true);
+    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, &mipdata.post_solve_stack, true);
     let domain = &mut mipdata.domains[0];
     mipdata.cliquetable.run_clique_merging(domain);
 
@@ -990,7 +996,7 @@ fn test_clique_implied_equality() {
     let mipsolver_ptr: *mut HighsMipSolver = &mut *mipsolver;
     let mipdata = mipdata(&mut mipsolver);
     // SAFETY: as in test_clique_no_delete_ranged_row.
-    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, true);
+    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, &mipdata.post_solve_stack, true);
 
     let domain = mipdata.get_domain_mut();
     domain.fix_col(0, 0.0, highs::mip::highs_domain::Reason::unspecified());
@@ -1170,9 +1176,9 @@ fn simple_probing_single_equation() {
         let mut solver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
         let mut presolve = HPresolve::default();
         // Stop after the first rule, before the empty binary column is optimized away.
+        let mut stack = std::mem::take(&mut mipdata(&mut solver).post_solve_stack);
         presolve.set_input_mip(&mut solver, 1);
-        let stack = &mut mipdata(&mut solver).post_solve_stack;
-        let status = presolve.run(stack);
+        let status = presolve.run(&mut stack);
         if coef != 4. {
             assert!(matches!(status, HighsModelStatus::kOptimal | HighsModelStatus::kNotset));
             assert!(stack.reductions.iter().all(|&(kind, _)| kind != ReductionType::kDoubletonEquation));
@@ -1290,10 +1296,11 @@ fn test_col_stuffing_clique_fixing() {
     add_clique(&mut mipsolver, &mut [CliqueVar::new(0, 1), CliqueVar::new(1, 0)]);
     mipdata(&mut mipsolver).cliques_extracted = true;
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    let status = presolve.run(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let status = presolve.run(&mut stack);
     assert_ne!(status, HighsModelStatus::kInfeasible);
 
     HighsTaskExecutor::shutdown(true);
@@ -1338,11 +1345,13 @@ fn test_transform_column_clique_table() {
     add_clique(&mut mipsolver, &mut [CliqueVar::new(0, 0), CliqueVar::new(1, 0)]);
     mipdata(&mut mipsolver).cliques_extracted = true;
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    presolve.presolve_test_transform_column(&mut mipdata(&mut mipsolver).post_solve_stack, 0, 2.0, 1.0);
+    presolve.presolve_test_transform_column(&mut stack, 0, 2.0, 1.0);
     drop(presolve);
+    mipdata(&mut mipsolver).post_solve_stack = stack;
     assert_eq!(mipsolver.model().col_lower_[1], 0.0);
 
     HighsTaskExecutor::shutdown(true);
@@ -1378,11 +1387,13 @@ fn test_transform_column_inherited_clique_table() {
     assert_eq!(mipdata(&mut mipsolver).cliquetable.num_cliques(), 1);
     assert!(!mipdata(&mut mipsolver).cliques_extracted);
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    presolve.presolve_test_transform_column(&mut mipdata(&mut mipsolver).post_solve_stack, 0, -1.0, 1.0);
+    presolve.presolve_test_transform_column(&mut stack, 0, -1.0, 1.0);
     drop(presolve);
+    mipdata(&mut mipsolver).post_solve_stack = stack;
     assert_eq!(mipdata(&mut mipsolver).cliquetable.num_cliques(), 0);
 
     HighsTaskExecutor::shutdown(true);
@@ -1438,11 +1449,13 @@ fn test_probing_inherited_clique_table() {
     assert!(!mipdata(&mut mipsolver).cliques_extracted);
     mipdata(&mut mipsolver).setup_domain_propagation();
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    let status = presolve.run(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let status = presolve.run(&mut stack);
     drop(presolve);
+    mipdata(&mut mipsolver).post_solve_stack = stack;
     assert_eq!(status, HighsModelStatus::kNotset);
 
     // x0 has been deleted, and no row of the reduced model contains it
@@ -1494,11 +1507,13 @@ fn test_substitute_zero_scale() {
 
     let mut mipsolver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    presolve.presolve_test_substitute(&mut mipdata(&mut mipsolver).post_solve_stack, 0, 1, 2.0, 0.0);
+    presolve.presolve_test_substitute(&mut stack, 0, 1, 2.0, 0.0);
     drop(presolve);
+    mipdata(&mut mipsolver).post_solve_stack = stack;
 
     // x0 is fixed and removed, x1 remains in row 0 only and x2 in row 1 only,
     // each with coefficient 1
@@ -1599,14 +1614,16 @@ fn test_enumeration_substitution_fixing() {
 
     let mut mipsolver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
     // enumeration presolve determines the unique feasible point, so the model
     // is reduced to empty, and postsolve must recover the unique feasible point
-    assert_eq!(presolve.run(&mut mipdata(&mut mipsolver).post_solve_stack), HighsModelStatus::kOptimal);
+    assert_eq!(presolve.run(&mut stack), HighsModelStatus::kOptimal);
     assert_eq!(presolve.get_presolve_status(), HighsPresolveStatus::kReducedToEmpty);
     drop(presolve);
+    mipdata(&mut mipsolver).post_solve_stack = stack;
     let mut sol = HighsSolution::default();
     sol.value_valid = true;
     mipdata(&mut mipsolver).post_solve_stack.undo_primal(&options, &mut sol, -1, false);
@@ -1665,10 +1682,11 @@ fn test_inherited_substitution_fixing() {
     mipsolver.set_mipdata(Some(mipdata_new));
     mipdata(&mut mipsolver).init();
 
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
-    let status = presolve.run(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let status = presolve.run(&mut stack);
     assert_ne!(status, HighsModelStatus::kInfeasible);
 
     HighsTaskExecutor::shutdown(true);

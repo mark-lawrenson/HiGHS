@@ -46,13 +46,13 @@ pub fn debug_highs_lp_solution(
     let hessian = crate::model::highs_hessian::HighsHessian::default();
     debug_highs_solution(
         message,
-        solver_object.options(),
-        solver_object.lp(),
+        solver_object.options_,
+        solver_object.lp_,
         &hessian,
-        solver_object.solution(),
-        solver_object.basis(),
+        solver_object.solution_,
+        solver_object.basis_,
         solver_object.model_status_,
-        solver_object.highs_info(),
+        solver_object.highs_info_,
         check_model_status_and_highs_info,
     )
 }

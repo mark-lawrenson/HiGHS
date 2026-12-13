@@ -4,17 +4,14 @@
 use crate::ext::pdqsort::pdqsort::pdqsort;
 use crate::lp_data::h_const::*;
 use crate::simplex::h_ekk::HEkk;
-use crate::simplex::highs_simplex_analysis::HighsSimplexAnalysis;
 use crate::simplex::simplex_timer::*;
 use crate::util::h_vector::HVector;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_type::HighsBool;
 use crate::util::std_algo;
 
+#[derive(Default)]
 pub struct HEkkDualRHS {
-    // SAFETY: HEkk owns the HEkkDual that owns this, and outlives both.
-    pub ekk_instance_: *mut HEkk,
-
     /// Limit for row to be in list with greatest primal infeasibilities
     pub workCutoff: f64,
     /// Number of rows in list with greatest primal infeasibilities
@@ -31,8 +28,6 @@ pub struct HEkkDualRHS {
     pub partNumCut: HighsInt,
     pub partSwitch: HighsInt,
     pub workPartition: Vec<HighsInt>,
-    // SAFETY: points at ekk_instance_.analysis_, set in setup().
-    pub analysis: *mut HighsSimplexAnalysis,
 }
 
 /// The primal infeasibility of a basic value, as the C++ computes it in five
@@ -49,47 +44,16 @@ fn primal_infeasibility_of(value: f64, lower: f64, upper: f64, Tp: f64, squared:
 }
 
 impl HEkkDualRHS {
-    pub fn new(simplex: *mut HEkk) -> Self {
-        HEkkDualRHS {
-            ekk_instance_: simplex,
-            workCutoff: 0.0,
-            workCount: 0,
-            workMark: Vec::new(),
-            workIndex: Vec::new(),
-            work_infeasibility: Vec::new(),
-            partNum: 0,
-            partNumRow: 0,
-            partNumCol: 0,
-            partNumCut: 0,
-            partSwitch: 0,
-            workPartition: Vec::new(),
-            analysis: std::ptr::null_mut(),
-        }
-    }
-
-    #[inline]
-    fn ekk<'a>(&self) -> &'a mut HEkk {
-        // SAFETY: see ekk_instance_.
-        unsafe { &mut *self.ekk_instance_ }
-    }
-
-    #[inline]
-    fn analysis<'a>(&self) -> &'a mut HighsSimplexAnalysis {
-        // SAFETY: see analysis.
-        unsafe { &mut *self.analysis }
-    }
-
-    pub fn setup(&mut self) {
-        let numRow = self.ekk().lp_.num_row_ as usize;
+    pub fn setup(&mut self, num_row: HighsInt) {
+        let numRow = num_row as usize;
         self.workMark.resize(numRow, Default::default());
         self.workIndex.resize(numRow, 0);
         self.work_infeasibility.resize(numRow, 0.0);
         self.partNum = 0;
         self.partSwitch = 0;
-        self.analysis = &mut self.ekk().analysis_;
     }
 
-    pub fn choose_normal(&mut self, chIndex: &mut HighsInt) {
+    pub fn choose_normal(&mut self, ekk: &mut HEkk, chIndex: &mut HighsInt) {
         // NB The C++ notes that a random number must still be drawn for
         // reproducibility, but the draw is commented out there too.
         if self.workCount == 0 {
@@ -99,12 +63,11 @@ impl HEkkDualRHS {
 
         // Since chooseNormal calls itself, only start the clock if it's not
         // currently running
-        let keep_timer_running = self.analysis().simplex_timer_running(ChuzrDualClock);
+        let keep_timer_running = ekk.analysis_.simplex_timer_running(ChuzrDualClock);
         if !keep_timer_running {
-            self.analysis().simplex_timer_start(ChuzrDualClock);
+            ekk.analysis_.simplex_timer_start(ChuzrDualClock);
         }
 
-        let ekk = self.ekk();
         if self.workCount < 0 {
             // DENSE mode
             let numRow = -self.workCount;
@@ -158,15 +121,15 @@ impl HEkkDualRHS {
                 createListAgain = true;
             }
             if createListAgain {
-                self.create_infeas_list(0.0);
-                self.choose_normal(&mut bestIndex);
+                self.create_infeas_list(ekk, 0.0);
+                self.choose_normal(ekk, &mut bestIndex);
             }
             *chIndex = bestIndex;
         }
         // Since chooseNormal calls itself, only stop the clock if it's not
         // currently running
         if !keep_timer_running {
-            self.analysis().simplex_timer_stop(ChuzrDualClock);
+            ekk.analysis_.simplex_timer_stop(ChuzrDualClock);
         }
     }
 
@@ -174,6 +137,7 @@ impl HEkkDualRHS {
     /// shrinking the set as the C++ does. `rows` gives the row of position i.
     fn choose_multi_global_scan(
         &self,
+        edge_weight: &[f64],
         num: HighsInt,
         randomStart: HighsInt,
         dense: bool,
@@ -181,7 +145,6 @@ impl HEkkDualRHS {
         chLimit: HighsInt,
         setP: &mut Vec<(f64, HighsInt)>,
     ) {
-        let edge_weight = &self.ekk().dual_edge_weight_;
         let mut cutoffMerit = 0.0;
         for section in 0..2 {
             let start = if section == 0 { randomStart } else { 0 };
@@ -206,8 +169,8 @@ impl HEkkDualRHS {
         }
     }
 
-    pub fn choose_multi_global(&mut self, chIndex: &mut [HighsInt], chCount: &mut HighsInt, chLimit: HighsInt) {
-        self.analysis().simplex_timer_start(ChuzrDualClock);
+    fn choose_multi_global(&self, ekk: &mut HEkk, chIndex: &mut [HighsInt], chCount: &mut HighsInt, chLimit: HighsInt) {
+        ekk.analysis_.simplex_timer_start(ChuzrDualClock);
 
         for i in 0..chLimit as usize {
             chIndex[i] = -1;
@@ -220,13 +183,13 @@ impl HEkkDualRHS {
         if self.workCount < 0 {
             // DENSE mode
             let numRow = -self.workCount;
-            let randomStart = self.ekk().random_.integer_sup(numRow);
-            self.choose_multi_global_scan(numRow, randomStart, true, chooseCHECK, chLimit, &mut setP);
+            let randomStart = ekk.random_.integer_sup(numRow);
+            self.choose_multi_global_scan(&ekk.dual_edge_weight_, numRow, randomStart, true, chooseCHECK, chLimit, &mut setP);
         } else {
             // SPARSE Mode
             let randomStart =
-                if self.workCount != 0 { self.ekk().random_.integer_sup(self.workCount) } else { 0 };
-            self.choose_multi_global_scan(self.workCount, randomStart, false, chooseCHECK, chLimit, &mut setP);
+                if self.workCount != 0 { ekk.random_.integer_sup(self.workCount) } else { 0 };
+            self.choose_multi_global_scan(&ekk.dual_edge_weight_, self.workCount, randomStart, false, chooseCHECK, chLimit, &mut setP);
         }
 
         // Store the setP
@@ -238,36 +201,38 @@ impl HEkkDualRHS {
         for i in 0..setP.len() {
             chIndex[i] = setP[i].1;
         }
-        self.analysis().simplex_timer_stop(ChuzrDualClock);
+        ekk.analysis_.simplex_timer_stop(ChuzrDualClock);
     }
 
     pub fn choose_multi_hyper_graph_auto(
         &mut self,
+        ekk: &mut HEkk,
         chIndex: &mut [HighsInt],
         chCount: &mut HighsInt,
         chLimit: HighsInt,
     ) {
         // Automatically decide to use partition or not
         if self.partSwitch != 0 {
-            self.choose_multi_hyper_graph_part(chIndex, chCount, chLimit);
+            self.choose_multi_hyper_graph_part(ekk, chIndex, chCount, chLimit);
         } else {
-            self.choose_multi_global(chIndex, chCount, chLimit);
+            self.choose_multi_global(ekk, chIndex, chCount, chLimit);
         }
     }
 
-    pub fn choose_multi_hyper_graph_part(
+    fn choose_multi_hyper_graph_part(
         &mut self,
+        ekk: &mut HEkk,
         chIndex: &mut [HighsInt],
         chCount: &mut HighsInt,
         chLimit: HighsInt,
     ) {
-        self.analysis().simplex_timer_start(ChuzrDualClock);
+        ekk.analysis_.simplex_timer_start(ChuzrDualClock);
 
         // Force to use partition method, unless doesn't exist
         if self.partNum != chLimit {
-            self.choose_multi_global(chIndex, chCount, chLimit);
+            self.choose_multi_global(ekk, chIndex, chCount, chLimit);
             self.partSwitch = 0;
-            self.analysis().simplex_timer_stop(ChuzrDualClock);
+            ekk.analysis_.simplex_timer_stop(ChuzrDualClock);
             return;
         }
 
@@ -280,14 +245,14 @@ impl HEkkDualRHS {
         let dense = self.workCount < 0;
         let num = if dense { -self.workCount } else { self.workCount };
         if !dense && self.workCount == 0 {
-            self.analysis().simplex_timer_stop(ChuzrDualClock);
+            ekk.analysis_.simplex_timer_stop(ChuzrDualClock);
             return;
         }
-        let randomStart = self.ekk().random_.integer_sup(num);
+        let randomStart = ekk.random_.integer_sup(num);
         let mut bestMerit = vec![0.0; chLimit as usize];
         let mut bestIndex: Vec<HighsInt> = vec![-1; chLimit as usize];
         {
-            let edge_weight = &self.ekk().dual_edge_weight_;
+            let edge_weight = &ekk.dual_edge_weight_;
             for section in 0..2 {
                 let start = if section == 0 { randomStart } else { 0 };
                 let end = if section == 0 { num } else { randomStart };
@@ -314,14 +279,13 @@ impl HEkkDualRHS {
         }
         *chCount = count as HighsInt;
 
-        self.analysis().simplex_timer_stop(ChuzrDualClock);
+        ekk.analysis_.simplex_timer_stop(ChuzrDualClock);
     }
 
     /// Returns false if excessive primal values are created.
-    pub fn update_primal(&mut self, column: &HVector, theta: f64) -> bool {
-        self.analysis().simplex_timer_start(UpdatePrimalClock);
+    pub fn update_primal(&mut self, ekk: &mut HEkk, column: &HVector, theta: f64) -> bool {
+        ekk.analysis_.simplex_timer_start(UpdatePrimalClock);
 
-        let ekk = self.ekk();
         let numRow = ekk.lp_.num_row_;
         let columnCount = column.count;
         let variable_index = &column.index;
@@ -346,15 +310,14 @@ impl HEkkDualRHS {
                 num_excessive_primal += 1;
             }
         }
-        self.analysis().simplex_timer_stop(UpdatePrimalClock);
+        ekk.analysis_.simplex_timer_stop(UpdatePrimalClock);
         // Flag detection of excessive values in return
         num_excessive_primal == 0
     }
 
     /// Updates the primal value for the row where the basis change has
     /// occurred, and sets its primal infeasibility in work_infeasibility.
-    pub fn update_pivots(&mut self, iRow: HighsInt, value: f64) {
-        let ekk = self.ekk();
+    pub fn update_pivots(&mut self, ekk: &mut HEkk, iRow: HighsInt, value: f64) {
         let Tp = ekk.options().primal_feasibility_tolerance;
         let iRow = iRow as usize;
         ekk.info_.baseValue_[iRow] = value;
@@ -368,7 +331,7 @@ impl HEkkDualRHS {
         );
     }
 
-    pub fn update_infeas_list(&mut self, column: &HVector) {
+    pub fn update_infeas_list(&mut self, ekk: &mut HEkk, column: &HVector) {
         let columnCount = column.count;
         let variable_index = &column.index;
 
@@ -377,9 +340,9 @@ impl HEkkDualRHS {
             return;
         }
 
-        self.analysis().simplex_timer_start(UpdatePrimalClock);
+        ekk.analysis_.simplex_timer_start(UpdatePrimalClock);
 
-        let edge_weight = &self.ekk().dual_edge_weight_;
+        let edge_weight = &ekk.dual_edge_weight_;
         if self.workCutoff <= 0.0 {
             // The regular sparse way
             for i in 0..columnCount as usize {
@@ -404,11 +367,10 @@ impl HEkkDualRHS {
             }
         }
 
-        self.analysis().simplex_timer_stop(UpdatePrimalClock);
+        ekk.analysis_.simplex_timer_stop(UpdatePrimalClock);
     }
 
-    pub fn create_array_of_primal_infeasibilities(&mut self) {
-        let ekk = self.ekk();
+    pub fn create_array_of_primal_infeasibilities(&mut self, ekk: &HEkk) {
         let numRow = ekk.lp_.num_row_ as usize;
         let Tp = ekk.options().primal_feasibility_tolerance;
         let info = &ekk.info_;
@@ -424,8 +386,7 @@ impl HEkkDualRHS {
         }
     }
 
-    pub fn create_infeas_list(&mut self, columnDensity: f64) {
-        let ekk = self.ekk();
+    pub fn create_infeas_list(&mut self, ekk: &mut HEkk, columnDensity: f64) {
         let numRow = ekk.lp_.num_row_;
         let nr = numRow as usize;
 
@@ -499,10 +460,9 @@ impl HEkkDualRHS {
         }
     }
 
-    pub fn assess_optimality(&mut self) {
+    pub fn assess_optimality(&self, ekk: &mut HEkk) {
         let mut num_work_infeasibilities: HighsInt = 0;
         let mut max_work_infeasibility: f64 = 0.0;
-        let ekk = self.ekk();
         let num_row = ekk.lp_.num_row_;
         for iRow in 0..num_row as usize {
             if self.work_infeasibility[iRow] > kHighsZero {

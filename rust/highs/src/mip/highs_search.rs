@@ -1025,7 +1025,7 @@ impl HighsSearch {
             // are fixed
             let ms = self.ms();
             let mut lp_copy = Box::new(HighsLpRelaxation::new(ms));
-            lp_copy.set_profiling(ms.profiling_);
+            lp_copy.worker_profile = self.lpr().worker_profile.clone();
             lp_copy.load_model();
             lp_copy
                 .get_lp_solver_mut()

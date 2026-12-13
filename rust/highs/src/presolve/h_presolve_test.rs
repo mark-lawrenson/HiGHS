@@ -4,7 +4,7 @@ use super::highs_postsolve_stack::HighsPostsolveStack;
 use crate::lp_data::h_const::*;
 use crate::util::highs_int::HighsInt;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn presolve_rule_test(&mut self, stack: &mut HighsPostsolveStack, rule: HighsInt) -> Result {
         match rule {
             kPresolveRuleColStuffing => {
@@ -14,7 +14,7 @@ impl HPresolve {
                 self.row_presolve(stack, 0)
             }
             kPresolveRuleParallelRowsAndCols => self.detect_parallel_rows_and_cols(stack),
-            kPresolveRuleProbing | kPresolveRuleEnumeration if !self.mipsolver.is_null() => {
+            kPresolveRuleProbing | kPresolveRuleEnumeration if self.input.is_mip() => {
                 self.run_probing(stack, rule == kPresolveRuleEnumeration)
             }
             kPresolveRuleFourierMotzkin => self.fourier_motzkin(stack),

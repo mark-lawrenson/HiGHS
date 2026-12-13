@@ -74,7 +74,7 @@ fn setup_rounding_lp(
     // LP relaxation instantiation
     let mut lprelax = HighsLpRelaxation::new(mipsolver);
     lprelax.set_mip_worker(worker);
-    lprelax.set_profiling(mipsolver.profiling_);
+    lprelax.worker_profile = worker.get_lp_relaxation().worker_profile.clone();
     lprelax.load_model();
     lprelax.set_iteration_limit(std::cmp::max(10000i64, 2 * mipdata.firstrootlpiters) as HighsInt);
     lprelax.get_lp_solver_mut().change_cols_bounds_by_range(
@@ -352,8 +352,12 @@ impl HighsPrimalHeuristics {
         submipoptions.mip_max_leaves = maxleaves;
         submipoptions.output_flag = false;
 
-        // SAFETY: the profiling of the Highs that runs this solve outlives it.
-        let profiling = unsafe { &mut *mipsolver.profiling_ };
+        let profile = worker.get_lp_relaxation().worker_profile.clone();
+        let mut guard = profile.as_ref().map(|p| p.try_lock().expect("exclusive sub-MIP profile"));
+        let profiling = guard.as_deref_mut().unwrap_or_else(|| {
+            assert!(!mipdata.parallel_lock_active());
+            mipsolver.profiling().expect("serial MIP profile")
+        });
 
         let allow_submip_log = true;
         if allow_submip_log && lp.num_col_ == -54 && lp.num_row_ == -172 {
@@ -421,9 +425,7 @@ impl HighsPrimalHeuristics {
         submipsolver.implicinit = &mipdata.implications;
         // Solve the sub-MIP
         //
-        // Copy the pointer to global sub-solver data into the sub-MIP
-        // solver
-        submipsolver.set_profiling(mipsolver.profiling_);
+        submipsolver.set_profiling(profiling);
         // Stop the solve timer so that presolve/solve/postsolve for the
         // sub-MIP are timed independently
         let was_running_solve = profiling.running(kSolveTime as HighsInt, kChooseRecord as HighsInt);
@@ -661,7 +663,6 @@ impl HighsPrimalHeuristics {
         // LP relaxation instantiation
         let mut heurlp = HighsLpRelaxation::clone_from_other(worker.get_lp_relaxation());
         heurlp.set_mip_worker(worker);
-        heurlp.set_profiling(mipsolver.profiling_);
         // only use the global upper limit as LP limit so that dual proofs are
         // valid
         heurlp.set_objective_limit(worker.upper_limit);
@@ -930,7 +931,6 @@ impl HighsPrimalHeuristics {
         // LP relaxation instantiation
         let mut heurlp = HighsLpRelaxation::clone_from_other(worker.get_lp_relaxation());
         heurlp.set_mip_worker(worker);
-        heurlp.set_profiling(mipsolver.profiling_);
         // only use the global upper limit as LP limit so that dual proofs are
         // valid
         heurlp.set_objective_limit(worker.upper_limit);
@@ -1230,7 +1230,6 @@ impl HighsPrimalHeuristics {
         // LP relaxation instantiation
         let mut lprelax = HighsLpRelaxation::clone_from_other(worker.get_lp_relaxation());
         lprelax.set_mip_worker(worker);
-        lprelax.set_profiling(mipsolver.profiling_);
         // Never iterated, so the hash order does not matter.
         let mut referencepoints: HashSet<Vec<HighsInt>> = HashSet::new();
         let mut roundedsol: Vec<f64>;

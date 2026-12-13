@@ -1092,7 +1092,7 @@ impl HighsCliqueTable {
     }
 
     /// `extractCliques(mipsolver, transformRows = true)`.
-    pub fn extract_cliques(&mut self, mipsolver: &mut HighsMipSolver, transform_rows: bool) {
+    pub fn extract_cliques(&mut self, mipsolver: &mut HighsMipSolver, stack: &HighsPostsolveStack, transform_rows: bool) {
         let mut inds: Vec<HighsInt> = Vec::new();
         let mut vals: Vec<f64> = Vec::new();
         let mut perm: Vec<HighsInt> = Vec::new();
@@ -1106,7 +1106,7 @@ impl HighsCliqueTable {
         let md = unsafe { &*mipsolver.mipdata_ptr() };
         let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
 
-        for i in md.post_solve_stack.get_non_cut_rows() {
+        for i in stack.get_non_cut_rows() {
             let start = md.ar_start_[i as usize];
             let end = md.ar_start_[i as usize + 1];
 

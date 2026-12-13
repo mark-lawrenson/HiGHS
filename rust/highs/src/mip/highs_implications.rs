@@ -11,7 +11,7 @@ use crate::util::highs_hash_tree::HighsHashTree;
 use crate::util::highs_int::HighsInt;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsTiny};
-use crate::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
+use crate::mip::highs_clique_table::CliqueVar;
 use crate::mip::highs_domain::Reason;
 use crate::mip::highs_mip_solver_data::HighsMipSolverData;
 use crate::mip::mip_timer::kMipClockProbingImplications;
@@ -246,12 +246,8 @@ impl HighsImplications {
     fn compute_implications(&mut self, col: HighsInt, val: bool) -> bool {
         let ms = self.ms();
         let md = self.md();
-        let gd: *mut HighsDomain = md.get_domain_mut();
-        let ct: *mut HighsCliqueTable = &mut md.cliquetable;
-        // SAFETY: the global domain and the clique table are disjoint fields
-        // of the solver data, and neither holds this object.
-        let globaldomain = unsafe { &mut *gd };
-        let cliquetable = unsafe { &mut *ct };
+        let globaldomain = &mut *md.domains[0];
+        let cliquetable = &mut md.cliquetable;
         globaldomain.propagate();
         if globaldomain.infeasible() || globaldomain.is_fixed(col) {
             return true;
@@ -267,7 +263,7 @@ impl HighsImplications {
 
         let dual_fix_probing_active = globaldomain.get_dual_fix_probing_active();
         if dual_fix_probing_active {
-            globaldomain.get_dual_fix_probing_propagation().begin_probing();
+            globaldomain.begin_probing();
         }
 
         let stackimplicstart = globaldomain.get_domain_change_stack().len() as HighsInt + 1;
@@ -279,15 +275,8 @@ impl HighsImplications {
             globaldomain.change_bound_col(HighsBoundType::kUpper, col, 0.0, Reason::branching());
         }
 
-        let self_ptr: *mut HighsImplications = self;
-        let store_lifting_opportunities = move |col: HighsInt, val: bool| {
-            // SAFETY: this object and the global domain outlive the probing
-            // of this column; the dual fix probing propagation drops this
-            // closure in endProbing.
-            let s = unsafe { &mut *self_ptr };
-            let globaldomain = unsafe { &mut *gd };
-            // use callback to store lifting opportunities
-            if let Some(f) = s.store_lifting_opportunity.as_mut() {
+        let mut store_lifting_opportunities = |globaldomain: &mut HighsDomain| {
+            if let Some(f) = self.store_lifting_opportunity.as_mut() {
                 let rows: Vec<HighsInt> = globaldomain.get_redundant_rows().iter().map(|e| *e.key()).collect();
                 for row in rows {
                     f(row, col, if val { 1 } else { 0 }, (if val { -1.0 } else { 1.0 }) * globaldomain.get_redundant_row_value(row));
@@ -297,59 +286,35 @@ impl HighsImplications {
             }
         };
 
-        if dual_fix_probing_active && self.store_lifting_opportunity.is_some() {
-            globaldomain.get_dual_fix_probing_propagation().store_lifting_opportunity =
-                Some(Box::new(move || store_lifting_opportunities(col, val)));
-        }
-
-        let do_backtrack = move |changedend: usize| {
-            // SAFETY: as above.
-            let globaldomain = unsafe { &mut *gd };
+        let do_backtrack = |globaldomain: &mut HighsDomain| {
             globaldomain.backtrack();
             globaldomain.clear_changed_cols_from(changedend);
         };
 
-        let is_infeasible = move |col: HighsInt, val: bool| -> bool {
-            // SAFETY: as above.
-            let globaldomain = unsafe { &mut *gd };
-            if !globaldomain.infeasible() {
-                return false;
-            }
-            if dual_fix_probing_active {
-                globaldomain.get_dual_fix_probing_propagation().end_probing();
-            }
-            store_lifting_opportunities(col, val);
-            do_backtrack(changedend);
-            unsafe { (*ct).vertex_infeasible(&mut *gd, col, val as HighsInt) };
-            true
-        };
-
-        if is_infeasible(col, val) {
-            return true;
+        if !globaldomain.infeasible() {
+            globaldomain.propagate_with_lifting(Some(&mut store_lifting_opportunities));
         }
-
-        globaldomain.propagate();
         if dual_fix_probing_active {
             globaldomain.get_dual_fix_probing_propagation().end_probing();
         }
 
-        if is_infeasible(col, val) {
+        if globaldomain.infeasible() {
+            store_lifting_opportunities(globaldomain);
+            do_backtrack(globaldomain);
+            cliquetable.vertex_infeasible(globaldomain, col, val as HighsInt);
             return true;
         }
 
         let stackimplicend = globaldomain.get_domain_change_stack().len() as HighsInt;
         num_implications += stackimplicend;
-        md.get_pseudo_cost_mut().add_inference_observation(col, num_implications, val);
+        md.pseudocosts[0].add_inference_observation(col, num_implications, val);
 
         let mut orig_stack_copy: Vec<HighsDomainChange> = Vec::new();
         if dual_fix_probing_active {
             orig_stack_copy = globaldomain.get_domain_change_stack()[stackimplicstart as usize..stackimplicend as usize].to_vec();
         }
 
-        // SAFETY: the implication vectors are not touched by the calls below
-        // (addVLB, addVUB, addImplication, recordTentativeCliques).
-        let implics: &mut Vec<HighsDomainChange> =
-            unsafe { &mut *(if val { &mut self.implications_up as *mut _ } else { &mut self.implications_down as *mut _ }) };
+        let mut implics = std::mem::take(if val { &mut self.implications_up } else { &mut self.implications_down });
         implics.clear();
         implics.reserve(num_implications.max(0) as usize);
 
@@ -377,10 +342,10 @@ impl HighsImplications {
         }
 
         // inform caller about lifting opportunities
-        store_lifting_opportunities(col, val);
+        store_lifting_opportunities(globaldomain);
 
         // backtrack
-        do_backtrack(changedend);
+        do_backtrack(globaldomain);
 
         for implic in &orig_stack_copy {
             if globaldomain.is_binary(implic.column) {
@@ -408,6 +373,7 @@ impl HighsImplications {
 
             cliquetable.add_clique(ms, &mut clique, false, kHighsIInf);
             if globaldomain.infeasible() || globaldomain.is_fixed(col) {
+                *if val { &mut self.implications_up } else { &mut self.implications_down } = implics;
                 return true;
             }
         }
@@ -453,7 +419,8 @@ impl HighsImplications {
             self.add_implication(idx, d.column, implication);
         }
 
-        pdqsort_by(implics, |a, b| a.column < b.column);
+        pdqsort_by(&mut implics, |a, b| a.column < b.column);
+        *if val { &mut self.implications_up } else { &mut self.implications_down } = implics;
 
         false
     }
@@ -1052,7 +1019,7 @@ impl HighsImplications {
         }
     }
 
-    pub fn rebuild(&mut self, ncols: HighsInt, orig2reducedcol: &[HighsInt], orig2reducedrow: &[HighsInt]) {
+    pub fn rebuild(&mut self, ncols: HighsInt, stack: &crate::presolve::highs_postsolve_stack::HighsPostsolveStack, orig2reducedcol: &[HighsInt], orig2reducedrow: &[HighsInt]) {
         let oldvlbs = std::mem::take(&mut self.vlbs);
         let oldvubs = std::mem::take(&mut self.vubs);
         let oldimplications = std::mem::take(&mut self.implications);
@@ -1093,7 +1060,7 @@ impl HighsImplications {
             }
             let newi = orig2reducedcol[i];
 
-            if newi == -1 || !md.post_solve_stack.is_col_linearly_transformable(newi) {
+            if newi == -1 || !stack.is_col_linearly_transformable(newi) {
                 continue;
             }
 
@@ -1103,7 +1070,7 @@ impl HighsImplications {
                     return;
                 }
 
-                if !md.get_domain().is_binary(new_vub_col) || !md.post_solve_stack.is_col_linearly_transformable(new_vub_col) {
+                if !md.get_domain().is_binary(new_vub_col) || !stack.is_col_linearly_transformable(new_vub_col) {
                     return;
                 }
 
@@ -1116,7 +1083,7 @@ impl HighsImplications {
                     return;
                 }
 
-                if !md.get_domain().is_binary(new_vlb_col) || !md.post_solve_stack.is_col_linearly_transformable(new_vlb_col) {
+                if !md.get_domain().is_binary(new_vlb_col) || !stack.is_col_linearly_transformable(new_vlb_col) {
                     return;
                 }
 
@@ -1127,7 +1094,7 @@ impl HighsImplications {
                 for val in 0..2 {
                     oldimplications[ImplIdx { col: i as HighsInt, val }.index()].for_each(|&impl_col, implic| {
                         let new_impl_col = orig2reducedcol[impl_col as usize];
-                        if new_impl_col == -1 || !md.post_solve_stack.is_col_linearly_transformable(new_impl_col) {
+                        if new_impl_col == -1 || !stack.is_col_linearly_transformable(new_impl_col) {
                             return;
                         }
                         self.add_implication(ImplIdx { col: newi, val }, new_impl_col, *implic);

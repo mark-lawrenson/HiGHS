@@ -7,12 +7,9 @@ use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_integers::HighsIntegers;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn prepare_probing(&mut self, stack: &mut HighsPostsolveStack, first: &mut bool) -> Result {
-        // SAFETY: the solver and its MIP data stay in place across shrink. Obtain
-        // the replacement domain only after rebuilding the matrix.
-        let solver = unsafe { &mut *self.mipsolver };
-        *first = !solver.mipdata_mut().cliques_extracted;
+        *first = !self.input.solver().mipdata().cliques_extracted;
         if *first {
             checked!(self.normalise_clique_rows(stack));
         }
@@ -21,7 +18,7 @@ impl HPresolve {
         if !self.ok_setup_presolve_data_structures() {
             return Result::kOutOfMemory;
         }
-        let data = unsafe { &mut *solver.mipdata_ };
+        let data = self.input.solver_mut().mipdata_mut();
         data.cliquetable
             .set_max_entries((self.a_value.len() - self.freeslots.len()) as HighsInt);
         let huge = self.primal_feastol / kHighsTiny;
@@ -33,6 +30,10 @@ impl HPresolve {
                 checked!(self.change_col_bound(c, self.impl_col_upper[c], false));
             }
         }
+        let solver = self.input.solver_mut();
+        // SAFETY: the solver owns the table throughout clique extraction.
+        let data = unsafe { &mut *solver.mipdata_ };
+
         data.setup_domain_propagation();
         let domain = &mut data.domains[0];
         domain.propagate();
@@ -41,13 +42,13 @@ impl HPresolve {
         }
         if *first {
             data.cliques_extracted = true;
-            data.cliquetable.extract_cliques(solver, true);
+            data.cliquetable.extract_cliques(solver, stack, true);
             if domain.infeasible() {
                 return Result::kPrimalInfeasible;
             }
             if data.upper_limit != kHighsInf {
                 let limit = data.upper_limit;
-                data.upper_limit -= self.model().offset_;
+                data.upper_limit -= data.presolved_model.offset_;
                 data.cliquetable.extract_obj_cliques(solver);
                 data.upper_limit = limit;
                 if domain.infeasible() {
@@ -74,7 +75,7 @@ impl HPresolve {
         lifted: &mut HighsInt,
     ) -> Result {
         // SAFETY: the solver owns the domain and table until the next shrink.
-        let solver = unsafe { &mut *self.mipsolver };
+        let solver = self.input.solver_mut();
         let data = unsafe { &mut *solver.mipdata_ };
         let domain = &mut data.domains[0];
         let table = &mut data.cliquetable;
@@ -83,18 +84,18 @@ impl HPresolve {
             return Result::kPrimalInfeasible;
         }
         if !first {
-            table.extract_cliques(solver, false);
+            table.extract_cliques(solver, stack, false);
         }
         table.run_clique_merging(domain);
         if domain.infeasible() {
             return Result::kPrimalInfeasible;
         }
-        for row in table.get_deleted_rows().drain(..) {
+        for row in std::mem::take(table.get_deleted_rows()) {
             if !self.row_deleted[row as usize] {
                 self.remove_row(row as usize);
             }
         }
-        for (row, var) in table.get_clique_extensions().drain(..) {
+        for (row, var) in std::mem::take(self.input.solver_mut().mipdata_mut().cliquetable.get_clique_extensions()) {
             let r = row as usize;
             if self.row_deleted[r] {
                 continue;
@@ -102,8 +103,7 @@ impl HPresolve {
             *lifted += 1;
             debug_assert!(!self.col_deleted[var.col() as usize]);
             if var.val() == 0 {
-                // SAFETY: only the row sides change; triplets live in HPresolve.
-                let lp = unsafe { &mut *self.model };
+                let lp = self.input.model_mut();
                 if lp.row_lower_[r] != -kHighsInf {
                     lp.row_lower_[r] -= 1.;
                 }
@@ -121,13 +121,15 @@ impl HPresolve {
             if self.col_deleted[c] {
                 continue;
             }
-            if self.model().col_lower_[c] < domain.col_lower_[c] {
-                checked!(self.change_col_bound(c, domain.col_lower_[c], true));
+            let lower = self.input.solver().mipdata().get_domain().col_lower_[c];
+            if self.model().col_lower_[c] < lower {
+                checked!(self.change_col_bound(c, lower, true));
             }
-            if self.model().col_upper_[c] > domain.col_upper_[c] {
-                checked!(self.change_col_bound(c, domain.col_upper_[c], false));
+            let upper = self.input.solver().mipdata().get_domain().col_upper_[c];
+            if self.model().col_upper_[c] > upper {
+                checked!(self.change_col_bound(c, upper, false));
             }
-            if domain.is_fixed(c as HighsInt) {
+            if self.input.solver().mipdata().get_domain().is_fixed(c as HighsInt) {
                 let val = self.model().col_lower_[c];
                 stack.removed_fixed_col(c as HighsInt, val, 0., []);
                 checked!(self.remove_fixed_col(c, val));
@@ -142,21 +144,20 @@ impl HPresolve {
         stack: &mut HighsPostsolveStack,
         with_domain: bool,
     ) -> Result {
-        // SAFETY: solver data outlives presolve. Copy substitutions before editing
-        // columns since a substitution can itself update the clique table.
-        let data = unsafe { &mut *(*self.mipsolver).mipdata_ };
+        // Copy substitutions before editing columns, which can update the clique table.
+        let data = self.input.solver_mut().mipdata_mut();
         if with_domain {
             data.cliquetable.fix_substituted_cols(&mut data.domains[0]);
             if data.domains[0].infeasible() {
                 return Result::kPrimalInfeasible;
             }
         }
-        let mut apply = |col: HighsInt, stay: HighsInt, offset: f64, scale: f64| {
+        let mut apply = |this: &mut Self, col: HighsInt, stay: HighsInt, offset: f64, scale: f64| {
             let c = col as usize;
-            if self.col_deleted[c] || self.col_deleted[stay as usize] || with_domain && data.domains[0].is_fixed(col) {
+            if this.col_deleted[c] || this.col_deleted[stay as usize] || with_domain && this.input.solver().mipdata().get_domain().is_fixed(col) {
                 return Result::kOk;
             }
-            let lp = self.model();
+            let lp = this.model();
             stack.doubleton_equation(
                 -1,
                 col,
@@ -172,16 +173,16 @@ impl HPresolve {
                 RowType::kEq,
                 [],
             );
-            self.substitute(c, stay as usize, offset, scale, None)
+            this.substitute(c, stay as usize, offset, scale, None)
         };
         for s in std::mem::take(&mut data.implications.substitutions) {
-            checked!(apply(s.substcol, s.staycol, s.offset, s.scale));
+            checked!(apply(self, s.substcol, s.staycol, s.offset, s.scale));
         }
-        for s in data.cliquetable.get_substitutions().clone() {
+        for s in self.input.solver().mipdata().cliquetable.get_substitutions().clone() {
             let (offset, scale) = if s.replace.val() == 0 { (1., -1.) } else { (0., 1.) };
-            checked!(apply(s.substcol, s.replace.col(), offset, scale));
+            checked!(apply(self, s.substcol, s.replace.col(), offset, scale));
         }
-        data.cliquetable.clear_substitutions();
+        self.input.solver_mut().mipdata_mut().cliquetable.clear_substitutions();
         Result::kOk
     }
 
@@ -287,8 +288,7 @@ impl HPresolve {
                     complements += 1;
                 }
             }
-            // SAFETY: the solver owns the model and no row sides are borrowed here.
-            let lp = unsafe { &mut *self.model };
+            let lp = self.input.model_mut();
             lp.row_upper_[r] = 1. - complements as f64;
             if equation {
                 lp.row_lower_[r] = lp.row_upper_[r];

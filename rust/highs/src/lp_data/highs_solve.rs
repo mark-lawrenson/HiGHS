@@ -31,9 +31,9 @@ pub fn solve_catch_call(
 }
 
 fn solve_lp_with_selection(solver_object: &mut HighsLpSolverObject, message: &str) -> HighsStatus {
-    let options = solver_object.options();
-    let lp = solver_object.lp();
-    let use_simplex = solver_object.basis().useful
+    let options = &mut *solver_object.options_;
+    let lp = &*solver_object.lp_;
+    let use_simplex = solver_object.basis_.useful
         || (options.solver_select_require_basis && options.run_crossover == kHighsOffString)
         || lp.num_row_ == 0
         || lp.num_nz() == 0;
@@ -50,7 +50,7 @@ fn solve_lp_with_selection(solver_object: &mut HighsLpSolverObject, message: &st
     let save_hipo_stop_if_no_memory = options.hipo_stop_if_no_memory;
     options.hipo_stop_if_no_memory = true;
     let solve_with = |solver_object: &mut HighsLpSolverObject, solver: &str| {
-        solver_object.options().solver = solver.to_string();
+        solver_object.options_.solver = solver.to_string();
         solve_lp(solver_object, message)
     };
     let selected_solver_string = match selected_solver {
@@ -68,16 +68,17 @@ fn solve_lp_with_selection(solver_object: &mut HighsLpSolverObject, message: &st
             ),
         );
     }
-    let simplex_iteration_count = solver_object.highs_info().simplex_iteration_count;
+    let simplex_iteration_count = solver_object.highs_info_.simplex_iteration_count;
     let mut status = solve_with(solver_object, selected_solver_string);
     if selected_solver == HighsSolverSelect::kHipo && solver_object.model_status_ == HighsModelStatus::kMemoryLimit {
         highs_log_user(
-            &options.log_options,
+            &solver_object.options_.log_options,
             HighsLogType::kWarning,
             "Selected HiPO ran out of memory, so use IPX\n",
         );
         status = solve_with(solver_object, kIpxString);
     }
+    let options = &*solver_object.options_;
     let model_status = solver_object.model_status_;
     let undecided = (model_status == HighsModelStatus::kUnboundedOrInfeasible && !options.allow_unbounded_or_infeasible)
         || model_status == HighsModelStatus::kUnknown;
@@ -88,10 +89,10 @@ fn solve_lp_with_selection(solver_object: &mut HighsLpSolverObject, message: &st
             || model_status == HighsModelStatus::kUnboundedOrInfeasible);
     let optimal_needs_basis = options.run_crossover == kHighsOnString && model_status == HighsModelStatus::kOptimal;
     let solved_without_basis =
-        undecided || (!solver_object.basis().valid && (claim_needs_basis || optimal_needs_basis));
+        undecided || (!solver_object.basis_.valid && (claim_needs_basis || optimal_needs_basis));
     let used_ipm_budget =
         options.solver_select_require_basis && model_status == HighsModelStatus::kIterationLimit;
-    let simplex_ran = solver_object.highs_info().simplex_iteration_count > simplex_iteration_count;
+    let simplex_ran = solver_object.highs_info_.simplex_iteration_count > simplex_iteration_count;
     if selected_ipm && !simplex_ran && (status == HighsStatus::kError || solved_without_basis || used_ipm_budget) {
         highs_log_user(
             &options.log_options,
@@ -99,12 +100,12 @@ fn solve_lp_with_selection(solver_object: &mut HighsLpSolverObject, message: &st
             &format!(
                 "Selected IPM ended with model status \"{}\" and {} basis, so use simplex\n",
                 util_model_status_to_string(model_status),
-                if solver_object.basis().valid { "a" } else { "no" }
+                if solver_object.basis_.valid { "a" } else { "no" }
             ),
         );
         status = solve_with(solver_object, kSimplexString);
     }
-    let options = solver_object.options();
+    let options = &mut *solver_object.options_;
     options.solver = kHighsChooseString.to_string();
     options.hipo_stop_if_no_memory = save_hipo_stop_if_no_memory;
     status
@@ -116,8 +117,7 @@ fn solve_lp_with_selection(solver_object: &mut HighsLpSolverObject, message: &st
 pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> HighsStatus {
     let mut return_status = HighsStatus::kOk;
     let mut call_status;
-    let options = solver_object.options();
-    let profiling = solver_object.profiling_;
+    let options = &*solver_object.options_;
 
     if options.solver == kHighsChooseString
         && use_solver_selection(options.solver_select_strategy)
@@ -127,10 +127,11 @@ pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> Highs
     }
 
     reset_model_status_and_highs_info(solver_object);
+    let options = &*solver_object.options_;
     highs_log_user(&options.log_options, HighsLogType::kInfo, &format!("{}\n", message));
     // Check that the model isn't empty
     if options.highs_debug_level > kHighsDebugLevelMin {
-        call_status = assess_lp(solver_object.lp(), options);
+        call_status = assess_lp(solver_object.lp_, options);
         debug_assert!(call_status == HighsStatus::kOk);
         return_status = interpret_call_status(&options.log_options, call_status, return_status, "assessLp");
         if return_status == HighsStatus::kError {
@@ -139,20 +140,18 @@ pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> Highs
     }
     // Use IPM if the solver option says so, or if centring is required
     let use_only_ipm = use_ipm(&options.solver) || options.run_centring;
-    let use_hipo = use_hipo(options, kSolverString, solver_object.lp(), false);
+    let use_hipo = use_hipo(options, kSolverString, solver_object.lp_, false);
     let use_ipx = use_only_ipm && !use_hipo;
 
     let simplex_solve = |solver_object: &mut HighsLpSolverObject| -> HighsStatus {
-        let options = solver_object.options();
         let mut return_status = HighsStatus::kOk;
-        let mut model_status = solver_object.model_status_;
-        let call_status =
-            solve_catch_call(&options.log_options, "Simplex", &mut model_status, || solve_lp_simplex(solver_object));
+        let call_status = solve_lp_simplex(solver_object);
+        let options = &*solver_object.options_;
         return_status = interpret_call_status(&options.log_options, call_status, return_status, "solveLpSimplex");
         if return_status == HighsStatus::kError {
             return return_status;
         }
-        if !is_solution_right_size(solver_object.lp(), solver_object.solution()) {
+        if !is_solution_right_size(solver_object.lp_, solver_object.solution_) {
             highs_log_user(
                 &options.log_options,
                 HighsLogType::kError,
@@ -163,51 +162,39 @@ pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> Highs
         return_status
     };
 
-    if solver_object.lp().num_row_ == 0 || solver_object.lp().num_nz() == 0 {
+    if solver_object.lp_.num_row_ == 0 || solver_object.lp_.num_nz() == 0 {
         // Unconstrained LP so solve directly
         call_status = solve_unconstrained_lp(solver_object);
-        return_status = interpret_call_status(&options.log_options, call_status, return_status, "solveUnconstrainedLp");
+        return_status = interpret_call_status(&solver_object.options_.log_options, call_status, return_status, "solveUnconstrainedLp");
         if return_status == HighsStatus::kError {
             return return_status;
         }
     } else if use_only_ipm || use_pdlp(&options.solver) {
-        let mut model_status = solver_object.model_status_;
-        if use_only_ipm {
-            if use_hipo {
-                call_status = solve_catch_call(&options.log_options, "HiPO(LP)", &mut model_status, || {
-                    crate::ipm::ipx_wrapper::solve_lp_hipo(solver_object)
-                });
-                return_status = interpret_call_status(&options.log_options, call_status, return_status, "solveLpHipo");
-            } else if use_ipx {
-                call_status = solve_catch_call(&options.log_options, "IPX", &mut model_status, || {
-                    crate::ipm::ipx_wrapper::solve_lp_ipx(solver_object)
-                });
-                return_status = interpret_call_status(&options.log_options, call_status, return_status, "solveLpIpx");
-            }
+        let (call_status, name) = if use_only_ipm && use_hipo {
+            (crate::ipm::ipx_wrapper::solve_lp_hipo(solver_object), "solveLpHipo")
+        } else if use_ipx {
+            (crate::ipm::ipx_wrapper::solve_lp_ipx(solver_object), "solveLpIpx")
         } else {
-            // SAFETY: profiling_ is set by the Highs that builds the object
-            if !profiling.is_null() {
-                unsafe { (*profiling).start(kSubSolverPdlp, false) };
+            if let Some(profiling) = &mut solver_object.profiling_ {
+                profiling.start(kSubSolverPdlp, false);
             }
-            if options.solver == kPdlpString {
-                call_status = solve_catch_call(&options.log_options, "cuPDLP-C", &mut model_status, || {
-                    crate::pdlp::cupdlp_wrapper::solve_lp_cupdlp(solver_object)
-                });
+            let status = if options.solver == kPdlpString {
+                crate::pdlp::cupdlp_wrapper::solve_lp_cupdlp(solver_object)
             } else {
-                call_status = solve_catch_call(&options.log_options, "HiPDLP", &mut model_status, || {
-                    crate::pdlp::hi_pdlp_wrapper::solve_lp_hi_pdlp(solver_object)
-                });
+                crate::pdlp::hi_pdlp_wrapper::solve_lp_hi_pdlp(solver_object)
+            };
+            if let Some(profiling) = &mut solver_object.profiling_ {
+                profiling.stop(kSubSolverPdlp);
             }
-            if !profiling.is_null() {
-                unsafe { (*profiling).stop(kSubSolverPdlp) };
-            }
-            return_status = interpret_call_status(&options.log_options, call_status, return_status, "solveLp-Pdlp");
-        }
+            (status, "solveLp-Pdlp")
+        };
+        let options = &*solver_object.options_;
+        return_status = interpret_call_status(&options.log_options, call_status, return_status, name);
         if return_status == HighsStatus::kError {
             return return_status;
         }
         // IPM (and PDLP?) should always leave a valid primal solution
-        debug_assert!(solver_object.solution().value_valid);
+        debug_assert!(solver_object.solution_.value_valid);
         if use_ipm(&options.solver) || options.run_centring {
             let unwelcome_ipx_status = solver_object.model_status_ == HighsModelStatus::kUnknown
                 || (solver_object.model_status_ == HighsModelStatus::kUnboundedOrInfeasible
@@ -219,8 +206,8 @@ pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> Highs
                     &format!(
                         "Unwelcome IPX status of {}: basis is {}valid; solution is {}valid; run_crossover is \"{}\"\n",
                         util_model_status_to_string(solver_object.model_status_),
-                        if solver_object.basis().valid { "" } else { "not " },
-                        if solver_object.solution().value_valid { "" } else { "not " },
+                        if solver_object.basis_.valid { "" } else { "not " },
+                        if solver_object.solution_.value_valid { "" } else { "not " },
                         if options.run_centring { kHighsOffString.to_string() } else { options.run_crossover.clone() }
                     ),
                 );
@@ -254,14 +241,14 @@ pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> Highs
 
 /// `solveUnconstrainedLp(HighsLpSolverObject&)`
 pub fn solve_unconstrained_lp(solver_object: &mut HighsLpSolverObject) -> HighsStatus {
-    let (options, lp, highs_info, solution, basis) = (
-        solver_object.options(),
-        solver_object.lp(),
-        solver_object.highs_info(),
-        solver_object.solution(),
-        solver_object.basis(),
-    );
-    solve_unconstrained_lp_parts(options, lp, &mut solver_object.model_status_, highs_info, solution, basis)
+    solve_unconstrained_lp_parts(
+        solver_object.options_,
+        solver_object.lp_,
+        &mut solver_object.model_status_,
+        solver_object.highs_info_,
+        solver_object.solution_,
+        solver_object.basis_,
+    )
 }
 
 /// `solveUnconstrainedLp(options, lp, model_status, highs_info, solution, basis)`

@@ -6,7 +6,7 @@ use crate::lp_data::h_const::*;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn singleton_col_stuffing(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
         let lp = self.model();
         if self.col_deleted[c] || self.colsize[c] != 1 || lp.col_lower_[c] == lp.col_upper_[c] {

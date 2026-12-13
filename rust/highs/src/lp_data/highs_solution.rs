@@ -169,8 +169,8 @@ fn form_simplex_lp_basis_and_factor_return(
     return_status: crate::lp_data::highs_status::HighsStatus,
     solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
 ) -> crate::lp_data::highs_status::HighsStatus {
-    let lp = solver_object.lp();
-    let ekk_lp = &mut solver_object.ekk_instance().lp_;
+    let lp = &mut *solver_object.lp_;
+    let ekk_lp = &mut solver_object.ekk_instance_.lp_;
     if lp.is_moved_ {
         lp.move_back_lp_and_unapply_scaling(ekk_lp);
     }
@@ -187,10 +187,10 @@ pub fn form_simplex_lp_basis_and_factor(
 ) -> crate::lp_data::highs_status::HighsStatus {
     use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
     let mut return_status = HighsStatus::kOk;
-    let lp = solver_object.lp();
-    let basis = solver_object.basis();
-    let options = solver_object.options();
-    let ekk_instance = solver_object.ekk_instance();
+    let lp = &mut *solver_object.lp_;
+    let basis = &mut *solver_object.basis_;
+    let options = &mut *solver_object.options_;
+    let ekk_instance = &mut *solver_object.ekk_instance_;
     lp.ensure_colwise();
     let passed_scaled = lp.is_scaled_;
     if !passed_scaled {
@@ -200,7 +200,7 @@ pub fn form_simplex_lp_basis_and_factor(
     if check_basis {
         basis.alien = true;
         debug_assert!(!only_from_known_basis);
-        accommodate_alien_basis(solver_object);
+        accommodate_alien_basis(lp, basis, options);
         basis.alien = false;
         if !passed_scaled {
             lp.unapply_scale();
@@ -208,7 +208,7 @@ pub fn form_simplex_lp_basis_and_factor(
         debug_assert!(lp.is_scaled_ == passed_scaled);
         return HighsStatus::kOk;
     }
-    ekk_instance.move_lp(solver_object);
+    ekk_instance.move_lp(lp, solver_object.callback_, options, solver_object.timer_);
     if !ekk_instance.status_.has_basis {
         let call_status = ekk_instance.set_basis_from(basis);
         return_status = interpret_call_status(&options.log_options, call_status, return_status, "setBasis");
@@ -225,12 +225,13 @@ pub fn form_simplex_lp_basis_and_factor(
 }
 
 /// `accommodateAlienBasis`, ported by simplex with formSimplexLpBasisAndFactor
-pub fn accommodate_alien_basis(solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject) {
+fn accommodate_alien_basis(
+    lp: &crate::lp_data::highs_lp::HighsLp,
+    basis: &mut HighsBasis,
+    options: &crate::lp_data::highs_options::HighsOptions,
+) {
     use crate::util::h_factor::HFactor;
     use crate::util::h_factor_const::{kDefaultPivotThreshold, kDefaultPivotTolerance};
-    let lp = solver_object.lp();
-    let basis = solver_object.basis();
-    let options = solver_object.options();
     debug_assert!(basis.alien);
     let num_row = lp.num_row_;
     let num_col = lp.num_col_;
@@ -319,8 +320,7 @@ pub fn is_basis_right_size(lp: &crate::lp_data::highs_lp::HighsLp, basis: &Highs
 pub fn reset_model_status_and_highs_info(
     solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
 ) {
-    let highs_info = solver_object.highs_info();
-    reset_model_status_and_highs_info_parts(&mut solver_object.model_status_, highs_info);
+    reset_model_status_and_highs_info_parts(&mut solver_object.model_status_, solver_object.highs_info_);
 }
 
 /// `resetModelStatusAndHighsInfo(HighsModelStatus&, HighsInfo&)`

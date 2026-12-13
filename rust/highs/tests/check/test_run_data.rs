@@ -8,7 +8,6 @@ use highs::lp_data::highs_status::HighsStatus;
 use highs::util::highs_int::HighsInt;
 use highs::lp_data::h_struct::HighsProfiling;
 use highs::lp_data::highs_options::*;
-use highs::util::highs_timer::HighsTimer;
 
 use crate::instance;
 
@@ -199,10 +198,9 @@ fn highs_timer_monotonic() {
     // (#3801). The C++ asserts that wall_clock::is_steady; the Rust timer
     // reads std::time::Instant, which is monotonic by definition.
 
-    let mut timer = HighsTimer::new();
     let mut profiling = HighsProfiling::default();
     profiling.multi_threaded = false;
-    profiling.initialize(&mut timer, true, false);
+    profiling.initialize(true, false);
     assert!(!profiling.valid_clock(-1));
     assert!(profiling.valid_clock(kSubSolverDuSimplexBasis));
     assert!(!profiling.valid_clock(profiling.num_profiling_clock_));
@@ -229,4 +227,67 @@ fn highs_timer_monotonic() {
     assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
     assert!(h.get_info().objective_function_value == 0.5);
     assert!(h.get_run_time() >= 0.0);
+}
+
+#[test]
+fn concurrent_lp_profiles_merge_after_join() {
+    use highs::parallel::highs_parallel::{TaskGroup, initialize_scheduler, thread_num};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
+
+    fn solve(profile: &mut HighsProfiling, ready: Sender<()>, peer: Receiver<()>) -> usize {
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", false);
+        h.set_option_value("presolve", kHighsOffString);
+        h.set_option_value("solver", kSimplexString);
+        h.set_option_value("simplex_callback_frequency", 1);
+        assert_eq!(h.read_model(&instance("adlittle.mps")), HighsStatus::kOk);
+        // Neither solve can finish until both simplex clocks are running.
+        let mut first = Some(ready);
+        h.set_callback(move |_, _, _, _| {
+            if let Some(ready) = first.take() {
+                ready.send(()).unwrap();
+                peer.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        });
+        h.start_callback(kCallbackSimplexInterrupt);
+        assert_eq!(h.optimize_lp_with_profile(profile), HighsStatus::kOk);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        thread_num() as usize
+    }
+
+    Highs::reset_thread_scheduler(true);
+    initialize_scheduler(2);
+    let mut parent = HighsProfiling::default();
+    parent.initialize(true, true);
+    parent.start(kSolveTime, false);
+    let mut main = parent.for_worker(false);
+    let mut sub = parent.for_worker(true);
+    let (tx1, rx1) = channel();
+    let (tx2, rx2) = channel();
+    let mut sub_slot = 0;
+    let main_slot = TaskGroup::scope(|group| {
+        group.spawn(|| sub_slot = solve(&mut sub, tx2, rx1));
+        solve(&mut main, tx1, rx2)
+    });
+    assert_ne!(main_slot, sub_slot);
+    let clock = kSubSolverDuSimplexNoBasis as usize;
+    assert_eq!(parent.record[main_slot].num_call[clock], 0);
+    assert_eq!(parent.submip_record[sub_slot].num_call[clock], 0);
+    let main_time = main.record[0].run_time[clock];
+    let sub_time = sub.submip_record[0].run_time[clock];
+    assert!(main_time > 0.0 && sub_time > 0.0);
+    for _ in 0..2 {
+        parent.merge_worker(&mut main, main_slot);
+        parent.merge_worker(&mut sub, sub_slot);
+        assert_eq!(parent.record[main_slot].num_call[clock], 1);
+        assert_eq!(parent.record[main_slot].run_time[clock], main_time);
+        assert_eq!(parent.submip_record[sub_slot].num_call[clock], 1);
+        assert_eq!(parent.submip_record[sub_slot].run_time[clock], sub_time);
+        assert_eq!(parent.record[sub_slot].num_call[clock], 0);
+        assert_eq!(parent.submip_record[main_slot].num_call[clock], 0);
+    }
+    assert!(parent.running(kSolveTime, kChooseRecord));
+    parent.stop(kSolveTime);
+    Highs::reset_thread_scheduler(true);
 }

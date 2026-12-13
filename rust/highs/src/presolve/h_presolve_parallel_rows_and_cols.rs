@@ -8,7 +8,7 @@ use crate::util::highs_int::HighsInt;
 use crate::util::highs_utils::fractionality;
 use std::collections::BTreeMap;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn detect_parallel_rows_and_cols(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let on = self.start_rule(kPresolveRuleParallelRowsAndCols);
         let options = self.options;
@@ -102,7 +102,7 @@ impl HPresolve {
                 let redundant = |col: usize| {
                     let (lb, ub) = (lp.col_lower_[col], lp.col_upper_[col]);
                     let (implied_lb, implied_ub) = (self.impl_col_lower[col], self.impl_col_upper[col]);
-                    if self.mipsolver.is_null() {
+                    if !self.input.is_mip() {
                         (
                             lb == -kHighsInf || implied_lb > lb + self.primal_feastol,
                             ub == kHighsInf || implied_ub < ub - self.primal_feastol,
@@ -172,11 +172,8 @@ impl HPresolve {
                 ) {
                     continue;
                 }
-                // SAFETY: the LP is owned by the caller for the duration of run.
                 if int_i != int_j {
-                    unsafe {
-                        (&mut *self.model).integrality_[c] = HighsVarType::kContinuous;
-                    }
+                    self.input.model_mut().integrality_[c] = HighsVarType::kContinuous;
                 }
                 self.mark_changed_col(c);
                 self.eliminate_clique_col(c as HighsInt);
@@ -202,10 +199,7 @@ impl HPresolve {
                         self.equations.insert((self.rowsize[r], r));
                     }
                 }
-                // SAFETY: the removed column is no longer referenced by the matrix.
-                unsafe {
-                    (&mut *self.model).col_cost_[d] = 0.;
-                }
+                self.input.model_mut().col_cost_[d] = 0.;
                 self.reset_col_implied_bounds(c, -1);
                 deleted = Some((index, d));
                 break;
@@ -288,8 +282,7 @@ impl HPresolve {
                 }
                 if singletons == 0 && other == 0 {
                     // Dual bounds here are derived from the LP sides, not stored separately.
-                    // SAFETY: set_input keeps the caller's LP live during presolve.
-                    let lp = unsafe { &mut *self.model };
+                    let lp = self.input.model_mut();
                     let (lower, upper) = if scale > 0.0 {
                         (lp.row_lower_[i] * scale, lp.row_upper_[i] * scale)
                     } else {
@@ -400,8 +393,7 @@ impl HPresolve {
                 self.add_to_matrix(remove as HighsInt, c, scale * self.a_value[p]);
             }
         }
-        // SAFETY: the LP belongs to the caller throughout presolve.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         let delta = HighsCDouble::from(scale) * lp.row_upper_[stay];
         if lp.row_lower_[remove] != -kHighsInf {
             lp.row_lower_[remove] = (lp.row_lower_[remove] + delta).to_f64();

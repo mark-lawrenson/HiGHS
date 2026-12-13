@@ -143,8 +143,8 @@ fn problem_alloc(p: &mut CUPDLPproblem, mut c: CUPDLPcsc) {
 
 pub fn solve_lp_cupdlp(s: &mut HighsLpSolverObject) -> HighsStatus {
     reset_model_status_and_highs_info(s);
-    let o = s.options();
-    let lp = s.lp();
+    let o = &*s.options_;
+    let lp = &*s.lp_;
     let mut ints = [0; N_INT_USER_PARAM];
     let mut set_i = [false; N_INT_USER_PARAM];
     for i in [
@@ -187,7 +187,7 @@ pub fn solve_lp_cupdlp(s: &mut HighsLpSolverObject) -> HighsStatus {
     }
     set_f[D_TIME_LIM] = true;
     floats[D_TIME_LIM] = if o.time_limit < kHighsInf {
-        (o.time_limit - s.timer().read(0)).max(0.)
+        (o.time_limit - s.timer_.read(0)).max(0.)
     } else {
         o.time_limit
     };
@@ -209,7 +209,7 @@ pub fn solve_lp_cupdlp(s: &mut HighsLpSolverObject) -> HighsStatus {
     pdhg_alloc(&mut w);
     w.row_scale.clone_from(&w.scaling.row_scale);
     w.col_scale.clone_from(&w.scaling.col_scale);
-    let sol = s.solution();
+    let sol = &mut *s.solution_;
     let n = lp.num_col_ as usize;
     let m = lp.num_row_ as usize;
     sol.col_value.resize(n, 0.);
@@ -238,8 +238,8 @@ pub fn solve_lp_cupdlp(s: &mut HighsLpSolverObject) -> HighsStatus {
     );
     sol.value_valid = primal != 0;
     sol.dual_valid = dual != 0;
-    s.basis().valid = false;
-    s.highs_info().pdlp_iteration_count = iter;
+    s.basis_.valid = false;
+    s.highs_info_.pdlp_iteration_count = iter;
     use HighsModelStatus::*;
     if ret != RETCODE_OK {
         s.model_status_ = kSolveError;

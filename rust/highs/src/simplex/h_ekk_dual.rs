@@ -154,7 +154,7 @@ impl HEkkDual {
             dev_col_DSE: HVector::default(),
             dualRow: HEkkDualRow::new(),
             dualInfeasCount: 0,
-            dualRHS: HEkkDualRHS::new(ekk),
+            dualRHS: HEkkDualRHS::default(),
             row_out: 0,
             variable_out: 0,
             move_out: 0,
@@ -185,7 +185,7 @@ impl HEkkDual {
         };
         dual.initialise_instance();
         dual.dualRow.setup(dual.solver_num_tot);
-        dual.dualRHS.setup();
+        dual.dualRHS.setup(dual.solver_num_row);
         if dual.ekk().info_.simplex_strategy != kSimplexStrategyDualPlain {
             dual.initialise_instance_parallel();
         }
@@ -419,7 +419,7 @@ impl HEkkDual {
                 ekk.info_.primal_simplex_bound_perturbation_multiplier = 0.0;
                 let call_status = {
                     let mut primal_solver = HEkkPrimal::new(ekk);
-                    primal_solver.solve(true)
+                    primal_solver.solve(ekk, true)
                 };
                 ekk.info_.primal_simplex_bound_perturbation_multiplier = save;
                 self.analysis().simplex_timer_stop(SimplexPrimalPhase2Clock);
@@ -468,7 +468,7 @@ impl HEkkDual {
         self.dev_row_ep.setup(self.solver_num_row);
         self.dev_col_DSE.setup(self.solver_num_row);
         self.dualRow.setup(self.solver_num_tot);
-        self.dualRHS.setup();
+        self.dualRHS.setup(self.solver_num_row);
     }
 
     pub fn initialise_instance_parallel(&mut self) {
@@ -923,8 +923,8 @@ impl HEkkDual {
         self.analysis().simplex_timer_stop(CorrectDualClock);
         ekk.compute_primal();
         self.analysis().simplex_timer_start(CollectPrIfsClock);
-        self.dualRHS.create_array_of_primal_infeasibilities();
-        self.dualRHS.create_infeas_list(ekk.info_.col_aq_density);
+        self.dualRHS.create_array_of_primal_infeasibilities(ekk);
+        self.dualRHS.create_infeas_list(ekk, ekk.info_.col_aq_density);
         self.analysis().simplex_timer_stop(CollectPrIfsClock);
         ekk.compute_dual_objective_value(self.solve_phase);
         if check_updated_objective_value {
@@ -1191,7 +1191,7 @@ impl HEkkDual {
         }
         loop {
             let mut row_out = self.row_out;
-            self.dualRHS.choose_normal(&mut row_out);
+            self.dualRHS.choose_normal(ekk, &mut row_out);
             self.row_out = row_out;
             if self.row_out == kNoRowChosen {
                 self.rebuild_reason = kRebuildReasonPossiblyOptimal;
@@ -1658,13 +1658,13 @@ impl HEkkDual {
             ekk.dual_edge_weight_[ro] = self.computed_edge_weight;
             self.new_devex_framework = self.new_devex_framework_check(updated_edge_weight);
         }
-        self.dualRHS.update_primal(&self.col_BFRT, 1.0);
-        self.dualRHS.update_infeas_list(&self.col_BFRT);
+        self.dualRHS.update_primal(ekk, &self.col_BFRT, 1.0);
+        self.dualRHS.update_infeas_list(ekk, &self.col_BFRT);
         let x_out = ekk.info_.baseValue_[ro];
         let l_out = ekk.info_.baseLower_[ro];
         let u_out = ekk.info_.baseUpper_[ro];
         self.theta_primal = (x_out - if self.delta_primal < 0.0 { l_out } else { u_out }) / self.alpha_col;
-        let ok_update_primal = self.dualRHS.update_primal(&self.col_aq, self.theta_primal);
+        let ok_update_primal = self.dualRHS.update_primal(ekk, &self.col_aq, self.theta_primal);
         if !ok_update_primal {
             self.rebuild_reason = kRebuildReasonExcessivePrimalValue;
             return;
@@ -1693,7 +1693,7 @@ impl HEkkDual {
             ekk.dual_edge_weight_[ro] = new_pivotal_edge_weight;
             self.num_devex_iterations += 1;
         }
-        self.dualRHS.update_infeas_list(&self.col_aq);
+        self.dualRHS.update_infeas_list(ekk, &self.col_aq);
         ekk.total_synthetic_tick_ += self.col_aq.synthetic_tick;
         ekk.total_synthetic_tick_ += dse_vector.synthetic_tick;
     }
@@ -1741,7 +1741,7 @@ impl HEkkDual {
         ekk.update_matrix(self.variable_in, self.variable_out);
         self.dualRow.delete_freelist(self.variable_in);
         self.dualRHS
-            .update_pivots(self.row_out, ekk.info_.workValue_[self.variable_in as usize] + self.theta_primal);
+            .update_pivots(ekk, self.row_out, ekk.info_.workValue_[self.variable_in as usize] + self.theta_primal);
     }
 
     pub fn initialise_devex_framework(&mut self) {

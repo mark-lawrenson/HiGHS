@@ -1,14 +1,40 @@
 //! Port of `highs/util/HighsLinearSumBounds.cpp`, `highs/util/HighsLinearSumBounds.h`.
-//!
-//! Ported by presolve, its only user, with the coordinator's agreement. The
-//! bound arrays are raw pointers as in the C++: HPresolve owns them and calls
-//! `set_bound_arrays` again whenever it reallocates them.
 
 use crate::lp_data::h_const::kHighsInf;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 
-#[derive(Clone, Debug)]
+/// The current bounds for one term. A row cannot use bounds it implied itself.
+#[derive(Clone, Copy, Debug)]
+pub struct VarBounds {
+    pub lower: f64,
+    pub upper: f64,
+    pub implied_lower: f64,
+    pub implied_upper: f64,
+    pub lower_source: HighsInt,
+    pub upper_source: HighsInt,
+}
+
+#[cfg(test)]
+#[test]
+fn residual_excludes_own_implications_and_fixes_second_term() {
+    let mut sums = HighsLinearSumBounds::default();
+    sums.set_num_sums(2);
+    let x = VarBounds { lower: 1., upper: 9., implied_lower: 3., implied_upper: 6., lower_source: 0, upper_source: 1 };
+    let y = VarBounds { lower: 0., upper: 1., implied_lower: 0., implied_upper: 1., lower_source: -1, upper_source: -1 };
+    for row in 0..2 {
+        sums.add(row, x, -2.);
+        sums.add(row, y, 5.);
+    }
+    assert_eq!(sums.get_sum_lower(0, 0.), -12.);
+    assert_eq!(sums.get_sum_upper(0, 0.), 3.);
+    assert_eq!(sums.get_sum_lower(1, 0.), -18.);
+    assert_eq!(sums.get_sum_upper(1, 0.), -1.);
+    assert_eq!(sums.get_residual_sum_lower(0, x, -2., Some(y), 5., 1.), 5.);
+    assert_eq!(sums.get_residual_sum_upper(1, y, 5., None, 0., 0.), -6.);
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct HighsLinearSumBounds {
     pub sum_lower_orig: Vec<HighsCDouble>,
     pub sum_upper_orig: Vec<HighsCDouble>,
@@ -18,36 +44,6 @@ pub struct HighsLinearSumBounds {
     pub sum_upper: Vec<HighsCDouble>,
     pub num_inf_sum_lower: Vec<HighsInt>,
     pub num_inf_sum_upper: Vec<HighsInt>,
-    // SAFETY: these point into vectors of the owner (HPresolve), which sets
-    // them again with `set_bound_arrays` after every reallocation and outlives
-    // this object, which it holds as a field.
-    pub var_lower: *const f64,
-    pub var_upper: *const f64,
-    pub impl_var_lower: *const f64,
-    pub impl_var_upper: *const f64,
-    pub impl_var_lower_source: *const HighsInt,
-    pub impl_var_upper_source: *const HighsInt,
-}
-
-impl Default for HighsLinearSumBounds {
-    fn default() -> Self {
-        HighsLinearSumBounds {
-            sum_lower_orig: Vec::new(),
-            sum_upper_orig: Vec::new(),
-            num_inf_sum_lower_orig: Vec::new(),
-            num_inf_sum_upper_orig: Vec::new(),
-            sum_lower: Vec::new(),
-            sum_upper: Vec::new(),
-            num_inf_sum_lower: Vec::new(),
-            num_inf_sum_upper: Vec::new(),
-            var_lower: std::ptr::null(),
-            var_upper: std::ptr::null(),
-            impl_var_lower: std::ptr::null(),
-            impl_var_upper: std::ptr::null(),
-            impl_var_lower_source: std::ptr::null(),
-            impl_var_upper_source: std::ptr::null(),
-        }
-    }
 }
 
 /// `update(numInfs, activity, direction, bound, coefficient)`.
@@ -80,7 +76,7 @@ fn residual(
     activity: &mut HighsCDouble,
     var_bound: f64,
     coefficient: f64,
-    bound_var: HighsInt,
+    has_bound_var: bool,
     bound_var_coefficient: f64,
     old_bound_var_bound: f64,
     new_bound_var_bound: f64,
@@ -88,43 +84,12 @@ fn residual(
     // remove contribution of 'var'
     update_dir(num_infs, activity, -1, var_bound, coefficient);
     // update contribution of 'boundVar'
-    if bound_var != -1 {
+    if has_bound_var {
         update_change(num_infs, activity, old_bound_var_bound, new_bound_var_bound, bound_var_coefficient);
     }
 }
 
 impl HighsLinearSumBounds {
-    #[inline]
-    fn vl(&self, var: HighsInt) -> f64 {
-        // SAFETY: see the fields.
-        unsafe { *self.var_lower.add(var as usize) }
-    }
-    #[inline]
-    fn vu(&self, var: HighsInt) -> f64 {
-        // SAFETY: see the fields.
-        unsafe { *self.var_upper.add(var as usize) }
-    }
-    #[inline]
-    fn ivl(&self, var: HighsInt) -> f64 {
-        // SAFETY: see the fields.
-        unsafe { *self.impl_var_lower.add(var as usize) }
-    }
-    #[inline]
-    fn ivu(&self, var: HighsInt) -> f64 {
-        // SAFETY: see the fields.
-        unsafe { *self.impl_var_upper.add(var as usize) }
-    }
-    #[inline]
-    fn ivls(&self, var: HighsInt) -> HighsInt {
-        // SAFETY: see the fields.
-        unsafe { *self.impl_var_lower_source.add(var as usize) }
-    }
-    #[inline]
-    fn ivus(&self, var: HighsInt) -> HighsInt {
-        // SAFETY: see the fields.
-        unsafe { *self.impl_var_upper_source.add(var as usize) }
-    }
-
     pub fn set_num_sums(&mut self, num_sums: HighsInt) {
         let n = num_sums as usize;
         self.num_inf_sum_lower.resize(n, 0);
@@ -135,23 +100,6 @@ impl HighsLinearSumBounds {
         self.num_inf_sum_upper_orig.resize(n, 0);
         self.sum_lower_orig.resize(n, HighsCDouble::default());
         self.sum_upper_orig.resize(n, HighsCDouble::default());
-    }
-
-    pub fn set_bound_arrays(
-        &mut self,
-        var_lower: *const f64,
-        var_upper: *const f64,
-        impl_var_lower: *const f64,
-        impl_var_upper: *const f64,
-        impl_var_lower_source: *const HighsInt,
-        impl_var_upper_source: *const HighsInt,
-    ) {
-        self.var_lower = var_lower;
-        self.var_upper = var_upper;
-        self.impl_var_lower = impl_var_lower;
-        self.impl_var_upper = impl_var_upper;
-        self.impl_var_lower_source = impl_var_lower_source;
-        self.impl_var_upper_source = impl_var_upper_source;
     }
 
     pub fn sum_scaled(&mut self, sum: HighsInt, scale: f64) {
@@ -173,52 +121,52 @@ impl HighsLinearSumBounds {
         }
     }
 
-    pub fn add(&mut self, sum: HighsInt, var: HighsInt, coefficient: f64) {
-        self.handle_var_upper(sum, coefficient, self.vu(var), 1);
-        self.handle_var_lower(sum, coefficient, self.vl(var), 1);
+    pub fn add(&mut self, sum: HighsInt, var: VarBounds, coefficient: f64) {
+        self.handle_var_upper(sum, coefficient, var.upper, 1);
+        self.handle_var_lower(sum, coefficient, var.lower, 1);
         self.handle_impl_var_upper(sum, coefficient, self.get_impl_var_upper(sum, var), 1);
         self.handle_impl_var_lower(sum, coefficient, self.get_impl_var_lower(sum, var), 1);
     }
 
-    pub fn remove(&mut self, sum: HighsInt, var: HighsInt, coefficient: f64) {
-        self.handle_var_upper(sum, coefficient, self.vu(var), -1);
-        self.handle_var_lower(sum, coefficient, self.vl(var), -1);
+    pub fn remove(&mut self, sum: HighsInt, var: VarBounds, coefficient: f64) {
+        self.handle_var_upper(sum, coefficient, var.upper, -1);
+        self.handle_var_lower(sum, coefficient, var.lower, -1);
         self.handle_impl_var_upper(sum, coefficient, self.get_impl_var_upper(sum, var), -1);
         self.handle_impl_var_lower(sum, coefficient, self.get_impl_var_lower(sum, var), -1);
     }
 
-    pub fn updated_var_upper(&mut self, sum: HighsInt, var: HighsInt, coefficient: f64, old_var_upper: f64) {
+    pub fn updated_var_upper(&mut self, sum: HighsInt, var: VarBounds, coefficient: f64, old_var_upper: f64) {
         self.handle_var_upper(sum, coefficient, old_var_upper, -1);
-        self.handle_var_upper(sum, coefficient, self.vu(var), 1);
-        self.updated_impl_var_upper_full(sum, var, coefficient, old_var_upper, self.ivu(var), self.ivus(var));
+        self.handle_var_upper(sum, coefficient, var.upper, 1);
+        self.updated_impl_var_upper_full(sum, var, coefficient, old_var_upper, var.implied_upper, var.upper_source);
     }
 
-    pub fn updated_var_lower(&mut self, sum: HighsInt, var: HighsInt, coefficient: f64, old_var_lower: f64) {
+    pub fn updated_var_lower(&mut self, sum: HighsInt, var: VarBounds, coefficient: f64, old_var_lower: f64) {
         self.handle_var_lower(sum, coefficient, old_var_lower, -1);
-        self.handle_var_lower(sum, coefficient, self.vl(var), 1);
-        self.updated_impl_var_lower_full(sum, var, coefficient, old_var_lower, self.ivl(var), self.ivls(var));
+        self.handle_var_lower(sum, coefficient, var.lower, 1);
+        self.updated_impl_var_lower_full(sum, var, coefficient, old_var_lower, var.implied_lower, var.lower_source);
     }
 
     pub fn updated_impl_var_upper(
         &mut self,
         sum: HighsInt,
-        var: HighsInt,
+        var: VarBounds,
         coefficient: f64,
         old_impl_var_upper: f64,
         old_impl_var_upper_source: HighsInt,
     ) {
-        self.updated_impl_var_upper_full(sum, var, coefficient, self.vu(var), old_impl_var_upper, old_impl_var_upper_source);
+        self.updated_impl_var_upper_full(sum, var, coefficient, var.upper, old_impl_var_upper, old_impl_var_upper_source);
     }
 
     pub fn updated_impl_var_lower(
         &mut self,
         sum: HighsInt,
-        var: HighsInt,
+        var: VarBounds,
         coefficient: f64,
         old_impl_var_lower: f64,
         old_impl_var_lower_source: HighsInt,
     ) {
-        self.updated_impl_var_lower_full(sum, var, coefficient, self.vl(var), old_impl_var_lower, old_impl_var_lower_source);
+        self.updated_impl_var_lower_full(sum, var, coefficient, var.lower, old_impl_var_lower, old_impl_var_lower_source);
     }
 
     /// `getResidualSumLower`; the C++ defaults are `boundVar = -1`,
@@ -226,9 +174,9 @@ impl HighsLinearSumBounds {
     pub fn get_residual_sum_lower(
         &self,
         sum: HighsInt,
-        var: HighsInt,
+        var: VarBounds,
         coefficient: f64,
-        bound_var: HighsInt,
+        bound_var: Option<VarBounds>,
         bound_var_coefficient: f64,
         bound_var_value: f64,
     ) -> f64 {
@@ -239,9 +187,9 @@ impl HighsLinearSumBounds {
             &mut activity,
             if coefficient > 0.0 { self.get_impl_var_lower(sum, var) } else { self.get_impl_var_upper(sum, var) },
             coefficient,
-            bound_var,
+            bound_var.is_some(),
             bound_var_coefficient,
-            if bound_var != -1 {
+            if let Some(bound_var) = bound_var {
                 if bound_var_coefficient > 0.0 {
                     self.get_impl_var_lower(sum, bound_var)
                 } else {
@@ -252,19 +200,15 @@ impl HighsLinearSumBounds {
             },
             bound_var_value,
         );
-        if num_infs == 0 {
-            activity.to_f64()
-        } else {
-            -kHighsInf
-        }
+        if num_infs == 0 { activity.to_f64() } else { -kHighsInf }
     }
 
     pub fn get_residual_sum_upper(
         &self,
         sum: HighsInt,
-        var: HighsInt,
+        var: VarBounds,
         coefficient: f64,
-        bound_var: HighsInt,
+        bound_var: Option<VarBounds>,
         bound_var_coefficient: f64,
         bound_var_value: f64,
     ) -> f64 {
@@ -275,9 +219,9 @@ impl HighsLinearSumBounds {
             &mut activity,
             if coefficient < 0.0 { self.get_impl_var_lower(sum, var) } else { self.get_impl_var_upper(sum, var) },
             coefficient,
-            bound_var,
+            bound_var.is_some(),
             bound_var_coefficient,
-            if bound_var != -1 {
+            if let Some(bound_var) = bound_var {
                 if bound_var_coefficient < 0.0 {
                     self.get_impl_var_lower(sum, bound_var)
                 } else {
@@ -288,19 +232,15 @@ impl HighsLinearSumBounds {
             },
             bound_var_value,
         );
-        if num_infs == 0 {
-            activity.to_f64()
-        } else {
-            kHighsInf
-        }
+        if num_infs == 0 { activity.to_f64() } else { kHighsInf }
     }
 
     pub fn get_residual_sum_lower_orig(
         &self,
         sum: HighsInt,
-        var: HighsInt,
+        var: VarBounds,
         coefficient: f64,
-        bound_var: HighsInt,
+        bound_var: Option<VarBounds>,
         bound_var_coefficient: f64,
         bound_var_value: f64,
     ) -> f64 {
@@ -309,34 +249,26 @@ impl HighsLinearSumBounds {
         residual(
             &mut num_infs,
             &mut activity,
-            if coefficient > 0.0 { self.vl(var) } else { self.vu(var) },
+            if coefficient > 0.0 { var.lower } else { var.upper },
             coefficient,
-            bound_var,
+            bound_var.is_some(),
             bound_var_coefficient,
-            if bound_var != -1 {
-                if bound_var_coefficient > 0.0 {
-                    self.vl(bound_var)
-                } else {
-                    self.vu(bound_var)
-                }
+            if let Some(bound_var) = bound_var {
+                if bound_var_coefficient > 0.0 { bound_var.lower } else { bound_var.upper }
             } else {
                 kHighsInf
             },
             bound_var_value,
         );
-        if num_infs == 0 {
-            activity.to_f64()
-        } else {
-            -kHighsInf
-        }
+        if num_infs == 0 { activity.to_f64() } else { -kHighsInf }
     }
 
     pub fn get_residual_sum_upper_orig(
         &self,
         sum: HighsInt,
-        var: HighsInt,
+        var: VarBounds,
         coefficient: f64,
-        bound_var: HighsInt,
+        bound_var: Option<VarBounds>,
         bound_var_coefficient: f64,
         bound_var_value: f64,
     ) -> f64 {
@@ -345,64 +277,40 @@ impl HighsLinearSumBounds {
         residual(
             &mut num_infs,
             &mut activity,
-            if coefficient < 0.0 { self.vl(var) } else { self.vu(var) },
+            if coefficient < 0.0 { var.lower } else { var.upper },
             coefficient,
-            bound_var,
+            bound_var.is_some(),
             bound_var_coefficient,
-            if bound_var != -1 {
-                if bound_var_coefficient < 0.0 {
-                    self.vl(bound_var)
-                } else {
-                    self.vu(bound_var)
-                }
+            if let Some(bound_var) = bound_var {
+                if bound_var_coefficient < 0.0 { bound_var.lower } else { bound_var.upper }
             } else {
                 kHighsInf
             },
             bound_var_value,
         );
-        if num_infs == 0 {
-            activity.to_f64()
-        } else {
-            kHighsInf
-        }
+        if num_infs == 0 { activity.to_f64() } else { kHighsInf }
     }
 
     /// `getSumLowerOrig(sum, offset)`: `offset` is a double or a
     /// HighsCDouble, as the C++ template; `0.0` is the default.
     pub fn get_sum_lower_orig(&self, sum: HighsInt, offset: impl Into<HighsCDouble>) -> f64 {
         let s = sum as usize;
-        if self.num_inf_sum_lower_orig[s] == 0 {
-            (self.sum_lower_orig[s] + offset.into()).to_f64()
-        } else {
-            -kHighsInf
-        }
+        if self.num_inf_sum_lower_orig[s] == 0 { (self.sum_lower_orig[s] + offset.into()).to_f64() } else { -kHighsInf }
     }
 
     pub fn get_sum_upper_orig(&self, sum: HighsInt, offset: impl Into<HighsCDouble>) -> f64 {
         let s = sum as usize;
-        if self.num_inf_sum_upper_orig[s] == 0 {
-            (self.sum_upper_orig[s] + offset.into()).to_f64()
-        } else {
-            kHighsInf
-        }
+        if self.num_inf_sum_upper_orig[s] == 0 { (self.sum_upper_orig[s] + offset.into()).to_f64() } else { kHighsInf }
     }
 
     pub fn get_sum_lower(&self, sum: HighsInt, offset: impl Into<HighsCDouble>) -> f64 {
         let s = sum as usize;
-        if self.num_inf_sum_lower[s] == 0 {
-            (self.sum_lower[s] + offset.into()).to_f64()
-        } else {
-            -kHighsInf
-        }
+        if self.num_inf_sum_lower[s] == 0 { (self.sum_lower[s] + offset.into()).to_f64() } else { -kHighsInf }
     }
 
     pub fn get_sum_upper(&self, sum: HighsInt, offset: impl Into<HighsCDouble>) -> f64 {
         let s = sum as usize;
-        if self.num_inf_sum_upper[s] == 0 {
-            (self.sum_upper[s] + offset.into()).to_f64()
-        } else {
-            kHighsInf
-        }
+        if self.num_inf_sum_upper[s] == 0 { (self.sum_upper[s] + offset.into()).to_f64() } else { kHighsInf }
     }
 
     pub fn get_num_inf_sum_lower(&self, sum: HighsInt) -> HighsInt {
@@ -447,15 +355,15 @@ impl HighsLinearSumBounds {
         self.num_inf_sum_upper_orig.resize(n, 0);
     }
 
-    pub fn get_impl_var_upper(&self, sum: HighsInt, var: HighsInt) -> f64 {
-        Self::impl_var_upper_of(sum, self.vu(var), self.ivu(var), self.ivus(var))
+    pub fn get_impl_var_upper(&self, sum: HighsInt, var: VarBounds) -> f64 {
+        Self::impl_var_upper_of(sum, var.upper, var.implied_upper, var.upper_source)
     }
 
-    pub fn get_impl_var_lower(&self, sum: HighsInt, var: HighsInt) -> f64 {
-        Self::impl_var_lower_of(sum, self.vl(var), self.ivl(var), self.ivls(var))
+    pub fn get_impl_var_lower(&self, sum: HighsInt, var: VarBounds) -> f64 {
+        Self::impl_var_lower_of(sum, var.lower, var.implied_lower, var.lower_source)
     }
 
-    pub fn impl_bnds_valid_after_coef_change(&mut self, sum: HighsInt, var: HighsInt, old_coef: f64, new_coef: f64) -> bool {
+    pub fn impl_bnds_valid_after_coef_change(&mut self, sum: HighsInt, var: VarBounds, old_coef: f64, new_coef: f64) -> bool {
         let s = sum as usize;
         let old_num_inf_lower = self.num_inf_sum_lower[s];
         let old_sum_lower = self.sum_lower[s];
@@ -482,11 +390,7 @@ impl HighsLinearSumBounds {
             my_var_upper
         } else {
             // std::min(a, b): b < a ? b : a
-            if my_var_upper < my_impl_var_upper {
-                my_var_upper
-            } else {
-                my_impl_var_upper
-            }
+            if my_var_upper < my_impl_var_upper { my_var_upper } else { my_impl_var_upper }
         }
     }
 
@@ -495,11 +399,7 @@ impl HighsLinearSumBounds {
             my_var_lower
         } else {
             // std::max(a, b): a < b ? b : a
-            if my_impl_var_lower < my_var_lower {
-                my_var_lower
-            } else {
-                my_impl_var_lower
-            }
+            if my_impl_var_lower < my_var_lower { my_var_lower } else { my_impl_var_lower }
         }
     }
 
@@ -544,7 +444,7 @@ impl HighsLinearSumBounds {
     fn updated_impl_var_upper_full(
         &mut self,
         sum: HighsInt,
-        var: HighsInt,
+        var: VarBounds,
         coefficient: f64,
         old_var_upper: f64,
         old_impl_var_upper: f64,
@@ -564,7 +464,7 @@ impl HighsLinearSumBounds {
     fn updated_impl_var_lower_full(
         &mut self,
         sum: HighsInt,
-        var: HighsInt,
+        var: VarBounds,
         coefficient: f64,
         old_var_lower: f64,
         old_impl_var_lower: f64,

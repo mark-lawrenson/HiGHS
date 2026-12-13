@@ -245,11 +245,6 @@ pub struct FixedZeroCostColumn {
 
 /// `HighsDomain::DualFixProbingPropagation`.
 pub struct DualFixProbingPropagation {
-    // SAFETY: point at the owning domain and its MIP solver; fixed up whenever
-    // the domain is copied.
-    pub domain: *mut HighsDomain,
-    pub mipsolver: *mut HighsMipSolver,
-
     pub redundant_row_flags_: Vec<u8>,
     pub redundant_row_inds_: Vec<RowSide>,
     pub previous_redundant_row_size: HighsInt,
@@ -261,7 +256,6 @@ pub struct DualFixProbingPropagation {
 
     pub applying_zero_cost_fixings_: bool,
     pub zero_cost_start_pos_: HighsInt,
-    pub store_lifting_opportunity: Option<Box<dyn FnMut()>>,
 
     pub enabled_: bool,
 
@@ -279,8 +273,6 @@ pub struct DualFixProbingPropagation {
 impl Default for DualFixProbingPropagation {
     fn default() -> Self {
         DualFixProbingPropagation {
-            domain: std::ptr::null_mut(),
-            mipsolver: std::ptr::null_mut(),
             redundant_row_flags_: Vec::new(),
             redundant_row_inds_: Vec::new(),
             previous_redundant_row_size: 0,
@@ -290,7 +282,6 @@ impl Default for DualFixProbingPropagation {
             fixed_zero_cost_columns_: Vec::new(),
             applying_zero_cost_fixings_: false,
             zero_cost_start_pos_: kHighsIInf,
-            store_lifting_opportunity: None,
             enabled_: false,
             col_lower_locks_original_: Vec::new(),
             col_upper_locks_original_: Vec::new(),
@@ -305,15 +296,6 @@ impl Default for DualFixProbingPropagation {
 }
 
 impl DualFixProbingPropagation {
-    fn dom(&self) -> &HighsDomain {
-        // SAFETY: see the field.
-        unsafe { &*self.domain }
-    }
-    fn mip(&self) -> &HighsMipSolver {
-        // SAFETY: see the field.
-        unsafe { &*self.mipsolver }
-    }
-
     pub fn set_enabled(&mut self, val: bool) {
         self.enabled_ = val;
     }
@@ -339,15 +321,7 @@ impl DualFixProbingPropagation {
         self.zero_cost_start_pos_
     }
 
-    pub fn able_to_fix_to_lb(&self, col: HighsInt) -> bool {
-        self.dom().col_lower_[col as usize] != -kHighsInf && self.mip().model().col_cost_[col as usize] >= 0.0
-    }
-
-    pub fn able_to_fix_to_ub(&self, col: HighsInt) -> bool {
-        self.dom().col_upper_[col as usize] != kHighsInf && self.mip().model().col_cost_[col as usize] <= 0.0
-    }
-
-    pub fn begin_probing(&mut self) {
+    fn begin_probing(&mut self, dom: &HighsDomain) {
         self.previous_redundant_row_size = self.num_global_redundant_rows_;
         debug_assert!(self.redundant_row_inds_.len() as HighsInt == self.num_global_redundant_rows_);
         self.fixed_zero_cost_columns_.clear();
@@ -360,7 +334,7 @@ impl DualFixProbingPropagation {
             self.col_upper_reduced_num_locks_[col as usize] = 0;
         }
         self.clear_col_num_reduced_locks_.clear();
-        self.cache_global_redundant_rows();
+        self.cache_global_redundant_rows(dom);
     }
 
     pub fn end_probing(&mut self) {
@@ -372,16 +346,13 @@ impl DualFixProbingPropagation {
         self.redundant_row_inds_.truncate(self.num_global_redundant_rows_ as usize);
         self.fixed_zero_cost_columns_.clear();
         self.applying_zero_cost_fixings_ = false;
-        self.store_lifting_opportunity = None;
         for &col in self.candidate_fixed_cols_.iter() {
             self.candidate_col_fixed_flags_[col as usize] = 0;
         }
         self.candidate_fixed_cols_.clear();
     }
 
-    pub fn recompute_locks(&mut self) {
-        self.mipsolver = self.domm().mipsolver;
-        let m = self.mipu();
+    fn recompute_locks(&mut self, m: &HighsMipSolver) {
         let nrow = m.num_row() as usize;
         let ncol = m.num_col() as usize;
         self.redundant_row_flags_.clear();
@@ -435,14 +406,9 @@ impl DualFixProbingPropagation {
             }
         }
 
-        // Check for any pre-redundant rows
-        for row in 0..m.num_row() {
-            self.update_rhs_redundant(row);
-            self.update_lhs_redundant(row);
-        }
     }
-    pub fn cache_global_redundant_rows(&mut self) {
-        let m = self.mipu();
+    fn cache_global_redundant_rows(&mut self, dom: &HighsDomain) {
+        let m = dom.mipsolver();
         let md = m.mipdata();
         // Go through rows made redundant via domain changes made while
         // dualFixProbingPropagation was not enabled
@@ -473,7 +439,6 @@ impl DualFixProbingPropagation {
 
         // Schedule candidate fixes. These will naturally get fixed in the
         // global domain over time.
-        let dom = self.domm();
         let mut num_candidates = 0usize;
         for k in 0..self.global_candidate_fixed_cols_.len() {
             let col = self.global_candidate_fixed_cols_[k];
@@ -487,65 +452,12 @@ impl DualFixProbingPropagation {
         }
         self.global_candidate_fixed_cols_.truncate(num_candidates);
     }
-    pub fn update_rhs_redundant(&mut self, row: HighsInt) {
-        let idx = RowSide { row, is_rhs: true };
-        let dom = self.domm();
-        if dom.activitymaxinf_[row as usize] != 0
-            || self.redundant_row_flags_[idx.index()] != 0
-            || self.mipu().model().row_upper_[row as usize] == kHighsInf
-        {
-            return;
+    fn mark_redundant(&mut self, side: RowSide) {
+        self.redundant_row_inds_.push(side);
+        self.redundant_row_flags_[side.index()] = 1;
+        if !self.is_enabled() {
+            self.num_global_redundant_rows_ += 1;
         }
-        if dom.is_row_upper_redundant(row) {
-            self.redundant_row_inds_.push(idx);
-            self.redundant_row_flags_[idx.index()] = 1;
-            if !self.is_enabled() {
-                self.num_global_redundant_rows_ += 1;
-            }
-        }
-    }
-    pub fn update_lhs_redundant(&mut self, row: HighsInt) {
-        let idx = RowSide { row, is_rhs: false };
-        let dom = self.domm();
-        if dom.activitymininf_[row as usize] != 0
-            || self.redundant_row_flags_[idx.index()] != 0
-            || self.mipu().model().row_lower_[row as usize] == -kHighsInf
-        {
-            return;
-        }
-        if dom.is_row_lower_redundant(row) {
-            self.redundant_row_inds_.push(idx);
-            self.redundant_row_flags_[idx.index()] = 1;
-            if !self.is_enabled() {
-                self.num_global_redundant_rows_ += 1;
-            }
-        }
-    }
-    #[inline(never)]
-    pub fn propagate(&mut self) {
-        let this: *mut DualFixProbingPropagation = self;
-        // SAFETY: `this` is the object borrowed here; bound changes reach it
-        // again through the domain.
-        unsafe { Self::propagate_raw(this) }
-    }
-    #[inline(never)]
-    pub fn propagate_zero_costs(&mut self) {
-        let this: *mut DualFixProbingPropagation = self;
-        // SAFETY: as in `propagate`.
-        unsafe { Self::propagate_zero_costs_raw(this) }
-    }
-
-    /// The domain, mutable and not tied to `self`: bound changes made through it
-    /// come back into this object.
-    #[allow(clippy::mut_from_ref)]
-    fn domm<'a>(&self) -> &'a mut HighsDomain {
-        // SAFETY: see the field.
-        unsafe { &mut *self.domain }
-    }
-
-    fn mipu<'a>(&self) -> &'a HighsMipSolver {
-        // SAFETY: see the field.
-        unsafe { &*self.mipsolver }
     }
 
     fn add_candidate_fixing(&mut self, col: HighsInt) {
@@ -555,14 +467,10 @@ impl DualFixProbingPropagation {
         }
     }
 
-    unsafe fn propagate_raw(this: *mut DualFixProbingPropagation) {
-        let s = unsafe { &mut *this };
-        if !s.is_active() {
-            return;
-        }
-        let m = s.mipu();
+    fn collect_candidates(&mut self, dom: &HighsDomain) {
+        let s = self;
+        let m = dom.mipsolver();
         let md = m.mipdata();
-        let dom = s.domm();
         let cost_of = |col: HighsInt| m.model().col_cost_[col as usize];
 
         let mut i = s.previous_redundant_row_size as usize;
@@ -607,23 +515,64 @@ impl DualFixProbingPropagation {
         }
 
         s.previous_redundant_row_size = s.redundant_row_inds_.len() as HighsInt;
+    }
+}
+
+impl HighsDomain {
+    pub fn recompute_locks(&mut self) {
+        let mut probing = std::mem::take(&mut self.dual_fix_probing_propagation);
+        probing.recompute_locks(self.mipsolver());
+        self.dual_fix_probing_propagation = probing;
+        for row in 0..self.mipsolver().num_row() {
+            self.update_rhs_redundant(row);
+            self.update_lhs_redundant(row);
+        }
+    }
+
+    pub fn begin_probing(&mut self) {
+        let mut probing = std::mem::take(&mut self.dual_fix_probing_propagation);
+        probing.begin_probing(self);
+        self.dual_fix_probing_propagation = probing;
+    }
+
+    fn update_rhs_redundant(&mut self, row: HighsInt) {
+        let side = RowSide { row, is_rhs: true };
+        if self.activitymaxinf_[row as usize] == 0 && self.dual_fix_probing_propagation.redundant_row_flags_[side.index()] == 0
+            && self.mipsolver().model().row_upper_[row as usize] != kHighsInf && self.is_row_upper_redundant(row) {
+            self.dual_fix_probing_propagation.mark_redundant(side);
+        }
+    }
+
+    fn update_lhs_redundant(&mut self, row: HighsInt) {
+        let side = RowSide { row, is_rhs: false };
+        if self.activitymininf_[row as usize] == 0 && self.dual_fix_probing_propagation.redundant_row_flags_[side.index()] == 0
+            && self.mipsolver().model().row_lower_[row as usize] != -kHighsInf && self.is_row_lower_redundant(row) {
+            self.dual_fix_probing_propagation.mark_redundant(side);
+        }
+    }
+
+    fn propagate_dual_fix(&mut self) {
+        // Restore the state before changing bounds: each change can mark more rows redundant.
+        let mut probing = std::mem::take(&mut self.dual_fix_probing_propagation);
+        probing.collect_candidates(self);
+        self.dual_fix_probing_propagation = probing;
+        let dom = self;
 
         // The C++ iterates the vector by range-for; bound changes below only read
         // it (they reach `update_*_redundant`, which push to other vectors).
-        let mut k = 0;
-        while k < s.candidate_fixed_cols_.len() {
-            let col = s.candidate_fixed_cols_[k];
-            k += 1;
+        for k in 0..dom.dual_fix_probing_propagation.candidate_fixed_cols_.len() {
+            let col = dom.dual_fix_probing_propagation.candidate_fixed_cols_[k];
             let c = col as usize;
             if dom.is_fixed(col) {
                 continue;
             }
-            let can_be_fixed_to_lower = s.able_to_fix_to_lb(col) && s.col_lower_reduced_num_locks_[c] == s.col_lower_locks_original_[c];
-            let can_be_fixed_to_upper = s.able_to_fix_to_ub(col) && s.col_upper_reduced_num_locks_[c] == s.col_upper_locks_original_[c];
+            let cost = dom.mipsolver().model().col_cost_[c];
+            let s = &mut dom.dual_fix_probing_propagation;
+            let can_be_fixed_to_lower = dom.col_lower_[c] != -kHighsInf && cost >= 0.0 && s.col_lower_reduced_num_locks_[c] == s.col_lower_locks_original_[c];
+            let can_be_fixed_to_upper = dom.col_upper_[c] != kHighsInf && cost <= 0.0 && s.col_upper_reduced_num_locks_[c] == s.col_upper_locks_original_[c];
             if !can_be_fixed_to_lower && !can_be_fixed_to_upper {
                 continue;
             }
-            let cost = cost_of(col);
             if cost == 0.0 {
                 let mut direction = s.zero_cost_directions_[c];
                 if direction == DualFixProbingFixDirection::FixUndecided {
@@ -652,6 +601,7 @@ impl DualFixProbingPropagation {
             }
         }
 
+        let s = &mut dom.dual_fix_probing_propagation;
         for k in 0..s.candidate_fixed_cols_.len() {
             let x = s.candidate_fixed_cols_[k];
             s.candidate_col_fixed_flags_[x as usize] = 0;
@@ -659,26 +609,25 @@ impl DualFixProbingPropagation {
         s.candidate_fixed_cols_.clear();
     }
 
-    unsafe fn propagate_zero_costs_raw(this: *mut DualFixProbingPropagation) {
-        let s = unsafe { &mut *this };
-        if s.fixed_zero_cost_columns_.is_empty() {
+    fn propagate_zero_costs(&mut self, lifting: &mut Option<&mut dyn FnMut(&mut HighsDomain)>) {
+        if self.dual_fix_probing_propagation.fixed_zero_cost_columns_.is_empty() {
             return;
         }
 
-        if let Some(mut f) = s.store_lifting_opportunity.take() {
-            f();
+        if let Some(f) = lifting.take() {
+            f(self);
         }
 
+        let dom = self;
+        let s = &mut dom.dual_fix_probing_propagation;
         s.applying_zero_cost_fixings_ = true;
-        let dom = s.domm();
         if s.zero_cost_start_pos_ == kHighsIInf {
             s.set_zero_cost_fixing_position(dom.domchgstack_.len() as HighsInt);
         }
 
-        let mut k = 0;
-        while k < s.fixed_zero_cost_columns_.len() {
+        for k in 0..s.fixed_zero_cost_columns_.len() {
+            let s = &dom.dual_fix_probing_propagation;
             let fixing = s.fixed_zero_cost_columns_[k];
-            k += 1;
             let c = fixing.col as usize;
             if dom.is_fixed(fixing.col) {
                 continue;
@@ -695,13 +644,13 @@ impl DualFixProbingPropagation {
                 dom.change_bound_col(HighsBoundType::kLower, fixing.col, v, Reason::unspecified());
             }
             if !dom.infeasible() {
-                s.zero_cost_directions_[c] = fixing.direction;
+                dom.dual_fix_probing_propagation.zero_cost_directions_[c] = fixing.direction;
             } else {
                 break;
             }
         }
 
-        s.fixed_zero_cost_columns_.clear();
+        dom.dual_fix_probing_propagation.fixed_zero_cost_columns_.clear();
     }
 }
 
@@ -1319,7 +1268,7 @@ impl HighsDomain {
         // SAFETY: see the field `mipsolver`.
         let m = unsafe { &*mipsolver };
         let ncol = m.num_col() as usize;
-        let mut d = Box::new(HighsDomain {
+        Box::new(HighsDomain {
             changedcolsflags_: vec![0; ncol],
             changedcols_: Vec::with_capacity(ncol),
             domchgstack_: Vec::new(),
@@ -1349,11 +1298,7 @@ impl HighsDomain {
             dual_fix_probing_active_: false,
             col_lower_: m.model().col_lower_.clone(),
             col_upper_: m.model().col_upper_.clone(),
-        });
-        let p: *mut HighsDomain = &mut *d;
-        d.dual_fix_probing_propagation.domain = p;
-        d.dual_fix_probing_propagation.mipsolver = mipsolver;
-        d
+        })
     }
 
     /// The C++ copy constructor: a copy in a box, whose propagation objects
@@ -2335,9 +2280,7 @@ impl HighsDomain {
     }
 
     pub fn propagate(&mut self) -> bool {
-        let this: *mut HighsDomain = self;
-        // SAFETY: `this` is the domain borrowed here.
-        unsafe { Self::propagate_raw(this) }
+        self.propagate_with_lifting(None)
     }
 
     pub fn get_col_lower_pos(&self, col: HighsInt, stackpos: HighsInt, pos: &mut HighsInt) -> f64 {
@@ -2822,7 +2765,7 @@ impl HighsDomain {
                     d.update_redundant_rows(row);
                 }
                 if track_redundancy {
-                    d.dual_fix_probing_propagation.update_lhs_redundant(row);
+                    d.update_lhs_redundant(row);
                 }
 
                 if deltamin <= 0.0 {
@@ -2861,7 +2804,7 @@ impl HighsDomain {
                     d.update_redundant_rows(row);
                 }
                 if track_redundancy {
-                    d.dual_fix_probing_propagation.update_rhs_redundant(row);
+                    d.update_rhs_redundant(row);
                 }
 
                 if deltamax >= 0.0 {
@@ -2985,11 +2928,8 @@ impl HighsDomain {
         false
     }
 
-    /// The body of `propagate`. As in `update_activity_raw`, the reference `d` is
-    /// local, because the propagation objects write the domain through their own
-    /// pointers.
-    unsafe fn propagate_raw(this: *mut HighsDomain) -> bool {
-        let d = unsafe { &mut *this };
+    pub(super) fn propagate_with_lifting(&mut self, mut lifting: Option<&mut dyn FnMut(&mut HighsDomain)>) -> bool {
+        let d = self;
         let mut propagateinds: Vec<HighsInt> = Vec::new();
 
         if !d.have_propagation_rows() {
@@ -3143,13 +3083,10 @@ impl HighsDomain {
             }
 
             if !d.infeasible_ && d.dual_fix_probing_propagation.is_active() {
-                let dp: *mut DualFixProbingPropagation = &mut d.dual_fix_probing_propagation;
-                // SAFETY: a field of the domain, which stays in place.
-                unsafe { (*dp).propagate() };
+                d.propagate_dual_fix();
             }
             if !d.infeasible_ && d.dual_fix_probing_propagation.is_enabled() && !d.have_propagation_rows() {
-                let dp: *mut DualFixProbingPropagation = &mut d.dual_fix_probing_propagation;
-                unsafe { (*dp).propagate_zero_costs() };
+                d.propagate_zero_costs(&mut lifting);
             }
         }
 
@@ -3182,8 +3119,6 @@ impl HighsDomain {
         if !self.obj_prop_.domain.is_null() {
             self.obj_prop_.domain = p;
         }
-        self.dual_fix_probing_propagation.domain = p;
-        self.dual_fix_probing_propagation.mipsolver = self.mipsolver;
     }
 }
 

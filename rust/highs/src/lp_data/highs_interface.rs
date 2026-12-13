@@ -2,17 +2,9 @@
 
 // Signature added by api-checks for TestRunData; the api thread owns this file.
 impl crate::lp_data::h_struct::HighsProfiling {
-    pub fn initialize(&mut self, timer: &mut crate::util::highs_timer::HighsTimer, subsolver_profiling: bool, mip_profiling: bool) {
+    pub fn initialize(&mut self, subsolver_profiling: bool, mip_profiling: bool) {
         use crate::lp_data::h_const::*;
         use crate::lp_data::h_struct::HighsProfilingRecord;
-        // NB this->multi_threaded is set externally:
-        //
-        // * true in HighsProfiling::clear()
-        //
-        // * false in initializeSingleThreadedProfiling
-        //
-        // Hence don't call this->clear() here!
-        self.timer = timer;
         self.num_profiling_clock_ = kToPresolveSolvePostsolve as _;
         self.name = vec![String::new(); self.num_profiling_clock_ as usize];
         self.name[kPresolveTime as usize] = "Presolve".to_string();
@@ -58,7 +50,6 @@ impl crate::lp_data::h_struct::HighsProfiling {
     }
 
     pub fn clear(&mut self) {
-        self.timer = std::ptr::null_mut();
         self.multi_threaded = true;
         self.model_name_ = String::new();
         self.sub_solver_ = false;
@@ -72,7 +63,7 @@ impl crate::lp_data::h_struct::HighsProfiling {
     }
 }
 
-use crate::highs_api::highs::Highs;
+use crate::highs_api::highs::{Highs, LpTarget};
 use crate::io::highs_io::{c_format_g, highs_int_to_plural, highs_log_dev, highs_log_user};
 use crate::lp_data::h_const::*;
 use crate::lp_data::h_struct::{HighsBasis, HighsIllConditioning, HighsIllConditioningRecord, HighsUserScaleData};
@@ -759,12 +750,11 @@ impl Highs {
         self.info_.qp_iteration_count = 0;
     }
 
-    /// `callLpKktCheck(lp, message)`: lp may be the incumbent LP or
-    /// presolve's reduced LP, so it is passed as a pointer
-    pub fn call_lp_kkt_check(&mut self, lp: *const crate::lp_data::highs_lp::HighsLp, message: &str) {
-        // SAFETY: lp points at self.model_.lp_ or presolve_'s reduced LP,
-        // neither of which lp_kkt_check modifies
-        let lp = unsafe { &*lp };
+    pub(crate) fn call_lp_kkt_check(&mut self, target: LpTarget, message: &str) {
+        let lp = match target {
+            LpTarget::Original => &self.model_.lp_,
+            LpTarget::Reduced => &self.presolve_.data_.reduced_lp_,
+        };
         crate::lp_data::highs_solution::lp_kkt_check(
             &mut self.model_status_,
             &mut self.info_,

@@ -11,7 +11,7 @@ use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::presolve::highs_postsolve_stack::{HighsPostsolveStack, RowType};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
-use crate::util::highs_linear_sum_bounds::HighsLinearSumBounds;
+use crate::util::highs_linear_sum_bounds::{HighsLinearSumBounds, VarBounds};
 use crate::util::highs_matrix_slice::{
     HighsSliceNonzero, HighsTripletListSlice, HighsTripletTreeSliceInOrder, HighsTripletTreeSlicePreOrder,
     ListCursor, PreOrderCursor,
@@ -58,12 +58,39 @@ pub(super) struct PresolveOptions {
 }
 
 #[derive(Default)]
-pub struct HPresolve {
-    // SAFETY: the caller owns these objects and keeps them in place from set_input through run.
-    pub(super) model: *mut HighsLp,
+pub(super) enum Input<'a> {
+    #[default]
+    Unset,
+    Lp(&'a mut HighsLp),
+    Mip(&'a mut HighsMipSolver),
+}
+
+impl Input<'_> {
+    pub(super) fn is_mip(&self) -> bool {
+        matches!(self, Self::Mip(_))
+    }
+    pub(super) fn solver(&self) -> &HighsMipSolver {
+        let Self::Mip(solver) = self else { unreachable!() };
+        solver
+    }
+    pub(super) fn solver_mut(&mut self) -> &mut HighsMipSolver {
+        let Self::Mip(solver) = self else { unreachable!() };
+        solver
+    }
+    pub(super) fn model_mut(&mut self) -> &mut HighsLp {
+        match self {
+            Self::Lp(lp) => lp,
+            Self::Mip(solver) => &mut solver.mipdata_mut().presolved_model,
+            Self::Unset => unreachable!(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct HPresolve<'a> {
+    pub(super) input: Input<'a>,
     pub(super) options: PresolveOptions,
     timer: Option<HighsTimer>,
-    pub(super) mipsolver: *mut HighsMipSolver,
     pub presolve_clique_table: HPresolveCliqueTable,
     pub analysis_: HPresolveAnalysis,
     pub primal_feastol: f64,
@@ -111,15 +138,19 @@ pub struct HPresolve {
     pub presolve_status_: HighsPresolveStatus,
 }
 
-impl HPresolve {
+impl<'a> HPresolve<'a> {
     pub fn set_input(
         &mut self,
-        model: &mut HighsLp,
+        model: &'a mut HighsLp,
         options: &HighsOptions,
         presolve_reduction_limit: HighsInt,
         timer: Option<&HighsTimer>,
     ) {
-        self.model = model;
+        self.configure(model, options, presolve_reduction_limit, timer, false);
+        model.integrality_ = vec![HighsVarType::kContinuous; model.num_col_ as usize];
+        self.input = Input::Lp(model);
+    }
+    fn configure(&mut self, model: &HighsLp, options: &HighsOptions, presolve_reduction_limit: HighsInt, timer: Option<&HighsTimer>, mip: bool) {
         self.options = PresolveOptions {
             small_matrix_value: options.small_matrix_value,
             dual_feasibility_tolerance: options.dual_feasibility_tolerance,
@@ -137,52 +168,62 @@ impl HPresolve {
         // Clock zero runs uninterrupted during presolve. Its copy reads the
         // same monotonic clock from the same start time.
         self.timer = timer.filter(|_| options.time_limit < kHighsInf).cloned();
-        self.choose_rules(options);
+        self.choose_rules(options, mip);
         self.analysis_.setup(model, options);
         self.analysis_.presolve_timer_start(0);
-        if self.mipsolver.is_null() {
-            self.primal_feastol = options.primal_feasibility_tolerance;
-            model.integrality_ = vec![HighsVarType::kContinuous; model.num_col_ as usize];
-        } else {
-            self.primal_feastol = options.mip_feasibility_tolerance;
-        }
+        self.primal_feastol = if mip { options.mip_feasibility_tolerance } else { options.primal_feasibility_tolerance };
         self.reduction_limit = if presolve_reduction_limit < 0 {
             kHighsSize_tInf
         } else {
             presolve_reduction_limit as usize
         };
     }
-    pub fn set_input_mip(&mut self, mipsolver: &mut HighsMipSolver, presolve_reduction_limit: HighsInt) {
-        self.mipsolver = mipsolver;
-        // SAFETY: solver owns mipdata and borrows the original model and options throughout presolve.
-        let data = unsafe { &mut *mipsolver.mipdata_ };
-        self.presolve_clique_table.rebuild(&data.cliquetable);
+    pub fn set_input_mip(&mut self, mipsolver: &'a mut HighsMipSolver, presolve_reduction_limit: HighsInt) {
+        self.presolve_clique_table.rebuild(&mipsolver.mipdata().cliquetable);
         self.probing_contingent = 1000;
         self.num_probed = 0;
         self.probing_num_del_col = 0;
         self.num_probes = vec![0; mipsolver.num_col() as usize];
-        if !std::ptr::eq(mipsolver.model_, &data.presolved_model) {
-            data.presolved_model = mipsolver.model().clone();
-            mipsolver.model_ = &data.presolved_model;
+        if !std::ptr::eq(mipsolver.model_, &mipsolver.mipdata().presolved_model) {
+            mipsolver.mipdata_mut().presolved_model = mipsolver.model().clone();
+            mipsolver.model_ = &mipsolver.mipdata().presolved_model;
         } else {
+            let data = mipsolver.mipdata_mut();
             data.presolved_model.col_lower_ = data.get_domain().col_lower_.clone();
             data.presolved_model.col_upper_ = data.get_domain().col_upper_.clone();
         }
+        let data = mipsolver.mipdata_mut();
         data.implications
             .resize(data.presolved_model.num_col_, data.presolved_model.num_row_);
-        self.set_input(
-            &mut data.presolved_model,
+        self.configure(
+            mipsolver.model(),
             mipsolver.options(),
             presolve_reduction_limit,
             Some(&mipsolver.timer_),
+            true,
         );
+        self.input = Input::Mip(mipsolver);
     }
     pub fn model(&self) -> &HighsLp {
-        assert!(!self.model.is_null());
-        // SAFETY: see set_input.
-        unsafe { &*self.model }
+        match &self.input {
+            Input::Lp(lp) => lp,
+            Input::Mip(solver) => &solver.mipdata().presolved_model,
+            Input::Unset => unreachable!(),
+        }
     }
-    fn choose_rules(&mut self, options: &HighsOptions) {
+    pub(super) fn var_bounds(&self, col: HighsInt) -> VarBounds {
+        let c = col as usize;
+        let lp = self.model();
+        VarBounds {
+            lower: lp.col_lower_[c],
+            upper: lp.col_upper_[c],
+            implied_lower: self.impl_col_lower[c],
+            implied_upper: self.impl_col_upper[c],
+            lower_source: self.col_lower_source[c],
+            upper_source: self.col_upper_source[c],
+        }
+    }
+    fn choose_rules(&mut self, options: &HighsOptions, mip: bool) {
         let mode = options.presolve_mode as u8;
         let rules = &mut self.allow_rule_;
         *rules = vec![true; kPresolveRuleCount as usize];
@@ -221,8 +262,8 @@ impl HPresolve {
                 rules[i as usize] = false;
             }
         }
-        self.may_require_dual_postsolve_ = self.mipsolver.is_null() && may_require_dual_postsolve(options);
-        self.may_require_basis_postsolve_ = self.mipsolver.is_null() && may_require_basis_postsolve(options);
+        self.may_require_dual_postsolve_ = !mip && may_require_dual_postsolve(options);
+        self.may_require_basis_postsolve_ = !mip && may_require_basis_postsolve(options);
         if self.may_require_dual_postsolve_ {
             rules[kPresolveRuleWeaklyDominatedCol as usize] = false;
             rules[kPresolveRuleDualFixing as usize] = false;
@@ -239,8 +280,7 @@ impl HPresolve {
         }
     }
     pub fn ok_setup_presolve_data_structures(&mut self) -> bool {
-        // SAFETY: model outlives the matrix and its bound arrays; shrink rebinds them.
-        let lp = unsafe { &*self.model };
+        let lp = self.input.model_mut();
         let (m, n) = (lp.num_row_ as usize, lp.num_col_ as usize);
         self.impl_col_lower.resize(n, -kHighsInf);
         self.impl_col_upper.resize(n, kHighsInf);
@@ -249,14 +289,6 @@ impl HPresolve {
         self.col_impl_source_by_row.resize_with(m, Default::default);
         self.row_dual_source.resize(m, -1);
         self.implied_row_bounds.set_num_sums(0);
-        self.implied_row_bounds.set_bound_arrays(
-            lp.col_lower_.as_ptr(),
-            lp.col_upper_.as_ptr(),
-            self.impl_col_lower.as_ptr(),
-            self.impl_col_upper.as_ptr(),
-            self.col_lower_source.as_ptr(),
-            self.col_upper_source.as_ptr(),
-        );
         self.implied_row_bounds.set_num_sums(lp.num_row_);
         self.rowroot = vec![-1; m];
         self.colhead = vec![-1; n];
@@ -292,6 +324,7 @@ impl HPresolve {
         for p in 0..nnz {
             self.link(p);
         }
+        let lp = self.input.model_mut();
         for r in 0..m {
             if lp.row_lower_[r] == lp.row_upper_[r] {
                 self.equations.insert((self.rowsize[r], r));
@@ -326,7 +359,7 @@ impl HPresolve {
         );
         self.rowsize[r] += 1;
         self.implied_row_bounds
-            .add(self.a_row[p], self.a_col[p], self.a_value[p]);
+            .add(self.a_row[p], self.var_bounds(self.a_col[p]), self.a_value[p]);
     }
 
     pub(super) fn unlink(&mut self, p: usize) {
@@ -364,7 +397,7 @@ impl HPresolve {
             }
             let valid = self.implied_row_bounds.impl_bnds_valid_after_coef_change(
                 r as HighsInt,
-                c as HighsInt,
+                self.var_bounds(c as HighsInt),
                 self.a_value[p],
                 0.,
             );
@@ -446,7 +479,7 @@ impl HPresolve {
                 self.a_value[p] = sum;
                 if self
                     .implied_row_bounds
-                    .impl_bnds_valid_after_coef_change(row, col, old, sum)
+                    .impl_bnds_valid_after_coef_change(row, self.var_bounds(col), old, sum)
                 {
                     self.reset_col_implied_bounds(c, row);
                 } else {
@@ -476,8 +509,7 @@ impl HPresolve {
         if indices.is_empty() {
             return true;
         }
-        // SAFETY: set_input borrows the LP for the duration of presolve.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         let old = lp.num_row_;
         let count = indices.len() as HighsInt;
         lp.num_row_ += count;
@@ -495,14 +527,12 @@ impl HPresolve {
         self.row_deleted.resize(m, false);
         lp.row_names_.resize(m, String::new());
         self.implied_row_bounds.set_num_sums(lp.num_row_);
-        if !self.mipsolver.is_null() {
-            // SAFETY: the MIP solver owns the implications table throughout presolve.
-            unsafe {
-                (*self.mipsolver)
-                    .mipdata_mut()
-                    .implications
-                    .resize(lp.num_col_, lp.num_row_);
-            }
+        let (cols, rows) = (lp.num_col_, lp.num_row_);
+        if self.input.is_mip() {
+            self.input.solver_mut()
+                .mipdata_mut()
+                .implications
+                .resize(cols, rows);
         }
         for (i, cols) in indices.iter().enumerate() {
             let row = old + i as HighsInt;
@@ -522,8 +552,8 @@ impl HPresolve {
         if self.col_deleted.is_empty() && self.row_deleted.is_empty() {
             return;
         }
-        // SAFETY: the caller owns the LP until run returns.
-        let lp = unsafe { &mut *self.model };
+        let mip = self.input.is_mip();
+        let lp = self.input.model_mut();
         let mut cols = vec![-1; lp.num_col_ as usize];
         let mut rows = vec![-1; lp.num_row_ as usize];
         lp.num_col_ = 0;
@@ -550,7 +580,7 @@ impl HPresolve {
                 if !lp.col_names_.is_empty() {
                     lp.col_names_.swap(i, j);
                 }
-                if !self.mipsolver.is_null() {
+                if mip {
                     self.num_probes[j] = self.num_probes[i];
                 }
             }
@@ -646,22 +676,21 @@ impl HPresolve {
             self.a_col[p] = cols[self.a_col[p] as usize];
             self.a_row[p] = rows[self.a_row[p] as usize];
         }
-        if !self.mipsolver.is_null() {
+        if self.input.is_mip() {
             use crate::mip::{
                 highs_conflict_pool::HighsConflictPool, highs_cut_pool::HighsCutPool, highs_domain::HighsDomain,
                 highs_objective_function::HighsObjectiveFunction,
             };
-            // SAFETY: solver owns the data; replace the domain before rebuilding its pools.
-            let solver = unsafe { &*self.mipsolver };
+            let solver = self.input.solver_mut();
             let options = self.options;
-            let data = unsafe { &mut *solver.mipdata_ };
-            data.row_matrix_set = false;
-            data.objective_function = HighsObjectiveFunction::new(solver);
-            data.domains[0] = HighsDomain::new(self.mipsolver);
+            solver.mipdata_mut().row_matrix_set = false;
+            solver.mipdata_mut().objective_function = HighsObjectiveFunction::new(solver);
+            solver.mipdata_mut().domains[0] = HighsDomain::new(solver);
+            let data = solver.mipdata_mut();
             data.cliquetable
                 .rebuild(n as HighsInt, stack, &data.domains[0], &cols, &rows);
             self.presolve_clique_table.rebuild(&data.cliquetable);
-            data.implications.rebuild(n as HighsInt, &cols, &rows);
+            data.implications.rebuild(n as HighsInt, stack, &cols, &rows);
             *data.cutpools[0] = HighsCutPool::new(
                 n as HighsInt,
                 options.mip_pool_age_limit,
@@ -672,13 +701,12 @@ impl HPresolve {
                 HighsConflictPool::new(5 * options.mip_pool_age_limit, options.mip_pool_soft_limit);
             data.debug_solution.shrink(&cols);
         }
-        lp.set_matrix_dimensions();
+        self.input.model_mut().set_matrix_dimensions();
         self.analysis_.reset_num_deleted();
     }
 
     pub(super) fn to_csc(&mut self) {
-        // SAFETY: the external LP matrix is distinct from the presolve triplets.
-        let a = unsafe { &mut (*self.model).a_matrix_ };
+        let a = &mut self.input.model_mut().a_matrix_;
         a.format_ = MatrixFormat::kColwise;
         a.start_.clear();
         a.start_.push(0);
@@ -708,8 +736,7 @@ impl HPresolve {
         if cuts.is_empty() {
             return;
         }
-        // SAFETY: the MIP solver owns the pools and options throughout restart presolve.
-        let solver = unsafe { &*self.mipsolver };
+        let solver = self.input.solver();
         let small = solver.options().small_matrix_value;
         let mut inds = Vec::with_capacity(self.model().num_col_ as usize);
         let mut vals = Vec::with_capacity(inds.capacity());
@@ -734,14 +761,14 @@ impl HPresolve {
             }
             let rhs = self.model().row_upper_[r];
             // SAFETY: restart presolve is the sole writer of the solver's cut pool.
+            let solver = self.input.solver();
             let pool = unsafe { (*solver.mipdata_).get_cut_pool_mut() };
             pool.add_cut(solver, &mut inds, &mut vals, rhs, integral, true, false, false);
             self.remove_row(r);
         }
 
         // shrink_problem would replace the pool we just populated.
-        // SAFETY: the solver keeps the presolved model in place until run returns.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         let mut new_row_index = vec![-1; lp.num_row_ as usize];
         let mut n = 0;
         for (i, index) in new_row_index.iter_mut().enumerate() {
@@ -765,12 +792,7 @@ impl HPresolve {
                 debug_assert_ne!(*row, -1);
             }
         }
-        // SAFETY: solver owns the implications and no other worker runs during presolve.
-        unsafe {
-            (*solver.mipdata_)
-                .implications
-                .reindex_rows(lp.num_row_, &new_row_index)
-        };
+        self.input.solver_mut().mipdata_mut().implications.reindex_rows(n as HighsInt, &new_row_index);
     }
 
     pub fn run(&mut self, stack: &mut HighsPostsolveStack) -> HighsModelStatus {
@@ -804,9 +826,8 @@ impl HPresolve {
         }
         let setup = !self.col_deleted.is_empty() || !self.row_deleted.is_empty();
         self.shrink_problem(stack);
-        if !self.mipsolver.is_null() {
-            // SAFETY: both pools outlive the domain registrations in the solver's data.
-            let data = unsafe { (*self.mipsolver).mipdata_mut() };
+        if self.input.is_mip() {
+            let data = self.input.solver_mut().mipdata_mut();
             data.cliquetable.set_max_entries(self.colsize.iter().sum());
             data.domains[0].add_cutpool(&mut data.cutpools[0]);
             data.domains[0].add_conflict_pool(&mut data.conflictpools[0]);
@@ -820,9 +841,8 @@ impl HPresolve {
         self.analysis_.presolve_timer_stop(0);
         self.analysis_.report_presolve_timer();
         if self.model().num_col_ == 0 {
-            if !self.mipsolver.is_null() {
-                // SAFETY: solver data outlives this presolve.
-                let data = unsafe { (*self.mipsolver).mipdata_mut() };
+            if self.input.is_mip() {
+                let data = self.input.solver_mut().mipdata_mut();
                 if data.presolved_model.offset_ > data.upper_limit {
                     self.presolve_status_ = P::kInfeasible;
                     return M::kInfeasible;
@@ -887,31 +907,28 @@ impl HPresolve {
 
     fn transform_column(&mut self, stack: &mut HighsPostsolveStack, c: usize, scale: f64, constant: f64) -> Result {
         let col = c as HighsInt;
-        if !self.mipsolver.is_null() {
-            // SAFETY: MIP data owns the implications for the duration of presolve.
-            unsafe {
-                (*self.mipsolver)
-                    .mipdata_mut()
-                    .implications
-                    .column_transformed(col, scale, constant);
-            }
+        if self.input.is_mip() {
+            self.input.solver_mut()
+                .mipdata_mut()
+                .implications
+                .column_transformed(col, scale, constant);
         }
-        // SAFETY: caller owns the model. Its bound arrays stay allocated while their entries change.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.model();
         if lp.integrality_[c] == HighsVarType::kInteger && lp.col_lower_[c] == 0.0 && lp.col_upper_[c] == 1.0 {
             self.eliminate_clique_col(col);
         }
         stack.linear_transform(col, scale, constant);
         if constant != 0.0 {
+            let lp = self.input.model_mut();
             let (lo, hi) = (lp.col_lower_[c], lp.col_upper_[c]);
             lp.col_upper_[c] -= constant;
             lp.col_lower_[c] -= constant;
             let mut cursor = self.column_cursor(c);
             while let Some(nz) = self.next_column_entry(&mut cursor) {
                 self.implied_row_bounds
-                    .updated_var_lower(nz.index(), col, nz.value(), lo);
+                    .updated_var_lower(nz.index(), self.var_bounds(col), nz.value(), lo);
                 self.implied_row_bounds
-                    .updated_var_upper(nz.index(), col, nz.value(), hi);
+                    .updated_var_upper(nz.index(), self.var_bounds(col), nz.value(), hi);
             }
             let (lo, hi) = (self.impl_col_lower[c], self.impl_col_upper[c]);
             self.impl_col_lower[c] -= constant;
@@ -920,20 +937,21 @@ impl HPresolve {
             while let Some(nz) = self.next_column_entry(&mut cursor) {
                 self.implied_row_bounds.updated_impl_var_lower(
                     nz.index(),
-                    col,
+                    self.var_bounds(col),
                     nz.value(),
                     lo,
                     self.col_lower_source[c],
                 );
                 self.implied_row_bounds.updated_impl_var_upper(
                     nz.index(),
-                    col,
+                    self.var_bounds(col),
                     nz.value(),
                     hi,
                     self.col_upper_source[c],
                 );
             }
         }
+        let lp = self.input.model_mut();
         let bound_scale = 1.0 / scale;
         lp.col_lower_[c] *= bound_scale;
         lp.col_upper_[c] *= bound_scale;
@@ -970,7 +988,7 @@ impl HPresolve {
     }
 
     fn scale_mip(&mut self, stack: &mut HighsPostsolveStack) -> Result {
-        if self.mipsolver.is_null() {
+        if !self.input.is_mip() {
             return Result::kOk;
         }
         for r in 0..self.rowsize.len() {
@@ -1011,8 +1029,7 @@ impl HPresolve {
 
     pub(super) fn scale_stored_row(&mut self, r: usize, positions: Vec<usize>, scale: f64, integral: bool) {
         let small = self.options.small_matrix_value;
-        // SAFETY: the LP outlives the matrix being scaled.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         lp.row_upper_[r] *= scale;
         lp.row_lower_[r] *= scale;
         for &p in &positions {
@@ -1028,6 +1045,7 @@ impl HPresolve {
             }
         }
         if integral {
+            let lp = self.input.model_mut();
             lp.row_upper_[r] = (lp.row_upper_[r] + self.primal_feastol).floor();
             lp.row_lower_[r] = (lp.row_lower_[r] - self.primal_feastol).ceil();
         }
@@ -1071,8 +1089,8 @@ impl HPresolve {
 
     fn presolve(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let options = self.options;
-        // SAFETY: set_input records the LP owned by the caller.
-        let lp = unsafe { &mut *self.model };
+        let mip = self.input.is_mip();
+        let lp = self.input.model_mut();
         if lp.sense_ == ObjSense::kMaximize {
             for cost in &mut lp.col_cost_ {
                 *cost = -*cost;
@@ -1081,7 +1099,7 @@ impl HPresolve {
             lp.sense_ = ObjSense::kMinimize;
         }
         for c in 0..lp.num_col_ as usize {
-            if !self.mipsolver.is_null() && lp.integrality_[c] != HighsVarType::kContinuous {
+            if mip && lp.integrality_[c] != HighsVarType::kContinuous {
                 lp.col_lower_[c] = (lp.col_lower_[c] - self.primal_feastol).ceil();
                 lp.col_upper_[c] = (lp.col_upper_[c] + self.primal_feastol).floor();
             }
@@ -1095,13 +1113,13 @@ impl HPresolve {
             }
         }
         if !options.presolve_off
-            && self.mipsolver.is_null()
+            && !mip
             && options.presolve_rule_test == 0
             && self.allow_rule_[kPresolveRuleInitialSweep as usize]
         {
             let on = self.start_rule(kPresolveRuleInitialSweep);
             let mut sweep = HPresolveInitialSweep {
-                lp_: lp,
+                lp_: self.input.model_mut(),
                 dual_feastol_: options.dual_feasibility_tolerance,
                 allow_rule_: &self.allow_rule_,
                 primal_feastol_: self.primal_feastol,
@@ -1141,17 +1159,17 @@ impl HPresolve {
         }
         checked!(self.check_limits(stack));
         let mut parallel_calls = 0;
-        let mut try_probing = !self.mipsolver.is_null();
-        let mut try_fm = !self.mipsolver.is_null();
+        let mut try_probing = self.input.is_mip();
+        let mut try_fm = self.input.is_mip();
         let mut try_sparsify = !self.may_require_basis_postsolve_;
-        let mut dependent_equations_called = !self.mipsolver.is_null();
+        let mut dependent_equations_called = self.input.is_mip();
         loop {
             checked!(self.fast_presolve_loop(stack));
             if self.num_deleted_rows == self.model().num_row_ || self.num_deleted_cols == self.model().num_col_ {
                 break;
             }
             let size = self.problem_size();
-            if !self.mipsolver.is_null() {
+            if self.input.is_mip() {
                 checked!(self.apply_conflict_graph_substitutions(stack, false));
             }
             if try_fm && self.allow_rule_[kPresolveRuleFourierMotzkin as usize] {
@@ -1185,11 +1203,11 @@ impl HPresolve {
                 }
             }
             checked!(self.fast_presolve_loop(stack));
-            if !self.mipsolver.is_null() {
+            if self.input.is_mip() {
                 checked!(self.strengthen_inequalities(stack));
             }
             checked!(self.fast_presolve_loop(stack));
-            if !self.mipsolver.is_null() && self.allow_rule_[kPresolveRuleEnumeration as usize] {
+            if self.input.is_mip() && self.allow_rule_[kPresolveRuleEnumeration as usize] {
                 let size = self.problem_size();
                 checked!(self.run_probing(stack, true));
                 if self.problem_size_reduction(size) > 0.05 {
@@ -1379,7 +1397,7 @@ impl HPresolve {
         // Substituting a column can invalidate the implied bounds of later columns.
         let bounds: Vec<_> = positions.iter().map(|&p| {
             let col = self.a_col[p];
-            (self.implied_row_bounds.get_impl_var_lower(row, col), self.implied_row_bounds.get_impl_var_upper(row, col))
+            (self.implied_row_bounds.get_impl_var_lower(row, self.var_bounds(col)), self.implied_row_bounds.get_impl_var_upper(row, self.var_bounds(col)))
         }).collect();
         for (&p, (lower, upper)) in positions.iter().zip(bounds) {
             let col = self.a_col[p];
@@ -1466,8 +1484,7 @@ impl HPresolve {
             let col = self.a_col[positions[i]];
             let c = col as usize;
             let divisor = d as f64;
-            // SAFETY: the solver owns its data throughout this MIP pass.
-            let epsilon = unsafe { (*self.mipsolver).mipdata().epsilon };
+            let epsilon = self.input.solver().mipdata().epsilon;
             if fractionality(rhs / divisor, None) <= epsilon {
                 checked!(self.transform_column(stack, c, divisor, 0.));
             } else {
@@ -1514,8 +1531,7 @@ impl HPresolve {
             let (col, val) = (self.a_col[p], self.a_value[p]);
             let c = col as usize;
             self.remove_row(r);
-            // SAFETY: the caller owns the LP. Bound updates do not reallocate the arrays.
-            let lp = unsafe { &mut *self.model };
+            let lp = self.input.model_mut();
             match compute_singleton_row_bounds(
                 val,
                 lower,
@@ -1568,7 +1584,7 @@ impl HPresolve {
             self.stop_rule(rule, on);
             return self.check_limits(stack);
         }
-        if !self.mipsolver.is_null() {
+        if self.input.is_mip() {
             let mut cursor = PreOrderCursor::new(self.rowroot[r]);
             while let Some(p) = cursor.next(&self.ar_left, &self.ar_right) {
                 let c = self.a_col[p] as usize;
@@ -1620,20 +1636,17 @@ impl HPresolve {
                         RowType::kGeq
                     };
                     let (lo, hi) = (self.impl_col_lower[c], self.impl_col_upper[c]);
-                    // SAFETY: only one row side changes; its storage and the MIP cache outlive presolve.
-                    unsafe {
-                        let lp = &mut *self.model;
-                        if at_lower {
-                            lp.row_upper_[r] = lower;
-                        } else {
-                            lp.row_lower_[r] = upper;
-                        }
-                        if !self.mipsolver.is_null() {
-                            (*self.mipsolver).mipdata_mut().implications.row_modified(row);
-                        }
+                    let lp = self.input.model_mut();
+                    if at_lower {
+                        lp.row_upper_[r] = lower;
+                    } else {
+                        lp.row_lower_[r] = upper;
+                    }
+                    if self.input.is_mip() {
+                        self.input.solver_mut().mipdata_mut().implications.row_modified(row);
                     }
                     stack.implied_equation(row, at_lower, self.get_row_vector(r).map(|nz| (nz.index(), nz.value())));
-                    if self.mipsolver.is_null() && self.colsize[c] == 1 {
+                    if !self.input.is_mip() && self.colsize[c] == 1 {
                         let lp = self.model();
                         if lp.col_cost_[c] > 0. && lp.col_lower_[c] > lo - self.primal_feastol {
                             checked!(self.change_col_bound(c, -kHighsInf, true));
@@ -1648,7 +1661,7 @@ impl HPresolve {
         if self.rowsize[r] == 2 && lower == upper && self.allow_rule_[kPresolveRuleDoubletonEquation as usize] {
             return self.doubleton_eq(stack, r, kind);
         }
-        if !self.mipsolver.is_null() {
+        if self.input.is_mip() {
             if lower == upper {
                 checked!(self.presolve_integer_equation(stack, r));
             } else {
@@ -1727,7 +1740,7 @@ impl HPresolve {
 
     fn update_col_implied_bounds(&mut self, stack: &HighsPostsolveStack, p: usize) -> Result {
         let (row, c) = (self.a_row[p], self.a_col[p] as usize);
-        let cut = !self.mipsolver.is_null() && stack.is_cut_row(row);
+        let cut = self.input.is_mip() && stack.is_cut_row(row);
         let threshold = 1000. * self.primal_feastol;
         let (lo, hi) = self.col_bounds_from_row(p);
         if !cut {
@@ -1739,7 +1752,7 @@ impl HPresolve {
             }
         }
         let integral = self.model().integrality_[c] != HighsVarType::kContinuous;
-        if !self.mipsolver.is_null() && (integral || cut) {
+        if self.input.is_mip() && (integral || cut) {
             let margin = if integral { self.primal_feastol } else { threshold };
             if hi < self.model().col_upper_[c] - margin {
                 checked!(self.change_col_bound(c, hi, false));
@@ -1787,10 +1800,10 @@ impl HPresolve {
             while let Some(nz) = self.next_column_entry(&mut cursor) {
                 if lower {
                     self.implied_row_bounds
-                        .updated_impl_var_lower(nz.index(), c as HighsInt, nz.value(), old, source);
+                        .updated_impl_var_lower(nz.index(), self.var_bounds(c as HighsInt), nz.value(), old, source);
                 } else {
                     self.implied_row_bounds
-                        .updated_impl_var_upper(nz.index(), c as HighsInt, nz.value(), old, source);
+                        .updated_impl_var_upper(nz.index(), self.var_bounds(c as HighsInt), nz.value(), old, source);
                 }
                 self.mark_changed_row(nz.index() as usize);
             }
@@ -1830,10 +1843,10 @@ impl HPresolve {
             }
             let residual = if dir > 0. {
                 self.implied_row_bounds
-                    .get_residual_sum_lower_orig(row, col, val, -1, 0., 0.)
+                    .get_residual_sum_lower_orig(row, self.var_bounds(col), val, None, 0., 0.)
             } else {
                 self.implied_row_bounds
-                    .get_residual_sum_upper_orig(row, col, val, -1, 0., 0.)
+                    .get_residual_sum_upper_orig(row, self.var_bounds(col), val, None, 0., 0.)
             };
             if dir * residual <= -kHighsInf {
                 continue;
@@ -1852,8 +1865,7 @@ impl HPresolve {
     }
 
     pub(super) fn change_col_bound(&mut self, c: usize, mut value: f64, lower: bool) -> Result {
-        // SAFETY: the model's bound vectors are stable until shrink_problem.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         let integral = lp.integrality_[c] != HighsVarType::kContinuous;
         let side = if lower {
             &mut lp.col_lower_[c]
@@ -1882,17 +1894,17 @@ impl HPresolve {
         while let Some(nz) = self.next_column_entry(&mut cursor) {
             if lower {
                 self.implied_row_bounds
-                    .updated_var_lower(nz.index(), c as HighsInt, nz.value(), old);
+                    .updated_var_lower(nz.index(), self.var_bounds(c as HighsInt), nz.value(), old);
             } else {
                 self.implied_row_bounds
-                    .updated_var_upper(nz.index(), c as HighsInt, nz.value(), old);
+                    .updated_var_upper(nz.index(), self.var_bounds(c as HighsInt), nz.value(), old);
             }
             self.mark_changed_row(nz.index() as usize);
             if (lower && value < old) || (!lower && value > old) {
                 self.reset_bounds_from_row(nz.index() as usize);
             }
         }
-        if !self.mipsolver.is_null() && diff == 0.0 {
+        if self.input.is_mip() && diff == 0.0 {
             checked!(self.update_clique_table_fixed_col(c, value));
         }
         Result::kOk
@@ -1962,7 +1974,7 @@ impl HPresolve {
                 return Result::kOk;
             }
         }
-        if !self.mipsolver.is_null() {
+        if self.input.is_mip() {
             checked!(self.convert_implied_integer(c));
         }
         if self.allow_rule_[kPresolveRuleDualFixing as usize] {
@@ -2029,7 +2041,7 @@ impl HPresolve {
                     return Result::kOk;
                 }
             }
-            if !self.mipsolver.is_null() {
+            if self.input.is_mip() {
                 checked!(self.convert_implied_integer(c));
                 let (lo, hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
                 if self.model().integrality_[c] != HighsVarType::kContinuous
@@ -2057,10 +2069,7 @@ impl HPresolve {
                 return Result::kDualInfeasible;
             }
             cost = 0.0;
-            // SAFETY: set_input's LP is live and the empty column is still present.
-            unsafe {
-                (&mut *self.model).col_cost_[c] = 0.0;
-            }
+            self.input.model_mut().col_cost_[c] = 0.0;
         }
         let fixval;
         if cost > 0.0 || (cost == 0.0 && hi.abs() >= lo.abs() && lo != -kHighsInf) {
@@ -2083,20 +2092,17 @@ impl HPresolve {
         self.col_deleted[c] = true;
         self.num_deleted_cols += 1;
         self.eliminate_clique_col(c as HighsInt);
-        // SAFETY: the LP belongs to the caller.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         if lp.fme_obj_col_ == c as HighsInt {
             lp.fme_obj_col_ = -1;
         }
     }
 
     fn clique_tables(&mut self) -> Option<(&mut HPresolveCliqueTable, &mut HighsCliqueTable)> {
-        if self.mipsolver.is_null() {
+        if !self.input.is_mip() {
             return None;
         }
-        // SAFETY: MIP presolve owns clique updates. Borrow just this field,
-        // not the model or domain, and release it before applying fixings.
-        let table = unsafe { &mut (*(*self.mipsolver).mipdata_).cliquetable };
+        let table = &mut self.input.solver_mut().mipdata_mut().cliquetable;
         Some((&mut self.presolve_clique_table, table))
     }
 
@@ -2159,11 +2165,10 @@ impl HPresolve {
     pub(super) fn remove_fixed_col(&mut self, c: usize, fixval: f64) -> Result {
         checked!(self.update_clique_table_fixed_col(c, fixval));
         self.mark_col_deleted(c);
-        // SAFETY: LP is external; unlink only modifies the triplets and row activities.
-        let lp = unsafe { &mut *self.model };
         while self.colhead[c] != -1 {
             let p = self.colhead[c] as usize;
             let r = self.a_row[p] as usize;
+            let lp = self.input.model_mut();
             let delta = -HighsCDouble::from(self.a_value[p]) * fixval;
             if lp.row_lower_[r] != -kHighsInf {
                 lp.row_lower_[r] = (lp.row_lower_[r] + delta).to_f64();
@@ -2178,6 +2183,7 @@ impl HPresolve {
                 self.equations.insert((self.rowsize[r], r));
             }
         }
+        let lp = self.input.model_mut();
         lp.offset_ += lp.col_cost_[c] * fixval;
         lp.col_cost_[c] = 0.0;
         Result::kOk
@@ -2314,8 +2320,7 @@ impl HPresolve {
         if let Some(r) = row {
             self.remove_row(r);
         }
-        // SAFETY: the LP is owned by the caller. Matrix edits use separate triplet storage.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         if lp.integrality_[subst] == HighsVarType::kInteger && lp.integrality_[stay] == HighsVarType::kImplicitInteger {
             lp.integrality_[stay] = HighsVarType::kInteger;
         }
@@ -2325,6 +2330,7 @@ impl HPresolve {
             let val = self.a_value[p];
             let old_size = self.rowsize[r];
             self.unlink(p);
+            let lp = self.input.model_mut();
             let delta = -HighsCDouble::from(val) * offset;
             if lp.row_lower_[r] != -kHighsInf {
                 lp.row_lower_[r] = (lp.row_lower_[r] + delta).to_f64();
@@ -2337,6 +2343,7 @@ impl HPresolve {
                 self.equations.insert((self.rowsize[r], r));
             }
         }
+        let lp = self.input.model_mut();
         let cost = lp.col_cost_[subst];
         if cost != 0.0 {
             lp.offset_ += cost * offset;
@@ -2365,6 +2372,7 @@ mod tests {
         presolve.set_input(&mut lp, &options, -1, Some(&timer));
         assert_eq!(presolve.check_time_limit(), Result::kStopped);
         options.time_limit = 8.;
+        let mut presolve = HPresolve::default();
         presolve.set_input(&mut lp, &options, -1, Some(&timer));
         assert_eq!(presolve.check_time_limit(), Result::kOk);
     }

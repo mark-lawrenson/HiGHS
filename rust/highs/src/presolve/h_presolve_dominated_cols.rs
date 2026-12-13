@@ -5,7 +5,7 @@ use crate::lp_data::h_const::*;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn detect_dominated_col(
         &mut self,
         stack: &mut HighsPostsolveStack,

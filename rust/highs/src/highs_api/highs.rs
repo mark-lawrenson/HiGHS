@@ -200,8 +200,7 @@ pub struct Highs {
 
     pub ekk_instance_: HEkk,
     pub presolve_log_: HighsPresolveLog,
-    /// SAFETY: the user's profiling object, which the user keeps alive while it is set.
-    pub profiling_: *mut HighsProfiling,
+    pub profiling_: HighsProfiling,
     pub max_threads_: HighsInt,
     pub optimize_model_running_: bool,
     pub model_mods_applied_: bool,
@@ -252,7 +251,7 @@ impl Highs {
             standard_form_matrix_: HighsSparseMatrix::default(),
             ekk_instance_: HEkk::default(),
             presolve_log_: HighsPresolveLog::default(),
-            profiling_: std::ptr::null_mut(),
+            profiling_: HighsProfiling::default(),
             max_threads_: 0,
             optimize_model_running_: false,
             model_mods_applied_: false,
@@ -1116,17 +1115,13 @@ impl Highs {
             if status != HighsStatus::kOk {
                 return status;
             }
-            let already_profiling = !self.profiling_.is_null();
-            let mut profiling = HighsProfiling::default();
+            let already_profiling = self.profiling_.initialized;
             if !already_profiling {
-                self.initialize_profiling(&mut profiling);
+                self.initialize_profiling();
             }
-            // Borrow the incumbent separately while run_presolve updates the component.
-            let mut lp = std::mem::take(&mut self.model_.lp_);
-            self.model_presolve_status_ = self.run_presolve(&mut lp, self.options_.solve_relaxation, true);
-            self.model_.lp_ = lp;
+            self.model_presolve_status_ = self.run_presolve(self.options_.solve_relaxation, true);
             if !already_profiling {
-                self.clear_profiling();
+                self.profiling_.clear();
             }
         }
         let mut status = HighsStatus::kOk;
@@ -1247,11 +1242,13 @@ impl Highs {
                            &format!("Cannot run postsolve with presolve status: {status}\n"));
             return HighsStatus::kWarning;
         }
-        let mut profiling = HighsProfiling::default();
-        let already_profiling = !self.profiling_.is_null();
-        if !already_profiling { self.initialize_single_threaded_profiling(&mut profiling); }
+        let already_profiling = self.profiling_.initialized;
+        if !already_profiling {
+            self.profiling_.multi_threaded = false;
+            self.initialize_profiling();
+        }
         let status = self.call_run_postsolve(solution, basis);
-        if !already_profiling { self.clear_profiling(); }
+        if !already_profiling { self.profiling_.clear(); }
         self.return_from_highs(status)
     }
 
@@ -1339,11 +1336,9 @@ impl Highs {
                 refine_basis(&self.model_.lp_, &self.solution_, &mut self.basis_);
                 self.ekk_instance_.invalidate();
                 self.ekk_instance_.lp_name_ = "Postsolve LP".into();
-                let mut lp = self.model_.lp_.take_moved();
                 self.timer_.start(self.timer_.solve_clock);
-                let call = self.call_solve_lp(&mut lp, "Solving the original LP from the solution after postsolve");
+                let call = self.call_solve_lp(LpTarget::Original, "Solving the original LP from the solution after postsolve", None);
                 self.timer_.stop(self.timer_.solve_clock);
-                self.model_.lp_ = lp;
                 status = interpret_call_status(&self.options_.log_options, call, status, "callSolveLp");
                 self.options_.simplex_strategy = strategy;
                 self.options_.simplex_min_concurrency = min;
@@ -1354,8 +1349,7 @@ impl Highs {
             } else {
                 self.basis_.clear();
                 self.model_status_ = if self.model_.lp_.is_mip() { HighsModelStatus::kNotset } else { HighsModelStatus::kUnknown };
-                let lp = &raw const self.model_.lp_;
-                self.call_lp_kkt_check(lp, "");
+                self.call_lp_kkt_check(LpTarget::Original, "");
                 self.info_.valid = true;
                 let description = if self.solution_.dual_valid { "and dual solution, but no" } else { "but no dual solution or" };
                 highs_log_user(&self.options_.log_options, HighsLogType::kInfo, &format!("\nPure postsolve yields primal {description} basis: model status is {}\n", self.model_status_to_string(self.model_status_)));
@@ -1922,15 +1916,7 @@ impl Highs {
 
     pub fn get_ranging(&mut self, ranging: &mut HighsRanging) -> HighsStatus {
         self.log_header();
-        let mut profiling = HighsProfiling::default();
-        let already_profiling = !self.profiling_.is_null();
-        if !already_profiling {
-            self.initialize_single_threaded_profiling(&mut profiling);
-        }
         let status = self.get_ranging_interface();
-        if !already_profiling {
-            self.clear_profiling();
-        }
         ranging.clone_from(&self.ranging_);
         status
     }
@@ -1940,7 +1926,6 @@ impl Highs {
             &mut self.model_.lp_, &mut self.basis_, &mut self.solution_, &mut self.info_,
             &mut self.ekk_instance_, &mut self.callback_, &mut self.options_, &mut self.timer_,
         );
-        solver_object.set_profiling(self.profiling_);
         solver_object.model_status_ = self.model_status_;
         crate::lp_data::highs_ranging::get_ranging_data(&mut self.ranging_, &mut solver_object)
     }
@@ -2159,16 +2144,7 @@ impl Highs {
         // Ported by factor. The C++ NULL check of basic_variables has no
         // counterpart for a slice
         self.log_header();
-        let mut profiling = HighsProfiling::default();
-        let already_profiling = !self.profiling_.is_null();
-        if !already_profiling {
-            self.initialize_single_threaded_profiling(&mut profiling);
-        }
-        let status = self.get_basic_variables_interface(basic_variables);
-        if !already_profiling {
-            self.clear_profiling();
-        }
-        status
+        self.get_basic_variables_interface(basic_variables)
     }
 
     pub fn get_basis_inverse_row(&mut self, row: HighsInt, row_vector: &mut [f64], row_num_nz: Option<&mut [HighsInt]>, row_indices: Option<&mut [HighsInt]>) -> HighsStatus {
@@ -4374,14 +4350,6 @@ impl Highs {
                 }
                 let mut modifiable_basis = basis.clone();
                 modifiable_basis.was_alien = true;
-                // May not have profiling set up - if Highs::setBasis is called
-                // before Highs::run, so have to do it here, and has to be
-                // single-threaded
-                let mut profiling = HighsProfiling::default();
-                let already_profiling = !self.profiling_.is_null();
-                if !already_profiling {
-                    self.initialize_single_threaded_profiling(&mut profiling);
-                }
                 let mut solver_object = crate::lp_data::highs_lp_solver_object::HighsLpSolverObject::new(
                     &mut self.model_.lp_,
                     &mut modifiable_basis,
@@ -4392,12 +4360,8 @@ impl Highs {
                     &mut self.options_,
                     &mut self.timer_,
                 );
-                solver_object.set_profiling(self.profiling_);
                 let return_status =
                     crate::lp_data::highs_solution::form_simplex_lp_basis_and_factor(&mut solver_object, false);
-                if !already_profiling {
-                    self.clear_profiling();
-                }
                 if return_status != HighsStatus::kOk {
                     return HighsStatus::kError;
                 }
@@ -4455,14 +4419,11 @@ impl Highs {
     /// Only the return without sub-solver profiling is ported; the
     /// report (HighsInterface.cpp) is still to do
     pub fn report_profiling(&self) {
-        // SAFETY: called while profiling_ points at the caller's profiling
-        if !unsafe { (*self.profiling_).sub_solver_ } {
+        let profiling = &self.profiling_;
+        if !profiling.sub_solver_ {
             return;
         }
-        // SAFETY: as above
-        let profiling = unsafe { &mut *self.profiling_ };
-        let num_thread = profiling.num_thread();
-        let profiling: &HighsProfiling = profiling;
+        let num_thread = profiling.record.len();
         let log_options = &self.options_.log_options;
         let info = |s: &str| highs_log_user(log_options, HighsLogType::kInfo, s);
         let k_mip = kSubSolverMip as usize;
@@ -4473,7 +4434,7 @@ impl Highs {
         let submip_record = &profiling.submip_record;
         let mut mip_time = 0.0f64;
         let mut max_sumip_time = 0.0f64;
-        for thread_num in 0..num_thread as usize {
+        for thread_num in 0..num_thread {
             let t = record[thread_num].run_time[k_mip];
             if mip_time < t {
                 mip_time = t;
@@ -4484,7 +4445,7 @@ impl Highs {
             }
         }
         let mut used_thread: Vec<usize> = Vec::new();
-        for thread_num in 0..num_thread as usize {
+        for thread_num in 0..num_thread {
             let used = (from..to).any(|ix| record[thread_num].num_call[ix] != 0)
                 || (from..to).any(|ix| submip_record[thread_num].num_call[ix] != 0);
             if used {
@@ -4755,60 +4716,12 @@ impl Highs {
         }
     }
 
-    pub fn initialize_profiling(&mut self, profiling: *mut HighsProfiling) {
-        if profiling.is_null() {
-            return;
-        }
-        debug_assert!(self.profiling_.is_null());
-        if !self.profiling_.is_null() {
-            return;
-        }
-        // Only initialize profiling if this->profiling_ is nullptr
+    fn initialize_profiling(&mut self) {
         let sub_solver = self.options_.log_dev_level > 0;
         // Cannot perform MIP profiling without sub-solver profiling
         let mip = sub_solver && (kHighsAnalysisLevelMipTime & self.options_.highs_analysis_level) != 0;
-        // SAFETY: the caller owns *profiling and keeps it alive while set
-        unsafe {
-            (*profiling).initialize(&mut self.timer_, sub_solver, mip);
-            (*profiling).model_name_ = self.model_.lp_.model_name_.clone();
-        }
-        self.set_profiling(profiling);
-    }
-
-    pub fn initialize_single_threaded_profiling(&mut self, profiling: *mut HighsProfiling) {
-        if profiling.is_null() {
-            return;
-        }
-        // SAFETY: as in initialize_profiling
-        unsafe {
-            (*profiling).multi_threaded = false;
-        }
-        self.initialize_profiling(profiling);
-    }
-
-    pub fn reset_profiling(&mut self) {
-        if self.profiling_.is_null() {
-            return;
-        }
-        let profiling = self.profiling_;
-        self.clear_profiling();
-        self.initialize_profiling(profiling);
-    }
-
-    pub fn clear_profiling(&mut self) {
-        if self.profiling_.is_null() {
-            return;
-        }
-        // SAFETY: profiling_ is non-null and points at the caller's profiling
-        unsafe {
-            (*self.profiling_).clear();
-        }
-        self.profiling_ = std::ptr::null_mut();
-    }
-
-    pub fn set_profiling(&mut self, profiling: *mut HighsProfiling) {
-        debug_assert!(!profiling.is_null());
-        self.profiling_ = profiling;
+        self.profiling_.initialize(sub_solver, mip);
+        self.profiling_.model_name_.clone_from(&self.model_.lp_.model_name_);
     }
 
     pub fn negative_argument_error(&self, method: &str, argument: &str) -> HighsStatus {
@@ -4863,12 +4776,12 @@ impl Highs {
         }
     }
 
-    pub fn optimize_lp(&mut self) -> HighsStatus {
+    pub fn optimize_lp_with_profile(&mut self, profile: &mut HighsProfiling) -> HighsStatus {
         self.log_header();
         debug_assert!(!self.model_.is_qp());
         debug_assert!(!self.model_.lp_.has_semi_variables());
         debug_assert!(self.multi_linear_objective_.is_empty());
-        self.optimize_model_try_catch()
+        self.optimize_model_try_catch(Some(profile))
     }
 
     pub fn optimize_model(&mut self) -> HighsStatus {
@@ -4877,23 +4790,22 @@ impl Highs {
         if status != HighsStatus::kOk {
             return status;
         }
-        let already_profiling = !self.profiling_.is_null();
-        let mut profiling = HighsProfiling::default();
+        let already_profiling = self.profiling_.initialized;
         if !already_profiling {
-            self.initialize_profiling(&mut profiling);
+            self.initialize_profiling();
         }
-        status = self.optimize_model_try_catch();
+        status = self.optimize_model_try_catch(None);
         if !already_profiling {
             self.report_profiling();
-            self.clear_profiling();
+            self.profiling_.clear();
         }
         status
     }
 
     /// Recover from a callback exception without leaving the solve active.
-    pub fn optimize_model_try_catch(&mut self) -> HighsStatus {
+    fn optimize_model_try_catch(&mut self, worker_profile: Option<&mut HighsProfiling>) -> HighsStatus {
         self.log_header();
-        let mut context = OptimizeModelContext::default();
+        let mut context = OptimizeModelContext { worker_profile, ..Default::default() };
         // Only a user callback can throw a C++-style exception. Keep solver
         // panics visible when no callback is registered.
         let status = if self.callback_.user_callback.is_some() || self.options_.log_options.user_log_callback.is_some() {
@@ -5013,7 +4925,6 @@ impl Highs {
                 &mut self.options_,
                 &mut self.timer_,
             );
-            solver_object.set_profiling(self.profiling_);
             let only_from_known_basis = true;
             let call_status =
                 crate::lp_data::highs_solution::form_simplex_lp_basis_and_factor(&mut solver_object, only_from_known_basis);
@@ -5441,12 +5352,18 @@ impl Default for LpState {
     }
 }
 
+pub(crate) enum LpTarget {
+    Original,
+    Reduced,
+}
+
 /// State shared by the phases of calledOptimizeModel. The C++ records
 /// option changes that last to the end of the optimization in a
 /// HighsUndoStack; the only one is highs_debug_level, saved here and
 /// restored by `optimize_model_try_catch` as the C++ destructor does.
-#[derive(Clone, Debug)]
-pub struct OptimizeModelContext {
+#[derive(Debug)]
+pub struct OptimizeModelContext<'a> {
+    worker_profile: Option<&'a mut HighsProfiling>,
     pub min_highs_debug_level: HighsInt,
     pub undo_mods: bool,
     pub status: HighsStatus,
@@ -5454,9 +5371,10 @@ pub struct OptimizeModelContext {
     pub lp_state: LpState,
 }
 
-impl Default for OptimizeModelContext {
+impl Default for OptimizeModelContext<'_> {
     fn default() -> Self {
         OptimizeModelContext {
+            worker_profile: None,
             min_highs_debug_level: kHighsDebugLevelMin,
             undo_mods: false,
             status: HighsStatus::kOk,
@@ -5704,23 +5622,20 @@ impl Highs {
         if self.lp_setup(context) {
             return;
         }
-        let incumbent_lp: *mut HighsLp = &mut self.model_.lp_;
         let mut lp_solve_msg = String::new();
         if !self.lp_use_presolve(context, &mut lp_solve_msg) {
             if self.basis_.useful {
                 crate::lp_data::highs_solution::refine_basis(&self.model_.lp_, &self.solution_, &mut self.basis_);
             }
-            let msg = lp_solve_msg.clone();
-            if self.lp_solve_original(context, incumbent_lp, &msg, &msg) {
+            if self.lp_solve_original(context, &lp_solve_msg, &lp_solve_msg) {
                 return;
             }
         } else {
-            let mut lp = incumbent_lp;
-            if self.lp_presolve(context, &mut lp) {
+            if self.lp_presolve(context) {
                 return;
             }
             let presolve_status = self.model_presolve_status_;
-            if self.lp_solve_reduced(context, presolve_status, lp) {
+            if self.lp_solve_reduced(context, presolve_status) {
                 return;
             }
             if self.lp_postsolve(context, presolve_status) {
@@ -5730,7 +5645,7 @@ impl Highs {
                 return;
             }
         }
-        self.lp_finish(context, incumbent_lp);
+        self.lp_finish(context);
     }
 
     pub fn lp_setup(&mut self, context: &mut OptimizeModelContext) -> bool {
@@ -5842,27 +5757,24 @@ impl Highs {
     pub fn lp_solve_original(
         &mut self,
         context: &mut OptimizeModelContext,
-        lp: *mut HighsLp,
         lp_name: &str,
         message: &str,
     ) -> bool {
         self.ekk_instance_.lp_name_ = lp_name.to_string();
         let mut time = context.lp_state.solve_original_lp_time;
-        let call_status = self.lp_timed_solve(context, lp, message, &mut time);
+        let call_status = self.lp_timed_solve(context, LpTarget::Original, message, &mut time);
         context.lp_state.solve_original_lp_time = time;
         self.run_data_.solve_time = time;
         context.status = interpret_call_status(&self.options_.log_options, call_status, context.status, "callSolveLp");
         context.status == HighsStatus::kError
     }
 
-    /// `lpPresolve(context, presolve_, lp)`: always presolve_, so `lp` is
-    /// the incumbent LP on entry and may point at the reduced LP on return
-    pub fn lp_presolve(&mut self, context: &mut OptimizeModelContext, lp: &mut *mut HighsLp) -> bool {
+    pub fn lp_presolve(&mut self, context: &mut OptimizeModelContext) -> bool {
         let from_presolve_time = self.timer_.read(self.timer_.presolve_clock);
         context.lp_state.presolve_time = -from_presolve_time;
         self.timer_.start(self.timer_.presolve_clock);
         let force_lp_presolve = true;
-        let presolve_status = self.run_presolve(*lp, force_lp_presolve, false);
+        let presolve_status = self.run_presolve(force_lp_presolve, false);
         self.model_presolve_status_ = presolve_status;
         self.timer_.stop(self.timer_.presolve_clock);
         let to_presolve_time = self.timer_.read(self.timer_.presolve_clock);
@@ -5871,11 +5783,10 @@ impl Highs {
         self.run_data_.presolve_time = context.lp_state.presolve_time;
 
         // Log the presolve reductions
-        // SAFETY: *lp is the incumbent LP, not presolve_'s reduced LP
         crate::lp_data::highs_lp_utils::report_presolve_reductions(
             &self.options_.log_options,
             presolve_status,
-            unsafe { &**lp },
+            &self.model_.lp_,
             &self.presolve_.data_.reduced_lp_,
         );
         let reduced_lp = &self.presolve_.data_.reduced_lp_;
@@ -5886,11 +5797,8 @@ impl Highs {
         if self.lp_handle_presolve_status(context, presolve_status) {
             return true;
         }
-        if presolve_status == HighsPresolveStatus::kReduced {
-            if self.lp_prepare_reduced_lp(context) {
-                return true;
-            }
-            *lp = &mut self.presolve_.data_.reduced_lp_;
+        if presolve_status == HighsPresolveStatus::kReduced && self.lp_prepare_reduced_lp(context) {
+            return true;
         }
         if presolve_status == HighsPresolveStatus::kReducedToEmpty {
             self.lp_set_reduced_to_empty_solution();
@@ -5975,11 +5883,10 @@ impl Highs {
         // Use primal simplex on the original LP
         let saved_solver = std::mem::replace(&mut self.options_.solver, "simplex".to_string());
         let saved_simplex_strategy = std::mem::replace(&mut self.options_.simplex_strategy, crate::simplex::simplex_const::kSimplexStrategyPrimal);
-        let lp: *mut HighsLp = &mut self.model_.lp_;
         let mut time = context.lp_state.solve_original_lp_time;
         self.lp_timed_solve(
             context,
-            lp,
+            LpTarget::Original,
             "Solving the original LP with primal simplex to determine infeasible or unbounded",
             &mut time,
         );
@@ -6050,16 +5957,14 @@ impl Highs {
         &mut self,
         context: &mut OptimizeModelContext,
         presolve_status: HighsPresolveStatus,
-        lp: *mut HighsLp,
     ) -> bool {
         match presolve_status {
             HighsPresolveStatus::kNotPresolved => {
-                return self.lp_solve_original(context, lp, "Original LP", "Not presolved: solving the LP");
+                return self.lp_solve_original(context, "Original LP", "Not presolved: solving the LP");
             }
             HighsPresolveStatus::kNotReduced => {
                 return self.lp_solve_original(
                     context,
-                    lp,
                     "Unreduced LP",
                     "Problem not reduced by presolve: solving the LP",
                 );
@@ -6070,7 +5975,7 @@ impl Highs {
                 // Don't try dual cut-off when solving the presolved LP
                 let saved_objective_bound = std::mem::replace(&mut self.options_.objective_bound, kHighsInf);
                 let mut time = context.lp_state.solve_presolved_lp_time;
-                let call_status = self.lp_timed_solve(context, lp, "Solving the presolved LP", &mut time);
+                let call_status = self.lp_timed_solve(context, LpTarget::Reduced, "Solving the presolved LP", &mut time);
                 context.lp_state.solve_presolved_lp_time = time;
                 self.run_data_.solve_time = time;
                 if self.ekk_instance_.status_.initialised_for_solve {
@@ -6104,10 +6009,10 @@ impl Highs {
         false
     }
 
-    pub fn lp_timed_solve(
+    fn lp_timed_solve(
         &mut self,
         context: &mut OptimizeModelContext,
-        lp: *mut HighsLp,
+        target: LpTarget,
         description: &str,
         time: &mut f64,
     ) -> HighsStatus {
@@ -6120,8 +6025,7 @@ impl Highs {
             self.options_.output_flag = lp_state.use_output_flag;
         }
         self.timer_.start(self.timer_.solve_clock);
-        // SAFETY: lp points at model_.lp_ or presolve_'s reduced LP
-        let call_status = self.call_solve_lp(unsafe { &mut *lp }, description);
+        let call_status = self.call_solve_lp(target, description, context.worker_profile.as_deref_mut());
         self.timer_.stop(self.timer_.solve_clock);
         if let Some((log_dev_level, output_flag)) = saved {
             self.options_.output_flag = output_flag;
@@ -6160,8 +6064,7 @@ impl Highs {
             self.presolve_.data_.recovered_basis_ = self.basis_.clone();
 
             if presolve_status == HighsPresolveStatus::kReduced {
-                let reduced_lp: *const HighsLp = &self.presolve_.data_.reduced_lp_;
-                self.call_lp_kkt_check(reduced_lp, "Before postsolve");
+                self.call_lp_kkt_check(LpTarget::Reduced, "Before postsolve");
             }
             context.lp_state.postsolve_time = -self.timer_.read(self.timer_.postsolve_clock);
             self.timer_.start(self.timer_.postsolve_clock);
@@ -6250,11 +6153,10 @@ impl Highs {
             self.ekk_instance_.invalidate();
             self.ekk_instance_.lp_name_ = "Postsolve LP".to_string();
             context.lp_state.postsolve_iteration_count = -self.info_.simplex_iteration_count;
-            let incumbent_lp: *mut HighsLp = &mut self.model_.lp_;
             let mut time = context.lp_state.solve_original_lp_time;
             let call_status = self.lp_timed_solve(
                 context,
-                incumbent_lp,
+                LpTarget::Original,
                 "Solving the original LP from the solution after postsolve",
                 &mut time,
             );
@@ -6290,9 +6192,9 @@ impl Highs {
         false
     }
 
-    pub fn lp_finish(&mut self, context: &mut OptimizeModelContext, lp: *const HighsLp) {
+    pub fn lp_finish(&mut self, context: &mut OptimizeModelContext) {
         if !context.lp_state.no_incumbent_lp_solution_or_basis {
-            self.call_lp_kkt_check(lp, "");
+            self.call_lp_kkt_check(LpTarget::Original, "");
             self.info_.valid = true;
         }
         self.lp_report_times(&context.lp_state);
@@ -6351,10 +6253,8 @@ impl Highs {
     }
 
     /// `runPresolve(presolve_, lp, force_lp_presolve, force_presolve)`
-    pub fn run_presolve(&mut self, lp: *mut HighsLp, force_lp_presolve: bool, force_presolve: bool) -> HighsPresolveStatus {
-        // SAFETY: lp is not presolve_'s reduced LP (asserted below)
-        let lp = unsafe { &mut *lp };
-        debug_assert!(!std::ptr::eq(lp, &self.presolve_.data_.reduced_lp_));
+    pub fn run_presolve(&mut self, force_lp_presolve: bool, force_presolve: bool) -> HighsPresolveStatus {
+        let lp = &mut self.model_.lp_;
         self.presolve_.clear();
         if self.options_.presolve == kHighsOffString && !force_presolve {
             return HighsPresolveStatus::kNotPresolved;
@@ -6406,7 +6306,7 @@ impl Highs {
                 false,
                 0,
             );
-            solver.set_profiling(self.profiling_);
+            solver.set_profiling(&mut self.profiling_);
             // Start the MIP solver's timer so that timeout in presolve can be
             // identified
             solver.timer_.start(0);
@@ -6454,6 +6354,7 @@ impl Highs {
             HighsLogType::kVerbose,
             &format!("presolve_.run() returns status: {}\n", self.presolve_status_to_string(presolve_return_status)),
         );
+        let lp = &self.model_.lp_;
         debug_assert!(presolve_return_status == self.presolve_.presolve_status_);
         self.presolve_log_ = self.presolve_.data_.presolve_log_.clone();
         match self.presolve_.presolve_status_ {
@@ -6520,7 +6421,11 @@ impl Highs {
         postsolve_status
     }
 
-    pub fn call_solve_lp(&mut self, lp: &mut HighsLp, message: &str) -> HighsStatus {
+    fn call_solve_lp(&mut self, target: LpTarget, message: &str, worker_profile: Option<&mut HighsProfiling>) -> HighsStatus {
+        let lp = match target {
+            LpTarget::Original => &mut self.model_.lp_,
+            LpTarget::Reduced => &mut self.presolve_.data_.reduced_lp_,
+        };
         debug_assert!(lp.a_matrix_.is_colwise());
         let mut solver_object = crate::lp_data::highs_lp_solver_object::HighsLpSolverObject::new(
             lp,
@@ -6532,7 +6437,7 @@ impl Highs {
             &mut self.options_,
             &mut self.timer_,
         );
-        solver_object.set_profiling(self.profiling_);
+        solver_object.profiling_ = Some(worker_profile.unwrap_or(&mut self.profiling_));
         let return_status = crate::lp_data::highs_solve::solve_lp(&mut solver_object, message);
         self.model_status_ = solver_object.model_status_;
         return_status
@@ -6564,7 +6469,7 @@ impl Highs {
             &mut self.options_,
             &mut self.timer_,
         );
-        solver_object.set_profiling(self.profiling_);
+        solver_object.set_profiling(&mut self.profiling_);
         let return_status = crate::lp_data::highs_solve::solve_mip(&mut solver_object, message);
         self.model_status_ = solver_object.model_status_;
         return_status
@@ -6576,7 +6481,7 @@ impl Highs {
             &mut self.model_, &mut self.basis_, &mut self.solution_, &mut self.info_,
             &mut self.callback_, &self.options_, &self.timer_,
         );
-        solver_object.set_profiling(self.profiling_);
+        solver_object.set_profiling(&mut self.profiling_);
         let status = crate::lp_data::highs_solve::solve_qp(&mut solver_object, message);
         self.model_status_ = solver_object.model_status_;
         status
@@ -6641,7 +6546,7 @@ impl Highs {
             self.options_.mip_max_nodes = self.options_.mip_max_start_nodes;
             self.basis_.clear();
             status = self.optimize_model();
-            if !self.profiling_.is_null() { self.reset_profiling(); }
+            if self.profiling_.initialized { self.initialize_profiling(); }
             self.options_.mip_max_nodes = max_nodes;
         }
         self.model_.lp_.col_lower_ = lower;

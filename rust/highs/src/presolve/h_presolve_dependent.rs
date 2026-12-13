@@ -7,7 +7,7 @@ use crate::util::h_factor_const::{kDefaultPivotThreshold, kDefaultPivotTolerance
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn remove_dependent_equations(&mut self, stack: &mut HighsPostsolveStack) {
         if self.equations.is_empty() {
             return;

@@ -100,7 +100,7 @@ impl HEkkDual {
             // Call the hyper-graph method, but partSwitch=0 so just uses
             // choose_multi_global
             self.dualRHS
-                .choose_multi_hyper_graph_auto(&mut choice_index, &mut initial_count, self.multi_num);
+                .choose_multi_hyper_graph_auto(ekk, &mut choice_index, &mut initial_count, self.multi_num);
             if initial_count == 0 && self.dualRHS.workCutoff == 0.0 {
                 // OPTIMAL
                 return;
@@ -119,7 +119,7 @@ impl HEkkDual {
 
             if initial_count == 0 || choice_count <= initial_count / 3 {
                 // Need to do the list again
-                self.dualRHS.create_infeas_list(ekk.info_.col_aq_density);
+                self.dualRHS.create_infeas_list(ekk, ekk.info_.col_aq_density);
                 continue;
             }
 
@@ -776,8 +776,8 @@ impl HEkkDual {
         } else {
             // Sparse update of primal values, infeasibility list and
             // non-pivotal edge weights
-            self.dualRHS.update_primal(&self.col_BFRT, 1.0);
-            self.dualRHS.update_infeas_list(&self.col_BFRT);
+            self.dualRHS.update_primal(ekk, &self.col_BFRT, 1.0);
+            self.dualRHS.update_infeas_list(ekk, &self.col_BFRT);
 
             // Sparse update of any edge weights and infeasList
             for i_fn in 0..nf {
@@ -801,7 +801,7 @@ impl HEkkDual {
                     // Update Devex weights
                     ekk.update_dual_devex_weights(col, new_pivotal_edge_weight);
                 }
-                self.dualRHS.update_infeas_list(col);
+                self.dualRHS.update_infeas_list(ekk, col);
             }
         }
 
@@ -810,7 +810,7 @@ impl HEkkDual {
             let finish = &self.multi_finish[i_fn];
             let i_row = finish.row_out;
             let value = ekk.info_.baseValue_[i_row as usize] - finish.basicBound + finish.basicValue;
-            self.dualRHS.update_pivots(i_row, value);
+            self.dualRHS.update_pivots(ekk, i_row, value);
         }
 
         // Update any edge weights for the rows pivotal in this set of MI.

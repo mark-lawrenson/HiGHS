@@ -3,7 +3,7 @@ use super::h_presolve::{checked, HPresolve, Result};
 use crate::lp_data::h_const::*;
 use crate::util::highs_utils::fractionality;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn row_coefficients_integral(&self, row: usize, scale: f64) -> bool {
         let small = self.options.small_matrix_value;
         self.get_row_positions(row)
@@ -47,9 +47,8 @@ impl HPresolve {
             if !self.row_coefficients_integral(r, scale) {
                 return Ok(false);
             }
-            // SAFETY: only row sides change; the column iterator reads the triplets.
-            let lp = unsafe { &mut *self.model };
             for dir in [1., -1.] {
+                let lp = self.input.model_mut();
                 let side = if dir > 0. {
                     &mut lp.row_upper_[r]
                 } else {
@@ -61,10 +60,7 @@ impl HPresolve {
                 let rounded = dir * nz.value().abs() * (dir * *side * scale.abs() + self.primal_feastol).floor();
                 if (*side - rounded).abs() > small {
                     *side = rounded;
-                    // SAFETY: MIP data owns the implication cache until presolve returns.
-                    unsafe {
-                        (*self.mipsolver).mipdata_mut().implications.row_modified(nz.index());
-                    }
+                    self.input.solver_mut().mipdata_mut().implications.row_modified(nz.index());
                     self.mark_changed_row(r);
                 }
             }
@@ -124,10 +120,7 @@ impl HPresolve {
         {
             return Result::kOk;
         }
-        // SAFETY: the external LP's integrality vector remains allocated throughout presolve.
-        unsafe {
-            (&mut *self.model).integrality_[c] = HighsVarType::kImplicitInteger;
-        }
+        self.input.model_mut().integrality_[c] = HighsVarType::kImplicitInteger;
         let (mut lo, mut hi) = (self.model().col_lower_[c], self.model().col_upper_[c]);
         let (lower, upper) = (self.impl_col_lower[c], self.impl_col_upper[c]);
         if lower > lo + self.primal_feastol {

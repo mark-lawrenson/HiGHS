@@ -68,7 +68,7 @@ fn poss_inf_product(poss_inf: f64, value: f64) -> f64 {
 
 pub fn get_ranging_data(ranging: &mut HighsRanging, solver_object: &mut HighsLpSolverObject) -> HighsStatus {
     ranging.clear();
-    let options = solver_object.options();
+    let options = &*solver_object.options_;
     if solver_object.model_status_ != HighsModelStatus::kOptimal {
         highs_log_user(
             &options.log_options,
@@ -77,7 +77,7 @@ pub fn get_ranging_data(ranging: &mut HighsRanging, solver_object: &mut HighsLpS
         );
         return HighsStatus::kError;
     }
-    let ekk_instance = solver_object.ekk_instance();
+    let ekk_instance = &mut *solver_object.ekk_instance_;
     if !ekk_instance.status_.initialised_for_solve {
         highs_log_user(
             &options.log_options,
@@ -86,14 +86,14 @@ pub fn get_ranging_data(ranging: &mut HighsRanging, solver_object: &mut HighsLpS
         );
         return HighsStatus::kError;
     }
-    let use_lp = solver_object.lp();
+    let use_lp = &*solver_object.lp_;
     ekk_instance.unscale_simplex(use_lp);
     let num_row = use_lp.num_row_ as usize;
     let num_col = use_lp.num_col_ as usize;
     let num_total = num_col + num_row;
     let h_tt = 1e-13;
     let h_inf = kHighsInf;
-    let objective = solver_object.highs_info().objective_function_value;
+    let objective = solver_object.highs_info_.objective_function_value;
     let sense: f64 = if use_lp.sense_ == ObjSense::kMaximize { -1.0 } else { 1.0 };
 
     let mut i_work: Vec<usize> = vec![0; num_total];
@@ -529,9 +529,9 @@ pub fn get_ranging_data(ranging: &mut HighsRanging, solver_object: &mut HighsLpS
         write_ranging_file(
             &mut std::io::stdout(),
             use_lp,
-            solver_object.highs_info().objective_function_value,
-            solver_object.basis(),
-            solver_object.solution(),
+            solver_object.highs_info_.objective_function_value,
+            solver_object.basis_,
+            solver_object.solution_,
             ranging,
             kSolutionStylePretty,
         );

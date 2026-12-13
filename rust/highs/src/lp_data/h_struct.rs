@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::lp_data::h_const::*;
 use crate::util::highs_int::HighsInt;
-use crate::util::highs_timer::HighsTimer;
+use crate::util::highs_timer::steady_clock_seconds;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HighsSolution {
@@ -189,9 +189,6 @@ pub struct HighsProfilingRecord {
 
 #[derive(Debug)]
 pub struct HighsProfiling {
-    /// SAFETY: points at the `HighsTimer` of the `Highs` that owns this profiling,
-    /// which outlives it; null until `initialize`.
-    pub timer: *mut HighsTimer,
     pub multi_threaded: bool,
     pub model_name_: String,
     pub sub_solver_: bool,
@@ -208,7 +205,6 @@ pub struct HighsProfiling {
 impl Default for HighsProfiling {
     fn default() -> Self {
         HighsProfiling {
-            timer: std::ptr::null_mut(),
             multi_threaded: true,
             model_name_: String::new(),
             sub_solver_: false,
@@ -224,6 +220,30 @@ impl Default for HighsProfiling {
 }
 
 impl HighsProfiling {
+    /// A task can run on any scheduler thread. Its private clocks always use slot zero.
+    pub fn for_worker(&self, submip: bool) -> Self {
+        let mut worker = Self { multi_threaded: false, ..Self::default() };
+        worker.initialize(self.sub_solver_, self.mip_);
+        worker.set_sub_mip(submip);
+        worker
+    }
+
+    /// Drain completed intervals after join without changing any running parent clocks.
+    pub fn merge_worker(&mut self, worker: &mut Self, thread: usize) {
+        let thread = if self.multi_threaded { thread } else { 0 };
+        assert!(!worker.multi_threaded);
+        assert_eq!(self.num_profiling_clock_, worker.num_profiling_clock_);
+        for (dst, src) in [
+            (&mut self.record[thread], &mut worker.record[0]),
+            (&mut self.submip_record[thread], &mut worker.submip_record[0]),
+        ] {
+            for i in 0..src.num_call.len() {
+                dst.num_call[i] += std::mem::take(&mut src.num_call[i]);
+                dst.run_time[i] += std::mem::take(&mut src.run_time[i]);
+            }
+        }
+    }
+
     /// `getHighsProfilingRecord(record_type = kChooseRecord)`.
     pub fn get_highs_profiling_record(&mut self, record_type: HighsInt) -> &mut HighsProfilingRecord {
         let thread = self.my_thread() as usize;
@@ -245,8 +265,9 @@ impl HighsProfiling {
         }
         // Start timing sub-solver profiling_clock
         let thread = self.my_thread();
-        // SAFETY: see the field.
-        let time_start = unsafe { (*self.timer).read(0) };
+        // Only differences matter. Read the same monotonic clock as HighsTimer
+        // without retaining a pointer to the solver that started the run.
+        let time_start = steady_clock_seconds();
         let submip_thread = self.submip[thread as usize] != 0;
         let pc = profiling_clock as usize;
 
@@ -293,8 +314,7 @@ impl HighsProfiling {
         }
         let thread = self.my_thread();
         let pc = profiling_clock as usize;
-        // SAFETY: see the field.
-        let time_stop = unsafe { (*self.timer).read(0) };
+        let time_stop = steady_clock_seconds();
         let time_start = self.get_highs_profiling_record(kChooseRecord as HighsInt).start_time[pc];
         let clock_running = time_start.is_sign_negative();
         if !clock_running {
@@ -382,8 +402,7 @@ impl HighsProfiling {
             return -crate::lp_data::h_const::kHighsInf;
         }
         let running = self.running(profiling_clock, record_type);
-        // SAFETY: see the field.
-        let now = if running { unsafe { (*self.timer).read(0) } } else { 0.0 };
+        let now = if running { steady_clock_seconds() } else { 0.0 };
         let thread_record = self.get_highs_profiling_record(record_type);
         // If the clock is running, work out current running time
         let current_running_time = if running { thread_record.start_time[profiling_clock as usize] + now } else { 0.0 };

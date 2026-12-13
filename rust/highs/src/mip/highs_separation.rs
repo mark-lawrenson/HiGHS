@@ -1,13 +1,20 @@
 //! Port of `highs/mip/HighsSeparation.cpp`, `highs/mip/HighsSeparation.h`.
 
 use crate::lp_data::h_const::kHighsInf;
-use crate::mip::highs_cut_pool::HighsCutSet;
+use crate::mip::highs_clique_table::HighsCliqueTable;
+use crate::mip::highs_conflict_pool::HighsConflictPool;
+use crate::mip::highs_cut_pool::{HighsCutPool, HighsCutSet};
 use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_implications::HighsImplications;
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Status};
 use crate::mip::highs_machine_sched_separator::HighsMachineSchedSeparator;
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_mip_worker::HighsMipWorker;
+use crate::mip::highs_mip_solver_data::HighsMipSolverData;
+use crate::mip::highs_mip_worker::SepaStatistics;
+use crate::mip::highs_pseudocost::HighsPseudocost;
+use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
+use crate::util::highs_random::HighsRandom;
 use crate::mip::highs_modk_separator::HighsModkSeparator;
 use crate::mip::highs_path_separator::HighsPathSeparator;
 use crate::mip::highs_separator::Separator;
@@ -22,62 +29,80 @@ fn max_f(a: f64, b: f64) -> f64 {
 }
 
 pub struct HighsSeparation {
-    // SAFETY: the C++ holds `HighsMipWorker&`. The worker owns this separation
-    // (sepa_ptr_) and so outlives it.
-    mipworker_: *mut HighsMipWorker,
     impl_bound_clock: HighsInt,
     clique_clock: HighsInt,
-    separators: Vec<Box<dyn Separator>>,
+    separators: Vec<Box<dyn Separator + Send>>,
     cutset: HighsCutSet,
-    // SAFETY: set by set_lp_relaxation to the worker's LP, which outlives every
-    // call of separate.
-    lp: *mut HighsLpRelaxation,
 }
 
 impl HighsSeparation {
-    pub fn new(mipworker: &mut HighsMipWorker) -> HighsSeparation {
+    pub fn new(mipsolver: &HighsMipSolver) -> HighsSeparation {
         // The C++ asks the profiling for clocks only in code that is commented
         // out, and always sets 990 and 991.
-        let mipsolver = mipworker.get_mip_solver();
-        let separators: Vec<Box<dyn Separator>> = vec![
+        let separators: Vec<Box<dyn Separator + Send>> = vec![
             Box::new(HighsTableauSeparator::new(mipsolver)),
             Box::new(HighsPathSeparator::new(mipsolver)),
             Box::new(HighsModkSeparator::new(mipsolver)),
             Box::new(HighsMachineSchedSeparator::new(mipsolver)),
         ];
         HighsSeparation {
-            mipworker_: mipworker,
             impl_bound_clock: 990,
             clique_clock: 991,
             separators,
             cutset: HighsCutSet::default(),
-            lp: std::ptr::null_mut(),
+        }
+    }
+}
+
+/// Only separator state survives between rounds. The master switches from the
+/// global domain and pools to private copies when the second worker starts.
+pub(crate) struct SeparationRound<'a> {
+    solver: &'a HighsMipSolver,
+    lp: &'a mut HighsLpRelaxation,
+    global: &'a mut HighsDomain,
+    cutpool: &'a mut HighsCutPool,
+    global_pool: Option<&'a mut HighsCutPool>,
+    conflicts: &'a mut HighsConflictPool,
+    pc: &'a mut HighsPseudocost,
+    cliques: &'a mut HighsCliqueTable,
+    implications: &'a mut HighsImplications,
+    redcost: Option<&'a mut HighsRedcostFixing>,
+    serial_iters: Option<(&'a mut i64, &'a mut i64)>,
+    feastol: f64,
+    root_obj: f64,
+    upper_limit: f64,
+    global_limit: f64,
+}
+
+impl<'a> SeparationRound<'a> {
+    pub(crate) fn new(solver: &'a HighsMipSolver, md: &'a mut HighsMipSolverData, i: usize, upper_limit: f64, root: bool) -> Self {
+        let parallel = md.parallel_lock_active();
+        let slot = i + usize::from(!root && md.has_multiple_workers());
+        let (previous, pools) = md.cutpools.split_at_mut(slot);
+        Self {
+            solver,
+            lp: &mut md.lps[i],
+            global: &mut md.domains[slot],
+            cutpool: &mut pools[0],
+            global_pool: previous.first_mut().map(Box::as_mut),
+            conflicts: &mut md.conflictpools[slot],
+            pc: &mut md.pseudocosts[slot],
+            cliques: &mut md.cliquetable,
+            implications: &mut md.implications,
+            redcost: root.then_some(&mut md.redcostfixing),
+            serial_iters: (!parallel).then(|| (&mut md.sepa_lp_iterations, &mut md.total_lp_iterations)),
+            feastol: md.feastol,
+            root_obj: md.rootlpsolobj,
+            upper_limit,
+            global_limit: md.upper_limit,
         }
     }
 
-    pub fn set_lp_relaxation(&mut self, lp: *mut HighsLpRelaxation) {
-        self.lp = lp;
-    }
-
-    fn mipworker(&self) -> &'static mut HighsMipWorker {
-        // SAFETY: see the field.
-        unsafe { &mut *self.mipworker_ }
-    }
-
-    fn lp(&self) -> &'static mut HighsLpRelaxation {
-        // SAFETY: see the field.
-        unsafe { &mut *self.lp }
-    }
-
     /// The C++ lambda `propagateAndResolve`.
-    fn propagate_and_resolve(&mut self, propdomain: &mut HighsDomain, status: &mut Status) -> HighsInt {
-        let mipworker = self.mipworker();
-        let lp = self.lp();
-        // SAFETY: the C++ writes mipdata through the const solver; see
-        // HighsMipSolver::mipdata_ptr.
-        let mipdata = unsafe { &mut *lp.get_mip_solver().mipdata_ptr() };
-
-        if propdomain.infeasible() || mipworker.get_global_domain().infeasible() {
+    fn propagate_and_resolve(&mut self, mut local: Option<&mut HighsDomain>, status: &mut Status) -> HighsInt {
+        let global_infeasible = self.global.infeasible();
+        let propdomain = local.as_deref_mut().unwrap_or(self.global);
+        if propdomain.infeasible() || global_infeasible {
             *status = Status::kInfeasible;
             propdomain.clear_changed_cols();
             return -1;
@@ -91,14 +116,13 @@ impl HighsSeparation {
         }
 
         // only modify cliquetable for master worker.
-        let is_master = std::ptr::eq(propdomain as *const HighsDomain, mipdata.get_domain());
-        if is_master {
-            let domain: *mut HighsDomain = mipdata.get_domain_mut();
-            // SAFETY: the clique table and the domain are distinct fields of mipdata.
-            mipdata.cliquetable.cleanup_fixed(unsafe { &mut *domain });
+        if local.is_none() {
+            self.cliques.cleanup_fixed(self.global);
         }
 
-        if mipworker.get_global_domain().infeasible() {
+        let global_infeasible = self.global.infeasible();
+        let propdomain = local.unwrap_or(self.global);
+        if global_infeasible {
             *status = Status::kInfeasible;
             propdomain.clear_changed_cols();
             return -1;
@@ -107,17 +131,17 @@ impl HighsSeparation {
         let num_bound_chgs = propdomain.get_changed_cols().len() as HighsInt;
 
         while !propdomain.get_changed_cols().is_empty() {
-            lp.set_objective_limit(mipworker.upper_limit);
+            let lp = &mut *self.lp;
+            lp.set_objective_limit(self.upper_limit);
             *status = lp.resolve_lp(Some(&mut *propdomain));
             if !HighsLpRelaxation::scaled_optimal(*status) {
                 return -1;
             }
 
-            if is_master && HighsLpRelaxation::unscaled_dual_feasible(*status) {
-                let mipsolver = lp.get_mip_solver();
-                mipdata.redcostfixing.add_root_redcost(mipsolver, &lp.get_solution().col_dual, lp.get_objective());
-                if mipworker.upper_limit != kHighsInf {
-                    mipdata.redcostfixing.propagate_root_redcost(mipsolver);
+            if let Some(fixing) = &mut self.redcost && HighsLpRelaxation::unscaled_dual_feasible(*status) {
+                fixing.add_root_redcost(self.solver, &lp.get_solution().col_dual, lp.get_objective());
+                if self.upper_limit != kHighsInf {
+                    fixing.propagate_root_redcost(self.solver);
                 }
             }
         }
@@ -125,137 +149,94 @@ impl HighsSeparation {
         num_bound_chgs
     }
 
-    pub fn separation_round(&mut self, propdomain: &mut HighsDomain, status: &mut Status) -> HighsInt {
-        let mipworker = self.mipworker();
-        let lp = self.lp();
-        // SAFETY: the solver owns the LP relaxation (through mipdata or a
-        // worker) and outlives it, so the reference need not borrow from lp.
-        let mipsolver: &HighsMipSolver = unsafe { &*(lp.get_mip_solver() as *const HighsMipSolver) };
-        // SAFETY: see propagate_and_resolve.
-        let mipdata = unsafe { &mut *mipsolver.mipdata_ptr() };
-
-        if !mipdata.parallel_lock_active() {
-            if let Some(profiling) = mipsolver.profiling() {
-                profiling.start(self.impl_bound_clock, false);
-            }
+    pub(crate) fn separation_round(
+        &mut self, state: &mut HighsSeparation, mut local: Option<&mut HighsDomain>,
+        randgen: &mut HighsRandom, stats: &mut SepaStatistics, status: &mut Status,
+    ) -> HighsInt {
+        let mipsolver = self.solver;
+        let parallel = self.serial_iters.is_none();
+        let feastol = self.feastol;
+        if !parallel && let Some(profiling) = mipsolver.profiling() {
+            profiling.start(state.impl_bound_clock, false);
         }
-        let parallel_lock_active = mipdata.parallel_lock_active();
-        let feastol = mipdata.feastol;
-        mipdata.implications.separate_implied_bounds(
-            lp,
-            &lp.get_solution().col_value,
-            mipworker.get_cut_pool(),
-            feastol,
-            mipworker.get_global_domain(),
-            parallel_lock_active,
+        self.implications.separate_implied_bounds(
+            self.lp, &self.lp.get_solution().col_value, self.cutpool, feastol, self.global, parallel,
         );
-        if !mipdata.parallel_lock_active() {
-            if let Some(profiling) = mipsolver.profiling() {
-                profiling.stop(self.impl_bound_clock);
-            }
+        if !parallel && let Some(profiling) = mipsolver.profiling() {
+            profiling.stop(state.impl_bound_clock);
         }
 
         let mut ncuts: HighsInt = 0;
-        let mut numboundchgs = self.propagate_and_resolve(propdomain, status);
+        let mut numboundchgs = self.propagate_and_resolve(local.as_deref_mut(), status);
         if numboundchgs == -1 {
             return 0;
         } else {
             ncuts += numboundchgs;
         }
 
-        if !mipdata.parallel_lock_active() {
-            if let Some(profiling) = mipsolver.profiling() {
-                profiling.start(self.clique_clock, false);
-            }
+        if !parallel && let Some(profiling) = mipsolver.profiling() {
+            profiling.start(state.clique_clock, false);
         }
-        {
-            // sol is lp->getLpSolver().getSolution(), the same object as
-            // lp->getSolution()
-            let sol = &lp.get_lp_solver().get_solution().col_value;
-            // the cut pool is not owned by the worker (it points at it)
-            // SAFETY: cutpool_ points outside the worker; see HighsMipWorker.
-            let cutpool = unsafe { &mut *mipworker.cutpool_ };
-            // without the parallel lock the table uses its own randgen and counter
-            let randgen_and_queries = if parallel_lock_active {
-                let queries: *mut i64 = mipworker.get_num_neighbourhood_queries();
-                // SAFETY: the counter and randgen are distinct fields of the worker.
-                Some((&mut mipworker.randgen, unsafe { &mut *queries }))
-            } else {
-                None
-            };
-            mipdata.cliquetable.separate_cliques(mipsolver, sol, cutpool, feastol, randgen_and_queries);
-        }
-        if !mipdata.parallel_lock_active() {
-            if let Some(profiling) = mipsolver.profiling() {
-                profiling.stop(self.clique_clock);
-            }
+        let sol = &self.lp.get_lp_solver().get_solution().col_value;
+        let randgen_and_queries = parallel.then_some((randgen, &mut stats.num_neighbourhood_queries));
+        self.cliques.separate_cliques(mipsolver, sol, self.cutpool, feastol, randgen_and_queries);
+        if !parallel && let Some(profiling) = mipsolver.profiling() {
+            profiling.stop(state.clique_clock);
         }
 
-        numboundchgs = self.propagate_and_resolve(propdomain, status);
+        numboundchgs = self.propagate_and_resolve(local.as_deref_mut(), status);
         if numboundchgs == -1 {
             return 0;
         } else {
             ncuts += numboundchgs;
         }
 
-        let globaldom: *mut HighsDomain = mipworker.get_global_domain();
-        if !std::ptr::eq(propdomain as *const HighsDomain, globaldom) {
-            lp.compute_basic_degenerate_duals(
-                feastol,
-                propdomain,
-                mipworker.get_global_domain(),
-                mipworker.get_conflict_pool(),
-                mipworker.get_pseudocost(),
-                true,
-            );
+        let lp = &mut *self.lp;
+        if let Some(domain) = local.as_deref_mut() {
+            lp.compute_basic_degenerate_duals(feastol, domain, self.global, self.conflicts, self.pc, true);
         }
 
-        let mut trans_lp = HighsTransformedLp::new(lp, &mut mipdata.implications, mipworker.get_global_domain());
-        if mipworker.get_global_domain().infeasible() {
+        let mut trans_lp = HighsTransformedLp::new(lp, self.implications, self.global);
+        if self.global.infeasible() {
             *status = Status::kInfeasible;
             return 0;
         }
         let mut lp_aggregator = HighsLpAggregator::new(lp);
 
-        for separator in self.separators.iter_mut() {
-            separator.run(lp, &mut lp_aggregator, &mut trans_lp, mipworker.get_cut_pool());
-            if mipworker.get_global_domain().infeasible() {
+        for separator in &mut state.separators {
+            separator.run(lp, &mut lp_aggregator, &mut trans_lp, self.cutpool);
+            if self.global.infeasible() {
                 *status = Status::kInfeasible;
                 return 0;
             }
         }
 
-        numboundchgs = self.propagate_and_resolve(propdomain, status);
+        numboundchgs = self.propagate_and_resolve(local.as_deref_mut(), status);
         if numboundchgs == -1 {
             return 0;
         } else {
             ncuts += numboundchgs;
         }
 
+        let lp = &mut *self.lp;
+        let propdomain = local.unwrap_or(self.global);
         let sol = &lp.get_lp_solver().get_solution().col_value;
-        mipworker.get_cut_pool().separate(sol, propdomain, &mut self.cutset, feastol, &mipdata.cutpools, false);
-        // Also separate the global cut pool
-        let worker_pool: *const _ = mipworker.get_cut_pool();
-        if !std::ptr::eq(worker_pool, mipdata.get_cut_pool()) {
-            let global_pool: *mut _ = mipdata.get_cut_pool_mut();
-            // SAFETY: the global pool is one of mipdata.cutpools, which the C++
-            // passes alongside while calling its method.
-            unsafe { (*global_pool).separate(sol, propdomain, &mut self.cutset, feastol, &mipdata.cutpools, true) };
+        self.cutpool.separate(sol, propdomain, &mut state.cutset, feastol, None, false);
+        if let Some(pool) = &mut self.global_pool {
+            pool.separate(sol, propdomain, &mut state.cutset, feastol, Some(self.cutpool), true);
         }
 
-        if self.cutset.num_cuts() > 0 {
-            ncuts += self.cutset.num_cuts();
-            lp.add_cuts(&mut self.cutset);
+        if state.cutset.num_cuts() > 0 {
+            ncuts += state.cutset.num_cuts();
+            lp.add_cuts(&mut state.cutset);
             *status = lp.resolve_lp(Some(&mut *propdomain));
             lp.perform_aging(true);
 
             // only for the master domain.
-            if std::ptr::eq(propdomain as *const HighsDomain, mipdata.get_domain())
-                && HighsLpRelaxation::unscaled_dual_feasible(*status)
-            {
-                mipdata.redcostfixing.add_root_redcost(mipsolver, &lp.get_solution().col_dual, lp.get_objective());
-                if mipdata.upper_limit != kHighsInf {
-                    mipdata.redcostfixing.propagate_root_redcost(mipsolver);
+            if let Some(fixing) = &mut self.redcost && HighsLpRelaxation::unscaled_dual_feasible(*status) {
+                fixing.add_root_redcost(mipsolver, &lp.get_solution().col_dual, lp.get_objective());
+                if self.global_limit != kHighsInf {
+                    fixing.propagate_root_redcost(mipsolver);
                 }
             }
         }
@@ -263,44 +244,38 @@ impl HighsSeparation {
         ncuts
     }
 
-    pub fn separate(&mut self, propdomain: &mut HighsDomain) {
-        let lp = self.lp();
-        let mipworker = self.mipworker();
-        let mut status = lp.get_status();
-        let mipsolver = lp.get_mip_solver();
+    pub(crate) fn separate(
+        &mut self, state: &mut HighsSeparation, propdomain: &mut HighsDomain,
+        randgen: &mut HighsRandom, stats: &mut SepaStatistics, optimality_limit: f64,
+    ) {
+        let mut status = self.lp.get_status();
+        if HighsLpRelaxation::scaled_optimal(status) && !self.lp.get_fractional_integers().is_empty() {
+            let firstobj = self.root_obj;
+            while self.lp.get_objective() < optimality_limit {
+                let lastobj = self.lp.get_objective();
+                let mut nlpiters = -self.lp.get_num_lp_iterations();
+                let ncuts = self.separation_round(state, Some(propdomain), randgen, stats, &mut status);
+                nlpiters += self.lp.get_num_lp_iterations();
 
-        if HighsLpRelaxation::scaled_optimal(status) && !lp.get_fractional_integers().is_empty() {
-            let firstobj = mipsolver.mipdata().rootlpsolobj;
-
-            while lp.get_objective() < mipworker.optimality_limit {
-                let lastobj = lp.get_objective();
-
-                let mut nlpiters: i64 = -lp.get_num_lp_iterations();
-                let ncuts = self.separation_round(propdomain, &mut status);
-                nlpiters += lp.get_num_lp_iterations();
-
-                if mipsolver.mipdata().parallel_lock_active() {
-                    *mipworker.get_sepa_lp_iterations() += nlpiters;
+                if let Some((sepa, total)) = &mut self.serial_iters {
+                    **sepa += nlpiters;
+                    **total += nlpiters;
                 } else {
-                    // SAFETY: see propagate_and_resolve.
-                    let mipdata = unsafe { &mut *mipsolver.mipdata_ptr() };
-                    mipdata.sepa_lp_iterations += nlpiters;
-                    mipdata.total_lp_iterations += nlpiters;
+                    stats.sepa_lp_iterations += nlpiters;
                 }
 
-                if ncuts == 0 || !HighsLpRelaxation::scaled_optimal(status) || lp.get_fractional_integers().is_empty() {
+                if ncuts == 0 || !HighsLpRelaxation::scaled_optimal(status) || self.lp.get_fractional_integers().is_empty() {
                     break;
                 }
 
                 // if the objective improved considerably we continue
-                if (lp.get_objective() - firstobj) <= max_f(lastobj - firstobj, mipsolver.mipdata().feastol) * 1.01 {
+                if (self.lp.get_objective() - firstobj) <= max_f(lastobj - firstobj, self.feastol) * 1.01 {
                     break;
                 }
             }
         } else {
-            lp.perform_aging(true);
-
-            mipworker.get_cut_pool().perform_aging();
+            self.lp.perform_aging(true);
+            self.cutpool.perform_aging();
         }
     }
 }

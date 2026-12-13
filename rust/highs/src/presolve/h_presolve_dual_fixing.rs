@@ -5,7 +5,7 @@ use crate::lp_data::h_const::*;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn dual_fixing(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
         let on = self.start_rule(kPresolveRuleDualFixing);
         let result = self.dual_fixing_locks(stack, c);
@@ -109,10 +109,10 @@ impl HPresolve {
             }
             let residual = if lhs {
                 self.implied_row_bounds
-                    .get_residual_sum_lower(row, c as HighsInt, val, -1, -kHighsInf, 0.)
+                    .get_residual_sum_lower(row, self.var_bounds(c as HighsInt), val, None, -kHighsInf, 0.)
             } else {
                 self.implied_row_bounds
-                    .get_residual_sum_upper(row, c as HighsInt, val, -1, -kHighsInf, 0.)
+                    .get_residual_sum_upper(row, self.var_bounds(c as HighsInt), val, None, -kHighsInf, 0.)
             };
             if residual.abs() == kHighsInf {
                 return kHighsInf;

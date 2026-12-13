@@ -6,9 +6,9 @@ use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash_tree::HighsHashTree;
 use crate::util::highs_int::HighsInt;
 
-impl HPresolve {
-    pub(super) fn extract_var_bounds(&self, r: usize) {
-        if self.mipsolver.is_null() || self.rowsize[r] <= 1 {
+impl HPresolve<'_> {
+    pub(super) fn extract_var_bounds(&mut self, r: usize) {
+        if !self.input.is_mip() || self.rowsize[r] <= 1 {
             return;
         }
         let lp = self.model();
@@ -39,25 +39,25 @@ impl HPresolve {
         } else {
             -1
         };
-        // SAFETY: implication records are separate from the solver's model.
-        let imp = unsafe { &mut (*(*self.mipsolver).mipdata_).implications };
-        for nz in self.get_row_vector(r) {
-            let col = nz.index();
+        let mut cursor = crate::util::highs_matrix_slice::PreOrderCursor::new(self.rowroot[r]);
+        while let Some(p) = cursor.next(&self.ar_left, &self.ar_right) {
+            let lp = self.model();
+            let col = self.a_col[p];
             let c = col as usize;
             if col == bin || lp.col_lower_[c] == lp.col_upper_[c] {
                 continue;
             }
-            let a = nz.value();
+            let a = self.a_value[p];
             let (mut lo, mut hi) = (-kHighsInf, kHighsInf);
             if lhs {
-                let res = sums.get_residual_sum_upper(row, col, a, bin, b, 0.);
+                let res = sums.get_residual_sum_upper(row, self.var_bounds(col), a, Some(self.var_bounds(bin)), b, 0.);
                 if res != kHighsInf {
                     lo = ((HighsCDouble::from(lp.row_lower_[r]) - res) / a.abs()).to_f64();
                     lhs = nu == 0;
                 }
             }
             if rhs {
-                let res = sums.get_residual_sum_lower(row, col, a, bin, b, 0.);
+                let res = sums.get_residual_sum_lower(row, self.var_bounds(col), a, Some(self.var_bounds(bin)), b, 0.);
                 if res != -kHighsInf {
                     hi = ((HighsCDouble::from(lp.row_upper_[r]) - res) / a.abs()).to_f64();
                     rhs = nl == 0;
@@ -67,11 +67,13 @@ impl HPresolve {
                 (lo, hi) = (-hi, -lo);
             }
             let int = lp.integrality_[c] != HighsVarType::kContinuous;
+            let (lower, upper) = (lp.col_lower_[c], lp.col_upper_[c]);
+            let imp = &mut self.input.solver_mut().mipdata_mut().implications;
             if lo != -kHighsInf {
-                imp.add_vlb_bound(col, bin, -b / a, lo, lp.col_lower_[c], int, origin);
+                imp.add_vlb_bound(col, bin, -b / a, lo, lower, int, origin);
             }
             if hi != kHighsInf {
-                imp.add_vub_bound(col, bin, -b / a, hi, lp.col_upper_[c], int, origin);
+                imp.add_vub_bound(col, bin, -b / a, hi, upper, int, origin);
             }
             if !lhs && !rhs {
                 break;
@@ -80,14 +82,12 @@ impl HPresolve {
     }
 
     pub(super) fn aggregate_var_bounds(&mut self) {
-        // SAFETY: called on a MIP after probing. The table and implications
-        // live in solver data, separate from the matrix under modification.
-        let data = unsafe { &mut *(*self.mipsolver).mipdata_ };
-        let imp = &data.implications;
         let mut consumed = vec![false; self.rowsize.len()];
         let mut bounds = [HighsHashTree::new(), HighsHashTree::new()];
         let mut covers = [Vec::new(), Vec::new()];
         for col in 0..self.model().num_col_ {
+            let data = self.input.solver().mipdata();
+            let imp = &data.implications;
             let c = col as usize;
             let lp = self.model();
             let (mut lb, mut ub) = (lp.col_lower_[c], lp.col_upper_[c]);
@@ -168,7 +168,7 @@ impl HPresolve {
                         vars.push(CliqueVar::new(j, val as HighsInt));
                     });
                 }
-                data.cliquetable.clique_cover(&mut vars, &mut covers[side]);
+                self.input.solver_mut().mipdata_mut().cliquetable.clique_cover(&mut vars, &mut covers[side]);
             }
             for side in 0..2 {
                 let (base, dir) = if side == 0 { (lb, 1.) } else { (ub, -1.) };
@@ -211,8 +211,7 @@ impl HPresolve {
                             bound += dir * a;
                         }
                     }
-                    // SAFETY: the matrix update is complete, and no sides are borrowed.
-                    let lp = unsafe { &mut *self.model };
+                    let lp = self.input.model_mut();
                     lp.row_lower_[r] = if side == 0 { bound.to_f64() } else { -kHighsInf };
                     lp.row_upper_[r] = if side == 0 { kHighsInf } else { bound.to_f64() };
                 }

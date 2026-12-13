@@ -7,21 +7,19 @@ use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_integers::HighsIntegers;
 
-impl HPresolve {
+impl HPresolve<'_> {
     fn change_mip_sides(&mut self, r: usize, lower: f64, upper: f64) {
-        // SAFETY: this MIP owns both the LP and the implications cache.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.model();
         if lower == lp.row_lower_[r] && upper == lp.row_upper_[r] {
             return;
         }
         if lower < lp.row_lower_[r] || upper > lp.row_upper_[r] {
             self.reset_bounds_from_row(r);
         }
+        let lp = self.input.model_mut();
         lp.row_lower_[r] = lower;
         lp.row_upper_[r] = upper;
-        unsafe {
-            (*self.mipsolver).mipdata_mut().implications.row_modified(r as HighsInt);
-        }
+        self.input.solver_mut().mipdata_mut().implications.row_modified(r as HighsInt);
         self.mark_changed_row(r);
     }
 
@@ -233,9 +231,9 @@ impl HPresolve {
                 continue;
             }
             let (delta, bound) = if v > max + self.primal_feastol {
-                (dir * (max - v), self.implied_row_bounds.get_impl_var_upper(row, col))
+                (dir * (max - v), self.implied_row_bounds.get_impl_var_upper(row, self.var_bounds(col)))
             } else if v < -max - self.primal_feastol {
-                (-dir * (max + v), self.implied_row_bounds.get_impl_var_lower(row, col))
+                (-dir * (max + v), self.implied_row_bounds.get_impl_var_lower(row, self.var_bounds(col)))
             } else {
                 continue;
             };
@@ -390,16 +388,13 @@ impl HPresolve {
             if scale * new_side > scale * side {
                 self.reset_bounds_from_row(r);
             }
-            // SAFETY: the active MIP owns the LP and implication table during this pass.
-            unsafe {
-                let lp = &mut *self.model;
-                if scale < 0. {
-                    lp.row_lower_[r] = new_side;
-                } else {
-                    lp.row_upper_[r] = new_side;
-                }
-                (*self.mipsolver).mipdata_mut().implications.row_modified(r as HighsInt);
+            let lp = self.input.model_mut();
+            if scale < 0. {
+                lp.row_lower_[r] = new_side;
+            } else {
+                lp.row_upper_[r] = new_side;
             }
+            self.input.solver_mut().mipdata_mut().implications.row_modified(r as HighsInt);
         }
         Result::kOk
     }

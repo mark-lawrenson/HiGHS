@@ -24,15 +24,15 @@ fn main() {
     hh.options_.less_infeasible_DSE_check = false;
     let Highs { model_, basis_, solution_, info_, ekk_instance_, callback_, options_, timer_, .. } = &mut hh;
     let mut so = HighsLpSolverObject::new(&mut model_.lp_, basis_, solution_, info_, ekk_instance_, callback_, options_, timer_);
-    let ekk = so.ekk_instance();
-    ekk.move_lp(&mut so);
+    let ekk = &mut *so.ekk_instance_;
+    ekk.move_lp(so.lp_, so.callback_, so.options_, so.timer_);
     ekk.solve(false);
     so.model_status_ = ekk.model_status_;
     let sol = ekk.get_solution();
     let mut o = highs::util::highs_c_double::HighsCDouble::from(ekk.lp_.offset_);
     for j in 0..ekk.lp_.num_col_ as usize { o += highs::util::highs_c_double::HighsCDouble::from(ekk.lp_.col_cost_[j]) * sol.col_value[j]; }
-    so.highs_info().objective_function_value = f64::from(o);
-    let lp = so.lp();
+    so.highs_info_.objective_function_value = f64::from(o);
+    let lp = &mut *so.lp_;
     *lp = std::mem::take(&mut ekk.lp_);
     lp.is_moved_ = false;
     assert!(so.model_status_ == HighsModelStatus::kOptimal);

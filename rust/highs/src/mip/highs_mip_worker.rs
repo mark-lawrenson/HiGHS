@@ -72,7 +72,7 @@ pub struct HighsMipWorker {
     pub sepa_stats: SepaStatistics,
 
     pub search_ptr_: Option<Box<HighsSearch>>,
-    pub sepa_ptr_: Option<Box<HighsSeparation>>,
+    pub separation: HighsSeparation,
     pub processed_nodes: Vec<(OpenNode, bool)>,
     pub prepared_nodes: Vec<OpenNode>,
     pub prep_node_idx: usize,
@@ -88,7 +88,7 @@ pub struct HighsMipWorker {
 }
 
 impl HighsMipWorker {
-    /// Boxed: the search and the separation point back at the worker.
+    /// Boxed: the search points back at the worker.
     pub fn new(
         mipsolver: &HighsMipSolver,
         lp: *mut HighsLpRelaxation,
@@ -109,7 +109,7 @@ impl HighsMipWorker {
             heur_stats: HeurStatistics::default(),
             sepa_stats: SepaStatistics::default(),
             search_ptr_: None,
-            sepa_ptr_: None,
+            separation: HighsSeparation::new(mipsolver),
             processed_nodes: Vec::new(),
             prepared_nodes: Vec::new(),
             prep_node_idx: 0,
@@ -121,10 +121,6 @@ impl HighsMipWorker {
             randgen: HighsRandom::new(mipsolver.options().random_seed as u32),
         });
         w.reset_search();
-        let sepa = Box::new(HighsSeparation::new(&mut w));
-        w.sepa_ptr_ = Some(sepa);
-        let lp = w.lp_;
-        w.sepa_ptr_.as_mut().unwrap().set_lp_relaxation(lp);
         w
     }
 
@@ -151,10 +147,7 @@ impl HighsMipWorker {
     }
 
     pub fn reset_sepa(&mut self) {
-        self.sepa_ptr_ = None;
-        let mut sepa = Box::new(HighsSeparation::new(self));
-        sepa.set_lp_relaxation(self.lp_);
-        self.sepa_ptr_ = Some(sepa);
+        self.separation = HighsSeparation::new(self.get_mip_solver());
     }
 
     pub fn get_global_domain(&self) -> &mut HighsDomain {

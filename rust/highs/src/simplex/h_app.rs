@@ -8,7 +8,7 @@ use crate::lp_data::h_const::*;
 use crate::lp_data::highs_lp_solver_object::HighsLpSolverObject;
 use crate::lp_data::highs_lp_utils::{consider_scaling, unscale_solution};
 use crate::lp_data::highs_model_utils::{highs_status_from_highs_model_status, util_model_status_to_string};
-use crate::lp_data::highs_solution::{form_simplex_lp_basis_and_factor, refine_basis, reset_model_status_and_highs_info};
+use crate::lp_data::highs_solution::{form_simplex_lp_basis_and_factor, refine_basis, reset_model_status_and_highs_info_parts};
 use crate::lp_data::highs_status::HighsStatus;
 use crate::simplex::h_simplex::{get_unscaled_infeasibilities, set_solution_status};
 use crate::simplex::simplex_const::*;
@@ -18,14 +18,11 @@ pub fn return_from_solve_lp_simplex(
     solver_object: &mut HighsLpSolverObject,
     mut return_status: HighsStatus,
 ) -> HighsStatus {
-    let options = solver_object.options();
-    let ekk_instance = solver_object.ekk_instance();
-    let incumbent_lp = solver_object.lp();
-    solver_object.highs_info().simplex_iteration_count = ekk_instance.iteration_count_;
-    if !solver_object.profiling_.is_null() {
-        // SAFETY: profiling_ points at the profiling of the Highs that built
-        // solver_object, which outlives it.
-        let profiling = unsafe { &mut *solver_object.profiling_ };
+    let options = &*solver_object.options_;
+    let ekk_instance = &mut *solver_object.ekk_instance_;
+    let incumbent_lp = &*solver_object.lp_;
+    solver_object.highs_info_.simplex_iteration_count = ekk_instance.iteration_count_;
+    if let Some(profiling) = &mut solver_object.profiling_ {
         if profiling.sub_solver_ {
             let mut profiling_clock: HighsInt = -1;
             let thread_record = profiling.get_highs_profiling_record(kChooseRecord);
@@ -65,7 +62,7 @@ pub fn return_from_solve_lp_simplex(
         return_status = HighsStatus::kError;
     }
     if solver_object.model_status_ == HighsModelStatus::kOptimal {
-        let highs_info = solver_object.highs_info();
+        let highs_info = &mut *solver_object.highs_info_;
         highs_info.num_complementarity_violations = 0;
         highs_info.max_complementarity_violation = 0.0;
     }
@@ -74,13 +71,12 @@ pub fn return_from_solve_lp_simplex(
 
 pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus {
     let mut return_status = HighsStatus::kOk;
-    let options = solver_object.options();
-    let incumbent_lp = solver_object.lp();
-    let solution = solver_object.solution();
+    let options = &*solver_object.options_;
+    let incumbent_lp = &mut *solver_object.lp_;
     let mut scaled_model_status = HighsModelStatus::kUnknown;
-    let highs_info = solver_object.highs_info();
-    let basis = solver_object.basis();
-    let ekk_instance = solver_object.ekk_instance();
+    let highs_info = &mut *solver_object.highs_info_;
+    let basis = &*solver_object.basis_;
+    let ekk_instance = &mut *solver_object.ekk_instance_;
 
     let retained_ekk_data_ok =
         ekk_instance.debug_retained_data_ok(incumbent_lp) != HighsDebugStatus::kLogicalError;
@@ -93,7 +89,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
         debug_assert!(retained_ekk_data_ok);
         return_status = HighsStatus::kError;
     }
-    if !solver_object.profiling_.is_null() {
+    if let Some(profiling) = &mut solver_object.profiling_ {
         let profiling_clock = if options.simplex_strategy == kSimplexStrategyPrimal {
             if basis.valid {
                 kSubSolverPrSimplexBasis
@@ -106,11 +102,10 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
             kSubSolverDuSimplexNoBasis
         };
         debug_assert!(profiling_clock >= 0);
-        // SAFETY: see return_from_solve_lp_simplex.
-        unsafe { &mut *solver_object.profiling_ }.start(profiling_clock, false);
+        profiling.start(profiling_clock, false);
     }
     ekk_instance.iteration_count_ = highs_info.simplex_iteration_count;
-    reset_model_status_and_highs_info(solver_object);
+    reset_model_status_and_highs_info_parts(&mut solver_object.model_status_, highs_info);
     ekk_instance.initialise_simplex_stats();
 
     let positive_num_row = incumbent_lp.num_row_ > 0;
@@ -137,11 +132,17 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
         if return_status != HighsStatus::kOk {
             return return_from_solve_lp_simplex(solver_object, HighsStatus::kError);
         }
-        refine_basis(incumbent_lp, solution, basis);
-        basis.valid = true;
+        refine_basis(solver_object.lp_, solver_object.solution_, solver_object.basis_);
+        solver_object.basis_.valid = true;
     }
+    let options = &mut *solver_object.options_;
+    let incumbent_lp = &mut *solver_object.lp_;
+    let solution = &mut *solver_object.solution_;
+    let highs_info = &mut *solver_object.highs_info_;
+    let basis = &mut *solver_object.basis_;
+    let ekk_instance = &mut *solver_object.ekk_instance_;
     debug_assert!(incumbent_lp.is_scaled_ == was_scaled);
-    ekk_instance.move_lp(solver_object);
+    ekk_instance.move_lp(incumbent_lp, solver_object.callback_, options, solver_object.timer_);
     if !ekk_instance.status_.has_basis {
         if basis.valid {
             let call_status = ekk_instance.set_basis_from(basis);
@@ -288,7 +289,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
         );
         debug_assert!(!incumbent_lp.is_moved_);
         debug_assert!(!incumbent_lp.is_scaled_);
-        ekk_instance.move_lp(solver_object);
+        ekk_instance.move_lp(incumbent_lp, solver_object.callback_, options, solver_object.timer_);
         solve_unscaled_lp = true;
         if scaled_model_status == HighsModelStatus::kInfeasible
             && ekk_instance.exit_algorithm_ == SimplexAlgorithm::kDual

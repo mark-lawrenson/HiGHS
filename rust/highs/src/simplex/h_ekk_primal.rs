@@ -1,17 +1,13 @@
 //! Port of `highs/simplex/HEkkPrimal.cpp`, `highs/simplex/HEkkPrimal.h`
 //! (ported by factor, with simplex's agreement).
 //!
-//! As in HEkkDualRow, the HEkk is reached through `ekk()` rather than the
-//! C++ reference, and its arrays are read through it each time. The
-//! hyper-sparse CHUZC is ported although the C++ leaves it switched off
+//! Hyper-sparse CHUZC is ported although the C++ leaves it switched off
 //! (`use_hyper_chuzc` is always set false in rebuild).
-use crate::io::highs_io::{c_format_g, highs_log_dev};
+use crate::io::highs_io::{c_format_g, highs_log_dev, HighsLogOptions};
 use crate::lp_data::h_const::*;
-use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
 use crate::simplex::h_ekk::{f64_max, f64_min, HEkk};
 use crate::simplex::h_ekk_dual::HEkkDual;
-use crate::simplex::highs_simplex_analysis::HighsSimplexAnalysis;
 use crate::simplex::simplex_const::*;
 use crate::simplex::simplex_timer::*;
 use crate::util::h_set::HSet;
@@ -40,9 +36,6 @@ fn gw(v: f64, width: usize) -> String {
 }
 
 pub struct HEkkPrimal {
-    // SAFETY: the HEkk that builds this HEkkPrimal on its stack outlives it.
-    pub ekk_instance_: *mut HEkk,
-
     pub num_col: HighsInt,
     pub num_row: HighsInt,
     pub num_tot: HighsInt,
@@ -103,7 +96,6 @@ pub struct HEkkPrimal {
 impl HEkkPrimal {
     pub fn new(simplex: &mut HEkk) -> Self {
         let mut primal = HEkkPrimal {
-            ekk_instance_: simplex,
             num_col: 0,
             num_row: 0,
             num_tot: 0,
@@ -156,55 +148,35 @@ impl HEkkPrimal {
             last_header_iteration_count_: 0,
             debug_max_relative_primal_steepest_edge_weight_error: 0.0,
         };
-        primal.initialise_instance();
+        primal.initialise_instance(simplex);
         primal
     }
 
-    #[allow(clippy::mut_from_ref)]
-    fn ekk<'a>(&self) -> &'a mut HEkk {
-        // SAFETY: see ekk_instance_.
-        unsafe { &mut *self.ekk_instance_ }
-    }
-
-    /// The HEkk's options, which live behind its `options_` pointer
-    fn options<'a>(&self) -> &'a HighsOptions {
-        // SAFETY: see HEkk::options_.
-        unsafe { &*self.ekk().options_ }
-    }
-
-    /// The C++ `analysis` pointer: the HEkk's analysis_
-    #[allow(clippy::mut_from_ref)]
-    fn analysis<'a>(&self) -> &'a mut HighsSimplexAnalysis {
-        &mut self.ekk().analysis_
-    }
-
-    pub fn solve(&mut self, pass_force_phase2: bool) -> HighsStatus {
+    pub fn solve(&mut self, ekk: &mut HEkk, pass_force_phase2: bool) -> HighsStatus {
         // Initialise control data for a particular solve
-        self.initialise_solve();
-        let ekk = self.ekk();
+        self.initialise_solve(ekk);
         // Assumes that the LP has a positive number of rows
         if ekk.is_unconstrained_lp() {
             return ekk.return_from_solve(HighsStatus::kError);
         }
-        let options = self.options();
 
         if !ekk.status_.has_invert {
-            highs_log_dev(&options.log_options, HighsLogType::kError, "HEkkPrimal::solve called without INVERT\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kError, "HEkkPrimal::solve called without INVERT\n");
             debug_assert!(ekk.status_.has_fresh_invert);
             return ekk.return_from_solve(HighsStatus::kError);
         }
 
-        if self.debug_primal_simplex("Initialise", true) == HighsDebugStatus::kLogicalError {
+        if self.debug_primal_simplex(ekk, "Initialise", true) == HighsDebugStatus::kLogicalError {
             return ekk.return_from_solve(HighsStatus::kError);
         }
 
         // Get the nonbasic free column set
-        self.get_nonbasic_free_column_set();
+        self.get_nonbasic_free_column_set(ekk);
 
         let primal_feasible_with_unperturbed_bounds = ekk.info_.num_primal_infeasibilities == 0;
         let force_phase2 = pass_force_phase2
             || ekk.info_.max_primal_infeasibility * ekk.info_.max_primal_infeasibility
-                < options.primal_feasibility_tolerance;
+                < ekk.options().primal_feasibility_tolerance;
         // Consider there to be no primal infeasibilities if there are none,
         // or if phase 2 is forced, in which case any primal infeasibilities
         // will be shifted
@@ -219,7 +191,7 @@ impl HEkkPrimal {
         let unperturbed_sum_infeasibilities = ekk.info_.sum_primal_infeasibilities;
         if near_optimal {
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kDetailed,
                 &format!(
                     "Primal feasible and num / max / sum dual infeasibilities of {} / {} / {}, so near-optimal\n",
@@ -234,7 +206,7 @@ impl HEkkPrimal {
         let perturb_bounds = !near_optimal;
         if !perturb_bounds {
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kDetailed,
                 "Near-optimal, so don't use bound perturbation\n",
             );
@@ -284,8 +256,8 @@ impl HEkkPrimal {
         //
         // Possibly write out the column header for iteration reports, and
         // initialise records for primal correction reporting
-        self.local_report_iter(true);
-        self.correct_primal(true);
+        self.local_report_iter(ekk, true);
+        self.correct_primal(ekk, true);
         while self.solve_phase != 0 {
             let it0 = ekk.iteration_count_;
             // When starting a new phase the (updated) primal objective
@@ -308,7 +280,7 @@ impl HEkkPrimal {
             debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
             if self.solve_phase == kSolvePhase1 {
                 // Phase 1
-                self.solve_phase1();
+                self.solve_phase1(ekk);
                 debug_assert!(
                     self.solve_phase == kSolvePhase1
                         || self.solve_phase == kSolvePhase2
@@ -320,7 +292,7 @@ impl HEkkPrimal {
                 ekk.info_.primal_phase1_iteration_count += ekk.iteration_count_ - it0;
             } else if self.solve_phase == kSolvePhase2 {
                 // Phase 2
-                self.solve_phase2();
+                self.solve_phase2(ekk);
                 debug_assert!(
                     self.solve_phase == kSolvePhaseOptimal
                         || self.solve_phase == kSolvePhase1
@@ -350,7 +322,7 @@ impl HEkkPrimal {
             if self.solve_phase == kSolvePhaseTabooBasis {
                 // Only basis change is taboo
                 highs_log_dev(
-                    &options.log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kInfo,
                     "HEkkPrimal::solve Only basis change is taboo\n",
                 );
@@ -398,7 +370,7 @@ impl HEkkPrimal {
 
         if self.solve_phase == kSolvePhaseOptimalCleanup {
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!(
                     "HEkkPrimal:: Using dual simplex to try to clean up num / max / sum = {} / {} / {} primal infeasibilities\n",
@@ -419,14 +391,14 @@ impl HEkkPrimal {
             let simplex_strategy = ekk.info_.simplex_strategy;
             ekk.info_.simplex_strategy = kSimplexStrategyDualPlain;
             let call_status = {
-                let mut dual_solver = HEkkDual::new(self.ekk());
+                let mut dual_solver = HEkkDual::new(ekk);
                 dual_solver.solve(true)
             };
             // Restore any bound perturbation
             ekk.info_.dual_simplex_cost_perturbation_multiplier = save_dual_simplex_cost_perturbation_multiplier;
             ekk.info_.simplex_strategy = simplex_strategy;
             debug_assert!(ekk.called_return_from_solve_);
-            return_status = interpret_call_status(&options.log_options, call_status, return_status, "HEkkDual::solve");
+            return_status = interpret_call_status(&ekk.options().log_options, call_status, return_status, "HEkkDual::solve");
             // Reset called_return_from_solve_ to be false, since it's called
             // for this solve
             ekk.called_return_from_solve_ = false;
@@ -437,7 +409,7 @@ impl HEkkPrimal {
                 && ekk.info_.num_primal_infeasibilities + ekk.info_.num_dual_infeasibilities != 0
             {
                 highs_log_dev(
-                    &options.log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     &format!(
                         "HEkkPrimal:: Dual simplex clean up yields  optimality, but with {} (max {}) primal infeasibilities and {} (max {}) dual infeasibilities\n",
@@ -455,9 +427,8 @@ impl HEkkPrimal {
         ekk.return_from_solve(HighsStatus::kOk)
     }
 
-    fn initialise_instance(&mut self) {
+    fn initialise_instance(&mut self, ekk: &mut HEkk) {
         // Called in constructor for HEkkPrimal class
-        let ekk = self.ekk();
         self.num_col = ekk.lp_.num_col_;
         self.num_row = ekk.lp_.num_row_;
         self.num_tot = self.num_col + self.num_row;
@@ -482,15 +453,14 @@ impl HEkkPrimal {
         }
         // Set up the HSet instances, possibly using the internal error
         // reporting and debug option
-        let options = self.options();
-        let debug = options.highs_debug_level > kHighsDebugLevelCheap;
+        let debug = ekk.options().highs_debug_level > kHighsDebugLevelCheap;
         if self.num_free_col != 0 {
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!("HEkkPrimal:: LP has {} free columns\n", self.num_free_col),
             );
-            self.nonbasic_free_col_set.setup(self.num_free_col, self.num_tot, options.output_flag, debug, true);
+            self.nonbasic_free_col_set.setup(self.num_free_col, self.num_tot, ekk.options().output_flag, debug, true);
         }
         // Set up the hyper-sparse CHUZC data
         self.hyper_chuzc_candidate.resize((1 + max_num_hyper_chuzc_candidates) as usize, 0);
@@ -498,19 +468,17 @@ impl HEkkPrimal {
         self.hyper_chuzc_candidate_set.setup(
             max_num_hyper_chuzc_candidates,
             self.num_tot,
-            options.output_flag,
+            ekk.options().output_flag,
             debug,
             true,
         );
     }
 
-    fn initialise_solve(&mut self) {
-        let ekk = self.ekk();
-        let options = self.options();
+    fn initialise_solve(&mut self, ekk: &mut HEkk) {
         // Copy values of simplex solver options to primal simplex options
-        self.primal_feasibility_tolerance = options.primal_feasibility_tolerance;
-        self.dual_feasibility_tolerance = options.dual_feasibility_tolerance;
-        self.objective_target_ = (ekk.lp_.sense_ as HighsInt) as f64 * options.objective_target;
+        self.primal_feasibility_tolerance = ekk.options().primal_feasibility_tolerance;
+        self.dual_feasibility_tolerance = ekk.options().dual_feasibility_tolerance;
+        self.objective_target_ = (ekk.lp_.sense_ as HighsInt) as f64 * ekk.options().objective_target;
 
         ekk.status_.has_primal_objective_value = false;
         ekk.status_.has_dual_objective_value = false;
@@ -529,7 +497,7 @@ impl HEkkPrimal {
             ekk.dual_edge_weight_.resize(self.num_row as usize, 1.0);
             ekk.scattered_dual_edge_weight_.resize(self.num_tot as usize, 0.0);
         }
-        let edge_weight_strategy = options.simplex_primal_edge_weight_strategy;
+        let edge_weight_strategy = ekk.options().simplex_primal_edge_weight_strategy;
         if edge_weight_strategy == kSimplexEdgeWeightStrategyChoose
             || edge_weight_strategy == kSimplexEdgeWeightStrategyDevex
         {
@@ -545,14 +513,13 @@ impl HEkkPrimal {
             self.edge_weight_.clear();
             self.edge_weight_.resize(self.num_tot as usize, 1.0);
         } else if self.edge_weight_mode == EdgeWeightMode::kDevex {
-            self.initialise_devex_framework();
+            self.initialise_devex_framework(ekk);
         } else if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
-            self.compute_primal_steepest_edge_weights();
+            self.compute_primal_steepest_edge_weights(ekk);
         }
     }
 
-    fn solve_phase1(&mut self) {
-        let ekk = self.ekk();
+    fn solve_phase1(&mut self, ekk: &mut HEkk) {
         // When starting a new phase the (updated) primal objective function
         // value isn't known
         ekk.status_.has_primal_objective_value = false;
@@ -561,7 +528,7 @@ impl HEkkPrimal {
         if ekk.bailout() {
             return;
         }
-        highs_log_dev(&self.options().log_options, HighsLogType::kDetailed, "primal-phase1-start\n");
+        highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "primal-phase1-start\n");
         // If there's no backtracking basis, save the initial basis in case
         // of backtracking
         if !ekk.info_.valid_backtracking_basis_ {
@@ -574,7 +541,7 @@ impl HEkkPrimal {
             //
             // solve_phase = kSolvePhaseError is set if the basis matrix is
             // singular
-            self.rebuild();
+            self.rebuild(ekk);
             if self.solve_phase == kSolvePhaseError {
                 return;
             }
@@ -592,7 +559,7 @@ impl HEkkPrimal {
             }
 
             loop {
-                self.iterate();
+                self.iterate(ekk);
                 if ekk.bailout() {
                     return;
                 }
@@ -623,7 +590,7 @@ impl HEkkPrimal {
         }
         // If bailing out, should have returned already
         debug_assert!(!ekk.solve_bailout_);
-        if self.debug_primal_simplex("End of solvePhase1", false) == HighsDebugStatus::kLogicalError {
+        if self.debug_primal_simplex(ekk, "End of solvePhase1", false) == HighsDebugStatus::kLogicalError {
             self.solve_phase = kSolvePhaseError;
             return;
         }
@@ -635,7 +602,7 @@ impl HEkkPrimal {
                 if ekk.info_.bounds_shifted || ekk.info_.bounds_perturbed {
                     // Remove any bound shifts or perturbations and return to
                     // phase 1
-                    self.cleanup();
+                    self.cleanup(ekk);
                 } else {
                     ekk.model_status_ = HighsModelStatus::kInfeasible;
                     self.solve_phase = kSolvePhaseExit;
@@ -646,16 +613,14 @@ impl HEkkPrimal {
             // Moving to phase 2 so comment if bound perturbation is not
             // permitted
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kWarning,
                 "Moving to phase 2, but not allowing bound perturbation\n",
             );
         }
     }
 
-    fn solve_phase2(&mut self) {
-        let ekk = self.ekk();
-        let log_options = &self.options().log_options;
+    fn solve_phase2(&mut self, ekk: &mut HEkk) {
         // When starting a new phase the (updated) primal objective function
         // value isn't known
         ekk.status_.has_primal_objective_value = false;
@@ -664,8 +629,8 @@ impl HEkkPrimal {
         if ekk.bailout() {
             return;
         }
-        highs_log_dev(log_options, HighsLogType::kDetailed, "primal-phase2-start\n");
-        self.phase2_update_primal(true);
+        highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "primal-phase2-start\n");
+        self.phase2_update_primal(ekk, true);
 
         // If there's no backtracking basis Save the initial basis in case of
         // backtracking
@@ -676,7 +641,7 @@ impl HEkkPrimal {
         // Main solving structure
         loop {
             // Rebuild
-            self.rebuild();
+            self.rebuild(ekk);
             if self.solve_phase == kSolvePhaseError {
                 return;
             }
@@ -694,7 +659,7 @@ impl HEkkPrimal {
             }
 
             loop {
-                self.iterate();
+                self.iterate(ekk);
                 if ekk.bailout() {
                     return;
                 }
@@ -719,19 +684,19 @@ impl HEkkPrimal {
         }
         // If bailing out, should have returned already
         debug_assert!(!ekk.solve_bailout_);
-        if self.debug_primal_simplex("End of solvePhase2", false) == HighsDebugStatus::kLogicalError {
+        if self.debug_primal_simplex(ekk, "End of solvePhase2", false) == HighsDebugStatus::kLogicalError {
             self.solve_phase = kSolvePhaseError;
             return;
         }
         if self.solve_phase == kSolvePhase1 {
-            highs_log_dev(log_options, HighsLogType::kDetailed, "primal-return-phase1\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "primal-return-phase1\n");
         } else if self.variable_in == -1 {
             // There is no candidate in CHUZC, even after rebuild so probably
             // optimal
-            highs_log_dev(log_options, HighsLogType::kDetailed, "primal-phase-2-optimal\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "primal-phase-2-optimal\n");
             // Remove any bound perturbations and see if basis is still primal
             // feasible
-            self.cleanup();
+            self.cleanup(ekk);
             if ekk.info_.num_primal_infeasibilities > 0 {
                 // There are primal infeasibilities, so consider performing
                 // dual simplex iterations to get primal feasibility
@@ -739,7 +704,7 @@ impl HEkkPrimal {
             } else {
                 // There are no primal infeasibilities so optimal!
                 self.solve_phase = kSolvePhaseOptimal;
-                highs_log_dev(log_options, HighsLogType::kDetailed, "problem-optimal\n");
+                highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "problem-optimal\n");
                 ekk.model_status_ = HighsModelStatus::kOptimal;
                 ekk.compute_dual_objective_value(kSolvePhase2);
             }
@@ -757,11 +722,11 @@ impl HEkkPrimal {
             // Ensure that CHUZR was performed and found no row
             debug_assert!(self.row_out == kNoRowChosen);
             // There is no candidate in CHUZR, so probably primal unbounded
-            highs_log_dev(log_options, HighsLogType::kInfo, "primal-phase-2-unbounded\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kInfo, "primal-phase-2-unbounded\n");
             if ekk.info_.bounds_shifted || ekk.info_.bounds_perturbed {
                 // If the bounds have been shifted or perturbed, clean up and
                 // return
-                self.cleanup();
+                self.cleanup(ekk);
                 // If there are primal infeasibilities, go back to phase 1
                 if ekk.info_.num_primal_infeasibilities > 0 {
                     self.solve_phase = kSolvePhase1;
@@ -770,21 +735,20 @@ impl HEkkPrimal {
                 // The bounds have not been perturbed, so primal unbounded
                 self.solve_phase = kSolvePhaseExit;
                 // Primal unbounded, so save primal ray
-                self.save_primal_ray();
+                self.save_primal_ray(ekk);
                 // Model status should be unset
                 debug_assert!(ekk.model_status_ == HighsModelStatus::kNotset);
-                highs_log_dev(log_options, HighsLogType::kInfo, "problem-primal-unbounded\n");
+                highs_log_dev(&ekk.options().log_options, HighsLogType::kInfo, "problem-primal-unbounded\n");
                 ekk.model_status_ = HighsModelStatus::kUnbounded;
             }
         }
     }
 
-    fn cleanup(&mut self) {
-        let ekk = self.ekk();
+    fn cleanup(&mut self, ekk: &mut HEkk) {
         if !ekk.info_.bounds_shifted && !ekk.info_.bounds_perturbed {
             return;
         }
-        highs_log_dev(&self.options().log_options, HighsLogType::kDetailed, "primal-cleanup-shift\n");
+        highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "primal-cleanup-shift\n");
         // Remove perturbation and don't permit further perturbation
         ekk.initialise_bound(SimplexAlgorithm::kPrimal, self.solve_phase, false);
         ekk.initialise_nonbasic_value_and_move();
@@ -800,11 +764,10 @@ impl HEkkPrimal {
         ekk.info_.updated_primal_objective_value = ekk.info_.primal_objective_value;
         // Report the dual infeasibilities
         ekk.compute_simplex_dual_infeasible();
-        self.report_rebuild(kRebuildReasonCleanup);
+        self.report_rebuild(ekk, kRebuildReasonCleanup);
     }
 
-    fn rebuild(&mut self) {
-        let ekk = self.ekk();
+    fn rebuild(&mut self, ekk: &mut HEkk) {
         // Clear taboo flag from any bad basis changes
         ekk.clear_bad_basis_change_taboo_flag();
 
@@ -845,23 +808,23 @@ impl HEkkPrimal {
 
         ekk.compute_primal();
         if self.solve_phase == kSolvePhase2 {
-            let correct_primal_ok = self.correct_primal(false);
+            let correct_primal_ok = self.correct_primal(ekk, false);
             if kAllowDeveloperAssert {
                 assert!(correct_primal_ok);
             }
         }
-        self.get_basic_primal_infeasibility();
+        self.get_basic_primal_infeasibility(ekk);
         if ekk.info_.num_primal_infeasibilities > 0 {
             // Primal infeasibilities so should be in phase 1
             if self.solve_phase == kSolvePhase2 {
                 highs_log_dev(
-                    &self.options().log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     "HEkkPrimal::rebuild switching back to phase 1 from phase 2\n",
                 );
                 self.solve_phase = kSolvePhase1;
             }
-            self.phase1_compute_dual();
+            self.phase1_compute_dual(ekk);
         } else {
             // No primal infeasibilities so in phase 2. Reset costs if was
             // previously in phase 1
@@ -884,7 +847,7 @@ impl HEkkPrimal {
         // value
         ekk.info_.updated_primal_objective_value = ekk.info_.primal_objective_value;
 
-        self.report_rebuild(local_rebuild_reason);
+        self.report_rebuild(ekk, local_rebuild_reason);
 
         // Record the synthetic clock for INVERT, and zero it for UPDATE
         ekk.reset_synthetic_clock();
@@ -908,8 +871,7 @@ fn neg_i8_times(flag: i8, x: f64) -> f64 {
 }
 
 impl HEkkPrimal {
-    fn iterate(&mut self) {
-        let ekk = self.ekk();
+    fn iterate(&mut self, ekk: &mut HEkk) {
         let from_check_iter: HighsInt = 15;
         let to_check_iter = from_check_iter + 10;
         if ekk.debug_solve_report_ {
@@ -920,7 +882,7 @@ impl HEkkPrimal {
             }
         }
 
-        if self.debug_primal_simplex("Before iteration", false) == HighsDebugStatus::kLogicalError {
+        if self.debug_primal_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError {
             self.solve_phase = kSolvePhaseError;
             return;
         }
@@ -929,7 +891,7 @@ impl HEkkPrimal {
         self.row_out = kNoRowSought;
 
         // Perform CHUZC
-        self.chuzc();
+        self.chuzc(ekk);
         if self.variable_in == -1 {
             self.rebuild_reason = kRebuildReasonPossiblyOptimal;
             return;
@@ -937,7 +899,7 @@ impl HEkkPrimal {
 
         // Perform FTRAN - and dual value cross-check to decide whether to
         // use the variable
-        if !self.use_variable_in() {
+        if !self.use_variable_in(ekk) {
             if self.rebuild_reason != 0 {
                 debug_assert!(self.rebuild_reason == kRebuildReasonPossiblySingularBasis);
             }
@@ -947,15 +909,15 @@ impl HEkkPrimal {
 
         // Perform CHUZR
         if self.solve_phase == kSolvePhase1 {
-            self.phase1_choose_row();
+            self.phase1_choose_row(ekk);
             debug_assert!(self.row_out != kNoRowSought);
             if self.row_out == kNoRowChosen {
-                highs_log_dev(&self.options().log_options, HighsLogType::kError, "Primal phase 1 choose row failed\n");
+                highs_log_dev(&ekk.options().log_options, HighsLogType::kError, "Primal phase 1 choose row failed\n");
                 self.solve_phase = kSolvePhaseError;
                 return;
             }
         } else {
-            self.choose_row();
+            self.choose_row(ekk);
         }
         debug_assert!(self.rebuild_reason == 0);
 
@@ -963,7 +925,7 @@ impl HEkkPrimal {
         // shorter than the pivoting step or, in the case of Phase 2,
         // because there's no pivot
         debug_assert!(self.solve_phase == kSolvePhase2 || self.row_out >= 0);
-        self.consider_bound_swap();
+        self.consider_bound_swap(ekk);
         if self.rebuild_reason == kRebuildReasonPossiblyPrimalUnbounded {
             return;
         }
@@ -972,18 +934,18 @@ impl HEkkPrimal {
         if self.row_out >= 0 {
             // Perform unit BTRAN and PRICE to get pivotal row - and do a
             // numerical check.
-            self.assess_pivot();
+            self.assess_pivot(ekk);
             if self.rebuild_reason != 0 {
                 debug_assert!(self.rebuild_reason == kRebuildReasonPossiblySingularBasis);
                 return;
             }
         }
         // Any pivoting is numerically acceptable, so perform update.
-        if self.is_bad_basis_change() {
+        if self.is_bad_basis_change(ekk) {
             return;
         }
 
-        self.update();
+        self.update(ekk);
         // Force rebuild if there are no infeasibilities in phase 1
         if ekk.info_.num_primal_infeasibilities == 0 && self.solve_phase == kSolvePhase1 {
             self.rebuild_reason = kRebuildReasonPossiblyPhase1Feasible;
@@ -1004,25 +966,24 @@ impl HEkkPrimal {
         debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
     }
 
-    fn chuzc(&mut self) {
+    fn chuzc(&mut self, ekk: &mut HEkk) {
         if self.done_next_chuzc {
             debug_assert!(self.use_hyper_chuzc);
         }
-        let ekk = self.ekk();
         let mut work_dual = std::mem::take(&mut ekk.info_.workDual_);
         ekk.apply_taboo_variable_in(&mut work_dual, 0.0);
         ekk.info_.workDual_ = work_dual;
         if self.use_hyper_chuzc {
             // Perform hyper-sparse CHUZC if it's not been done already
             if !self.done_next_chuzc {
-                self.choose_column(true);
+                self.choose_column(ekk, true);
             }
             // Check the hyper-sparse CHUZC, comparing with the standard one
             let check_hyper_chuzc = true;
             if check_hyper_chuzc {
-                let work_dual = &ekk.info_.workDual_;
                 let hyper_sparse_variable_in = self.variable_in;
-                self.choose_column(false);
+                self.choose_column(ekk, false);
+                let work_dual = &ekk.info_.workDual_;
                 let mut hyper_sparse_measure = 0.0;
                 if hyper_sparse_variable_in >= 0 {
                     let v = hyper_sparse_variable_in as usize;
@@ -1041,30 +1002,28 @@ impl HEkkPrimal {
                 self.variable_in = hyper_sparse_variable_in;
             }
         } else {
-            self.choose_column(false);
+            self.choose_column(ekk, false);
         }
         let mut work_dual = std::mem::take(&mut ekk.info_.workDual_);
         ekk.unapply_taboo_variable_in(&mut work_dual);
         ekk.info_.workDual_ = work_dual;
     }
 
-    fn choose_column(&mut self, hyper_sparse: bool) {
+    fn choose_column(&mut self, ekk: &mut HEkk, hyper_sparse: bool) {
         debug_assert!(!hyper_sparse || !self.done_next_chuzc);
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        let nonbasic_move = &ekk.basis_.nonbasicMove_;
-        let work_dual = &ekk.info_.workDual_;
         let mut best_measure = 0.0;
         self.variable_in = -1;
 
         let local_use_hyper_chuzc = hyper_sparse;
         let num_nonbasic_free_col = self.nonbasic_free_col_set.count();
+        if local_use_hyper_chuzc && !self.initialise_hyper_chuzc {
+            self.hyper_choose_column(ekk);
+        }
+        let nonbasic_move = &ekk.basis_.nonbasicMove_;
+        let work_dual = &ekk.info_.workDual_;
         if local_use_hyper_chuzc {
-            if !self.initialise_hyper_chuzc {
-                self.hyper_choose_column();
-            }
             if self.initialise_hyper_chuzc {
-                analysis.simplex_timer_start(ChuzcHyperInitialiselClock);
+                ekk.analysis_.simplex_timer_start(ChuzcHyperInitialiselClock);
                 self.num_hyper_chuzc_candidates = 0;
                 if num_nonbasic_free_col != 0 {
                     for ix in 0..num_nonbasic_free_col as usize {
@@ -1108,7 +1067,7 @@ impl HEkkPrimal {
                     &mut self.hyper_chuzc_candidate,
                 );
                 self.initialise_hyper_chuzc = false;
-                analysis.simplex_timer_stop(ChuzcHyperInitialiselClock);
+                ekk.analysis_.simplex_timer_stop(ChuzcHyperInitialiselClock);
                 // Choose the first entry - if there is one
                 if self.num_hyper_chuzc_candidates != 0 {
                     self.variable_in = self.hyper_chuzc_candidate[1];
@@ -1126,7 +1085,7 @@ impl HEkkPrimal {
                 }
             }
         } else {
-            analysis.simplex_timer_start(ChuzcPrimalClock);
+            ekk.analysis_.simplex_timer_start(ChuzcPrimalClock);
             // Choose any attractive nonbasic free column
             if num_nonbasic_free_col != 0 {
                 let entry = self.nonbasic_free_col_set.entry();
@@ -1153,13 +1112,12 @@ impl HEkkPrimal {
                     best_measure = dual_infeasibility * dual_infeasibility / self.edge_weight_[c];
                 }
             }
-            analysis.simplex_timer_stop(ChuzcPrimalClock);
+            ekk.analysis_.simplex_timer_stop(ChuzcPrimalClock);
         }
     }
 
-    fn use_variable_in(&mut self) -> bool {
+    fn use_variable_in(&mut self, ekk: &mut HEkk) -> bool {
         // Determine whether the chosen column is to be used
-        let ekk = self.ekk();
         let vi = self.variable_in as usize;
         let updated_theta_dual = ekk.info_.workDual_[vi];
         // Determine the move direction - can't use nonbasicMove_[variable_in]
@@ -1196,7 +1154,7 @@ impl HEkkPrimal {
             let theta_dual_size = if theta_dual_small { "; too small" } else { "" };
             let theta_dual_sign = if theta_dual_sign_error { "; sign error" } else { "" };
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!(
                     "Chosen entering variable {} (Iter = {}; Update = {}) has computed (updated) dual of {} ({}) so don't use it{}{}\n",
@@ -1220,16 +1178,14 @@ impl HEkkPrimal {
         true
     }
 
-    fn phase1_choose_row(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
+    fn phase1_choose_row(&mut self, ekk: &mut HEkk) {
         let info = &ekk.info_;
         let base_lower = &info.baseLower_;
         let base_upper = &info.baseUpper_;
         let base_value = &info.baseValue_;
         let num_row = self.num_row;
         let tol = self.primal_feasibility_tolerance;
-        analysis.simplex_timer_start(Chuzr1Clock);
+        ekk.analysis_.simplex_timer_start(Chuzr1Clock);
         // Collect phase 1 theta lists
         let d_pivot_tol = if info.update_count < 10 {
             1e-9
@@ -1284,7 +1240,7 @@ impl HEkkPrimal {
             }
         }
 
-        analysis.simplex_timer_stop(Chuzr1Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzr1Clock);
         // When there are no candidates at all, we can leave it here
         if self.ph1_sorter_r.is_empty() {
             self.row_out = kNoRowChosen;
@@ -1295,7 +1251,7 @@ impl HEkkPrimal {
         // Now sort the relaxed theta to find the final break point. The
         // pairs are distinct, so any sort gives the order of the C++
         // pdqsort.
-        analysis.simplex_timer_start(Chuzr2Clock);
+        ekk.analysis_.simplex_timer_start(Chuzr2Clock);
         let cmp = |a: &(f64, HighsInt), b: &(f64, HighsInt)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
         self.ph1_sorter_r.sort_unstable_by(cmp);
         let mut d_max_theta = self.ph1_sorter_r[0].0;
@@ -1342,18 +1298,16 @@ impl HEkkPrimal {
                 break;
             }
         }
-        analysis.simplex_timer_stop(Chuzr2Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzr2Clock);
     }
 
-    fn choose_row(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
+    fn choose_row(&mut self, ekk: &mut HEkk) {
         let info = &ekk.info_;
         let base_lower = &info.baseLower_;
         let base_upper = &info.baseUpper_;
         let base_value = &info.baseValue_;
         let tol = self.primal_feasibility_tolerance;
-        analysis.simplex_timer_start(Chuzr1Clock);
+        ekk.analysis_.simplex_timer_start(Chuzr1Clock);
         // Initialise row_out so that aborting iteration before CHUZR can be
         // identified
         self.row_out = kNoRowChosen;
@@ -1384,9 +1338,9 @@ impl HEkkPrimal {
                 }
             }
         }
-        analysis.simplex_timer_stop(Chuzr1Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzr1Clock);
 
-        analysis.simplex_timer_start(Chuzr2Clock);
+        ekk.analysis_.simplex_timer_start(Chuzr2Clock);
         let mut best_alpha = 0.0;
         for i in 0..self.col_aq.count as usize {
             let i_row = self.col_aq.index[i];
@@ -1408,11 +1362,10 @@ impl HEkkPrimal {
                 }
             }
         }
-        analysis.simplex_timer_stop(Chuzr2Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzr2Clock);
     }
 
-    fn consider_bound_swap(&mut self) {
-        let ekk = self.ekk();
+    fn consider_bound_swap(&mut self, ekk: &mut HEkk) {
         let info = &ekk.info_;
         let move_in = self.move_in as f64;
 
@@ -1474,9 +1427,8 @@ impl HEkkPrimal {
         debug_assert!(flipped == (self.row_out == kNoRowChosen));
     }
 
-    fn assess_pivot(&mut self) {
+    fn assess_pivot(&mut self, ekk: &mut HEkk) {
         debug_assert!(self.row_out >= 0);
-        let ekk = self.ekk();
         // Record the pivot entry
         self.alpha_col = self.col_aq.array[self.row_out as usize];
         self.variable_out = ekk.basis_.basicIndex_[self.row_out as usize];
@@ -1488,11 +1440,10 @@ impl HEkkPrimal {
 
         // Checks row-wise pivot against column-wise pivot for numerical
         // trouble
-        self.update_verify();
+        self.update_verify(ekk);
     }
 
-    fn update(&mut self) {
-        let ekk = self.ekk();
+    fn update(&mut self, ekk: &mut HEkk) {
         // Perform update operations that are independent of phase
         debug_assert!(self.rebuild_reason == 0);
         let flipped = self.row_out < 0;
@@ -1506,7 +1457,7 @@ impl HEkkPrimal {
             ekk.basis_.nonbasicMove_[vi] = -self.move_in as i8;
         } else {
             // Adjust perturbation if leaving equation
-            self.adjust_perturbed_equation_out();
+            self.adjust_perturbed_equation_out(ekk);
         }
 
         // Start hyper-sparse CHUZC, that takes place through
@@ -1515,15 +1466,15 @@ impl HEkkPrimal {
 
         if self.solve_phase == kSolvePhase1 {
             // Update primal values, and identify any infeasibilities
-            self.phase1_update_primal();
+            self.phase1_update_primal(ekk);
             // Update the duals with respect to feasibility changes
-            self.basic_feasibility_change_update_dual();
+            self.basic_feasibility_change_update_dual(ekk);
             // For hyper-sparse CHUZC, analyse the duals that have just
             // changed
-            self.hyper_choose_column_basic_feasibility_change();
+            self.hyper_choose_column_basic_feasibility_change(ekk);
         } else {
             // Update primal values, and identify any infeasibilities
-            self.phase2_update_primal(false);
+            self.phase2_update_primal(ekk, false);
         }
 
         debug_assert!(
@@ -1534,8 +1485,8 @@ impl HEkkPrimal {
         if flipped {
             ekk.info_.primal_bound_swap += 1;
             ekk.invalidate_dual_infeasibility_record();
-            self.iteration_analysis();
-            self.local_report_iter(false);
+            self.iteration_analysis(ekk);
+            self.local_report_iter(ekk, false);
             self.num_flip_since_rebuild += 1;
             // Update the synthetic clock for UPDATE
             ekk.total_synthetic_tick_ += self.col_aq.synthetic_tick;
@@ -1547,30 +1498,30 @@ impl HEkkPrimal {
         ekk.info_.baseValue_[self.row_out as usize] = self.value_in;
         // Consider whether the entering value is feasible and, if not, take
         // action
-        self.consider_infeasible_value_in();
+        self.consider_infeasible_value_in(ekk);
 
         // Update the dual values
         self.theta_dual = ekk.info_.workDual_[vi];
-        self.update_dual();
+        self.update_dual(ekk);
 
         // Update any non-unit primal edge weights
         if self.edge_weight_mode == EdgeWeightMode::kDevex {
-            self.update_devex();
+            self.update_devex(ekk);
         } else if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
-            self.debug_primal_steepest_edge_weights_message("before update");
-            self.update_primal_steepest_edge_weights();
+            self.debug_primal_steepest_edge_weights_message(ekk, "before update");
+            self.update_primal_steepest_edge_weights(ekk);
         }
 
         // If entering column was nonbasic free, remove it from the set
-        self.remove_nonbasic_free_column();
+        self.remove_nonbasic_free_column(ekk);
 
         // For hyper-sparse CHUZC, analyse the duals and weights that have
         // just changed
-        self.hyper_choose_column_dual_change();
+        self.hyper_choose_column_dual_change(ekk);
 
         if ekk.status_.has_dual_steepest_edge_weights {
             ekk.dev_debug_dual_steepest_edge_weights("before update");
-            self.update_dual_steepest_edge_weights();
+            self.update_dual_steepest_edge_weights(ekk);
         }
         // Perform pivoting
         ekk.transform_for_update(&mut self.col_aq, &mut self.row_ep, self.variable_in, &mut self.row_out);
@@ -1580,7 +1531,7 @@ impl HEkkPrimal {
             ekk.dev_debug_dual_steepest_edge_weights("after  update");
         }
         if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
-            self.debug_primal_steepest_edge_weights_message("after update");
+            self.debug_primal_steepest_edge_weights_message(ekk, "after update");
         }
         ekk.update_matrix(self.variable_in, self.variable_out);
         if ekk.info_.update_count >= ekk.info_.update_limit {
@@ -1592,31 +1543,29 @@ impl HEkkPrimal {
 
         // Reset the devex when there are too many errors
         if self.edge_weight_mode == EdgeWeightMode::kDevex && self.num_bad_devex_weight_ > kAllowedNumBadDevexWeight {
-            self.initialise_devex_framework();
+            self.initialise_devex_framework(ekk);
         }
 
         // Report on the iteration
-        self.iteration_analysis();
-        self.local_report_iter(false);
+        self.iteration_analysis(ekk);
+        self.local_report_iter(ekk, false);
 
         // Update the synthetic clock for UPDATE
         ekk.total_synthetic_tick_ += self.col_aq.synthetic_tick;
         ekk.total_synthetic_tick_ += self.row_ep.synthetic_tick;
 
         // Perform hyper-sparse CHUZC
-        self.hyper_choose_column();
+        self.hyper_choose_column(ekk);
     }
 
-    fn hyper_choose_column(&mut self) {
+    fn hyper_choose_column(&mut self, ekk: &mut HEkk) {
         if !self.use_hyper_chuzc {
             return;
         }
         if self.initialise_hyper_chuzc {
             return;
         }
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(ChuzcHyperClock);
+        ekk.analysis_.simplex_timer_start(ChuzcHyperClock);
         let nonbasic_move = &ekk.basis_.nonbasicMove_;
         let nonbasic_flag = &ekk.basis_.nonbasicFlag_;
         let work_dual = &ekk.info_.workDual_;
@@ -1691,7 +1640,7 @@ impl HEkkPrimal {
                 );
             }
         }
-        analysis.simplex_timer_stop(ChuzcHyperClock);
+        ekk.analysis_.simplex_timer_stop(ChuzcHyperClock);
     }
 
     fn hyper_choose_column_start(&mut self) {
@@ -1718,13 +1667,11 @@ impl HEkkPrimal {
         }
     }
 
-    fn hyper_choose_column_basic_feasibility_change(&mut self) {
+    fn hyper_choose_column_basic_feasibility_change(&mut self, ekk: &mut HEkk) {
         if !self.use_hyper_chuzc {
             return;
         }
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(ChuzcHyperBasicFeasibilityChangeClock);
+        ekk.analysis_.simplex_timer_start(ChuzcHyperBasicFeasibilityChangeClock);
         let work_dual = &ekk.info_.workDual_;
         let nonbasic_move = &ekk.basis_.nonbasicMove_;
         let mut to_entry: HighsInt = 0;
@@ -1768,16 +1715,14 @@ impl HEkkPrimal {
                 }
             }
         }
-        analysis.simplex_timer_stop(ChuzcHyperBasicFeasibilityChangeClock);
+        ekk.analysis_.simplex_timer_stop(ChuzcHyperBasicFeasibilityChangeClock);
     }
 
-    fn hyper_choose_column_dual_change(&mut self) {
+    fn hyper_choose_column_dual_change(&mut self, ekk: &mut HEkk) {
         if !self.use_hyper_chuzc {
             return;
         }
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(ChuzcHyperDualClock);
+        ekk.analysis_.simplex_timer_start(ChuzcHyperDualClock);
         let work_dual = &ekk.info_.workDual_;
         let nonbasic_move = &ekk.basis_.nonbasicMove_;
         let mut to_entry: HighsInt = 0;
@@ -1829,13 +1774,11 @@ impl HEkkPrimal {
             debug_assert!(dual_infeasibility <= self.dual_feasibility_tolerance);
             self.hyper_choose_column_changed_infeasibility(dual_infeasibility, i_col);
         }
-        analysis.simplex_timer_stop(ChuzcHyperDualClock);
+        ekk.analysis_.simplex_timer_stop(ChuzcHyperDualClock);
     }
 
-    fn update_dual(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(UpdateDualClock);
+    fn update_dual(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(UpdateDualClock);
         debug_assert!(self.alpha_col != 0.0);
         debug_assert!(self.row_out >= 0);
         let work_dual = &mut ekk.info_.workDual_;
@@ -1857,13 +1800,12 @@ impl HEkkPrimal {
         // After dual update in primal simplex the dual objective value is
         // not known
         ekk.status_.has_dual_objective_value = false;
-        analysis.simplex_timer_stop(UpdateDualClock);
+        ekk.analysis_.simplex_timer_stop(UpdateDualClock);
     }
 }
 
 impl HEkkPrimal {
-    fn phase1_compute_dual(&mut self) {
-        let ekk = self.ekk();
+    fn phase1_compute_dual(&mut self, ekk: &mut HEkk) {
         let num_row = self.num_row;
         let num_col = self.num_col;
         let num_tot = self.num_tot as usize;
@@ -1927,10 +1869,8 @@ impl HEkkPrimal {
         }
     }
 
-    fn phase1_update_primal(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(UpdatePrimalClock);
+    fn phase1_update_primal(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(UpdatePrimalClock);
         let info = &mut ekk.info_;
         self.col_basic_feasibility_change.clear();
         // Determine the base value for cost perturbation
@@ -1977,12 +1917,11 @@ impl HEkkPrimal {
         // Don't set baseValue[row_out] yet so that dual update due to
         // feasibility changes is done correctly
         ekk.invalidate_primal_max_sum_infeasibility_record();
-        analysis.simplex_timer_stop(UpdatePrimalClock);
+        ekk.analysis_.simplex_timer_stop(UpdatePrimalClock);
     }
 
-    fn consider_infeasible_value_in(&mut self) {
+    fn consider_infeasible_value_in(&mut self, ekk: &mut HEkk) {
         debug_assert!(self.row_out >= 0);
-        let ekk = self.ekk();
         let info = &mut ekk.info_;
         let vi = self.variable_in as usize;
         // Determine the base value for cost perturbation
@@ -2011,7 +1950,7 @@ impl HEkkPrimal {
             let primal_infeasibility = if bound_violated < 0 { lower - self.value_in } else { self.value_in - upper };
             info.num_primal_infeasibilities += 1;
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kWarning,
                 &format!(
                     "Entering variable has primal infeasibility of {} for [{}, {}, {}]\n",
@@ -2027,11 +1966,11 @@ impl HEkkPrimal {
             let random_value = info.numTotRandomValue_[vi];
             if bound_violated > 0 {
                 // Perturb the upper bound to accommodate the infeasibility
-                self.shift_bound(false, self.variable_in, self.value_in, random_value, &mut info.workUpper_[vi], &mut bound_shift);
+                self.shift_bound(&ekk.analysis_.log_options, false, self.variable_in, self.value_in, random_value, &mut info.workUpper_[vi], &mut bound_shift);
                 info.workUpperShift_[vi] += bound_shift;
             } else {
                 // Perturb the lower bound to accommodate the infeasibility
-                self.shift_bound(true, self.variable_in, self.value_in, random_value, &mut info.workLower_[vi], &mut bound_shift);
+                self.shift_bound(&ekk.analysis_.log_options, true, self.variable_in, self.value_in, random_value, &mut info.workLower_[vi], &mut bound_shift);
                 info.workLowerShift_[vi] += bound_shift;
             }
             info.bounds_perturbed = true;
@@ -2039,15 +1978,13 @@ impl HEkkPrimal {
         ekk.invalidate_primal_max_sum_infeasibility_record();
     }
 
-    fn phase2_update_primal(&mut self, initialise: bool) {
+    fn phase2_update_primal(&mut self, ekk: &mut HEkk, initialise: bool) {
         if initialise {
             self.max_max_local_primal_infeasibility_ = 0.0;
             self.max_max_ignored_violation_ = 0.0;
             return;
         }
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(UpdatePrimalClock);
+        ekk.analysis_.simplex_timer_start(UpdatePrimalClock);
         let info = &mut ekk.info_;
         let mut primal_infeasible = false;
         let mut max_local_primal_infeasibility = 0.0;
@@ -2094,26 +2031,22 @@ impl HEkkPrimal {
                 let mut bound_shift = 0.0;
                 if bound_violated > 0 {
                     // Perturb the upper bound to accommodate the infeasibility
-                    self.shift_bound(
-                        false,
-                        i_col,
-                        info.baseValue_[r],
-                        info.numTotRandomValue_[c],
-                        &mut info.workUpper_[c],
-                        &mut bound_shift,
-                    );
+                    self.shift_bound(&ekk.analysis_.log_options, false,
+                    i_col,
+                    info.baseValue_[r],
+                    info.numTotRandomValue_[c],
+                    &mut info.workUpper_[c],
+                    &mut bound_shift,);
                     info.baseUpper_[r] = info.workUpper_[c];
                     info.workUpperShift_[c] += bound_shift;
                 } else {
                     // Perturb the lower bound to accommodate the infeasibility
-                    self.shift_bound(
-                        true,
-                        i_col,
-                        info.baseValue_[r],
-                        info.numTotRandomValue_[c],
-                        &mut info.workLower_[c],
-                        &mut bound_shift,
-                    );
+                    self.shift_bound(&ekk.analysis_.log_options, true,
+                    i_col,
+                    info.baseValue_[r],
+                    info.numTotRandomValue_[c],
+                    &mut info.workLower_[c],
+                    &mut bound_shift,);
                     info.baseLower_[r] = info.workLower_[c];
                     info.workLowerShift_[c] += bound_shift;
                 }
@@ -2136,10 +2069,10 @@ impl HEkkPrimal {
         let info = &mut ekk.info_;
         info.updated_primal_objective_value += info.workDual_[self.variable_in as usize] * self.theta_primal;
 
-        analysis.simplex_timer_stop(UpdatePrimalClock);
+        ekk.analysis_.simplex_timer_stop(UpdatePrimalClock);
     }
 
-    fn correct_primal(&mut self, initialise: bool) -> bool {
+    fn correct_primal(&mut self, ekk: &mut HEkk, initialise: bool) -> bool {
         if primal_correction_strategy == kSimplexPrimalCorrectionStrategyNone {
             return true;
         }
@@ -2148,7 +2081,6 @@ impl HEkkPrimal {
             return true;
         }
         debug_assert!(self.solve_phase == kSolvePhase2);
-        let ekk = self.ekk();
         let info = &mut ekk.info_;
         let mut num_primal_correction: HighsInt = 0;
         let mut max_primal_correction = 0.0;
@@ -2172,27 +2104,23 @@ impl HEkkPrimal {
                     if bound_violated > 0 {
                         // Perturb the upper bound to accommodate the
                         // infeasibility
-                        self.shift_bound(
-                            false,
-                            i_col,
-                            info.baseValue_[i_row],
-                            info.numTotRandomValue_[c],
-                            &mut info.workUpper_[c],
-                            &mut bound_shift,
-                        );
+                        self.shift_bound(&ekk.analysis_.log_options, false,
+                        i_col,
+                        info.baseValue_[i_row],
+                        info.numTotRandomValue_[c],
+                        &mut info.workUpper_[c],
+                        &mut bound_shift,);
                         info.baseUpper_[i_row] = info.workUpper_[c];
                         info.workUpperShift_[c] += bound_shift;
                     } else {
                         // Perturb the lower bound to accommodate the
                         // infeasibility
-                        self.shift_bound(
-                            true,
-                            i_col,
-                            info.baseValue_[i_row],
-                            info.numTotRandomValue_[c],
-                            &mut info.workLower_[c],
-                            &mut bound_shift,
-                        );
+                        self.shift_bound(&ekk.analysis_.log_options, true,
+                        i_col,
+                        info.baseValue_[i_row],
+                        info.numTotRandomValue_[c],
+                        &mut info.workLower_[c],
+                        &mut bound_shift,);
                         info.baseLower_[i_row] = info.workLower_[c];
                         info.workLowerShift_[c] += bound_shift;
                     }
@@ -2209,7 +2137,7 @@ impl HEkkPrimal {
         }
         if num_primal_correction_skipped != 0 {
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kError,
                 &format!("correctPrimal: Missed {} bound shifts\n", num_primal_correction_skipped),
             );
@@ -2220,7 +2148,7 @@ impl HEkkPrimal {
         }
         if max_primal_correction > 2.0 * self.max_max_primal_correction_ {
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!(
                     "phase2CorrectPrimal: num / max / sum primal corrections = {} / {} / {}\n",
@@ -2234,12 +2162,10 @@ impl HEkkPrimal {
         true
     }
 
-    fn basic_feasibility_change_update_dual(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(UpdateDualBasicFeasibilityChangeClock);
-        self.basic_feasibility_change_btran();
-        self.basic_feasibility_change_price();
+    fn basic_feasibility_change_update_dual(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(UpdateDualBasicFeasibilityChangeClock);
+        self.basic_feasibility_change_btran(ekk);
+        self.basic_feasibility_change_price(ekk);
         let info = &mut ekk.info_;
         let mut to_entry: HighsInt = 0;
         let use_row_indices =
@@ -2264,16 +2190,14 @@ impl HEkkPrimal {
             info.workDual_[i_col] -= self.col_basic_feasibility_change.array[i_row];
         }
         ekk.invalidate_dual_infeasibility_record();
-        analysis.simplex_timer_stop(UpdateDualBasicFeasibilityChangeClock);
+        ekk.analysis_.simplex_timer_stop(UpdateDualBasicFeasibilityChangeClock);
     }
 
-    fn basic_feasibility_change_btran(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(BtranBasicFeasibilityChangeClock);
+    fn basic_feasibility_change_btran(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(BtranBasicFeasibilityChangeClock);
         let solver_num_row = ekk.lp_.num_row_;
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_before(
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_before(
                 kSimplexNlaBtranBasicFeasibilityChange,
                 &self.col_basic_feasibility_change,
                 ekk.info_.col_basic_feasibility_change_density,
@@ -2282,22 +2206,20 @@ impl HEkkPrimal {
         ekk.nla().btran(
             &mut self.col_basic_feasibility_change,
             ekk.info_.col_basic_feasibility_change_density,
-            analysis.pointer_serial_factor_clocks(),
+            ekk.analysis_.pointer_serial_factor_clocks(),
         );
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_after(kSimplexNlaBtranBasicFeasibilityChange, &self.col_basic_feasibility_change);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_after(kSimplexNlaBtranBasicFeasibilityChange, &self.col_basic_feasibility_change);
         }
         let local_density = self.col_basic_feasibility_change.count as f64 / solver_num_row as f64;
         let mut density = ekk.info_.col_basic_feasibility_change_density;
         ekk.update_operation_result_density(local_density, &mut density);
         ekk.info_.col_basic_feasibility_change_density = density;
-        analysis.simplex_timer_stop(BtranBasicFeasibilityChangeClock);
+        ekk.analysis_.simplex_timer_stop(BtranBasicFeasibilityChangeClock);
     }
 
-    fn basic_feasibility_change_price(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(PriceBasicFeasibilityChangeClock);
+    fn basic_feasibility_change_price(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(PriceBasicFeasibilityChangeClock);
         let local_density = 1.0 * self.col_basic_feasibility_change.count as f64 / self.num_row as f64;
         let mut use_col_price = false;
         let mut use_row_price_w_switch = false;
@@ -2307,29 +2229,29 @@ impl HEkkPrimal {
             &mut use_col_price,
             &mut use_row_price_w_switch,
         );
-        if analysis.analyse_simplex_summary_data {
+        if ekk.analysis_.analyse_simplex_summary_data {
             if use_col_price {
                 let expected_density = 1.0;
-                analysis.operation_record_before(
+                ekk.analysis_.operation_record_before(
                     kSimplexNlaPriceBasicFeasibilityChange,
                     &self.col_basic_feasibility_change,
                     expected_density,
                 );
-                analysis.num_col_price += 1;
+                ekk.analysis_.num_col_price += 1;
             } else if use_row_price_w_switch {
-                analysis.operation_record_before(
+                ekk.analysis_.operation_record_before(
                     kSimplexNlaPriceBasicFeasibilityChange,
                     &self.col_basic_feasibility_change,
                     ekk.info_.col_basic_feasibility_change_density,
                 );
-                analysis.num_row_price_with_switch += 1;
+                ekk.analysis_.num_row_price_with_switch += 1;
             } else {
-                analysis.operation_record_before(
+                ekk.analysis_.operation_record_before(
                     kSimplexNlaPriceBasicFeasibilityChange,
                     &self.col_basic_feasibility_change,
                     ekk.info_.col_basic_feasibility_change_density,
                 );
-                analysis.num_row_price += 1;
+                ekk.analysis_.num_row_price += 1;
             }
         }
         self.row_basic_feasibility_change.clear();
@@ -2378,14 +2300,13 @@ impl HEkkPrimal {
         let mut density = ekk.info_.row_basic_feasibility_change_density;
         ekk.update_operation_result_density(local_row_density, &mut density);
         ekk.info_.row_basic_feasibility_change_density = density;
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_after(kSimplexNlaPriceBasicFeasibilityChange, &self.row_basic_feasibility_change);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_after(kSimplexNlaPriceBasicFeasibilityChange, &self.row_basic_feasibility_change);
         }
-        analysis.simplex_timer_stop(PriceBasicFeasibilityChangeClock);
+        ekk.analysis_.simplex_timer_stop(PriceBasicFeasibilityChangeClock);
     }
 
-    fn initialise_devex_framework(&mut self) {
-        let ekk = self.ekk();
+    fn initialise_devex_framework(&mut self, ekk: &mut HEkk) {
         let num_tot = self.num_tot as usize;
         self.edge_weight_.clear();
         self.edge_weight_.resize(num_tot, 1.0);
@@ -2403,10 +2324,8 @@ impl HEkkPrimal {
         self.hyper_choose_column_clear();
     }
 
-    fn update_devex(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(DevexUpdateWeightClock);
+    fn update_devex(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(DevexUpdateWeightClock);
         // Compute the pivot weight from the reference set
         let mut d_pivot_weight = 0.0;
         let mut to_entry: HighsInt = 0;
@@ -2452,11 +2371,10 @@ impl HEkkPrimal {
         self.edge_weight_[self.variable_out as usize] = f64_max(1.0, d_pivot_weight);
         self.edge_weight_[vi] = 1.0;
         self.num_devex_iterations_ += 1;
-        analysis.simplex_timer_stop(DevexUpdateWeightClock);
+        ekk.analysis_.simplex_timer_stop(DevexUpdateWeightClock);
     }
 
-    fn compute_primal_steepest_edge_weights(&mut self) {
-        let ekk = self.ekk();
+    fn compute_primal_steepest_edge_weights(&mut self, ekk: &mut HEkk) {
         let report_var: HighsInt = -16;
         self.edge_weight_.resize(self.num_tot as usize, 0.0);
         if ekk.logical_basis() {
@@ -2473,7 +2391,7 @@ impl HEkkPrimal {
             local_col_aq.setup(self.num_row);
             for i_var in 0..self.num_tot {
                 if ekk.basis_.nonbasicFlag_[i_var as usize] != 0 {
-                    self.edge_weight_[i_var as usize] = self.compute_primal_steepest_edge_weight(i_var, &mut local_col_aq);
+                    self.edge_weight_[i_var as usize] = self.compute_primal_steepest_edge_weight(ekk, i_var, &mut local_col_aq);
                     if i_var == report_var {
                         println!("Tableau column {}\nRow       Value", report_var);
                         for i_row in 0..self.num_row as usize {
@@ -2487,8 +2405,7 @@ impl HEkkPrimal {
         }
     }
 
-    fn compute_primal_steepest_edge_weight(&self, i_var: HighsInt, local_col_aq: &mut HVector) -> f64 {
-        let ekk = self.ekk();
+    fn compute_primal_steepest_edge_weight(&self, ekk: &mut HEkk, i_var: HighsInt, local_col_aq: &mut HVector) -> f64 {
         local_col_aq.clear();
         ekk.lp_.a_matrix_.collect_aj(local_col_aq, i_var, 1.0);
         local_col_aq.pack_flag = false;
@@ -2500,12 +2417,11 @@ impl HEkkPrimal {
         1.0 + local_col_aq.norm2()
     }
 
-    fn update_primal_steepest_edge_weights(&mut self) {
-        let ekk = self.ekk();
-        let a_matrix = &ekk.lp_.a_matrix_;
+    fn update_primal_steepest_edge_weights(&mut self, ekk: &mut HEkk) {
         self.col_steepest_edge.copy(&self.col_aq);
         let mut col_steepest_edge = std::mem::take(&mut self.col_steepest_edge);
-        self.update_btran_pse(&mut col_steepest_edge);
+        self.update_btran_pse(ekk, &mut col_steepest_edge);
+        let a_matrix = &ekk.lp_.a_matrix_;
         self.col_steepest_edge = col_steepest_edge;
         let col_aq_squared_2norm = self.col_aq.norm2();
         let report_col_aq = false;
@@ -2568,11 +2484,10 @@ impl HEkkPrimal {
         self.edge_weight_[self.variable_in as usize] = 0.0;
     }
 
-    fn update_dual_steepest_edge_weights(&mut self) {
-        let ekk = self.ekk();
+    fn update_dual_steepest_edge_weights(&mut self, ekk: &mut HEkk) {
         self.col_steepest_edge.copy(&self.row_ep);
         let mut col_steepest_edge = std::mem::take(&mut self.col_steepest_edge);
-        self.update_ftran_dse(&mut col_steepest_edge);
+        self.update_ftran_dse(ekk, &mut col_steepest_edge);
         self.col_steepest_edge = col_steepest_edge;
         let ro = self.row_out as usize;
         // Compute the weight from row_ep and over-write the updated weight
@@ -2598,13 +2513,11 @@ impl HEkkPrimal {
         ekk.dual_edge_weight_[ro] = new_pivotal_edge_weight;
     }
 
-    fn update_ftran_dse(&self, col_steepest_edge: &mut HVector) {
+    fn update_ftran_dse(&self, ekk: &mut HEkk, col_steepest_edge: &mut HVector) {
         // For comments on scaling actions, see HEkkDual::updateFtranDSE
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(FtranDseClock);
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_before(kSimplexNlaFtranDse, col_steepest_edge, ekk.info_.row_DSE_density);
+        ekk.analysis_.simplex_timer_start(FtranDseClock);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_before(kSimplexNlaFtranDse, col_steepest_edge, ekk.info_.row_DSE_density);
         }
         // Apply R{-1}
         ekk.nla().unapply_basis_matrix_row_scale(col_steepest_edge);
@@ -2612,43 +2525,40 @@ impl HEkkPrimal {
         ekk.nla().ftran_in_scaled_space(
             col_steepest_edge,
             ekk.info_.row_DSE_density,
-            analysis.pointer_serial_factor_clocks(),
+            ekk.analysis_.pointer_serial_factor_clocks(),
         );
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_after(kSimplexNlaFtranDse, col_steepest_edge);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_after(kSimplexNlaFtranDse, col_steepest_edge);
         }
-        analysis.simplex_timer_stop(FtranDseClock);
+        ekk.analysis_.simplex_timer_stop(FtranDseClock);
         let local_row_dse_density = (1.0 * col_steepest_edge.count as f64) / self.num_row as f64;
         let mut density = ekk.info_.row_DSE_density;
         ekk.update_operation_result_density(local_row_dse_density, &mut density);
         ekk.info_.row_DSE_density = density;
     }
 
-    fn update_btran_pse(&self, col_steepest_edge: &mut HVector) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(BtranPseClock);
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_before(kSimplexNlaBtranPse, col_steepest_edge, ekk.info_.col_steepest_edge_density);
+    fn update_btran_pse(&self, ekk: &mut HEkk, col_steepest_edge: &mut HVector) {
+        ekk.analysis_.simplex_timer_start(BtranPseClock);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_before(kSimplexNlaBtranPse, col_steepest_edge, ekk.info_.col_steepest_edge_density);
         }
         // Perform BTRAN PSE
         ekk.nla().btran(
             col_steepest_edge,
             ekk.info_.col_steepest_edge_density,
-            analysis.pointer_serial_factor_clocks(),
+            ekk.analysis_.pointer_serial_factor_clocks(),
         );
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_after(kSimplexNlaBtranPse, col_steepest_edge);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_after(kSimplexNlaBtranPse, col_steepest_edge);
         }
-        analysis.simplex_timer_stop(BtranPseClock);
+        ekk.analysis_.simplex_timer_stop(BtranPseClock);
         let local_density = (1.0 * col_steepest_edge.count as f64) / self.num_row as f64;
         let mut density = ekk.info_.col_steepest_edge_density;
         ekk.update_operation_result_density(local_density, &mut density);
         ekk.info_.col_steepest_edge_density = density;
     }
 
-    fn update_verify(&mut self) {
-        let ekk = self.ekk();
+    fn update_verify(&mut self, ekk: &mut HEkk) {
         let numerical_trouble_tolerance = 1e-7;
         self.numerical_trouble = 0.0;
         let abs_alpha_from_col = self.alpha_col.abs();
@@ -2666,7 +2576,7 @@ impl HEkkPrimal {
         self.numerical_trouble = abs_alpha_diff / min_abs_alpha;
         if self.numerical_trouble > numerical_trouble_tolerance {
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!(
                     "Numerical check: Iter {:4}: alpha_col = {:>12}, (From {:>3} alpha_row = {:>12}), aDiff = {:>12}: measure = {:>12}\n",
@@ -2689,61 +2599,58 @@ impl HEkkPrimal {
         }
     }
 
-    fn iteration_analysis_data(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
+    fn iteration_analysis_data(&mut self, ekk: &mut HEkk) {
         // Possibly compute the infeasibility data
-        if analysis.analyse_simplex_runtime_data {
+        if ekk.analysis_.analyse_simplex_runtime_data {
             ekk.compute_infeasibilities_for_reporting(SimplexAlgorithm::kPrimal, kSolvePhase2);
         }
         let info = &ekk.info_;
-        analysis.simplex_strategy = kSimplexStrategyPrimal;
-        analysis.edge_weight_mode = self.edge_weight_mode;
-        analysis.solve_phase = self.solve_phase;
-        analysis.simplex_iteration_count = ekk.iteration_count_;
-        analysis.devex_iteration_count = self.num_devex_iterations_;
-        analysis.pivotal_row_index = self.row_out;
-        analysis.leaving_variable = self.variable_out;
-        analysis.entering_variable = self.variable_in;
-        analysis.rebuild_reason = self.rebuild_reason;
-        analysis.reduced_rhs_value = 0.0;
-        analysis.reduced_cost_value = 0.0;
-        analysis.edge_weight = 0.0;
-        analysis.primal_delta = 0.0;
-        analysis.primal_step = self.theta_primal;
-        analysis.dual_step = self.theta_dual;
-        analysis.pivot_value_from_column = self.alpha_col;
-        analysis.pivot_value_from_row = self.alpha_row;
-        analysis.numerical_trouble = self.numerical_trouble;
-        analysis.edge_weight_error = ekk.edge_weight_error_;
-        analysis.objective_value = info.updated_primal_objective_value;
-        analysis.num_primal_infeasibility = info.num_primal_infeasibilities;
-        analysis.num_dual_infeasibility = info.num_dual_infeasibilities;
-        analysis.sum_primal_infeasibility = info.sum_primal_infeasibilities;
-        analysis.sum_dual_infeasibility = info.sum_dual_infeasibilities;
+        ekk.analysis_.simplex_strategy = kSimplexStrategyPrimal;
+        ekk.analysis_.edge_weight_mode = self.edge_weight_mode;
+        ekk.analysis_.solve_phase = self.solve_phase;
+        ekk.analysis_.simplex_iteration_count = ekk.iteration_count_;
+        ekk.analysis_.devex_iteration_count = self.num_devex_iterations_;
+        ekk.analysis_.pivotal_row_index = self.row_out;
+        ekk.analysis_.leaving_variable = self.variable_out;
+        ekk.analysis_.entering_variable = self.variable_in;
+        ekk.analysis_.rebuild_reason = self.rebuild_reason;
+        ekk.analysis_.reduced_rhs_value = 0.0;
+        ekk.analysis_.reduced_cost_value = 0.0;
+        ekk.analysis_.edge_weight = 0.0;
+        ekk.analysis_.primal_delta = 0.0;
+        ekk.analysis_.primal_step = self.theta_primal;
+        ekk.analysis_.dual_step = self.theta_dual;
+        ekk.analysis_.pivot_value_from_column = self.alpha_col;
+        ekk.analysis_.pivot_value_from_row = self.alpha_row;
+        ekk.analysis_.numerical_trouble = self.numerical_trouble;
+        ekk.analysis_.edge_weight_error = ekk.edge_weight_error_;
+        ekk.analysis_.objective_value = info.updated_primal_objective_value;
+        ekk.analysis_.num_primal_infeasibility = info.num_primal_infeasibilities;
+        ekk.analysis_.num_dual_infeasibility = info.num_dual_infeasibilities;
+        ekk.analysis_.sum_primal_infeasibility = info.sum_primal_infeasibilities;
+        ekk.analysis_.sum_dual_infeasibility = info.sum_dual_infeasibilities;
         if self.edge_weight_mode == EdgeWeightMode::kDevex && self.num_devex_iterations_ == 0 {
-            analysis.num_devex_framework += 1;
+            ekk.analysis_.num_devex_framework += 1;
         }
-        analysis.col_aq_density = info.col_aq_density;
-        analysis.row_ep_density = info.row_ep_density;
-        analysis.row_ap_density = info.row_ap_density;
-        analysis.row_DSE_density = info.row_DSE_density;
-        analysis.col_steepest_edge_density = info.col_steepest_edge_density;
-        analysis.col_basic_feasibility_change_density = info.col_basic_feasibility_change_density;
-        analysis.row_basic_feasibility_change_density = info.row_basic_feasibility_change_density;
-        analysis.col_BFRT_density = info.col_BFRT_density;
-        analysis.primal_col_density = info.primal_col_density;
-        analysis.dual_col_density = info.dual_col_density;
-        analysis.num_costly_DSE_iteration = info.num_costly_DSE_iteration;
-        analysis.costly_DSE_measure = info.costly_DSE_measure;
+        ekk.analysis_.col_aq_density = info.col_aq_density;
+        ekk.analysis_.row_ep_density = info.row_ep_density;
+        ekk.analysis_.row_ap_density = info.row_ap_density;
+        ekk.analysis_.row_DSE_density = info.row_DSE_density;
+        ekk.analysis_.col_steepest_edge_density = info.col_steepest_edge_density;
+        ekk.analysis_.col_basic_feasibility_change_density = info.col_basic_feasibility_change_density;
+        ekk.analysis_.row_basic_feasibility_change_density = info.row_basic_feasibility_change_density;
+        ekk.analysis_.col_BFRT_density = info.col_BFRT_density;
+        ekk.analysis_.primal_col_density = info.primal_col_density;
+        ekk.analysis_.dual_col_density = info.dual_col_density;
+        ekk.analysis_.num_costly_DSE_iteration = info.num_costly_DSE_iteration;
+        ekk.analysis_.costly_DSE_measure = info.costly_DSE_measure;
     }
 
-    fn iteration_analysis(&mut self) {
-        self.iteration_analysis_data();
-        let analysis = self.analysis();
-        analysis.iteration_report();
-        if analysis.analyse_simplex_summary_data {
-            analysis.iteration_record();
+    fn iteration_analysis(&mut self, ekk: &mut HEkk) {
+        self.iteration_analysis_data(ekk);
+        ekk.analysis_.iteration_report();
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.iteration_record();
         }
     }
 
@@ -2751,11 +2658,10 @@ impl HEkkPrimal {
         println!(" Iter ColIn Row_Out ColOut");
     }
 
-    fn local_report_iter(&mut self, header: bool) {
+    fn local_report_iter(&mut self, ekk: &mut HEkk, header: bool) {
         if !report_hyper_chuzc {
             return;
         }
-        let ekk = self.ekk();
         let info = &ekk.info_;
         let iteration_count = ekk.iteration_count_;
         if header {
@@ -2818,25 +2724,22 @@ impl HEkkPrimal {
         }
     }
 
-    fn report_rebuild(&mut self, reason_for_rebuild: HighsInt) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(ReportRebuildClock);
-        self.iteration_analysis_data();
-        analysis.rebuild_reason = reason_for_rebuild;
-        analysis.rebuild_reason_string = ekk.rebuild_reason(reason_for_rebuild);
-        if self.options().output_flag {
-            analysis.invert_report();
+    fn report_rebuild(&mut self, ekk: &mut HEkk, reason_for_rebuild: HighsInt) {
+        ekk.analysis_.simplex_timer_start(ReportRebuildClock);
+        self.iteration_analysis_data(ekk);
+        ekk.analysis_.rebuild_reason = reason_for_rebuild;
+        ekk.analysis_.rebuild_reason_string = ekk.rebuild_reason(reason_for_rebuild);
+        if ekk.options().output_flag {
+            ekk.analysis_.invert_report();
         }
-        analysis.simplex_timer_stop(ReportRebuildClock);
+        ekk.analysis_.simplex_timer_stop(ReportRebuildClock);
     }
 
-    fn get_nonbasic_free_column_set(&mut self) {
+    fn get_nonbasic_free_column_set(&mut self, ekk: &mut HEkk) {
         if self.num_free_col == 0 {
             return;
         }
         debug_assert!(self.num_free_col > 0);
-        let ekk = self.ekk();
         let info = &ekk.info_;
         let basis = &ekk.basis_;
         self.nonbasic_free_col_set.clear();
@@ -2851,14 +2754,13 @@ impl HEkkPrimal {
         }
     }
 
-    fn remove_nonbasic_free_column(&mut self) {
-        let ekk = self.ekk();
+    fn remove_nonbasic_free_column(&mut self, ekk: &mut HEkk) {
         let remove_nonbasic_free_column = ekk.basis_.nonbasicMove_[self.variable_in as usize] == 0;
         if remove_nonbasic_free_column {
             let removed_nonbasic_free_column = self.nonbasic_free_col_set.remove(self.variable_in);
             if !removed_nonbasic_free_column {
                 highs_log_dev(
-                    &self.options().log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kError,
                     &format!(
                         "HEkkPrimal::phase1update failed to remove nonbasic free column {}\n",
@@ -2870,8 +2772,7 @@ impl HEkkPrimal {
         }
     }
 
-    fn adjust_perturbed_equation_out(&mut self) {
-        let ekk = self.ekk();
+    fn adjust_perturbed_equation_out(&mut self, ekk: &mut HEkk) {
         if !ekk.info_.bounds_perturbed {
             return;
         }
@@ -2901,12 +2802,10 @@ impl HEkkPrimal {
         self.value_in = info.workValue_[self.variable_in as usize] + self.theta_primal;
     }
 
-    fn get_basic_primal_infeasibility(&mut self) {
+    fn get_basic_primal_infeasibility(&mut self, ekk: &mut HEkk) {
         // Gets the num/max/sum of basic primal infeasibilities,
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(ComputePrIfsClock);
-        let primal_feasibility_tolerance = self.options().primal_feasibility_tolerance;
+        ekk.analysis_.simplex_timer_start(ComputePrIfsClock);
+        let primal_feasibility_tolerance = ekk.options().primal_feasibility_tolerance;
         let info = &mut ekk.info_;
         let updated_num_primal_infeasibility = info.num_primal_infeasibilities;
         let mut num_primal_infeasibility: HighsInt = 0;
@@ -2940,10 +2839,10 @@ impl HEkkPrimal {
             let num_primal_infeasibility_ok = num_primal_infeasibility == updated_num_primal_infeasibility;
             debug_assert!(num_primal_infeasibility_ok);
         }
-        analysis.simplex_timer_stop(ComputePrIfsClock);
+        ekk.analysis_.simplex_timer_stop(ComputePrIfsClock);
     }
 
-    fn shift_bound(&self, lower: bool, i_var: HighsInt, value: f64, random_value: f64, bound: &mut f64, shift: &mut f64) {
+    fn shift_bound(&self, log: &HighsLogOptions, lower: bool, i_var: HighsInt, value: f64, random_value: f64, bound: &mut f64, shift: &mut f64) {
         let feasibility = (1.0 + random_value) * self.primal_feasibility_tolerance;
         let old_bound = *bound;
         let type_;
@@ -2975,7 +2874,7 @@ impl HEkkPrimal {
             // bound is excessively large, whereas feasibility is positive
             let error = (new_infeasibility + feasibility).abs();
             highs_log_dev(
-                &self.options().log_options,
+                log,
                 HighsLogType::kInfo,
                 &format!(
                     "HEkkPrimal::shiftBound Value({:4}) = {} exceeds {}: old_bound = {}; random_value = {}; value = {}; feasibility = {}; infeasibility = {}; shift = {}; bound = {}; new_infeasibility = {} with error {}\n",
@@ -2997,17 +2896,15 @@ impl HEkkPrimal {
         debug_assert!(new_infeasibility <= 0.0);
     }
 
-    fn save_primal_ray(&mut self) {
+    fn save_primal_ray(&mut self, ekk: &mut HEkk) {
         debug_assert!(self.variable_in >= 0);
         debug_assert!(self.move_in != kNoRaySign);
-        let ekk = self.ekk();
         ekk.primal_ray_record_.clear();
         ekk.primal_ray_record_.index = self.variable_in;
         ekk.primal_ray_record_.sign = -self.move_in;
     }
 
-    fn debug_primal_simplex(&mut self, message: &str, initialise: bool) -> HighsDebugStatus {
-        let ekk = self.ekk();
+    fn debug_primal_simplex(&mut self, ekk: &mut HEkk, message: &str, initialise: bool) -> HighsDebugStatus {
         let mut return_status = ekk.debug_simplex(message, algorithm, self.solve_phase, initialise);
         if return_status == HighsDebugStatus::kLogicalError {
             return return_status;
@@ -3023,25 +2920,24 @@ impl HEkkPrimal {
     }
 
     /// The C++ `debugPrimalSteepestEdgeWeights(const std::string& message)`
-    fn debug_primal_steepest_edge_weights_message(&mut self, _message: &str) -> HighsDebugStatus {
+    fn debug_primal_steepest_edge_weights_message(&mut self, ekk: &mut HEkk, _message: &str) -> HighsDebugStatus {
         // Possibly force the expensive check for development work
         let check_primal_edge_weights = true;
         if check_primal_edge_weights {
             let check_all_primal_edge_weights = false;
             let alt_debug_level =
                 if check_all_primal_edge_weights { kHighsDebugLevelExpensive } else { kHighsDebugLevelCostly };
-            self.debug_primal_steepest_edge_weights(alt_debug_level)
+            self.debug_primal_steepest_edge_weights(ekk, alt_debug_level)
         } else {
-            self.debug_primal_steepest_edge_weights(-1)
+            self.debug_primal_steepest_edge_weights(ekk, -1)
         }
     }
 
     /// The C++ `debugPrimalSteepestEdgeWeights(const HighsInt
     /// alt_debug_level = -1)`
-    fn debug_primal_steepest_edge_weights(&mut self, alt_debug_level: HighsInt) -> HighsDebugStatus {
-        let ekk = self.ekk();
+    fn debug_primal_steepest_edge_weights(&mut self, ekk: &mut HEkk, alt_debug_level: HighsInt) -> HighsDebugStatus {
         let use_debug_level =
-            if alt_debug_level >= 0 { alt_debug_level } else { self.options().highs_debug_level };
+            if alt_debug_level >= 0 { alt_debug_level } else { ekk.options().highs_debug_level };
         if use_debug_level < kHighsDebugLevelCostly {
             return HighsDebugStatus::kNotChecked;
         }
@@ -3066,14 +2962,14 @@ impl HEkkPrimal {
                         break;
                     }
                 }
-                let true_weight = self.compute_primal_steepest_edge_weight(i_var, &mut local_col_aq);
+                let true_weight = self.compute_primal_steepest_edge_weight(ekk, i_var, &mut local_col_aq);
                 primal_steepest_edge_weight_error += (self.edge_weight_[i_var as usize] - true_weight).abs();
             }
         } else {
             // Check all weights
             num_check_weight = self.num_col;
             let updated_primal_edge_weight = self.edge_weight_.clone();
-            self.compute_primal_steepest_edge_weights();
+            self.compute_primal_steepest_edge_weights(ekk);
             for i_var in 0..self.num_tot as usize {
                 if nonbasic_flag[i_var] == 0 {
                     continue;
@@ -3115,7 +3011,7 @@ impl HEkkPrimal {
         HighsDebugStatus::kOk
     }
 
-    fn is_bad_basis_change(&mut self) -> bool {
-        self.ekk().is_bad_basis_change(SimplexAlgorithm::kPrimal, self.variable_in, self.row_out, self.rebuild_reason)
+    fn is_bad_basis_change(&mut self, ekk: &mut HEkk) -> bool {
+        ekk.is_bad_basis_change(SimplexAlgorithm::kPrimal, self.variable_in, self.row_out, self.rebuild_reason)
     }
 }

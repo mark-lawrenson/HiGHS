@@ -4,7 +4,7 @@ use super::highs_postsolve_stack::HighsPostsolveStack;
 use crate::lp_data::h_const::*;
 use crate::util::highs_int::HighsInt;
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn zero_cost_singleton(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
         let lp = self.model();
         if lp.integrality_[c] == HighsVarType::kInteger || lp.col_cost_[c] != 0.0 || self.colsize[c] != 1 {
@@ -34,8 +34,7 @@ impl HPresolve {
                 .into_iter()
                 .map(|j| (self.a_col[j], self.a_value[j])),
         );
-        // SAFETY: row sides belong to the LP held by set_input.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         lp.row_lower_[r] = new_lower;
         lp.row_upper_[r] = new_upper;
         if new_lower < lower || new_upper > upper {

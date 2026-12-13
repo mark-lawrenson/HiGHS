@@ -1746,20 +1746,29 @@ fn parallel_mip_determinism() {
     let filename = crate::instance("bell5.mps");
     let num_runs: HighsInt = 6;
     let mut lp_iters: Vec<HighsInt> = vec![0; num_runs as usize];
+    let mut expected_calls = None;
     for i in 0..num_runs {
         let mut highs = Highs::new();
         highs.set_option_value("output_flag", DEV_RUN);
+        // Keep the records after run() so we can compare both schedules.
+        highs::parallel::highs_parallel::initialize_scheduler(2);
+        highs.profiling_.initialize(true, false);
         highs.set_option_value("mip_rel_gap", 0);
         highs.set_option_value("threads", 2);
         highs.set_option_value("parallel", kHighsOnString);
-        if i % 2 == 0 {
-            highs.set_option_value("mip_search_simulate_concurrency", 1);
-        }
+        let simulate = i % 2 == 0;
+        assert_eq!(highs.set_option_value("mip_search_simulate_concurrency", simulate), HighsStatus::kOk);
+        assert_eq!(highs.get_options().mip_search_simulate_concurrency, simulate);
         highs.read_model(&filename);
         let require_model_status = HighsModelStatus::kOptimal;
         let optimal_objective: f64 = 8966406.491519;
         solve(&mut highs, kHighsOffString, require_model_status, optimal_objective, -1.0);
         lp_iters[i as usize] = highs.get_info().simplex_iteration_count;
+        // Scheduling can change the thread that solves each LP, not the total.
+        let clock = highs::lp_data::h_const::kSubSolverDuSimplexBasis as usize;
+        let calls: i32 = highs.profiling_.record.iter().map(|r| r.num_call[clock]).sum();
+        assert!(calls > 0);
+        assert_eq!(calls, *expected_calls.get_or_insert(calls));
         if i > 0 {
             assert!(lp_iters[i as usize] == lp_iters[0]);
         }
@@ -2277,7 +2286,7 @@ fn dual_fix_probing(mut lp: HighsLp, check: impl FnOnce(&HighsMipSolverData, Hig
         let data = solver.mipdata_mut();
         data.setup_domain_propagation();
         let domain = data.get_domain_mut();
-        domain.get_dual_fix_probing_propagation().recompute_locks();
+        domain.recompute_locks();
         domain.set_dual_fix_probing_active(true);
         let mut num_bound_chgs = 0;
         data.implications.run_probing(0, &mut num_bound_chgs);

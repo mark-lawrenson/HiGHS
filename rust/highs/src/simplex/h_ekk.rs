@@ -24,7 +24,6 @@ use crate::util::h_factor_const::*;
 use crate::io::highs_io::kHighsLogDevLevelInfo;
 use crate::io::highs_io::{c_format_g, highs_log_dev, highs_log_user, HighsLogOptions};
 use crate::lp_data::h_struct::{HighsBasis, HighsSolution};
-use crate::lp_data::highs_lp_solver_object::HighsLpSolverObject;
 use crate::lp_data::highs_model_utils::util_model_status_to_string;
 use crate::lp_data::highs_solution_debug::debug_highs_basis_consistent;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
@@ -618,14 +617,19 @@ impl HEkk {
 
 
 
-    pub fn move_lp(&mut self, solver_object: &mut HighsLpSolverObject) {
+    pub fn move_lp(
+        &mut self,
+        incumbent_lp: &mut HighsLp,
+        callback: &mut HighsCallback,
+        options: &mut HighsOptions,
+        timer: &mut HighsTimer,
+    ) {
         // Move the incumbent LP to EKK
-        let incumbent_lp = solver_object.lp();
         self.lp_ = incumbent_lp.take_moved();
         incumbent_lp.is_moved_ = true;
         self.status_.has_ar_matrix = false;
         self.simplex_in_scaled_space_ = self.lp_.is_scaled_;
-        self.set_pointers(solver_object.callback_, solver_object.options_, solver_object.timer_);
+        self.set_pointers(callback, options, timer);
         self.initialise_ekk();
     }
 
@@ -2659,7 +2663,7 @@ impl HEkk {
                 &format!("Using {}\n", self.simplex_strategy_to_string(kSimplexStrategyPrimal)),
             );
             let mut primal_solver = HEkkPrimal::new(self);
-            call_status = primal_solver.solve(force_phase2);
+            call_status = primal_solver.solve(self, force_phase2);
             debug_assert!(self.called_return_from_solve_);
             return_status = interpret_call_status(log_options, call_status, return_status, "HEkkPrimal::solve");
         } else {
@@ -2715,7 +2719,7 @@ impl HEkk {
 
             if self.model_status_ == HighsModelStatus::kUnboundedOrInfeasible && !options.allow_unbounded_or_infeasible {
                 let mut primal_solver = HEkkPrimal::new(self);
-                call_status = primal_solver.solve(false);
+                call_status = primal_solver.solve(self, false);
                 drop(primal_solver);
                 debug_assert!(self.called_return_from_solve_);
                 return_status = interpret_call_status(log_options, call_status, return_status, "HEkkPrimal::solve");

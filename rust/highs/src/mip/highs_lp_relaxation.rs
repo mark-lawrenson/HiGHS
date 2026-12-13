@@ -29,7 +29,7 @@ use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_solver_select::use_solver_selection;
 use crate::lp_data::highs_status::HighsStatus;
 use crate::util::highs_utils::{fractionality, term_is_zero};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Cap on IPM iterations in MIP LP solves. Of 1309 IPM solves on the
 /// benchmark sets, 3 needed more than this
@@ -154,6 +154,9 @@ pub struct HighsLpRelaxation {
     // SAFETY: the solver that owns the `mipdata_` holding this relaxation.
     pub mipsolver: *const HighsMipSolver,
     pub lpsolver: Highs,
+    // Temporary heuristic LPs use the same worker's counters, never another
+    // worker's. A second simultaneous borrow is a bug, not a reason to wait.
+    pub(crate) worker_profile: Option<Arc<Mutex<HighsProfiling>>>,
     pub lprows: Vec<LpRow>,
     pub fractionalints: Vec<(HighsInt, f64)>,
     pub dualproofvals: Vec<f64>,
@@ -198,6 +201,7 @@ impl HighsLpRelaxation {
         HighsLpRelaxation {
             mipsolver: mip,
             lpsolver,
+            worker_profile: None,
             lprows: Vec::new(),
             fractionalints: Vec::new(),
             dualproofvals: Vec::new(),
@@ -253,6 +257,7 @@ impl HighsLpRelaxation {
         HighsLpRelaxation {
             mipsolver: other.mipsolver,
             lpsolver,
+            worker_profile: other.worker_profile.clone(),
             lprows: other.lprows.clone(),
             fractionalints: other.fractionalints.clone(),
             dualproofvals: Vec::new(),
@@ -489,9 +494,15 @@ impl HighsLpRelaxation {
         viol > self.mipsolver().mipdata().feastol
     }
 
-    pub fn set_profiling(&mut self, profiling: *mut HighsProfiling) {
-        debug_assert!(!profiling.is_null());
-        self.lpsolver.set_profiling(profiling);
+    fn with_profile<T>(&mut self, solve: impl FnOnce(&mut Self, &mut HighsProfiling) -> T) -> T {
+        if let Some(profile) = self.worker_profile.clone() {
+            let mut profile = profile.try_lock().expect("exclusive worker LP profile");
+            solve(self, &mut profile)
+        } else {
+            let ms = self.ms();
+            assert!(!ms.mipdata().parallel_lock_active());
+            solve(self, ms.profiling().expect("serial MIP profile"))
+        }
     }
 
     pub fn get_cut_pool(&self, num_col: &mut HighsInt, num_cut: &mut HighsInt, cut_lower: &mut Vec<f64>, cut_upper: &mut Vec<f64>, cut_matrix: &mut HighsSparseMatrix) {
@@ -1300,9 +1311,10 @@ impl HighsLpRelaxation {
             debug_assert!(self.lpsolver.get_lp().num_row_ == self.lprows.len() as HighsInt);
             basis.debug_origin_name = "HighsLpRelaxation::removeCuts".to_string();
             self.lpsolver.set_basis(&basis, "");
-            // SAFETY: the profiling of the Highs that runs this solve outlives it.
-            unsafe { (*ms.profiling_).solve_call("LP0", ms.submip) };
-            self.lpsolver.optimize_lp();
+            self.with_profile(|lp, profile| {
+                profile.solve_call("LP0", ms.submip);
+                lp.lpsolver.optimize_lp_with_profile(profile);
+            });
         }
     }
 
@@ -1759,10 +1771,12 @@ impl HighsLpRelaxation {
 
     /// `run(resolve_on_error = true)`.
     pub fn run(&mut self, resolve_on_error: bool) -> Status {
+        self.with_profile(|lp, profile| lp.run_with_profile(resolve_on_error, profile))
+    }
+
+    fn run_with_profile(&mut self, resolve_on_error: bool, profiling: &mut HighsProfiling) -> Status {
         let ms = self.ms();
         let options = ms.options();
-        // SAFETY: the profiling of the Highs that runs this solve outlives it.
-        let profiling = unsafe { &mut *ms.profiling_ };
         let this_time_limit = max_f(self.lpsolver.get_run_time() + options.time_limit - ms.timer_.read(0), 0.0);
         self.lpsolver.set_option_value("time_limit", this_time_limit);
         // lpsolver.setOptionValue("output_flag", true);
@@ -1851,7 +1865,7 @@ impl HighsLpRelaxation {
                 std::process::exit(1);
             }
             profiling.solve_call("LP1", ms.submip);
-            callstatus = self.lpsolver.optimize_lp();
+            callstatus = self.lpsolver.optimize_lp_with_profile(profiling);
             if IPM_LOGGING {
                 self.lpsolver.set_option_value("output_flag", false);
             }
@@ -1882,7 +1896,7 @@ impl HighsLpRelaxation {
             }
             profiling.set_sub_mip(profiling_submip);
             profiling.solve_call("LP2", ms.submip);
-            callstatus = self.lpsolver.optimize_lp();
+            callstatus = self.lpsolver.optimize_lp_with_profile(profiling);
         }
         if use_choose {
             let info = self.lpsolver.get_info();
@@ -1931,7 +1945,7 @@ impl HighsLpRelaxation {
                 self.lpsolver.set_option_value("simplex_strategy", kSimplexStrategyDual);
                 self.lpsolver.set_option_value("presolve", kHighsOnString);
                 self.retrying_after_error = true;
-                let retval = self.run(false);
+                let retval = self.run_with_profile(false, profiling);
                 self.retrying_after_error = false;
                 self.lpsolver.set_option_value("presolve", kHighsOffString);
 
@@ -2032,7 +2046,6 @@ impl HighsLpRelaxation {
                 if !ms.submip && resolve_on_error {
                     // Highs instantiation
                     let mut ipm = Highs::new();
-                    ipm.set_profiling(ms.profiling_);
                     ipm.set_option_value("output_flag", false);
                     // check if only root presolve is allowed
                     let use_presolve = !options.mip_root_presolve_only;
@@ -2067,7 +2080,7 @@ impl HighsLpRelaxation {
                         ipm.set_option_value("output_flag", !ms.submip);
                     }
                     profiling.solve_call("LP3", ms.submip);
-                    ipm.optimize_lp();
+                    ipm.optimize_lp_with_profile(profiling);
                     if IPM_LOGGING {
                         ipm.set_option_value("output_flag", false);
                     }
@@ -2083,10 +2096,10 @@ impl HighsLpRelaxation {
                         );
                         ipm.set_option_value("solver", kIpxString);
                         profiling.solve_call("LP4", ms.submip);
-                        ipm.optimize_lp();
+                        ipm.optimize_lp_with_profile(profiling);
                     }
                     self.lpsolver.set_basis(ipm.get_basis(), "HighsLpRelaxation::run IPM basis");
-                    return self.run(false);
+                    return self.run_with_profile(false, profiling);
                 }
 
                 // printf("error: lpsolver reached iteration limit\n");

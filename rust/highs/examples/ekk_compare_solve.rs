@@ -2,7 +2,6 @@
 // primal values and row duals, the bits of the objective, the status and the
 // iterations. Compare with rust/tools/ekk-compare/oracle_solve.cpp; see ekk-compare.sh.
 use highs::highs_api::highs::Highs;
-use highs::lp_data::highs_lp_solver_object::HighsLpSolverObject;
 
 fn main() {
     let path = std::env::args().nth(1).unwrap();
@@ -12,10 +11,8 @@ fn main() {
     h.read_model(&path);
     h.options_.simplex_scale_strategy = 0;
     h.options_.less_infeasible_DSE_check = false;
-    let Highs { model_, basis_, solution_, info_, ekk_instance_, callback_, options_, timer_, .. } = &mut h;
-    let mut so = HighsLpSolverObject::new(&mut model_.lp_, basis_, solution_, info_, ekk_instance_, callback_, options_, timer_);
-    let ekk = so.ekk_instance();
-    ekk.move_lp(&mut so);
+    let ekk = &mut h.ekk_instance_;
+    ekk.move_lp(&mut h.model_.lp_, &mut h.callback_, &mut h.options_, &mut h.timer_);
     let st = ekk.solve(false);
     let sol = ekk.get_solution();
     let (mut hc, mut hd) = (0u64, 0u64);

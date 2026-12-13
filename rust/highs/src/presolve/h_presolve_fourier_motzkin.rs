@@ -193,7 +193,7 @@ impl Block {
     }
 }
 
-impl HPresolve {
+impl HPresolve<'_> {
     fn fm_candidate(&self, c: usize, reform: bool) -> bool {
         let lp = self.model();
         let accept = |v: f64| v == 0. || (1e-3..=1e3).contains(&v.abs());
@@ -239,9 +239,7 @@ impl HPresolve {
         heap
     }
     fn fm_reformulate_objective(&mut self, stack: &mut HighsPostsolveStack) {
-        // SAFETY: presolve owns edits to this LP. Rebind all bound-array
-        // pointers after growing the vectors and before adding the row.
-        let lp = unsafe { &mut *self.model };
+        let lp = self.input.model_mut();
         let z = lp.num_col_;
         lp.num_col_ += 1;
         lp.a_matrix_.num_col_ += 1;
@@ -262,14 +260,6 @@ impl HPresolve {
         self.col_upper_source.push(-1);
         self.changed_col_flag.push(true);
         self.num_probes.push(0);
-        self.implied_row_bounds.set_bound_arrays(
-            lp.col_lower_.as_ptr(),
-            lp.col_upper_.as_ptr(),
-            self.impl_col_lower.as_ptr(),
-            self.impl_col_upper.as_ptr(),
-            self.col_lower_source.as_ptr(),
-            self.col_upper_source.as_ptr(),
-        );
         stack.append_col_to_model();
         let offset = lp.offset_;
         let mut indices = Vec::new();
@@ -291,7 +281,7 @@ impl HPresolve {
             .map(|(j, v)| Nonzero::new(j, v))
             .collect::<Vec<_>>();
         stack.fourier_motzkin_obj_col(z, offset, &costs);
-        lp.fme_obj_col_ = z;
+        self.input.model_mut().fme_obj_col_ = z;
         self.shrink_problem(stack);
     }
     fn fm_row_data(&mut self, row: HighsInt, c: usize, mult: f64) -> (f64, f64, f64) {

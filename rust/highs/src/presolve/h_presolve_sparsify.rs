@@ -22,7 +22,7 @@ impl PartialOrd for Scale {
     }
 }
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn find_nonzero(&mut self, r: usize, col: HighsInt) -> Option<usize> {
         if self.rowroot[r] == -1 {
             return None;
@@ -79,7 +79,7 @@ impl HPresolve {
                         continue;
                     }
                     let max_misses = if continuous
-                        && !self.mipsolver.is_null()
+                        && self.input.is_mip()
                         && self
                             .get_row_positions(r)
                             .iter()
@@ -161,8 +161,7 @@ impl HPresolve {
                 let r = target.index as usize;
                 let equation = self.equations.remove(&(self.rowsize[r], r));
                 let delta = HighsCDouble::from(target.value) * rhs;
-                // SAFETY: the LP is external and no matrix edit changes its row bound vectors.
-                let lp = unsafe { &mut *self.model };
+                let lp = self.input.model_mut();
                 if lp.row_lower_[r] != -kHighsInf {
                     lp.row_lower_[r] = (lp.row_lower_[r] + delta).to_f64();
                 }

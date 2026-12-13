@@ -21,13 +21,13 @@ struct Candidate {
     vars: Vec<HighsInt>,
 }
 
-impl HPresolve {
+impl HPresolve<'_> {
     pub(super) fn enumerate_solutions(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let mut first = false;
         checked!(self.prepare_probing(stack, &mut first));
         // SAFETY: preparation has rebuilt the domain; enumeration does not
         // modify the row matrix or replace the domain until finalisation.
-        let solver = unsafe { &*self.mipsolver };
+        let solver = self.input.solver();
         let data = unsafe { &mut *solver.mipdata_ };
         let domain = &mut data.domains[0];
         let table = &mut data.cliquetable;
