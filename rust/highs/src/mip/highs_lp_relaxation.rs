@@ -10,6 +10,7 @@ use crate::mip::highs_cut_pool::{HighsCutPool, HighsCutSet};
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::highs_mip_worker::{ActiveWorker, MipView};
+use crate::mip::highs_separator::CutView;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::util::h_vector::HVector;
 use crate::util::highs_int::HighsInt;
@@ -23,7 +24,7 @@ use crate::lp_data::h_const::{
 use crate::lp_data::highs_options::{HighsOptions, kHipoString, kIpxString, kSimplexString, use_ipm};
 use crate::mip::highs_domain::Reason;
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
-use crate::mip::highs_mip_solver_data::{CutCliques, kSolutionSourceSolveLp, kSolutionSourceUnbounded};
+use crate::mip::highs_mip_solver_data::{CutCliques, SearchInputs, kSolutionSourceSolveLp, kSolutionSourceUnbounded};
 use crate::simplex::simplex_const::{kSimplexStrategyDual, kSimplexStrategyPrimal};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash::HighsHashTable;
@@ -58,14 +59,14 @@ pub(super) struct LpResult<'a> {
 }
 
 impl LpResult<'_> {
-    pub(super) fn finish_worker(self, worker: &mut ActiveWorker<'_>, mut serial: Option<&mut CutCliques<'_>>) -> Status {
+    pub(super) fn finish_worker(self, worker: &mut ActiveWorker<'_>) -> Status {
         if let Some((sol, obj, source)) = &self.candidate {
-            worker.publish(serial.as_deref_mut(), sol, *obj, *source, true);
+            worker.publish(sol, *obj, *source, true);
         }
-        self.finish(worker.global, serial)
+        self.finish(worker.global, worker.context.cliques.as_mut())
     }
 
-    fn finish(self, global: &mut HighsDomain, cliques: Option<&mut CutCliques<'_>>) -> Status {
+    pub(super) fn finish(self, global: &mut HighsDomain, cliques: Option<&mut CutCliques<'_>>) -> Status {
         if let (Some((inds, vals, rhs)), Some(serial)) = (self.proof, cliques) {
             serial.extract(global, inds, vals, rhs);
         }
@@ -75,14 +76,13 @@ impl LpResult<'_> {
 
 /// `HighsLpRelaxation::Playground`: solves the LP from a stored iterate and
 /// restores that iterate (and resolves) when dropped.
-pub struct Playground<'a, 'w, 'c> {
-    pub(super) cliques: &'a mut Option<CutCliques<'c>>,
+pub struct Playground<'a, 'w> {
     pub(super) lp: &'a mut HighsLpRelaxation,
     pub(super) worker: &'a mut ActiveWorker<'w>,
     iterate_stored: bool,
 }
 
-impl Playground<'_, '_, '_> {
+impl Playground<'_, '_> {
     pub fn solve_lp(&mut self, localdom: &mut HighsDomain) -> Status {
         let lp = &mut *self.lp;
         if self.iterate_stored {
@@ -95,17 +95,22 @@ impl Playground<'_, '_, '_> {
             self.iterate_stored = true;
         }
 
-        let status = lp.run(self.worker.solver, self.worker.cutpool, false, self.worker.global, self.worker.get_upper_limit());
-        lp.result(self.worker.solver.into(), status).finish_worker(self.worker, self.cliques.as_mut())
+        self.run(false)
+    }
+
+    fn run(&mut self, resolve_on_error: bool) -> Status {
+        let inputs = self.worker.context.inputs();
+        let ms = self.worker.context.view(&inputs);
+        let status = self.lp.run(ms, self.worker.cutpool, resolve_on_error, self.worker.global, self.worker.get_upper_limit());
+        self.lp.result(ms, status).finish_worker(self.worker)
     }
 }
 
-impl Drop for Playground<'_, '_, '_> {
+impl Drop for Playground<'_, '_> {
     fn drop(&mut self) {
         if self.iterate_stored {
             self.lp.get_lp_solver_mut().get_iterate();
-            let status = self.lp.run(self.worker.solver, self.worker.cutpool, true, self.worker.global, self.worker.get_upper_limit());
-            self.lp.result(self.worker.solver.into(), status).finish_worker(self.worker, self.cliques.as_mut());
+            self.run(true);
         }
     }
 }
@@ -214,9 +219,9 @@ fn worker_releases_same_numbered_cuts_to_their_own_pools() {
     };
     let profile = Default::default();
     let view = MipView::Parallel(&search, &profile);
-    assert_eq!(LpRow::cut(0, 0).get(view, &local).0, [0]);
-    assert_eq!(LpRow::cut(0, 2).get(view, &local).0, [1]);
-    assert_eq!(LpRow::cut(0, 0).get((&solver).into(), &global).0, [0]);
+    assert_eq!(LpRow::cut(0, 0).get(view.into(), &local).0, [0]);
+    assert_eq!(LpRow::cut(0, 2).get(view.into(), &local).0, [1]);
+    assert_eq!(LpRow::cut(0, 0).get(MipView::Serial(&solver, &data.search_inputs()).into(), &global).0, [0]);
 
     // A term of half the drop tolerance matters at the master upper bound
     // of four. At the tightened serial bound of one only the slack remains.
@@ -232,8 +237,8 @@ fn worker_releases_same_numbered_cuts_to_their_own_pools() {
         sum.get_current_aggregation(ms, &live, &relaxation, &mut inds, &mut vals, false);
         inds
     };
-    assert_eq!(aggregate(view, &local), [0, 3]);
-    assert_eq!(aggregate((&solver).into(), &global), [3]);
+    assert_eq!(aggregate(view.into(), &local), [0, 3]);
+    assert_eq!(aggregate(MipView::Serial(&solver, &data.search_inputs()).into(), &global), [3]);
     global.perform_aging();
     let mut pools = LpCutPools { local: &mut local, global: Some(&global) };
     pools.removed(LpRow::cut(0, 0));
@@ -257,7 +262,7 @@ impl LpRow {
     }
     // Copied rows retain their original pool even when the worker has a cut
     // with the same index. In serial work the local pool is already slot zero.
-    fn pool<'a>(&self, ms: MipView<'a>, local: &'a HighsCutPool) -> &'a HighsCutPool {
+    fn pool<'a>(&self, ms: CutView<'a>, local: &'a HighsCutPool) -> &'a HighsCutPool {
         if self.cutpoolindex == local.index_ {
             local
         } else {
@@ -266,22 +271,22 @@ impl LpRow {
         }
     }
 
-    fn get<'a>(&self, ms: MipView<'a>, local: &'a HighsCutPool) -> (&'a [HighsInt], &'a [f64]) {
+    fn get<'a>(&self, ms: CutView<'a>, local: &'a HighsCutPool) -> (&'a [HighsInt], &'a [f64]) {
         match self.origin {
             kCutPool => self.pool(ms, local).get_cut(self.index),
-            _ => ms.mipdata().get_row(self.index),
+            _ => ms.plan().get_row(self.index),
         }
     }
-    fn is_integral(&self, ms: MipView<'_>, local: &HighsCutPool) -> bool {
+    fn is_integral(&self, ms: CutView<'_>, local: &HighsCutPool) -> bool {
         match self.origin {
             kCutPool => self.pool(ms, local).cut_is_integral(self.index),
-            _ => ms.mipdata().rowintegral[self.index as usize] != 0,
+            _ => ms.plan().rowintegral[self.index as usize] != 0,
         }
     }
-    fn get_max_abs_val(&self, ms: MipView<'_>, local: &HighsCutPool) -> f64 {
+    fn get_max_abs_val(&self, ms: CutView<'_>, local: &HighsCutPool) -> f64 {
         match self.origin {
             kCutPool => self.pool(ms, local).get_max_abs_cut_coef(self.index),
-            _ => ms.mipdata().max_abs_row_coef[self.index as usize],
+            _ => ms.plan().max_abs_row_coef[self.index as usize],
         }
     }
 }
@@ -364,8 +369,8 @@ impl HighsLpRelaxation {
     }
 
     /// `playground()`.
-    pub(super) fn playground<'a, 'w, 'c>(&'a mut self, worker: &'a mut ActiveWorker<'w>, cliques: &'a mut Option<CutCliques<'c>>) -> Playground<'a, 'w, 'c> {
-        Playground { lp: self, worker, cliques, iterate_stored: false }
+    pub(super) fn playground<'a, 'w>(&'a mut self, worker: &'a mut ActiveWorker<'w>) -> Playground<'a, 'w> {
+        Playground { lp: self, worker, iterate_stored: false }
     }
 
 
@@ -449,7 +454,7 @@ impl HighsLpRelaxation {
             let r = i_row as usize;
             let weight = -self.row_ep.array[r];
             let lp = self.lpsolver.get_lp();
-            if weight.abs() * self.lprows[r].get_max_abs_val(ms, local) <= mipdata.progress.epsilon {
+            if weight.abs() * self.lprows[r].get_max_abs_val(ms.into(), local) <= mipdata.progress.epsilon {
                 continue;
             } else if weight > 0.0 {
                 if lp.row_upper_[r] == kHighsInf {
@@ -463,7 +468,7 @@ impl HighsLpRelaxation {
                 upper += HighsCDouble::from(weight) * lp.row_lower_[r];
             }
 
-            let (inds, vals) = self.lprows[r].get(ms, local);
+            let (inds, vals) = self.lprows[r].get(ms.into(), local);
             for j in 0..inds.len() {
                 self.row_ap.add(inds[j], HighsCDouble::from(weight) * vals[j]);
             }
@@ -657,12 +662,12 @@ impl HighsLpRelaxation {
     }
 
     /// `getRow(row, len, inds, vals)`.
-    pub(super) fn get_row<'a>(&self, ms: MipView<'a>, local: &'a HighsCutPool, row: HighsInt) -> (&'a [HighsInt], &'a [f64]) {
+    pub(super) fn get_row<'a>(&self, ms: CutView<'a>, local: &'a HighsCutPool, row: HighsInt) -> (&'a [HighsInt], &'a [f64]) {
         debug_assert!((row as usize) < self.lprows.len());
         self.lprows[row as usize].get(ms, local)
     }
 
-    pub(super) fn is_row_integral(&self, ms: MipView<'_>, local: &HighsCutPool, row: HighsInt) -> bool {
+    pub(super) fn is_row_integral(&self, ms: CutView<'_>, local: &HighsCutPool, row: HighsInt) -> bool {
         debug_assert!((row as usize) < self.lprows.len());
         self.lprows[row as usize].is_integral(ms, local)
     }
@@ -800,7 +805,7 @@ impl HighsLpRelaxation {
             for i in 0..self.row_ep.count as usize {
                 let i_row = self.row_ep.index[i] as usize;
 
-                let (inds, vals) = self.lprows[i_row].get(ms, local);
+                let (inds, vals) = self.lprows[i_row].get(ms.into(), local);
                 for j in 0..inds.len() {
                     self.row_ap.add(inds[j], self.row_ep.array[i_row] * vals[j]);
                 }
@@ -901,11 +906,11 @@ impl HighsLpRelaxation {
         self.avg_solve_iters
     }
 
-    pub(super) fn get_row_len(&self, ms: MipView<'_>, local: &HighsCutPool, row: HighsInt) -> HighsInt {
+    pub(super) fn get_row_len(&self, ms: CutView<'_>, local: &HighsCutPool, row: HighsInt) -> HighsInt {
         self.get_row(ms, local, row).0.len() as HighsInt
     }
 
-    pub(super) fn get_max_abs_row_val(&self, ms: MipView<'_>, local: &HighsCutPool, row: HighsInt) -> f64 {
+    pub(super) fn get_max_abs_row_val(&self, ms: CutView<'_>, local: &HighsCutPool, row: HighsInt) -> f64 {
         self.lprows[row as usize].get_max_abs_val(ms, local)
     }
 
@@ -931,7 +936,7 @@ impl HighsLpRelaxation {
         }
     }
 
-    pub(super) fn slack_lower(&self, ms: MipView<'_>, local: &HighsCutPool, row: HighsInt, globaldom: &HighsDomain) -> f64 {
+    pub(super) fn slack_lower(&self, ms: CutView<'_>, local: &HighsCutPool, row: HighsInt, globaldom: &HighsDomain) -> f64 {
         let lprow = &self.lprows[row as usize];
         match lprow.origin {
             kCutPool => globaldom
@@ -954,7 +959,7 @@ impl HighsLpRelaxation {
         self.get_lp().row_upper_[row as usize]
     }
 
-    pub(super) fn col_lower(&self, ms: MipView<'_>, local: &HighsCutPool, col: HighsInt, globaldom: &HighsDomain) -> f64 {
+    pub(super) fn col_lower(&self, ms: CutView<'_>, local: &HighsCutPool, col: HighsInt, globaldom: &HighsDomain) -> f64 {
         let num_col = self.get_lp().num_col_;
         if col < num_col { self.get_lp().col_lower_[col as usize] } else { self.slack_lower(ms, local, col - num_col, globaldom) }
     }
@@ -964,7 +969,7 @@ impl HighsLpRelaxation {
         if col < num_col { self.get_lp().col_upper_[col as usize] } else { self.slack_upper(col - num_col, globaldom) }
     }
 
-    pub(super) fn is_col_integral(&self, ms: MipView<'_>, local: &HighsCutPool, col: HighsInt) -> bool {
+    pub(super) fn is_col_integral(&self, ms: CutView<'_>, local: &HighsCutPool, col: HighsInt) -> bool {
         let num_col = self.get_lp().num_col_;
         if col < num_col { ms.is_col_integral(col) } else { self.is_row_integral(ms, local, col - num_col) }
     }
@@ -1260,14 +1265,16 @@ impl HighsLpRelaxation {
     }
 
     pub fn notify_cut_pools_lp_copied(&mut self, ms: &HighsMipSolver, n: HighsInt) {
-        let nlprows = self.num_rows();
-        let modelrows = ms.num_row();
-        for i in modelrows..nlprows {
-            let row = &self.lprows[i as usize];
-            if row.origin == kCutPool {
-                ms.mipdata().cutpools[row.cutpoolindex as usize].increase_num_lps(row.index, n);
-            }
+        for (pool, cut) in self.copied_cuts(ms.num_row()) {
+            ms.mipdata().cutpools[pool].increase_num_lps(cut, n);
         }
+    }
+
+    pub(super) fn copied_cuts(&self, modelrows: HighsInt) -> impl Iterator<Item = (usize, HighsInt)> {
+        (modelrows..self.num_rows()).filter_map(|i| {
+            let row = &self.lprows[i as usize];
+            (row.origin == kCutPool).then_some((row.cutpoolindex as usize, row.index))
+        })
     }
 
     /// `removeObsoleteRows(notifyPool = true)`.
@@ -1297,6 +1304,10 @@ impl HighsLpRelaxation {
     }
 
     pub fn remove_worker_specific_rows(&mut self, ms: &HighsMipSolver) {
+        self.remove_worker_rows(ms, || ms.mipdata().search_inputs());
+    }
+
+    pub(super) fn remove_worker_rows<'a>(&mut self, ms: &HighsMipSolver, inputs: impl FnOnce() -> SearchInputs<'a>) {
         let nlprows = self.num_rows();
         let nummodelrows = ms.num_row();
         let mut deletemask: Vec<HighsInt> = Vec::new();
@@ -1315,12 +1326,12 @@ impl HighsLpRelaxation {
         }
 
         if ndelcuts > 0 {
-            let mut root_basis = ms.mipdata().firstrootbasis.clone();
+            let inputs = inputs();
+            let mut root_basis = inputs.firstrootbasis.clone();
             root_basis.row_status.resize(self.num_rows() as usize, HighsBasisStatus::kBasic);
             self.get_lp_solver_mut().set_basis(&root_basis, "");
+            self.remove_cuts_masked(MipView::Serial(ms, &inputs), ndelcuts, &mut deletemask);
         }
-
-        self.remove_cuts_masked(ms.into(), ndelcuts, &mut deletemask);
     }
 
     /// `removeCuts(ndelcuts, deletemask)`.
@@ -1535,7 +1546,8 @@ impl HighsLpRelaxation {
     }
     pub(super) fn resolve_worker_lp(&mut self, worker: &ActiveWorker<'_>, changes: Option<&mut HighsDomain>) -> LpResult<'_> {
         let domain = LpDomain::Local { changes, global: worker.global };
-        self.resolve_lp(worker.solver, worker.cutpool, domain, worker.get_upper_limit())
+        let inputs = worker.context.inputs();
+        self.resolve_lp(worker.context.view(&inputs), worker.cutpool, domain, worker.get_upper_limit())
     }
 
     /// `resolveLp(domain = nullptr)`.
@@ -2168,22 +2180,23 @@ fn only_a_fresh_serial_proof_publishes_a_clique() {
     model.a_matrix_.num_col_ = 2;
     model.a_matrix_.start_ = vec![0; 3];
     let solution = HighsSolution::default();
-    let mut solver = Box::new(HighsMipSolver::new(&mut callback, highs.get_options(), &model, &solution, false, 0));
+    let solver = HighsMipSolver::new(&mut callback, highs.get_options(), &model, &solution, false, 0);
     let mut data = HighsMipSolverData::new(&solver);
-    let mut lp = HighsLpRelaxation::new(solver.options());
-    let master = HighsMipSolverData::new(&solver);
-    solver.set_mipdata(Some(master));
-    let view = MipView::from(&*solver);
+    let worker = super::highs_mip_worker::HighsMipWorker::new(&solver, data.get_domain(), &data.progress, data.propagation());
+    data.workers.push(worker);
+    let (mut round, worker, _) = super::highs_separation::SeparationRound::serial(&solver, &mut data, false);
+    let (lp, mut active) = round.search(super::highs_separation::RoundSolver::Serial(&solver), worker);
+    let inputs = active.context.inputs();
+    let view = active.context.view(&inputs);
     lp.lpsolver.pass_model(model.clone());
     let (mut inds, mut vals, mut rhs) = (Vec::new(), Vec::new(), 0.0);
-    lp.hasdualproof = lp.compute_dual_proof(view, data.get_domain(), 1.0, &mut inds, &mut vals, &mut rhs);
+    lp.hasdualproof = lp.compute_dual_proof(view, active.global, 1.0, &mut inds, &mut vals, &mut rhs);
     (lp.dualproofinds, lp.dualproofvals, lp.dualproofrhs) = (inds, vals, rhs);
     assert!(lp.hasdualproof);
     assert!(lp.result(view, Status::kOptimal).proof.is_none());
-    lp.result(view, Status::kInfeasible).finish(data.get_domain_mut(), None);
-    assert_eq!(data.cliquetable.get_num_entries(), 0);
-    let (global, mut serial) = data.global_and_cliques();
-    lp.result(view, Status::kInfeasible).finish(global, Some(&mut serial));
+    lp.result(view, Status::kInfeasible).finish(active.global, None);
+    assert_eq!(active.mipdata().cliquetable.get_num_entries(), 0);
+    lp.result(view, Status::kInfeasible).finish_worker(&mut active);
+    assert_eq!(active.mipdata().cliquetable.get_num_entries(), 2);
     assert_eq!(data.cliquetable.get_num_entries(), 2);
-    assert_eq!(solver.mipdata().cliquetable.get_num_entries(), 0);
 }

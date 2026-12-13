@@ -13,7 +13,7 @@ use crate::lp_data::h_const::{kHighsInf, kHighsInvMacheps, kHighsTiny};
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
-use crate::mip::highs_mip_worker::MipView;
+use crate::mip::highs_separator::CutView;
 use crate::mip::highs_separator::SeparatorDomain;
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_c_double::{std_frexp, std_ldexp, HighsCDouble};
@@ -81,7 +81,7 @@ fn update_violation_and_norm(
 /// Helper class to compute single-row relaxations from the current LP
 /// relaxation by substituting bounds and aggregating rows
 pub struct HighsCutGeneration<'a> {
-    mipsolver: MipView<'a>,
+    mipsolver: CutView<'a>,
     lp_relaxation: &'a HighsLpRelaxation,
     cutpool: &'a mut HighsCutPool,
     randgen: HighsRandom,
@@ -115,13 +115,14 @@ pub struct HighsCutGeneration<'a> {
 }
 
 impl<'a> HighsCutGeneration<'a> {
-    pub(super) fn new(mipsolver: MipView<'a>, lp_relaxation: &'a HighsLpRelaxation, cutpool: &'a mut HighsCutPool) -> Self {
+    pub(super) fn new(mipsolver: impl Into<CutView<'a>>, lp_relaxation: &'a HighsLpRelaxation, cutpool: &'a mut HighsCutPool) -> Self {
+        let mipsolver = mipsolver.into();
         // random_seed + numLpIterations + numCuts is an int64_t, converted to
         // the unsigned seed
         let seed = (mipsolver.options().random_seed as i64
             + lp_relaxation.get_num_lp_iterations()
             + cutpool.get_num_cuts() as i64) as u32;
-        let progress = mipsolver.mipdata().progress;
+        let progress = mipsolver.progress();
         HighsCutGeneration {
             mipsolver,
             lp_relaxation,
@@ -239,7 +240,8 @@ impl<'a> HighsCutGeneration<'a> {
             });
         } else {
             // the current solution
-            let nodequeue = self.mipsolver.mipdata().nodequeue;
+            let CutView::Search(ms) = self.mipsolver else { unreachable!("only conflict cuts use node counts") };
+            let nodequeue = ms.mipdata().nodequeue;
             let complementation = &self.complementation;
 
             pdqsort_by(&mut self.cover[coversize..max_cover_size], |&i, &j| {
@@ -1459,7 +1461,7 @@ impl HighsCutGeneration<'_> {
         self.rowlen = self.inds.len() as HighsInt;
         self.rhs = cd(*rhs_);
 
-        mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
+        mipsolver.plan().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
         // apply cut postprocessing including scaling and removal of small
         // coefficients
         if !self.postprocess_cut(domain.global) {
@@ -1469,7 +1471,7 @@ impl HighsCutGeneration<'_> {
         self.vals.resize(self.rowlen as usize, 0.0);
         self.inds.resize(self.rowlen as usize, 0);
 
-        mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
+        mipsolver.plan().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
 
         self.add_cut_if_violated(domain, rhs_)
     }
@@ -1528,7 +1530,7 @@ impl HighsCutGeneration<'_> {
         self.rowlen = self.inds.len() as HighsInt;
         let rowlen = self.rowlen as usize;
 
-        mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *proofrhs);
+        mipsolver.plan().debug_solution.check_cut(&self.inds, &self.vals, *proofrhs);
 
         self.complementation.clear();
         self.complementation.resize(rowlen, false);
@@ -1618,7 +1620,7 @@ impl HighsCutGeneration<'_> {
         globaldom.tighten_coefficients(&mut self.inds, &mut self.vals, proofrhs);
 
         let cutindex = self.cutpool.insert_cut(
-            mipsolver.model(), mipsolver.mipdata().debug_solution, mipsolver.parallel_master_cuts(),
+            mipsolver.model(), mipsolver.plan().debug_solution, mipsolver.parallel_master_cuts(),
             &mut self.inds, &mut self.vals, *proofrhs, cutintegral, true, true,
         );
 
@@ -1671,7 +1673,7 @@ impl HighsCutGeneration<'_> {
         self.vals.resize(self.rowlen as usize, 0.0);
         self.inds.resize(self.rowlen as usize, 0);
 
-        mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
+        mipsolver.plan().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
         // apply cut postprocessing including scaling and removal of small
         // coefficients
         if !self.postprocess_cut(domain.global) {
@@ -1681,7 +1683,7 @@ impl HighsCutGeneration<'_> {
         self.vals.resize(self.rowlen as usize, 0.0);
         self.inds.resize(self.rowlen as usize, 0);
 
-        mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
+        mipsolver.plan().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
 
         self.add_cut_if_violated(domain, rhs_)
     }

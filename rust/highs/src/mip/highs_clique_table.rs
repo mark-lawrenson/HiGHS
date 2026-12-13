@@ -1671,7 +1671,7 @@ impl HighsCliqueTable {
 
     pub(super) fn separate_cliques(
         &mut self,
-        mipsolver: super::highs_mip_worker::MipView<'_>,
+        mipsolver: super::highs_separator::CutView<'_>,
         globaldom: &HighsDomain,
         sol: &[f64],
         cutpool: &mut HighsCutPool,
@@ -1694,17 +1694,17 @@ impl HighsCliqueTable {
 
     pub(super) fn find_clique_cuts(
         &self,
-        mipsolver: super::highs_mip_worker::MipView<'_>,
+        mipsolver: super::highs_separator::CutView<'_>,
         sol: &[f64],
         cutpool: &mut HighsCutPool,
         feastol: f64,
         randgen: &mut HighsRandom,
         queries: &mut i64,
     ) -> Vec<Vec<CliqueVar>> {
-        let md = mipsolver.mipdata();
+        let md = mipsolver.plan();
         let mut data = BronKerboschData::new(sol);
         data.feastol = feastol;
-        data.max_neighbourhood_queries = 1000000 + 100i64 * mipsolver.num_nonzero() as i64 + md.progress.total_lp_iterations * 1000;
+        data.max_neighbourhood_queries = 1000000 + 100i64 * mipsolver.model().a_matrix_.num_nz() as i64 + mipsolver.progress().total_lp_iterations * 1000;
         if self.num_neighbourhood_queries > data.max_neighbourhood_queries {
             return Vec::new();
         }

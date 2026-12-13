@@ -12,14 +12,14 @@ use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, LpCut
 use crate::mip::highs_machine_sched_separator::HighsMachineSchedSeparator;
 use crate::mip::highs_mip_solver::{HighsMipSolver, NodeBatch, NodeHeuristics};
 use crate::mip::highs_mip_solver_data::{CutCliques, HighsMipSolverData, MipProgress};
-use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker, MipView, ParallelSearch};
-use crate::mip::highs_mip_solver_data::search_inputs;
+use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker, MipView, ParallelSearch, WorkerContext};
+use crate::mip::highs_mip_solver_data::{SearchInputs, SearchPlan, search_inputs, search_plan};
 use crate::mip::mip_timer::kMipClockNodeSearchSeparation;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
 use crate::mip::highs_modk_separator::HighsModkSeparator;
 use crate::mip::highs_path_separator::HighsPathSeparator;
-use crate::mip::highs_separator::Separator;
+use crate::mip::highs_separator::{CutView, Separator};
 use crate::mip::highs_tableau_separator::HighsTableauSeparator;
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_int::HighsInt;
@@ -91,14 +91,17 @@ pub(crate) struct SeparationRound<'a> {
     redcost: Option<&'a mut HighsRedcostFixing>,
     integral_cols: &'a [HighsInt],
     lower_bound: f64,
-    serial: Option<SerialRound<'a>>,
+    pub(super) serial: Option<SerialRound<'a>>,
     feastol: f64,
     root_obj: f64,
     upper_limit: f64,
     global_limit: f64,
 }
 
-struct SerialRound<'a> {
+pub(super) struct SerialRound<'a> {
+    pub(super) plan: SearchPlan<'a>,
+    heuristic_lp_iterations: i64,
+    sb_lp_iterations: i64,
     entries_after_presolve: &'a HighsInt,
     progress: &'a mut MipProgress,
     others: &'a mut [Box<HighsMipWorker>],
@@ -106,9 +109,63 @@ struct SerialRound<'a> {
     root: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RoundSolver<'a> {
+    Serial(&'a HighsMipSolver),
+    Parallel(&'a ParallelSearch<'a>, &'a std::cell::RefCell<crate::lp_data::h_struct::HighsProfiling>),
+}
+
+impl<'a> RoundSolver<'a> {
+    pub(super) fn serial(self) -> &'a HighsMipSolver {
+        let Self::Serial(ms) = self else { unreachable!("serial operation in parallel separation") };
+        ms
+    }
+
+    fn cuts(self, serial: Option<&'a SerialRound<'_>>) -> CutView<'a> {
+        match self {
+            Self::Serial(ms) => {
+                let s = serial.unwrap();
+                CutView::Serial(ms, &s.plan, s.progress, s.heuristic_lp_iterations)
+            }
+            Self::Parallel(batch, profile) => CutView::Search(MipView::Parallel(batch, profile)),
+        }
+    }
+}
+
+// Borrow only the read fields, leaving the LP, pools and domains available
+// for the solve. Each view ends before the next write to the master state.
+macro_rules! round_view {
+    ($view:ident, $round:ident, $solver:ident) => {
+        let inputs;
+        let $view = match $solver {
+            RoundSolver::Serial(ms) => {
+                let s = $round.serial.as_ref().unwrap();
+                inputs = SearchInputs {
+                    plan: s.plan, progress: s.progress, nodequeue: $round.updates.as_ref().unwrap().nodequeue,
+                    cliquetable: &$round.cliques, implications: &$round.implications,
+                    heuristic_lp_iterations: s.heuristic_lp_iterations, sb_lp_iterations: s.sb_lp_iterations, parallel: false,
+                };
+                MipView::Serial(ms, &inputs)
+            }
+            RoundSolver::Parallel(batch, profile) => MipView::Parallel(batch, profile),
+        };
+    };
+}
+
 impl<'a> SeparationRound<'a> {
-    pub(super) fn search<'s>(&'s mut self, mipsolver: MipView<'s>, state: &'s mut HighsMipWorker) -> (&'s mut HighsLpRelaxation, ActiveWorker<'s>, Option<CutCliques<'s>>) {
+    pub(super) fn refresh_iterations(&mut self, heur: i64, sb: i64) {
+        if let Some(s) = &mut self.serial {
+            s.heuristic_lp_iterations = heur;
+            s.sb_lp_iterations = sb;
+        }
+    }
+
+    pub(super) fn search<'s>(&'s mut self, solver: RoundSolver<'s>, state: &'s mut HighsMipWorker) -> (&'s mut HighsLpRelaxation, ActiveWorker<'s>) {
+        let mut context = WorkerContext { solver, plan: None, cliques: None, heur_iters: 0, sb_iters: 0 };
         let cliques = self.serial.as_mut().map(|serial| {
+            context.plan = Some(serial.plan);
+            context.heur_iters = serial.heuristic_lp_iterations;
+            context.sb_iters = serial.sb_lp_iterations;
             let (SeparationInput::Serial(table), SeparationInput::Serial(implications)) =
                 (&mut self.cliques, &mut self.implications) else { unreachable!() };
             let updates = self.updates.as_mut().unwrap();
@@ -122,10 +179,11 @@ impl<'a> SeparationRound<'a> {
                 integral_cols: self.integral_cols, rows: self.lp.num_rows(), table, implications,
             }
         });
+        context.cliques = cliques;
         (self.lp, ActiveWorker {
-            solver: mipsolver, state, global: self.global, cutpool: self.cutpool,
+            context, state, global: self.global, cutpool: self.cutpool,
             conflicts: self.conflicts, pc: self.pc,
-        }, cliques)
+        })
     }
 
     pub(super) fn serial(solver: &'a HighsMipSolver, md: &'a mut HighsMipSolverData, root: bool)
@@ -133,6 +191,8 @@ impl<'a> SeparationRound<'a> {
         debug_assert!(!md.parallel_lock_active());
         debug_assert!(root || !md.has_multiple_workers());
         let budget = md.heuristic_budget();
+        let heuristic_lp_iterations = md.heuristic_lp_iterations;
+        let sb_lp_iterations = md.sb_lp_iterations;
         let (worker, others) = md.workers.split_first_mut().unwrap();
         let batch = NodeBatch {
             options: solver.options(), basis: &md.firstrootbasis, stop: &md.worker_lp_iterations_stop,
@@ -165,6 +225,7 @@ impl<'a> SeparationRound<'a> {
             upper_limit,
             global_limit: md.progress.upper_limit,
             serial: Some(SerialRound {
+                plan: search_plan!(md), heuristic_lp_iterations, sb_lp_iterations,
                 entries_after_presolve: &md.num_clique_entries_after_presolve, progress: &mut md.progress,
                 others, sepa_iters: &mut md.sepa_lp_iterations, root,
             }),
@@ -178,7 +239,6 @@ impl<'a> SeparationRound<'a> {
     ) -> impl Iterator<Item = (&'a mut HighsMipWorker, Self, NodeBatch<'a>, ParallelSearch<'a>)> {
         debug_assert!(md.parallel_lock_active());
         let allowed = md.more_heuristics_allowed(solver.submip);
-        let no_incumbent = md.progress.incumbent.is_empty();
         let state = &md.heuristics;
         let basis = &md.firstrootbasis;
         let stop = &md.worker_lp_iterations_stop;
@@ -223,31 +283,48 @@ impl<'a> SeparationRound<'a> {
                 };
                 let batch = NodeBatch {
                     options, basis, stop, lower_bound,
-                    heuristics: NodeHeuristics::Parallel { state, allowed, no_incumbent },
+                    heuristics: NodeHeuristics::Parallel { state, allowed },
                 };
                 (worker.as_mut(), round, batch, parallel)
             })
     }
 
-    fn resolve(&mut self, mipsolver: MipView<'_>, local: Option<&mut HighsDomain>, worker: &mut HighsMipWorker) -> Status {
-        let (lp, mut active, mut serial) = self.search(mipsolver, worker);
-        let result = match local {
-            Some(domain) => lp.resolve_worker_lp(&active, Some(domain)),
-            None => {
-                let upper_limit = serial.as_ref().expect("root separation is serial").progress.upper_limit;
-                lp.resolve_lp(mipsolver, active.cutpool, LpDomain::Root(active.global), upper_limit)
-            }
-        };
-        let status = result.finish_worker(&mut active, serial.as_mut());
-        if let Some(resources) = serial {
-            let limit = resources.updates.upper_limit;
-            self.updates.as_mut().unwrap().upper_limit = limit;
+    fn resolve(&mut self, solver: RoundSolver<'_>, local: Option<&mut HighsDomain>, worker: &mut HighsMipWorker) -> Status {
+        if let RoundSolver::Parallel(..) = solver {
+            let (lp, mut active) = self.search(solver, worker);
+            return lp.resolve_worker_lp(&active, local).finish_worker(&mut active);
         }
+        let rows = self.lp.num_rows();
+        let domain = match local {
+            Some(changes) => LpDomain::Local { changes: Some(changes), global: self.global },
+            None => LpDomain::Root(self.global),
+        };
+        round_view!(ms, self, solver);
+        let result = self.lp.resolve_lp(ms, self.cutpool, domain, ms.mipdata().progress.upper_limit);
+        let serial = self.serial.as_mut().unwrap();
+        let (SeparationInput::Serial(table), SeparationInput::Serial(implications)) =
+            (&mut self.cliques, &mut self.implications) else { unreachable!() };
+        let updates = self.updates.as_mut().unwrap();
+        let mut resources = CutCliques {
+            entries_after_presolve: serial.entries_after_presolve,
+            updates: CliqueUpdates {
+                parallel: false, upper_limit: serial.progress.upper_limit, debug_solution: updates.debug_solution,
+                nodequeue: updates.nodequeue, pruned_treeweight: updates.pruned_treeweight,
+            },
+            progress: serial.progress, others: serial.others, redcost: self.redcost.as_deref_mut().unwrap(),
+            integral_cols: self.integral_cols, rows, table, implications,
+        };
+        if let Some((sol, obj, source)) = &result.candidate {
+            resources.publish(solver.serial(), self.global, Some(worker), self.cutpool.get_num_cuts(),
+                self.conflicts.get_num_conflicts(), sol, *obj, *source, true, false);
+        }
+        let status = result.finish(self.global, Some(&mut resources));
+        updates.upper_limit = resources.updates.upper_limit;
         status
     }
 
     /// The C++ lambda `propagateAndResolve`.
-    fn propagate_and_resolve(&mut self, mipsolver: MipView<'_>, mut local: Option<&mut HighsDomain>, worker: &mut HighsMipWorker, status: &mut Status) -> HighsInt {
+    fn propagate_and_resolve(&mut self, solver: RoundSolver<'_>, mut local: Option<&mut HighsDomain>, worker: &mut HighsMipWorker, status: &mut Status) -> HighsInt {
         let global_infeasible = self.global.infeasible();
         let propdomain = local.as_deref_mut().unwrap_or(self.global);
         if propdomain.infeasible() || global_infeasible {
@@ -280,15 +357,17 @@ impl<'a> SeparationRound<'a> {
         let num_bound_chgs = propdomain.get_changed_cols().len() as HighsInt;
 
         while !local.as_deref().unwrap_or(self.global).get_changed_cols().is_empty() {
-            self.lp.set_objective_limit(mipsolver, self.upper_limit);
-            *status = self.resolve(mipsolver, local.as_deref_mut(), worker);
+            round_view!(ms, self, solver);
+            self.lp.set_objective_limit(ms, self.upper_limit);
+            *status = self.resolve(solver, local.as_deref_mut(), worker);
             if !HighsLpRelaxation::scaled_optimal(*status) {
                 return -1;
             }
 
             if self.serial.as_ref().is_some_and(|s| s.root) && let Some(fixing) = &mut self.redcost && HighsLpRelaxation::unscaled_dual_feasible(*status) {
                 let propdomain = local.as_deref_mut().unwrap_or(self.global);
-                fixing.add_root_redcost(mipsolver.serial(), self.cutpool, self.lp, propdomain, self.integral_cols, self.lower_bound, self.feastol);
+                round_view!(mipsolver, self, solver);
+                fixing.add_root_redcost_with_view(mipsolver, self.cutpool, self.lp, propdomain, self.integral_cols, self.lower_bound, self.feastol);
                 if self.upper_limit != kHighsInf {
                     let state = self.implications.state(self.global_limit, self.serial.is_none());
                     fixing.propagate_root_redcost(propdomain, state.with_cliques(&self.cliques), self.integral_cols, self.lower_bound);
@@ -300,7 +379,7 @@ impl<'a> SeparationRound<'a> {
     }
 
     pub(super) fn separation_round(
-        &mut self, mipsolver: MipView<'_>, state: &mut HighsSeparation, mut local: Option<&mut HighsDomain>,
+        &mut self, mipsolver: RoundSolver<'_>, state: &mut HighsSeparation, mut local: Option<&mut HighsDomain>,
         worker: &mut HighsMipWorker, status: &mut Status,
     ) -> HighsInt {
         let parallel = self.serial.is_none();
@@ -323,7 +402,8 @@ impl<'a> SeparationRound<'a> {
             true
         };
         if feasible {
-            self.implications.separate_implied_bounds(mipsolver, self.lp, self.cutpool, feastol, self.global);
+            round_view!(ms, self, mipsolver);
+            self.implications.separate_implied_bounds(ms, self.lp, self.cutpool, feastol, self.global);
         }
         if !parallel && let Some(mut profiling) = mipsolver.serial().profiling() {
             profiling.stop(state.impl_bound_clock);
@@ -341,10 +421,11 @@ impl<'a> SeparationRound<'a> {
             profiling.start(state.clique_clock, false);
         }
         let sol = &self.lp.get_lp_solver().get_solution().col_value;
+        let cuts = mipsolver.cuts(self.serial.as_ref());
         match &mut self.cliques {
-            SeparationInput::Serial(table) => table.separate_cliques(mipsolver, self.global, sol, self.cutpool, feastol),
+            SeparationInput::Serial(table) => table.separate_cliques(cuts, self.global, sol, self.cutpool, feastol),
             SeparationInput::Parallel(table) => {
-                table.find_clique_cuts(mipsolver, sol, self.cutpool, feastol, &mut worker.randgen, &mut worker.sepa_stats.num_neighbourhood_queries);
+                table.find_clique_cuts(cuts, sol, self.cutpool, feastol, &mut worker.randgen, &mut worker.sepa_stats.num_neighbourhood_queries);
             }
         }
         if !parallel && let Some(mut profiling) = mipsolver.serial().profiling() {
@@ -360,12 +441,18 @@ impl<'a> SeparationRound<'a> {
 
         let lp = &mut *self.lp;
         if let Some(domain) = local.as_deref_mut() {
-            lp.compute_basic_degenerate_duals(mipsolver, self.cutpool, feastol, Some(DualProofTargets {
+            round_view!(ms, self, mipsolver);
+            lp.compute_basic_degenerate_duals(ms, self.cutpool, feastol, Some(DualProofTargets {
                 local: domain, global: self.global, conflicts: self.conflicts, pseudocost: self.pc,
             }));
         }
 
-        let mut trans_lp = HighsTransformedLp::new(mipsolver, self.cutpool, lp, &mut self.implications, self.global, self.master_domain.as_deref_mut(), &self.cliques);
+        let cuts = mipsolver.cuts(self.serial.as_ref());
+        let queue = match mipsolver {
+            RoundSolver::Serial(_) => &*self.updates.as_ref().unwrap().nodequeue,
+            RoundSolver::Parallel(batch, _) => batch.inputs.nodequeue,
+        };
+        let mut trans_lp = HighsTransformedLp::new(cuts, queue, self.cutpool, lp, &mut self.implications, self.global, self.master_domain.as_deref_mut(), &self.cliques);
         if self.global.infeasible() {
             *status = Status::kInfeasible;
             return 0;
@@ -381,7 +468,7 @@ impl<'a> SeparationRound<'a> {
             _ => unreachable!("cliques and implications share the round's access mode"),
         };
         let mut domain = crate::mip::highs_separator::SeparatorDomain {
-            solver: mipsolver,
+            solver: cuts,
             global: self.global, global_pool: self.global_pool.as_deref(), serial,
         };
 
@@ -414,11 +501,12 @@ impl<'a> SeparationRound<'a> {
             *status = self.resolve(mipsolver, local.as_deref_mut(), worker);
             let lp = &mut *self.lp;
             let propdomain = local.unwrap_or(self.global);
+            round_view!(mipsolver, self, mipsolver);
             lp.perform_aging(mipsolver, Some(LpCutPools { local: self.cutpool, global: self.global_pool }));
 
             // only for the master domain.
             if self.serial.as_ref().is_some_and(|s| s.root) && let Some(fixing) = &mut self.redcost && HighsLpRelaxation::unscaled_dual_feasible(*status) {
-                fixing.add_root_redcost(mipsolver.serial(), self.cutpool, lp, propdomain, self.integral_cols, self.lower_bound, self.feastol);
+                fixing.add_root_redcost_with_view(mipsolver, self.cutpool, lp, propdomain, self.integral_cols, self.lower_bound, self.feastol);
                 if self.global_limit != kHighsInf {
                     let ctx = self.implications.state(self.global_limit, self.serial.is_none()).with_cliques(&self.cliques);
                     fixing.propagate_root_redcost(propdomain, ctx, self.integral_cols, self.lower_bound);
@@ -429,7 +517,7 @@ impl<'a> SeparationRound<'a> {
         ncuts
     }
 
-    pub(super) fn separate(&mut self, mipsolver: MipView<'_>, worker: &mut HighsMipWorker) {
+    pub(super) fn separate(&mut self, mipsolver: RoundSolver<'_>, worker: &mut HighsMipWorker) {
         if let Some(serial) = &self.serial {
             mipsolver.serial().profiling().unwrap().start(kMipClockNodeSearchSeparation, false);
             self.global_limit = serial.progress.upper_limit;
@@ -468,11 +556,74 @@ impl<'a> SeparationRound<'a> {
                 }
             }
         } else {
-            self.lp.perform_aging(mipsolver, Some(LpCutPools { local: self.cutpool, global: self.global_pool }));
+            round_view!(ms, self, mipsolver);
+            self.lp.perform_aging(ms, Some(LpCutPools { local: self.cutpool, global: self.global_pool }));
             self.cutpool.perform_aging();
         }
         if self.serial.is_some() {
             mipsolver.serial().profiling().unwrap().stop(kMipClockNodeSearchSeparation);
         }
+    }
+}
+
+#[test]
+fn separation_uses_the_live_round_without_installed_data() {
+    use crate::highs_api::highs::Highs;
+    use crate::lp_data::h_const::HighsVarType;
+    use crate::lp_data::h_struct::HighsSolution;
+    use crate::lp_data::highs_callback::HighsCallback;
+    use crate::lp_data::highs_lp::HighsLp;
+
+    crate::parallel::highs_parallel::initialize_scheduler(1);
+    let mut highs = Highs::new();
+    let mut callback = HighsCallback::new(&mut highs);
+    // The relaxation allows x = 1.5, but propagation must enforce x <= 1.
+    let mut model = HighsLp::default();
+    model.num_col_ = 1;
+    model.num_row_ = 1;
+    model.col_cost_ = vec![-1.0];
+    model.col_lower_ = vec![0.0];
+    model.col_upper_ = vec![2.0];
+    model.row_lower_ = vec![0.0];
+    model.row_upper_ = vec![3.0];
+    model.integrality_ = vec![HighsVarType::kInteger];
+    model.a_matrix_.start_ = vec![0, 1];
+    model.a_matrix_.index_ = vec![0];
+    model.a_matrix_.value_ = vec![2.0];
+    model.set_matrix_dimensions();
+    let solution = HighsSolution::default();
+    let mut solver = HighsMipSolver::new(&mut callback, highs.get_options(), &model, &solution, false, 0);
+    solver.set_profiling(crate::lp_data::h_struct::HighsProfiling::default().for_worker(false));
+    let mut data = HighsMipSolverData::new(&solver);
+    data.progress.feastol = 1e-6;
+    data.progress.epsilon = 1e-9;
+    data.integral_cols.push(0);
+    data.integer_cols.push(0);
+    data.uplocks.push(1);
+    data.downlocks.push(1);
+    data.rowintegral.push(1);
+    data.setup_propagation_rows(&model);
+    data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+    let worker = HighsMipWorker::new(&solver, data.get_domain(), &data.progress, data.propagation());
+    data.workers.push(worker);
+    let ms = RoundSolver::Serial(&solver);
+    for root in [false, true] {
+        let (mut round, worker, _) = SeparationRound::serial(&solver, &mut data, root);
+        round_view!(view, round, ms);
+        round.lp.load_model(view, round.global);
+        let mut status = round.resolve(ms, None, worker);
+        assert!(HighsLpRelaxation::scaled_optimal(status));
+        assert_eq!(round.lp.get_objective(), -1.5);
+        if root {
+            let mut state = HighsSeparation::new(&solver);
+            assert_eq!(round.separation_round(ms, &mut state, None, worker, &mut status), 1);
+            assert!(state.separators.iter().all(|s| s.get_num_calls() == 1));
+            assert_eq!(round.global.col_upper_[0], 1.0);
+        } else {
+            round.separate(ms, worker);
+            assert_eq!(worker.search().get_local_domain().col_upper_[0], 1.0);
+            assert_eq!(round.global.col_upper_[0], 2.0);
+        }
+        assert_eq!(round.lp.get_objective(), -1.0);
     }
 }

@@ -238,11 +238,27 @@ impl HighsRedcostFixing {
     pub fn add_root_redcost(
         &mut self, mipsolver: &HighsMipSolver, cuts: &HighsCutPool, lp: &mut HighsLpRelaxation, domain: &HighsDomain, integral_cols: &[HighsInt], lower_bound: f64, feastol: f64,
     ) {
+        if lp.get_lp_solver().has_invert() {
+            let inputs = mipsolver.mipdata().search_inputs();
+            lp.compute_basic_degenerate_duals(MipView::Serial(mipsolver, &inputs), cuts, feastol, None);
+        }
+        self.record_root_redcost(lp, domain, integral_cols, lower_bound, feastol);
+    }
+
+    pub(super) fn add_root_redcost_with_view(
+        &mut self, mipsolver: MipView<'_>, cuts: &HighsCutPool, lp: &mut HighsLpRelaxation, domain: &HighsDomain, integral_cols: &[HighsInt], lower_bound: f64, feastol: f64,
+    ) {
+        lp.compute_basic_degenerate_duals(mipsolver, cuts, feastol, None);
+        self.record_root_redcost(lp, domain, integral_cols, lower_bound, feastol);
+    }
+
+    fn record_root_redcost(
+        &mut self, lp: &HighsLpRelaxation, domain: &HighsDomain, integral_cols: &[HighsInt], lower_bound: f64, feastol: f64,
+    ) {
         let ncol = domain.col_lower_.len();
         self.lurking_col_lower.resize(ncol, DoubleMultimap::new());
         self.lurking_col_upper.resize(ncol, DoubleMultimap::new());
 
-        lp.compute_basic_degenerate_duals(mipsolver.into(), cuts, feastol, None);
         let lpredcost = &lp.get_solution().col_dual;
         let lpobjective = lp.get_objective();
 

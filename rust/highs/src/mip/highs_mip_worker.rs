@@ -13,11 +13,11 @@ use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::{HighsDomain, Propagation};
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress, SearchInputs};
+use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress, SearchInputs, SearchPlan};
 use crate::mip::highs_node_queue::OpenNode;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::mip::highs_search::HighsSearch;
-use crate::mip::highs_separation::HighsSeparation;
+use crate::mip::highs_separation::{HighsSeparation, RoundSolver};
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_random::HighsRandom;
 
@@ -81,66 +81,63 @@ pub(super) struct ParallelSearch<'a> {
 /// the job so a serial solver reference never has to cross a thread boundary.
 #[derive(Clone, Copy)]
 pub(super) enum MipView<'a> {
-    Serial(&'a HighsMipSolver),
+    Serial(&'a HighsMipSolver, &'a SearchInputs<'a>),
     Parallel(&'a ParallelSearch<'a>, &'a RefCell<HighsProfiling>),
-}
-
-impl<'a> From<&'a HighsMipSolver> for MipView<'a> {
-    fn from(solver: &'a HighsMipSolver) -> Self { Self::Serial(solver) }
 }
 
 impl<'a> MipView<'a> {
     pub fn serial(self) -> &'a HighsMipSolver {
-        let Self::Serial(solver) = self else { unreachable!("serial operation in a parallel job") };
-        solver
+        match self {
+            Self::Serial(s, _) => s,
+            Self::Parallel(..) => unreachable!("serial operation in a parallel job"),
+        }
     }
     pub fn parallel(self) -> bool { matches!(self, Self::Parallel(..)) }
     pub fn profiling(self) -> RefMut<'a, HighsProfiling> {
         match self {
-            Self::Serial(s) => s.profiling().expect("serial MIP profile"),
+            Self::Serial(s, _) => s.profiling().expect("serial MIP profile"),
             Self::Parallel(_, profile) => profile.borrow_mut(),
         }
     }
     pub fn mipdata(self) -> SearchInputs<'a> {
-        match self { Self::Serial(s) => s.mipdata().search_inputs(), Self::Parallel(p, _) => p.inputs }
+        match self {
+            Self::Serial(_, inputs) => *inputs,
+            Self::Parallel(p, _) => p.inputs,
+        }
     }
     pub fn master_domain(self, live: &'a HighsDomain) -> &'a HighsDomain {
-        match self { Self::Serial(_) => live, Self::Parallel(p, _) => p.domain }
+        match self { Self::Parallel(p, _) => p.domain, _ => live }
     }
     pub fn parallel_master_cuts(self) -> Option<&'a HighsCutPool> {
-        match self { Self::Serial(_) => None, Self::Parallel(p, _) => Some(p.cuts) }
+        match self { Self::Parallel(p, _) => Some(p.cuts), _ => None }
     }
     pub fn model(self) -> &'a HighsLp {
-        match self { Self::Serial(s) => s.model(), Self::Parallel(p, _) => p.model }
+        match self { Self::Parallel(p, _) => p.model, _ => self.serial().model() }
     }
     pub fn orig_model(self) -> &'a HighsLp {
-        match self { Self::Serial(s) => s.orig_model(), Self::Parallel(p, _) => p.original }
+        match self { Self::Parallel(p, _) => p.original, _ => self.serial().orig_model() }
     }
     pub fn options(self) -> &'a HighsOptions {
-        match self { Self::Serial(s) => s.options(), Self::Parallel(p, _) => p.options }
+        match self { Self::Parallel(p, _) => p.options, _ => self.serial().options() }
     }
     pub fn timer(self) -> &'a HighsTimer {
-        match self { Self::Serial(s) => &s.timer_, Self::Parallel(p, _) => p.timer }
+        match self { Self::Parallel(p, _) => p.timer, _ => &self.serial().timer_ }
     }
     pub fn submip(self) -> bool {
-        match self { Self::Serial(s) => s.submip, Self::Parallel(p, _) => p.submip }
+        match self { Self::Parallel(p, _) => p.submip, _ => self.serial().submip }
     }
     pub fn submip_level(self) -> HighsInt {
-        match self { Self::Serial(s) => s.submip_level, Self::Parallel(p, _) => p.submip_level }
+        match self { Self::Parallel(p, _) => p.submip_level, _ => self.serial().submip_level }
     }
     pub fn node_reduction_factor(self) -> HighsInt {
-        match self { Self::Serial(_) => 1, Self::Parallel(p, _) => (p.worker_count as HighsInt / 4).max(1) }
+        match self { Self::Parallel(p, _) => (p.worker_count as HighsInt / 4).max(1), _ => 1 }
     }
     pub fn terminator(self) -> &'a super::highs_mip_solver::HighsTerminator {
-        match self { Self::Serial(s) => &s.terminator_, Self::Parallel(p, _) => p.terminator }
+        match self { Self::Parallel(p, _) => p.terminator, _ => &self.serial().terminator_ }
     }
     pub fn terminator_terminated(self) -> bool {
-        let destination = match self { Self::Serial(s) => &s.termination_status_, Self::Parallel(p, _) => p.termination_status };
-        let status = self.terminator().termination_status();
-        if status != HighsModelStatus::kNotset {
-            destination.get_or_init(|| status);
-        }
-        destination.get().is_some()
+        let destination = match self { Self::Parallel(p, _) => p.termination_status, _ => &self.serial().termination_status_ };
+        self.terminator().check(destination)
     }
     pub fn num_col(self) -> HighsInt { self.model().num_col_ }
     pub fn num_row(self) -> HighsInt { self.model().num_row_ }
@@ -158,9 +155,59 @@ impl<'a> MipView<'a> {
     pub fn is_col_continuous(self, col: HighsInt) -> bool { self.variable_type(col) == HighsVarType::kContinuous }
 }
 
+/// Reborrow live serial state only for the duration of a read. Publication
+/// and proof extraction need exclusive access to those same fields.
+pub(super) struct WorkerContext<'a> {
+    pub solver: RoundSolver<'a>,
+    pub cliques: Option<CutCliques<'a>>,
+    pub plan: Option<SearchPlan<'a>>,
+    pub heur_iters: i64,
+    pub sb_iters: i64,
+}
+
+impl<'a> WorkerContext<'a> {
+    pub fn serial(&self) -> &'a HighsMipSolver {
+        let RoundSolver::Serial(ms) = self.solver else { unreachable!("serial operation in parallel search") };
+        ms
+    }
+
+    pub fn parallel(&self) -> bool { matches!(self.solver, RoundSolver::Parallel(..)) }
+
+    pub fn plan(&self) -> SearchPlan<'a> {
+        match self.solver {
+            RoundSolver::Serial(_) => self.plan.expect("serial search plan"),
+            RoundSolver::Parallel(batch, _) => batch.inputs.plan,
+        }
+    }
+
+    pub fn model(&self) -> &'a HighsLp {
+        match self.solver {
+            RoundSolver::Serial(ms) => ms.model(),
+            RoundSolver::Parallel(batch, _) => batch.model,
+        }
+    }
+
+    pub fn inputs(&self) -> SearchInputs<'_> {
+        if let RoundSolver::Parallel(batch, _) = self.solver { return batch.inputs; }
+        let c = self.cliques.as_ref().expect("serial search state");
+        SearchInputs {
+            plan: self.plan(), progress: c.progress, nodequeue: c.updates.nodequeue,
+            cliquetable: c.table, implications: c.implications, heuristic_lp_iterations: self.heur_iters,
+            sb_lp_iterations: self.sb_iters, parallel: false,
+        }
+    }
+
+    pub fn view<'s>(&'s self, inputs: &'s SearchInputs<'s>) -> MipView<'s> {
+        match self.solver {
+            RoundSolver::Serial(ms) => MipView::Serial(ms, inputs),
+            RoundSolver::Parallel(batch, profile) => MipView::Parallel(batch, profile),
+        }
+    }
+}
+
 /// Borrow the global slots for serial work or one private set for a parallel job.
 pub struct ActiveWorker<'a> {
-    pub(super) solver: MipView<'a>,
+    pub(super) context: WorkerContext<'a>,
     pub state: &'a mut HighsMipWorker,
     pub global: &'a mut HighsDomain,
     pub cutpool: &'a mut HighsCutPool,
@@ -169,37 +216,37 @@ pub struct ActiveWorker<'a> {
 }
 
 impl<'a> ActiveWorker<'a> {
-    pub(super) fn try_solution(&mut self, serial: Option<&mut CutCliques<'_>>, sol: &[f64], source: i32) -> bool {
-        let Some(obj) = self.mipdata().feasible_objective(self.solver, sol) else { return false };
-        self.publish(serial, sol, obj, source, true)
+    pub(super) fn try_solution(&mut self, sol: &[f64], source: i32) -> bool {
+        let inputs = self.context.inputs();
+        let Some(obj) = inputs.feasible_objective(self.context.view(&inputs), sol) else { return false };
+        self.publish(sol, obj, source, true)
     }
 
-    pub(super) fn publish(&mut self, serial: Option<&mut CutCliques<'_>>, sol: &[f64], obj: f64, source: i32, display: bool) -> bool {
-        if let Some(serial) = serial {
-            serial.publish(self.solver.serial(), self.global, Some(self.state), self.cutpool.get_num_cuts(), self.conflicts.get_num_conflicts(),
-                sol, obj, source, display, false)
-        } else {
-            self.state.add_incumbent(self.solver, self.mipdata().progress, sol, obj, source)
+    pub(super) fn publish(&mut self, sol: &[f64], obj: f64, source: i32, display: bool) -> bool {
+        match self.context.solver {
+            RoundSolver::Serial(ms) => self.context.cliques.as_mut().unwrap().publish(ms, self.global, Some(self.state),
+                self.cutpool.get_num_cuts(), self.conflicts.get_num_conflicts(), sol, obj, source, display, false),
+            RoundSolver::Parallel(batch, profile) => self.state.add_incumbent(MipView::Parallel(batch, profile), batch.inputs.progress, sol, obj, source),
         }
     }
 
-    pub(super) fn mipdata(&self) -> SearchInputs<'a> {
-        self.solver.mipdata()
+    pub(super) fn mipdata(&self) -> SearchInputs<'_> {
+        self.context.inputs()
     }
 
     pub(super) fn locked_pools(&self) -> Option<(&'a HighsCutPool, &'a HighsConflictPool)> {
-        match self.solver {
-            MipView::Parallel(batch, _) => Some((batch.cuts, batch.conflicts)),
-            MipView::Serial(_) => None,
+        match self.context.solver {
+            RoundSolver::Parallel(batch, _) => Some((batch.cuts, batch.conflicts)),
+            RoundSolver::Serial(_) => None,
         }
     }
 
     pub(super) fn get_upper_limit(&self) -> f64 {
-        if self.solver.parallel() { self.state.upper_limit } else { self.mipdata().progress.upper_limit }
+        if self.context.parallel() { self.state.upper_limit } else { self.mipdata().progress.upper_limit }
     }
 
     pub(super) fn get_optimality_limit(&self) -> f64 {
-        if self.solver.parallel() { self.state.optimality_limit } else { self.mipdata().progress.optimality_limit }
+        if self.context.parallel() { self.state.optimality_limit } else { self.mipdata().progress.optimality_limit }
     }
 
     pub(super) fn with_search<R>(&mut self, run: impl FnOnce(&mut HighsSearch, &mut Self) -> R) -> R {

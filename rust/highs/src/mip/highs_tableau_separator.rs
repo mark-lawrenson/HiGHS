@@ -87,8 +87,8 @@ impl Separator for HighsTableauSeparator {
         if cutpool.get_num_available_cuts() > mip.options().mip_pool_soft_limit {
             return;
         }
-        let mipdata = mip.mipdata();
-        let feastol = mipdata.progress.feastol;
+        let mipdata = mip.plan();
+        let feastol = mip.progress().feastol;
 
         let num_row = lp_relaxation.num_rows();
         let num_col = lp_relaxation.num_cols();
@@ -133,7 +133,7 @@ impl Separator for HighsTableauSeparator {
         }
         let mut max_tries: i64 = 5000
             + self.get_num_calls() as i64 * 50
-            + (mipdata.progress.total_lp_iterations - mipdata.heuristic_lp_iterations) / 10;
+            + (mip.progress().total_lp_iterations - mip.heuristic_lp_iterations()) / 10;
         if self.num_tries >= max_tries {
             return;
         }
@@ -273,7 +273,7 @@ impl Separator for HighsTableauSeparator {
                 }
             }
 
-            mip.mipdata().debug_solution.check_row_aggregation(
+            mip.plan().debug_solution.check_row_aggregation(
                 lp_relaxation.get_lp_solver().get_lp(),
                 &base_row_inds,
                 &base_row_vals,

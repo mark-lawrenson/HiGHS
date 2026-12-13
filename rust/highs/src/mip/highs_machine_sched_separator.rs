@@ -54,7 +54,7 @@ impl HighsMachineSchedSeparator {
         domain: &mut SeparatorDomain<'_, '_>,
     ) -> bool {
         let mipsolver = domain.solver;
-        let mipdata = mipsolver.mipdata();
+        let mipdata = mipsolver.plan();
         let mut largest_degree: HighsInt = 0;
         let mut largest_degree_col: HighsInt = -1;
         let mut num_rows: HighsInt = 0;
@@ -372,7 +372,7 @@ impl Separator for HighsMachineSchedSeparator {
 
         // Load the cuts
         let lp_solution = &lp_relaxation.get_solution().col_value;
-        let feastol = mip.mipdata().progress.feastol;
+        let feastol = mip.progress().feastol;
         for i in 0..inds.len() {
             let mut viol = -rhss[i];
             for j in 0..inds[i].len() {

@@ -1,4 +1,6 @@
 //! Port of the C++ in `mip`: see rust/PORTING.md.
+#![forbid(unsafe_code)]
+
 pub mod feasibilityjump;
 pub mod highs_clique_table;
 pub mod highs_conflict_pool;

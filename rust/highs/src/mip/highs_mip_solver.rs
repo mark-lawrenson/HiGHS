@@ -8,7 +8,7 @@ use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::h_struct::HighsSolution;
 use crate::mip::highs_clique_table::{CliqueUpdates, HighsCliqueTable};
 use crate::mip::highs_implications::HighsImplications;
-use crate::mip::highs_mip_solver_data::{CutCliques, HeuristicBudget, HighsMipSolverData};
+use crate::mip::highs_mip_solver_data::{HeuristicBudget, HighsMipSolverData};
 use crate::mip::highs_pseudocost::HighsPseudocostInitialization;
 use crate::parallel::highs_parallel::{self, TaskGroup};
 use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
@@ -35,9 +35,9 @@ use crate::mip::highs_domain::{HighsDomain, Reason};
 use crate::mip::highs_domain_change::HighsBoundType;
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Status as LpStatus};
 use crate::mip::highs_mip_solver_data::kSolutionSourceNone;
-use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker, MipView};
+use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker};
 use crate::mip::highs_primal_heuristics::HighsPrimalHeuristics;
-use crate::mip::highs_separation::SeparationRound;
+use crate::mip::highs_separation::{RoundSolver, SeparationRound};
 use crate::mip::highs_search::{HighsSearch, NodeResult};
 use crate::mip::mip_timer::*;
 use crate::util::highs_c_double::std_ldexp;
@@ -74,6 +74,14 @@ impl HighsTerminator {
     }
     pub fn termination_status(&self) -> HighsModelStatus {
         self.record.iter().find_map(OnceLock::get).copied().unwrap_or(HighsModelStatus::kNotset)
+    }
+
+    pub(super) fn check(&self, destination: &OnceLock<HighsModelStatus>) -> bool {
+        let status = self.termination_status();
+        if status != HighsModelStatus::kNotset {
+            destination.get_or_init(|| status);
+        }
+        destination.get().is_some()
     }
     pub fn report(&self, log_options: &HighsLogOptions) {
         highs_log_user(log_options, HighsLogType::kInfo, "\nTerminator:        ");
@@ -215,9 +223,8 @@ pub struct HighsMipSolver {
     pub max_submip_level: HighsInt,
     pub(super) pscostinit: Option<HighsPseudocostInitialization>,
 
-    /// Null or the sole owner of a box installed by `set_mipdata`.
-    /// Only `take_mipdata` converts it back to a box.
-    mipdata_: *mut HighsMipSolverData,
+    /// Standalone presolve or a completed solve. Search owns its data locally.
+    mipdata: Option<Box<HighsMipSolverData>>,
 
     pub(super) termination_status_: OnceLock<HighsModelStatus>,
     pub terminator_: HighsTerminator,
@@ -258,7 +265,7 @@ impl HighsMipSolver {
             submip_level,
             max_submip_level: 0,
             pscostinit: None,
-            mipdata_: std::ptr::null_mut(),
+            mipdata: None,
             termination_status_: OnceLock::new(),
             terminator_: HighsTerminator::default(),
             timer_,
@@ -333,9 +340,7 @@ impl HighsMipSolver {
 
     #[inline]
     pub fn mipdata(&self) -> &HighsMipSolverData {
-        assert!(!self.mipdata_.is_null(), "mipdata_ is set");
-        // SAFETY: see the field.
-        unsafe { &*self.mipdata_ }
+        self.mipdata.as_deref().expect("initialized MIP data")
     }
 
     #[inline]
@@ -344,20 +349,11 @@ impl HighsMipSolver {
     }
 
     pub(crate) fn model_and_data_mut(&mut self) -> (&mut HighsLp, &mut HighsMipSolverData) {
-        assert!(!self.mipdata_.is_null(), "mipdata_ is set");
-        // SAFETY: the solver owns the data allocation separately from its LP.
-        (&mut self.model, unsafe { &mut *self.mipdata_ })
-    }
-
-    fn take_mipdata(&mut self) -> Option<Box<HighsMipSolverData>> {
-        let old = std::mem::replace(&mut self.mipdata_, std::ptr::null_mut());
-        // SAFETY: clearing the private slot transfers sole ownership back to the box.
-        (!old.is_null()).then(|| unsafe { Box::from_raw(old) })
+        (&mut self.model, self.mipdata.as_deref_mut().expect("initialized MIP data"))
     }
 
     pub fn set_mipdata(&mut self, mipdata: Option<Box<HighsMipSolverData>>) {
-        drop(self.take_mipdata());
-        self.mipdata_ = mipdata.map_or(std::ptr::null_mut(), Box::into_raw);
+        self.mipdata = mipdata;
     }
 
     pub fn run(&mut self) {
@@ -370,7 +366,7 @@ impl HighsMipSolver {
         cliques: Option<&HighsCliqueTable>,
         implications: Option<&HighsImplications>,
     ) {
-        let this: *mut HighsMipSolver = self;
+        self.mipdata = None;
         self.modelstatus_.set(HighsModelStatus::kNotset);
         self.max_submip_level = std::cmp::max(self.submip_level, self.max_submip_level);
         // Start the timer local to HighsMipSolver - independent of the
@@ -388,18 +384,17 @@ impl HighsMipSolver {
         self.profiling().unwrap().start(kPresolveTime, false);
         self.profiling().unwrap().start(kMipClockInit, false);
         data.init_with_tables(self, cliques, implications);
-        self.set_mipdata(Some(data));
         self.profiling().unwrap().stop(kMipClockInit);
         self.profiling().unwrap().start(kMipClockRunPresolve, false);
-        self.presolve_initialized_model(self.options().presolve_reduction_limit);
-        // The active search still shares data with serial solver views. Cleanup
-        // takes ownership only on paths that return immediately afterwards.
-        let md = self.mipdata_;
-        macro_rules! md {
-            () => {{ unsafe { &mut *md } }};
-        }
+        self.presolve_with_data(Some(&mut data), self.options().presolve_reduction_limit);
         self.profiling().unwrap().stop(kMipClockRunPresolve);
         self.profiling().unwrap().stop(kPresolveTime);
+        self.search(&mut data, basis);
+        self.cleanup_solve(&mut data);
+        self.mipdata = Some(data);
+    }
+
+    fn search(&mut self, md: &mut HighsMipSolverData, basis: Option<&HighsBasis>) {
         let options = &self.options;
         let log = &options.log_options;
         if self.profiling().unwrap().mip_ && !self.submip {
@@ -411,7 +406,7 @@ impl HighsMipSolver {
         }
         if self.modelstatus_.get() == HighsModelStatus::kNotset {
             // Time limit has been reached (in presolve)
-            let ps = md!().presolve_status;
+            let ps = md.presolve_status;
             if ps == HighsPresolveStatus::kTimeout {
                 self.modelstatus_.set(HighsModelStatus::kTimeLimit);
             } else if ps == HighsPresolveStatus::kOutOfMemory
@@ -444,9 +439,9 @@ impl HighsMipSolver {
             if self.modelstatus_.get() == HighsModelStatus::kOptimal {
                 // Model has been reduced to empty in presolve, so optimality
                 // has been deduced
-                md!().progress.lower_bound = 0.0;
-                md!().progress.upper_bound = 0.0;
-                let mut solution_objective = md!().progress.transform_new_integer_feasible_solution(self, &[], true);
+                md.progress.lower_bound = 0.0;
+                md.progress.upper_bound = 0.0;
+                let mut solution_objective = md.progress.transform_new_integer_feasible_solution(self, &[], true);
                 if solution_objective == kHighsInf {
                     // Solution is not feasible (due to an error in presolve)
                     // so don't return a model status of
@@ -459,9 +454,8 @@ impl HighsMipSolver {
                     solution_objective = -kHighsInf;
                 }
                 // Pass solution_objective as new_upper_limit
-                md!().progress.save_report_mip_solution(self, solution_objective);
+                md.progress.save_report_mip_solution(self, solution_objective);
             }
-            self.cleanup_solve();
             return;
         }
 
@@ -474,7 +468,7 @@ impl HighsMipSolver {
             );
         }
         self.profiling().unwrap().start(kMipClockRunSetup, false);
-        md!().run_setup(self, basis);
+        md.run_setup(self, basis);
         self.profiling().unwrap().stop(kMipClockRunSetup);
         if self.profiling().unwrap().mip_ && !self.submip {
             highs_log_user(
@@ -483,15 +477,13 @@ impl HighsMipSolver {
                 &format!("MIP-Timing: {:>11} - completed setup\n", c_format_g(self.timer_.read(0), 2)),
             );
         }
-        if md!().get_domain().infeasible() {
-            self.cleanup_solve();
+        if md.get_domain().infeasible() {
             return;
         }
         // Initialise master worker.
         {
-            let d = md!();
-            let worker = HighsMipWorker::new(self, d.get_domain(), &d.progress, d.propagation());
-            d.workers.push(worker);
+            let worker = HighsMipWorker::new(self, md.get_domain(), &md.progress, md.propagation());
+            md.workers.push(worker);
         }
 
         'restart: loop {
@@ -500,18 +492,17 @@ impl HighsMipSolver {
                 let log = &options.log_options;
                 // Check limits have not been reached before evaluating root
                 // node
-                if md!().check_limits(self, 0) {
-                    self.cleanup_solve();
+                if md.check_limits(self, 0) {
                     return;
                 }
                 // Possibly query existence of an external solution
                 if !self.submip {
-                    md!().query_external_solution(self, kExternalMipSolutionQueryOriginAfterSetup);
+                    md.query_external_solution(self, kExternalMipSolutionQueryOriginAfterSetup);
                 }
 
                 // Apply the trivial heuristics
                 self.profiling().unwrap().start(kMipClockTrivialHeuristics, false);
-                let returned_model_status = md!().trivial_heuristics(self);
+                let returned_model_status = md.trivial_heuristics(self);
                 self.profiling().unwrap().stop(kMipClockTrivialHeuristics);
                 if self.modelstatus_.get() == HighsModelStatus::kNotset
                     && returned_model_status == HighsModelStatus::kInfeasible
@@ -519,13 +510,12 @@ impl HighsMipSolver {
                     // trivialHeuristics can spot trivial infeasibility, so
                     // act on it
                     self.modelstatus_.set(returned_model_status);
-                    self.cleanup_solve();
                     return;
                 }
                 // Apply the feasibility jump heuristic (if enabled)
                 if options.mip_heuristic_run_feasibility_jump {
                     self.profiling().unwrap().start(kMipClockFeasibilityJump, false);
-                    let returned_model_status = md!().feasibility_jump(self);
+                    let returned_model_status = md.feasibility_jump(self);
                     self.profiling().unwrap().stop(kMipClockFeasibilityJump);
                     if self.modelstatus_.get() == HighsModelStatus::kNotset
                         && returned_model_status == HighsModelStatus::kInfeasible
@@ -533,7 +523,6 @@ impl HighsMipSolver {
                         // feasibilityJump can spot trivial infeasibility, so
                         // act on it
                         self.modelstatus_.set(returned_model_status);
-                        self.cleanup_solve();
                         return;
                     }
                 }
@@ -549,11 +538,10 @@ impl HighsMipSolver {
                     );
                 }
                 self.profiling().unwrap().start(kMipClockEvaluateRootNode, false);
-                md!().evaluate_root_node(self);
+                md.evaluate_root_node(self);
                 self.profiling().unwrap().stop(kMipClockEvaluateRootNode);
                 if self.terminate() {
                     self.modelstatus_.set(self.termination_status());
-                    self.cleanup_solve();
                     return;
                 }
                 if self.profiling().unwrap().mip_ && !self.submip {
@@ -570,18 +558,17 @@ impl HighsMipSolver {
                 // root separation
                 self.profiling().unwrap().start(kMipClockPerformAging0, false);
                 for _ in 0..5 {
-                    md!().get_cut_pool_mut().perform_aging();
+                    md.get_cut_pool_mut().perform_aging();
                 }
                 self.profiling().unwrap().stop(kMipClockPerformAging0);
             }
-            if md!().nodequeue.empty() || md!().check_limits(self, 0) {
-                self.cleanup_solve();
+            if md.nodequeue.empty() || md.check_limits(self, 0) {
                 return;
             }
 
-            let best = md!().nodequeue.get_best_lower_bound();
-            md!().progress.update_lower_bound(self, best, true, true);
-            md!().print_display_line(self, kSolutionSourceNone);
+            let best = md.nodequeue.get_best_lower_bound();
+            md.progress.update_lower_bound(self, best, true, true);
+            md.print_display_line(self, kSolutionSourceNone);
 
             let max_num_workers = self.get_max_num_workers();
             let mut st = RunState {
@@ -593,26 +580,24 @@ impl HighsMipSolver {
                 last_lb_leave: 0,
                 num_queue_leaves: 0,
                 num_huge_tree_estim: 0,
-                num_nodes_last_check: md!().progress.num_nodes,
-                next_check: md!().progress.num_nodes,
+                num_nodes_last_check: md.progress.num_nodes,
+                next_check: md.progress.num_nodes,
                 treeweight_last_check: 0.0,
-                upper_lim_last_check: md!().progress.upper_limit,
-                lower_bound_last_check: md!().progress.lower_bound,
+                upper_lim_last_check: md.progress.upper_limit,
+                lower_bound_last_check: md.progress.lower_bound,
             };
 
             {
-                let data = md!();
-                let ctx = data.implications.state(data.progress.upper_limit, data.parallel_lock_active()).with_cliques(&data.cliquetable);
-                let mw = &mut data.workers[0];
-                mw.reset_search(self.submip, &data.domains[0], ctx);
+                let ctx = md.implications.state(md.progress.upper_limit, md.parallel_lock_active()).with_cliques(&md.cliquetable);
+                let mw = &mut md.workers[0];
+                mw.reset_search(self.submip, &md.domains[0], ctx);
                 mw.reset_sepa(self);
-                mw.upper_bound = data.progress.upper_bound;
-                mw.upper_limit = data.progress.upper_limit;
-                mw.optimality_limit = data.progress.optimality_limit;
+                mw.upper_bound = md.progress.upper_bound;
+                mw.upper_limit = md.progress.upper_limit;
+                mw.optimality_limit = md.progress.optimality_limit;
             }
-            RunState::destroy_old_workers(md!());
-            let data = md!();
-            data.debug_solution.register_domain(data.workers[0].search().get_local_domain());
+            RunState::destroy_old_workers(md);
+            md.debug_solution.register_domain(md.workers[0].search().get_local_domain());
 
             self.profiling().unwrap().start(kMipClockSearch, false);
 
@@ -624,29 +609,29 @@ impl HighsMipSolver {
             let mut stall_nodes_per_worker: Vec<HighsInt> = vec![0; self.get_max_num_workers() as usize];
             let mut root_node = true; // Don't separate the root node again
             let mut node_lim: HighsInt = if max_num_workers > 1 { 1 } else { st.max_nodes_per_worker_lim }; // ramp-up
-            while !md!().nodequeue.empty() {
+            while !md.nodequeue.empty() {
                 // Possibly query existence of an external solution
                 if !self.submip {
-                    md!().query_external_solution(self, kExternalMipSolutionQueryOriginBeforeDive);
+                    md.query_external_solution(self, kExternalMipSolutionQueryOriginBeforeDive);
                 }
 
                 // Update global pseudo-cost with worker information
-                RunState::sync_global_pseudo_cost(md!());
+                RunState::sync_global_pseudo_cost(md);
 
                 // Get new candidate worker search indices
-                st.get_search_indices_with_no_nodes(md!(), &mut search_indices, &mut worker_restart_votes);
+                st.get_search_indices_with_no_nodes(md, &mut search_indices, &mut worker_restart_votes);
 
                 // Only update worker's pseudo-costs that have been assigned
                 // a node
-                RunState::reset_worker_pseudo_costs(self.options(), md!(), search_indices.len());
+                RunState::reset_worker_pseudo_costs(self.options(), md, search_indices.len());
 
                 // Assign nodes to workers
                 let mut limit_reached;
                 if root_node {
-                    let node = md!().nodequeue.pop_best_bound_node();
-                    md!().workers[0].prepared_nodes.push(node);
+                    let node = md.nodequeue.pop_best_bound_node();
+                    md.workers[0].prepared_nodes.push(node);
                 } else {
-                    st.prepare_nodes(md!(), &search_indices);
+                    st.prepare_nodes(md, &search_indices);
                 }
 
                 if node_lim != st.max_nodes_per_worker_lim {
@@ -659,10 +644,10 @@ impl HighsMipSolver {
                 }
 
                 // Process nodes (separation / heuristics / dives)
-                let avgiter = md!().get_lp().get_avg_solve_iters();
+                let avgiter = md.get_lp().get_avg_solve_iters();
                 st.process_nodes(
                     self,
-                    md!(),
+                    md,
                     search_indices.len(),
                     &mut worker_restart_votes,
                     &mut stall_nodes_per_worker,
@@ -676,11 +661,11 @@ impl HighsMipSolver {
 
                 // Check if one worker sent an early global termination signal
                 let early_termination_lp_iterations =
-                    md!().worker_lp_iterations_stop.load(std::sync::atomic::Ordering::Relaxed);
+                    md.worker_lp_iterations_stop.load(std::sync::atomic::Ordering::Relaxed);
                 let mut early_terminated_worker: HighsInt = -1;
                 if early_termination_lp_iterations != i64::MAX {
                     for &i in &search_indices {
-                        let w = &md!().workers[i as usize];
+                        let w = &md.workers[i as usize];
                         if w.early_termination && w.search().lpiterations == early_termination_lp_iterations {
                             early_terminated_worker = i;
                             break;
@@ -688,9 +673,9 @@ impl HighsMipSolver {
                     }
                     debug_assert!(early_terminated_worker != -1);
                     if early_terminated_worker == -1 {
-                        md!().worker_lp_iterations_stop.store(i64::MAX, std::sync::atomic::Ordering::Relaxed);
+                        md.worker_lp_iterations_stop.store(i64::MAX, std::sync::atomic::Ordering::Relaxed);
                         for &i in &search_indices {
-                            md!().workers[i as usize].early_termination = false;
+                            md.workers[i as usize].early_termination = false;
                         }
                     } else {
                         // Clear all buffered solve information from workers
@@ -699,7 +684,7 @@ impl HighsMipSolver {
                             if i == early_terminated_worker {
                                 continue;
                             }
-                            let worker = &mut *md!().workers[i as usize];
+                            let worker = &mut *md.workers[i as usize];
                             worker.processed_nodes.clear();
                             worker.search_mut().reset_statistics();
                             worker.reset_heur_stats();
@@ -715,17 +700,16 @@ impl HighsMipSolver {
                 // worker queues
                 let mut infeasible = false;
                 for &i in &search_indices {
-                    let data = md!();
-                    let slot = i as usize + usize::from(data.has_multiple_workers());
-                    let worker = &mut data.workers[i as usize];
-                    if data.domains[slot].infeasible() {
+                    let slot = i as usize + usize::from(md.has_multiple_workers());
+                    let worker = &mut md.workers[i as usize];
+                    if md.domains[slot].infeasible() {
                         infeasible = true;
                     }
                     self.profiling().unwrap().start(kMipClockOpenNodesToQueue0, false);
                     debug_assert!(!worker.search().has_node());
                     let processed = std::mem::take(&mut worker.processed_nodes);
                     for (node, count) in processed {
-                        let tmp_tree_weight = data.nodequeue.emplace_node(
+                        let tmp_tree_weight = md.nodequeue.emplace_node(
                             node.domchgstack,
                             node.branchings,
                             node.lower_bound,
@@ -738,32 +722,32 @@ impl HighsMipSolver {
                     }
                     self.profiling().unwrap().stop(kMipClockOpenNodesToQueue0);
                     let search = worker.search_mut().take_statistics();
-                    *data.cliquetable.get_num_neighbourhood_queries() += *worker.get_num_neighbourhood_queries();
-                    data.sepa_lp_iterations += *worker.get_sepa_lp_iterations();
-                    data.progress.total_lp_iterations += *worker.get_sepa_lp_iterations();
+                    *md.cliquetable.get_num_neighbourhood_queries() += *worker.get_num_neighbourhood_queries();
+                    md.sepa_lp_iterations += *worker.get_sepa_lp_iterations();
+                    md.progress.total_lp_iterations += *worker.get_sepa_lp_iterations();
                     worker.reset_sepa_stats();
-                    search.merge(&mut data.progress, &mut data.pruned_treeweight, &mut data.heuristic_lp_iterations, &mut data.sb_lp_iterations);
-                    super::highs_primal_heuristics::HighsPrimalHeuristics::merge_statistics(self, data, i as usize);
+                    search.merge(&mut md.progress, &mut md.pruned_treeweight, &mut md.heuristic_lp_iterations, &mut md.sb_lp_iterations);
+                    super::highs_primal_heuristics::HighsPrimalHeuristics::merge_statistics(self, md, i as usize);
                 }
 
                 if infeasible {
-                    md!().nodequeue.clear();
-                    md!().pruned_treeweight = HighsCDouble::from(1.0);
-                    let ub = md!().progress.upper_bound;
-                    md!().progress.update_lower_bound(self, min_f(kHighsInf, ub), true, true);
+                    md.nodequeue.clear();
+                    md.pruned_treeweight = HighsCDouble::from(1.0);
+                    let ub = md.progress.upper_bound;
+                    md.progress.update_lower_bound(self, min_f(kHighsInf, ub), true, true);
                     break;
                 }
 
-                RunState::sync_solutions(self, md!());
+                RunState::sync_solutions(self, md);
 
                 if early_terminated_worker == -1 {
-                    let v = min_f(md!().progress.upper_bound, md!().nodequeue.get_best_lower_bound());
-                    md!().progress.update_lower_bound(self, v, true, true);
+                    let v = min_f(md.progress.upper_bound, md.nodequeue.get_best_lower_bound());
+                    md.progress.update_lower_bound(self, v, true, true);
                 }
 
-                limit_reached = md!().check_limits(self, 0);
+                limit_reached = md.check_limits(self, 0);
                 if limit_reached || early_terminated_worker != -1 {
-                    md!().print_display_line(self, kSolutionSourceNone);
+                    md.print_display_line(self, kSolutionSourceNone);
                     break;
                 }
 
@@ -786,86 +770,83 @@ impl HighsMipSolver {
                     break;
                 }
 
-                debug_assert!(!md!().workers.iter().any(|w| w.search().has_node()));
+                debug_assert!(!md.workers.iter().any(|w| w.search().has_node()));
 
                 // Sync global information
                 self.profiling().unwrap().start(kMipClockDomainPropagate, false);
-                RunState::sync_pools(self.model(), md!(), &search_indices);
-                RunState::sync_global_domain(md!(), &search_indices);
-                md!().propagate_global();
+                RunState::sync_pools(self.model(), md, &search_indices);
+                RunState::sync_global_domain(md, &search_indices);
+                md.propagate_global();
                 self.profiling().unwrap().stop(kMipClockDomainPropagate);
 
                 self.profiling().unwrap().start(kMipClockPruneInfeasibleNodes, false);
                 {
-                    let d = md!();
-                    let ctx = d.implications.state(d.progress.upper_limit, d.parallel_lock_active()).with_cliques(&d.cliquetable);
-                    let feastol = d.progress.feastol;
-                    let pruned = d.nodequeue.prune_infeasible_nodes(ctx, &mut d.domains[0], feastol);
-                    d.pruned_treeweight += pruned;
+                    let ctx = md.implications.state(md.progress.upper_limit, md.parallel_lock_active()).with_cliques(&md.cliquetable);
+                    let feastol = md.progress.feastol;
+                    let pruned = md.nodequeue.prune_infeasible_nodes(ctx, &mut md.domains[0], feastol);
+                    md.pruned_treeweight += pruned;
                 }
                 self.profiling().unwrap().stop(kMipClockPruneInfeasibleNodes);
 
-                if md!().get_domain().infeasible() {
-                    md!().nodequeue.clear();
-                    md!().pruned_treeweight = HighsCDouble::from(1.0);
-                    let ub = md!().progress.upper_bound;
-                    md!().progress.update_lower_bound(self, min_f(kHighsInf, ub), true, true);
-                    md!().print_display_line(self, kSolutionSourceNone);
+                if md.get_domain().infeasible() {
+                    md.nodequeue.clear();
+                    md.pruned_treeweight = HighsCDouble::from(1.0);
+                    let ub = md.progress.upper_bound;
+                    md.progress.update_lower_bound(self, min_f(kHighsInf, ub), true, true);
+                    md.print_display_line(self, kSolutionSourceNone);
                     break;
                 }
 
-                let v = min_f(md!().progress.upper_bound, md!().nodequeue.get_best_lower_bound());
-                md!().progress.update_lower_bound(self, v, true, true);
-                md!().print_display_line(self, kSolutionSourceNone);
+                let v = min_f(md.progress.upper_bound, md.nodequeue.get_best_lower_bound());
+                md.progress.update_lower_bound(self, v, true, true);
+                md.print_display_line(self, kSolutionSourceNone);
 
-                if md!().nodequeue.empty() {
+                if md.nodequeue.empty() {
                     break;
                 }
 
                 // Reset global domain and sync worker's global domains.
                 let spawn_more_workers =
-                    st.num_workers < max_num_workers && md!().nodequeue.num_nodes() > st.num_workers as i64;
-                let reset_workers = md!().has_multiple_workers();
-                st.reset_global_domain(self, md!(), spawn_more_workers, reset_workers);
+                    st.num_workers < max_num_workers && md.nodequeue.num_nodes() > st.num_workers as i64;
+                let reset_workers = md.has_multiple_workers();
+                st.reset_global_domain(self, md, spawn_more_workers, reset_workers);
 
-                for domain in &md!().domains[usize::from(reset_workers)..] {
+                for domain in &md.domains[usize::from(reset_workers)..] {
                     if domain.infeasible() {
                         infeasible = true;
                         break;
                     }
                 }
                 if infeasible {
-                    md!().nodequeue.clear();
-                    md!().pruned_treeweight = HighsCDouble::from(1.0);
-                    let ub = md!().progress.upper_bound;
-                    md!().progress.update_lower_bound(self, min_f(kHighsInf, ub), true, true);
-                    md!().print_display_line(self, kSolutionSourceNone);
+                    md.nodequeue.clear();
+                    md.pruned_treeweight = HighsCDouble::from(1.0);
+                    let ub = md.progress.upper_bound;
+                    md.progress.update_lower_bound(self, min_f(kHighsInf, ub), true, true);
+                    md.print_display_line(self, kSolutionSourceNone);
                     break;
                 }
 
-                if node_lim == st.max_nodes_per_worker_lim && st.check_worker_restart_votes(self, md!(), &worker_restart_votes) {
+                if node_lim == st.max_nodes_per_worker_lim && st.check_worker_restart_votes(self, md, &worker_restart_votes) {
                     highs_log_user(&self.options.log_options, HighsLogType::kInfo, "\nRestarting search from the root node\n");
-                    md!().perform_restart(self);
+                    md.perform_restart(self);
                     self.profiling().unwrap().stop(kMipClockSearch);
                     continue 'restart;
                 }
 
                 if spawn_more_workers {
                     let new_max_num_workers =
-                        std::cmp::min(md!().nodequeue.num_nodes() as HighsInt, max_num_workers);
-                    md!().get_pseudo_cost_mut().remove_changed();
+                        std::cmp::min(md.nodequeue.num_nodes() as HighsInt, max_num_workers);
+                    md.get_pseudo_cost_mut().remove_changed();
                     if st.num_workers == 1 {
-                        RunState::construct_additional_worker_data(self, md!());
+                        RunState::construct_additional_worker_data(self, md);
                     }
-                    RunState::create_new_workers(self, md!(), new_max_num_workers - st.num_workers);
+                    RunState::create_new_workers(self, md, new_max_num_workers - st.num_workers);
                     st.num_workers = new_max_num_workers;
                 }
             }
-            RunState::sync_solutions(self, md!());
+            RunState::sync_solutions(self, md);
             self.profiling().unwrap().stop(kMipClockSearch);
 
-            drop(st);
-            self.cleanup_solve();
             return;
         }
     }
@@ -933,8 +914,7 @@ impl HighsMipSolver {
         self.original_solution.get_mut().unwrap().objective = kHighsInf;
     }
 
-    fn cleanup_solve(&mut self) {
-        let mut mipdata = self.take_mipdata().expect("initialized MIP solve");
+    fn cleanup_solve(&mut self, mipdata: &mut HighsMipSolverData) {
         for worker in &mipdata.workers {
             debug_assert!(worker.solutions_.is_empty());
         }
@@ -1044,13 +1024,12 @@ impl HighsMipSolver {
             } else {
                 "-"
             };
-            self.solving_report(&mipdata, solutionstatus);
+            self.solving_report(mipdata, solutionstatus);
         }
 
         debug_assert!(self.modelstatus_.get() != HighsModelStatus::kNotset);
 
         self.improving_solution_file_ = None;
-        self.set_mipdata(Some(mipdata));
     }
 
     fn solving_report(&self, mipdata: &HighsMipSolverData, solutionstatus: &str) {
@@ -1387,7 +1366,7 @@ impl HighsMipSolver {
     }
 
     pub fn terminator_terminated(&self) -> bool {
-        MipView::Serial(self).terminator_terminated()
+        self.terminator_.check(&self.termination_status_)
     }
 
     pub fn termination_status(&self) -> HighsModelStatus {
@@ -1572,12 +1551,6 @@ fn worker_pseudo_costs_merge_each_observation_once() {
     HighsTaskExecutor::shutdown(true);
 }
 
-impl Drop for HighsMipSolver {
-    fn drop(&mut self) {
-        self.set_mipdata(None);
-    }
-}
-
 /// Maximum node processing budget for each worker in a batch during parallel
 const kMaxNodesPerWorker: HighsInt = 100;
 
@@ -1601,7 +1574,7 @@ pub(super) struct NodeBatch<'a> {
 /// Serial dives can publish a new incumbent and merge iterations immediately.
 pub(super) enum NodeHeuristics<'a> {
     Serial { state: &'a mut HighsPrimalHeuristics, budget: HeuristicBudget, heur_iters: &'a mut i64, sb_iters: &'a mut i64 },
-    Parallel { state: &'a HighsPrimalHeuristics, allowed: bool, no_incumbent: bool },
+    Parallel { state: &'a HighsPrimalHeuristics, allowed: bool },
 }
 
 /// Search counters live until the next restart.
@@ -1638,8 +1611,9 @@ impl RunState {
         }
         let options = ms.options();
         // Remove all cuts from non-global pool for copied LP
-        md.lps.push(Box::new(HighsLpRelaxation::clone_from_other(md.get_lp())));
-        md.lps.last_mut().unwrap().remove_worker_specific_rows(ms);
+        let mut copy = Box::new(HighsLpRelaxation::clone_from_other(md.get_lp()));
+        copy.remove_worker_rows(ms, || md.search_inputs());
+        md.lps.push(copy);
         for i in 0..num_new_workers {
             if i != 0 {
                 let copy = HighsLpRelaxation::clone_from_other(md.lps.last().unwrap());
@@ -1665,8 +1639,9 @@ impl RunState {
             dom.add_conflict_pool(cf);
             md.pseudocosts.push(new_pseudocost(ms, &md.progress.post_solve_stack));
             let mut worker = HighsMipWorker::new(ms, md.domains.last().unwrap(), &md.progress, md.propagation());
-            let lp = md.lps.last_mut().unwrap().as_mut();
-            lp.notify_cut_pools_lp_copied(ms, 1);
+            for (pool, cut) in md.lps.last().unwrap().copied_cuts(ms.num_row()) {
+                md.cutpools[pool].increase_num_lps(cut, 1);
+            }
             worker.randgen.initialise(options.random_seed as u32 + md.workers.len() as u32);
             md.debug_solution.register_domain(worker.search().get_local_domain());
             md.workers.push(worker);
@@ -1969,16 +1944,15 @@ impl RunState {
 }
 
 impl NodeBatch<'_> {
-    fn evaluate_node(&self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>) {
-        let ms = worker.solver;
-        if cliques.is_some() {
-            ms.serial().profiling().unwrap().start(kMipClockEvaluateNode1, false);
+    fn evaluate_node(&self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation) {
+        if let RoundSolver::Serial(ms) = worker.context.solver {
+            ms.profiling().unwrap().start(kMipClockEvaluateNode1, false);
         }
-        if worker.with_search(|search, worker| search.evaluate_node(ms, worker, lp, cliques)) == NodeResult::kSubOptimal {
+        if worker.with_search(|search, worker| search.evaluate_node(worker, lp)) == NodeResult::kSubOptimal {
             worker.with_search(HighsSearch::stash_current_node);
         }
-        if cliques.is_some() {
-            ms.serial().profiling().unwrap().stop(kMipClockEvaluateNode1);
+        if let RoundSolver::Serial(ms) = worker.context.solver {
+            ms.profiling().unwrap().stop(kMipClockEvaluateNode1);
         }
     }
 
@@ -1993,12 +1967,12 @@ impl NodeBatch<'_> {
         debug_assert!(!*infeasible);
         let serial = matches!(self.heuristics, NodeHeuristics::Serial { .. });
         if serial {
-            worker.solver.serial().profiling().unwrap().start(kMipClockNodePrunedLoop, false);
+            worker.context.serial().profiling().unwrap().start(kMipClockNodePrunedLoop, false);
         }
         let mut pruned = false;
         if worker.state.search().current_node_pruned() {
             worker.with_search(|search, worker| search.backtrack(worker, lp, true));
-            worker.global.propagate(worker.mipdata().propagation());
+            worker.global.propagate(worker.context.inputs().propagation());
             pruned = true;
             *worker.state.search_mut().get_local_nodes() += 1;
             *worker.state.search_mut().get_local_leaves() += 1;
@@ -2008,19 +1982,19 @@ impl NodeBatch<'_> {
             }
         }
         if serial {
-            worker.solver.serial().profiling().unwrap().stop(kMipClockNodePrunedLoop);
+            worker.context.serial().profiling().unwrap().stop(kMipClockNodePrunedLoop);
         }
         pruned
     }
 
-    fn separate_and_store_basis(&self, solver: MipView<'_>, node: &mut SeparationRound<'_>, worker: &mut HighsMipWorker, infeasible: &mut bool) {
+    fn separate_and_store_basis(&self, solver: RoundSolver<'_>, node: &mut SeparationRound<'_>, worker: &mut HighsMipWorker, infeasible: &mut bool) {
         if self.options.mip_allow_cut_separation_at_nodes {
             node.separate(solver, worker);
         } else {
             node.search(solver, worker).1.cutpool.perform_aging();
         }
 
-        let (lp, mut active, _) = node.search(solver, worker);
+        let (lp, mut active) = node.search(solver, worker);
         let worker = &mut active;
         if worker.global.infeasible() {
             worker.state.search_mut().cutoff_node();
@@ -2050,11 +2024,11 @@ impl NodeBatch<'_> {
     fn backtrack_plunge(&self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation) -> bool {
         let serial = matches!(self.heuristics, NodeHeuristics::Serial { .. });
         if serial {
-            worker.solver.serial().profiling().unwrap().start(kMipClockBacktrackPlunge, false);
+            worker.context.serial().profiling().unwrap().start(kMipClockBacktrackPlunge, false);
         }
         let backtrack_plunge = worker.with_search(|search, worker| search.backtrack_plunge(worker, lp));
         if serial {
-            worker.solver.serial().profiling().unwrap().stop(kMipClockBacktrackPlunge);
+            worker.context.serial().profiling().unwrap().stop(kMipClockBacktrackPlunge);
         }
 
         if !backtrack_plunge {
@@ -2069,15 +2043,15 @@ impl NodeBatch<'_> {
         false
     }
 
-    fn run_heuristics(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>, infeasible: &mut bool) -> bool {
+    fn run_heuristics(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, infeasible: &mut bool) -> bool {
         let options = self.options;
-        let ms = worker.solver;
-        let pla = cliques.is_none();
+        let ms = worker.context.solver;
+        let pla = worker.context.parallel();
         let prof = || ms.serial().profiling().unwrap();
         if !pla {
             prof().start(kMipClockDiveEvaluateNode, false);
         }
-        let evaluate_node_result = worker.with_search(|search, worker| search.evaluate_node(ms, worker, lp, cliques));
+        let evaluate_node_result = worker.with_search(|search, worker| search.evaluate_node(worker, lp));
         if !pla {
             prof().stop(kMipClockDiveEvaluateNode);
         }
@@ -2094,34 +2068,33 @@ impl NodeBatch<'_> {
         // Parallel dives use the worker's RNG and accumulate observations
         // locally. Only serial dives update the master column order and RNG.
         let mut local;
-        let (heuristics, empty) = match &mut self.heuristics {
-            NodeHeuristics::Parallel { state, no_incumbent, .. } => {
+        let heuristics = match &mut self.heuristics {
+            NodeHeuristics::Parallel { state, .. } => {
                 local = (**state).clone();
-                (&mut local, *no_incumbent)
+                &mut local
             }
-            NodeHeuristics::Serial { state, .. } => (&mut **state, false),
+            NodeHeuristics::Serial { state, .. } => &mut **state,
         };
-        let no_incumbent = |serial: &Option<CutCliques<'_>>| serial.as_ref().map_or(empty, |c| c.progress.incumbent.is_empty());
         if !pla {
             prof().start(kMipClockDivePrimalHeuristics, false);
         }
-        if no_incumbent(cliques) {
+        if worker.mipdata().progress.incumbent.is_empty() {
             if !pla {
                 prof().start(kMipClockDiveRandomizedRounding, false);
             }
             let sol = lp.get_lp_solver().get_solution().col_value.clone();
-            heuristics.randomized_rounding(worker, cliques.as_mut(), &sol);
+            heuristics.randomized_rounding(worker, &sol);
             if !pla {
                 prof().stop(kMipClockDiveRandomizedRounding);
             }
         }
-        if no_incumbent(cliques) {
+        if worker.mipdata().progress.incumbent.is_empty() {
             if options.mip_heuristic_run_rens {
                 if !pla {
                     prof().start(kMipClockDiveRens, false);
                 }
                 let sol = lp.get_lp_solver().get_solution().col_value.clone();
-                heuristics.RENS(worker, lp, cliques, &sol);
+                heuristics.RENS(worker, lp, &sol);
                 if !pla {
                     prof().stop(kMipClockDiveRens);
                 }
@@ -2131,7 +2104,7 @@ impl NodeBatch<'_> {
                 prof().start(kMipClockDiveRins, false);
             }
             let sol = lp.get_lp_solver().get_solution().col_value.clone();
-            heuristics.RINS(worker, lp, cliques, &sol);
+            heuristics.RINS(worker, lp, &sol);
             if !pla {
                 prof().stop(kMipClockDiveRins);
             }
@@ -2147,17 +2120,17 @@ impl NodeBatch<'_> {
         false
     }
 
-    fn dive(&self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>, node_lim: HighsInt) -> bool {
-        let ms = worker.solver;
+    fn dive(&self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, node_lim: HighsInt) -> bool {
+        let ms = worker.context.solver;
         let dive_node_lim =
             if node_lim == kHighsIInf { i64::MAX } else { worker.state.search().nnodes + node_lim as i64 };
         if !worker.state.search().current_node_pruned() {
-            if cliques.is_some() {
-                ms.serial().profiling().unwrap().start(kMipClockTheDive, false);
+            if let RoundSolver::Serial(ms) = ms {
+                ms.profiling().unwrap().start(kMipClockTheDive, false);
             }
-            let search_dive_result = worker.with_search(|search, worker| search.dive(ms, worker, lp, cliques, dive_node_lim));
-            if cliques.is_some() {
-                ms.serial().profiling().unwrap().stop(kMipClockTheDive);
+            let search_dive_result = worker.with_search(|search, worker| search.dive(worker, lp, dive_node_lim));
+            if let RoundSolver::Serial(ms) = ms {
+                ms.profiling().unwrap().stop(kMipClockTheDive);
             }
             if search_dive_result == NodeResult::kSubOptimal {
                 return true;
@@ -2170,7 +2143,7 @@ impl NodeBatch<'_> {
     #[allow(unused_assignments)]
     fn process_worker_nodes(
         &mut self,
-        solver: MipView<'_>,
+        solver: RoundSolver<'_>,
         round: &mut SeparationRound<'_>,
         worker: &mut HighsMipWorker,
         skip_separation: bool,
@@ -2188,14 +2161,17 @@ impl NodeBatch<'_> {
             let mut nodes_explored: i64 = 0;
             let mut last_local_node_count = worker.search().nnodes;
             let node = std::mem::take(&mut worker.prepared_nodes[worker.prep_node_idx]);
-            let (lp, mut active, mut cliques) = round.search(solver, worker);
+            if let NodeHeuristics::Serial { heur_iters, sb_iters, .. } = &self.heuristics {
+                round.refresh_iterations(**heur_iters, **sb_iters);
+            }
+            let (lp, mut active) = round.search(solver, worker);
             active.with_search(|search, worker| search.install_node(worker, node));
             active.state.prep_node_idx += 1;
             if active.state.search().get_current_estimate() >= active.state.upper_limit {
                 stalls += 1;
             }
             if !skip_separation {
-                self.evaluate_node(&mut active, lp, &mut cliques);
+                self.evaluate_node(&mut active, lp);
                 self.assign_early_termination(&mut active);
                 if self.prune_node(&mut active, lp, &mut stop) {
                     total_nodes_explored += 1;
@@ -2211,15 +2187,13 @@ impl NodeBatch<'_> {
                     stop = true;
                     break;
                 }
-                if let Some(mut c) = cliques {
-                    c.display(&active, lp);
-                }
+                active.display(lp);
                 self.separate_and_store_basis(solver, round, worker, &mut stop);
                 if stop {
                     break;
                 }
             }
-            let (lp, mut active, mut cliques) = round.search(solver, worker);
+            let (lp, mut active) = round.search(solver, worker);
             let worker = &mut active;
             worker.conflicts.perform_aging(false);
             lp.set_iteration_limit(iterlimit);
@@ -2230,12 +2204,12 @@ impl NodeBatch<'_> {
                     && match &self.heuristics {
                         NodeHeuristics::Parallel { allowed, .. } => *allowed,
                         NodeHeuristics::Serial { budget, heur_iters, sb_iters, .. } => {
-                            let c = cliques.as_ref().expect("serial search has live progress");
-                            budget.allows(solver.submip(), c.progress, *c.updates.pruned_treeweight, **heur_iters, **sb_iters)
+                            let c = worker.context.cliques.as_ref().expect("serial search has live progress");
+                            budget.allows(solver.serial().submip, c.progress, *c.updates.pruned_treeweight, **heur_iters, **sb_iters)
                         }
                     }
                 {
-                    if self.run_heuristics(worker, lp, &mut cliques, &mut stop) {
+                    if self.run_heuristics(worker, lp, &mut stop) {
                         break;
                     }
                     if stop {
@@ -2247,7 +2221,7 @@ impl NodeBatch<'_> {
                     stop = true;
                     break;
                 }
-                if self.dive(worker, lp, &mut cliques, node_lim) {
+                if self.dive(worker, lp, node_lim) {
                     break;
                 }
                 let local_nodes = worker.state.search().nnodes;
@@ -2266,9 +2240,11 @@ impl NodeBatch<'_> {
                 }
                 if let NodeHeuristics::Serial { heur_iters, sb_iters, .. } = &mut self.heuristics {
                     let stats = worker.state.search_mut().take_statistics();
-                    let c = cliques.as_mut().unwrap();
+                    let c = worker.context.cliques.as_mut().unwrap();
                     stats.merge(c.progress, c.updates.pruned_treeweight, heur_iters, sb_iters);
-                    c.display(worker, lp);
+                    worker.context.heur_iters = **heur_iters;
+                    worker.context.sb_iters = **sb_iters;
+                    worker.display(lp);
                     last_local_node_count = 0;
                 }
             }
@@ -2284,7 +2260,7 @@ impl NodeBatch<'_> {
             }
         }
         if worker.search().has_node() {
-            let (lp, mut active, _) = round.search(solver, worker);
+            let (lp, mut active) = round.search(solver, worker);
             active.with_search(|search, worker| search.stash_open_nodes(worker, lp));
         }
         let count_tree_weight = worker.search().count_tree_weight;
@@ -2298,10 +2274,11 @@ impl NodeBatch<'_> {
     }
 }
 
-impl CutCliques<'_> {
-    fn display(&mut self, worker: &ActiveWorker<'_>, lp: &HighsLpRelaxation) {
-        self.progress.print_display_line(worker.solver.serial(), self.updates.nodequeue, *self.updates.pruned_treeweight,
-            lp.num_rows(), worker.cutpool.get_num_cuts(), worker.conflicts.get_num_conflicts(), kSolutionSourceNone);
+impl ActiveWorker<'_> {
+    fn display(&mut self, lp: &HighsLpRelaxation) {
+        let Some(c) = &mut self.context.cliques else { return };
+        c.progress.print_display_line(self.context.solver.serial(), c.updates.nodequeue, *c.updates.pruned_treeweight,
+            lp.num_rows(), self.cutpool.get_num_cuts(), self.conflicts.get_num_conflicts(), kSolutionSourceNone);
     }
 }
 
@@ -2342,7 +2319,7 @@ impl RunState {
         if !md.has_multiple_workers() {
             debug_assert_eq!(active, 1);
             let (mut round, worker, mut batch) = SeparationRound::serial(ms, md, false);
-            stall_nodes[0] += batch.process_worker_nodes(ms.into(), &mut round, worker, skip_separation, node_lim, plunge_limit, iterlimit, full_batch);
+            stall_nodes[0] += batch.process_worker_nodes(RoundSolver::Serial(ms), &mut round, worker, skip_separation, node_lim, plunge_limit, iterlimit, full_batch);
             restarts[0] = self.worker_vote(ms, md, &md.workers[0], node_lim);
             return;
         }
@@ -2354,7 +2331,7 @@ impl RunState {
         // worker and one result slot until the group joins.
         let jobs = SeparationRound::parallel_workers(ms, md, active).zip(&mut results)
             .map(|((worker, mut round, mut batch, inputs), (profile, result))| move || {
-                let stalls = batch.process_worker_nodes(MipView::Parallel(&inputs, profile), &mut round, worker, skip_separation, node_lim, plunge_limit, iterlimit, full_batch);
+                let stalls = batch.process_worker_nodes(RoundSolver::Parallel(&inputs, profile), &mut round, worker, skip_separation, node_lim, plunge_limit, iterlimit, full_batch);
                 *result = Some((stalls, highs_parallel::thread_num() as usize));
             });
         if active > 1 && !ms.options().mip_search_simulate_concurrency {

@@ -13,7 +13,7 @@ use crate::mip::highs_domain::{ConflictInputs, HighsDomain, ImplicationState, Pr
 use crate::mip::highs_implications::HighsImplications;
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, LpDomain, Status as LpStatus};
 use crate::mip::highs_mip_solver::{HighsMipSolver, MipViolation, OriginalSolution};
-use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker};
+use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker, MipView, WorkerContext};
 use crate::mip::highs_node_queue::HighsNodeQueue;
 use crate::mip::highs_objective_function::HighsObjectiveFunction;
 use crate::mip::highs_primal_heuristics::HighsPrimalHeuristics;
@@ -22,7 +22,7 @@ use crate::lp_data::h_const::{kCallbackMipImprovingSolution, kCallbackMipLogging
 use crate::lp_data::h_struct::HighsObjectiveSolution;
 use crate::lp_data::h_const::kCallbackMipInterrupt;
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
-use crate::mip::highs_separation::{HighsSeparation, SeparationRound};
+use crate::mip::highs_separation::{HighsSeparation, RoundSolver, SeparationRound};
 use crate::parallel::highs_parallel::TaskGroup;
 use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
 use crate::presolve::highs_symmetry::{HighsSymmetries, HighsSymmetryDetection, StabilizerOrbits};
@@ -200,9 +200,7 @@ pub struct HighsMipSolverData {
 
 /// A node search may read the master plan, but never another worker's state.
 #[derive(Clone, Copy)]
-pub(super) struct SearchInputs<'a> {
-    pub progress: &'a MipProgress,
-    pub nodequeue: &'a HighsNodeQueue,
+pub(super) struct SearchPlan<'a> {
     pub symmetries: &'a HighsSymmetries,
     pub global_orbits: &'a Option<Arc<StabilizerOrbits>>,
     pub detect_symmetries: bool,
@@ -213,12 +211,8 @@ pub(super) struct SearchInputs<'a> {
     pub analytic_center: &'a [f64],
     pub avgrootlpiters: &'a f64,
     pub num_restarts: HighsInt,
-    pub heuristic_lp_iterations: i64,
-    pub sb_lp_iterations: i64,
     pub worker_lp_iterations_stop: &'a AtomicI64,
     pub unbounded_node_found: &'a AtomicBool,
-    pub cliquetable: &'a HighsCliqueTable,
-    pub implications: &'a HighsImplications,
     pub ar_start_: &'a [HighsInt],
     pub ar_index_: &'a [HighsInt],
     pub ar_value_: &'a [f64],
@@ -231,23 +225,38 @@ pub(super) struct SearchInputs<'a> {
     pub num_clique_entries_after_presolve: HighsInt,
     pub firstrootbasis: &'a HighsBasis,
     pub firstrootlpiters: i64,
+}
+
+/// Reborrow the changing parts of a serial search between updates.
+#[derive(Clone, Copy)]
+pub(super) struct SearchInputs<'a> {
+    pub plan: SearchPlan<'a>,
+    pub progress: &'a MipProgress,
+    pub nodequeue: &'a HighsNodeQueue,
+    pub cliquetable: &'a HighsCliqueTable,
+    pub implications: &'a HighsImplications,
+    pub heuristic_lp_iterations: i64,
+    pub sb_lp_iterations: i64,
     pub parallel: bool,
+}
+
+impl<'a> std::ops::Deref for SearchInputs<'a> {
+    type Target = SearchPlan<'a>;
+    fn deref(&self) -> &Self::Target { &self.plan }
 }
 
 // A method taking &self would also borrow workers, domains, pools and LPs
 // for the entire batch. Project the same fields at both borrow sites.
-macro_rules! search_inputs {
-    ($md:ident, $parallel:expr) => {
-        $crate::mip::highs_mip_solver_data::SearchInputs {
-            progress: &$md.progress, nodequeue: &$md.nodequeue, symmetries: &$md.symmetries,
+macro_rules! search_plan {
+    ($md:ident) => {
+        $crate::mip::highs_mip_solver_data::SearchPlan {
+            symmetries: &$md.symmetries,
             global_orbits: &$md.global_orbits, detect_symmetries: $md.detect_symmetries,
             debug_solution: &$md.debug_solution, integral_cols: &$md.integral_cols,
             rootlpsol: &$md.rootlpsol, num_restarts: $md.num_restarts,
             firstlpsol: &$md.firstlpsol, analytic_center: &$md.analytic_center, avgrootlpiters: &$md.avgrootlpiters,
-            heuristic_lp_iterations: $md.heuristic_lp_iterations, sb_lp_iterations: $md.sb_lp_iterations,
             worker_lp_iterations_stop: &$md.worker_lp_iterations_stop, unbounded_node_found: &$md.unbounded_node_found,
-            cliquetable: &$md.cliquetable, implications: &$md.implications,
-            ar_start_: &$md.ar_start_, ar_index_: &$md.ar_index_, ar_value_: &$md.ar_value_, parallel: $parallel,
+            ar_start_: &$md.ar_start_, ar_index_: &$md.ar_index_, ar_value_: &$md.ar_value_,
             rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef,
             uplocks: &$md.uplocks, downlocks: &$md.downlocks, continuous_cols: &$md.continuous_cols,
             integer_cols: &$md.integer_cols, num_clique_entries_after_presolve: $md.num_clique_entries_after_presolve,
@@ -255,15 +264,30 @@ macro_rules! search_inputs {
         }
     };
 }
+pub(super) use search_plan;
+
+macro_rules! search_inputs {
+    ($md:ident, $parallel:expr) => {
+        $crate::mip::highs_mip_solver_data::SearchInputs {
+            plan: $crate::mip::highs_mip_solver_data::search_plan!($md),
+            progress: &$md.progress, nodequeue: &$md.nodequeue,
+            cliquetable: &$md.cliquetable, implications: &$md.implications,
+            heuristic_lp_iterations: $md.heuristic_lp_iterations, sb_lp_iterations: $md.sb_lp_iterations,
+            parallel: $parallel,
+        }
+    };
+}
 pub(super) use search_inputs;
 
-impl<'a> SearchInputs<'a> {
+impl<'a> SearchPlan<'a> {
     pub fn get_row(&self, row: HighsInt) -> (&'a [HighsInt], &'a [f64]) {
         let start = self.ar_start_[row as usize] as usize;
         let end = self.ar_start_[row as usize + 1] as usize;
         (&self.ar_index_[start..end], &self.ar_value_[start..end])
     }
+}
 
+impl<'a> SearchInputs<'a> {
     pub fn propagation(&self) -> Propagation<'a> {
         self.implications.state(self.progress.upper_limit, self.parallel).with_cliques(self.cliquetable)
     }
@@ -404,7 +428,7 @@ impl HighsMipSolverData {
     }
 
     fn root_heuristics<'a>(&'a mut self, solver: &'a HighsMipSolver)
-        -> (&'a mut HighsPrimalHeuristics, CutCliques<'a>, &'a HighsLpRelaxation, ActiveWorker<'a>) {
+        -> (&'a mut HighsPrimalHeuristics, &'a HighsLpRelaxation, ActiveWorker<'a>) {
         debug_assert!(!self.parallel_lock_active());
         let updates = CliqueUpdates {
             parallel: false,
@@ -420,10 +444,14 @@ impl HighsMipSolverData {
             rows: self.lps[0].num_rows(), table: &mut self.cliquetable, implications: &mut self.implications, updates,
         };
         let worker = ActiveWorker {
-            solver: solver.into(), state: master, global: &mut self.domains[0], cutpool: &mut self.cutpools[0],
+            context: WorkerContext {
+                solver: RoundSolver::Serial(solver), cliques: Some(cliques), plan: Some(search_plan!(self)),
+                heur_iters: self.heuristic_lp_iterations, sb_iters: self.sb_lp_iterations,
+            },
+            state: master, global: &mut self.domains[0], cutpool: &mut self.cutpools[0],
             conflicts: &mut self.conflictpools[0], pc: &mut self.pseudocosts[0],
         };
-        (&mut self.heuristics, cliques, &self.lps[0], worker)
+        (&mut self.heuristics, &self.lps[0], worker)
     }
 
     pub fn new(ms: &HighsMipSolver) -> Box<Self> {
@@ -2042,7 +2070,8 @@ impl HighsMipSolverData {
     }
 
     pub(super) fn feasible_objective(&self, ms: &HighsMipSolver, solution: &[f64]) -> Option<f64> {
-        self.search_inputs().feasible_objective(ms.into(), solution)
+        let inputs = self.search_inputs();
+        inputs.feasible_objective(MipView::Serial(ms, &inputs), solution)
     }
 }
 
@@ -2071,7 +2100,7 @@ impl SearchInputs<'_> {
         infeasible_rows
     }
 
-    pub(super) fn feasible_objective(&self, ms: super::highs_mip_worker::MipView<'_>, solution: &[f64]) -> Option<f64> {
+    pub(super) fn feasible_objective(&self, ms: MipView<'_>, solution: &[f64]) -> Option<f64> {
         if solution.len() as HighsInt != ms.num_col() {
             return None;
         }
@@ -2120,7 +2149,7 @@ impl HighsMipSolverData {
     pub fn root_separation_round(&mut self, ms: &mut HighsMipSolver, sepa: &mut HighsSeparation, ncuts: &mut HighsInt, status: &mut LpStatus) -> bool {
         let before = self.get_lp().get_num_lp_iterations();
         let (mut round, worker, _) = SeparationRound::serial(ms, self, true);
-        *ncuts = round.separation_round((&*ms).into(), sepa, None, worker, status);
+        *ncuts = round.separation_round(RoundSolver::Serial(ms), sepa, None, worker, status);
         let iters = self.get_lp().get_num_lp_iterations() - before;
         self.avgrootlpiters = self.get_lp().get_avg_solve_iters();
         self.progress.total_lp_iterations += iters;
@@ -2130,11 +2159,11 @@ impl HighsMipSolverData {
         if *status == LpStatus::kInfeasible { return true; }
 
         if ms.submip || self.progress.incumbent.is_empty() {
-            let solvals = self.lps[0].get_solution().col_value.clone();
-            let (heuristics, mut cliques, lp, mut active) = self.root_heuristics(ms);
-            heuristics.randomized_rounding(&mut active, Some(&mut cliques), &solvals);
+            let (heuristics, lp, mut active) = self.root_heuristics(ms);
+            let solvals = &lp.get_solution().col_value;
+            heuristics.randomized_rounding(&mut active, solvals);
             if ms.options().mip_heuristic_run_shifting {
-                heuristics.shifting(&mut active, lp, &mut cliques, &solvals);
+                heuristics.shifting(&mut active, lp, solvals);
             }
             HighsPrimalHeuristics::merge_statistics(ms, self, 0);
             *status = self.evaluate_root_lp(ms);
@@ -2172,7 +2201,10 @@ impl HighsMipSolverData {
             let solved = bounds_changed || *self.get_lp().get_lp_solver().get_model_status() == HighsModelStatus::kNotset;
             let status = if solved {
                 let before = self.get_lp().get_num_lp_iterations();
-                let result = self.lps[0].resolve_lp(ms.into(), &self.cutpools[0], LpDomain::Root(&mut self.domains[0]), self.progress.upper_limit);
+                let result = self.lps[0].resolve_lp(
+                    MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0],
+                    LpDomain::Root(&mut self.domains[0]), self.progress.upper_limit,
+                );
                 if let Some((inds, vals, rhs)) = result.proof {
                     let mut updates = CliqueUpdates {
                         parallel: false,
@@ -2210,8 +2242,8 @@ impl HighsMipSolverData {
                     return LpStatus::kInfeasible;
                 }
                 if status == LpStatus::kOptimal && ms.options().mip_heuristic_run_zi_round {
-                    let (heuristics, mut cliques, lp, mut active) = self.root_heuristics(ms);
-                    heuristics.zi_round(&mut active, &mut cliques, &lp.get_solution().col_value);
+                    let (heuristics, lp, mut active) = self.root_heuristics(ms);
+                    heuristics.zi_round(&mut active, &lp.get_solution().col_value);
                 }
                 status
             } else {
@@ -2226,8 +2258,9 @@ impl HighsMipSolverData {
                 let objective = self.get_lp().get_objective();
                 self.progress.update_lower_bound(ms, objective.max(self.progress.lower_bound), true, true);
                 if solved {
-                    self.redcostfixing.add_root_redcost(
-                        ms, &self.cutpools[0], &mut self.lps[0], &self.domains[0], &self.integral_cols, self.progress.lower_bound, self.progress.feastol,
+                    self.redcostfixing.add_root_redcost_with_view(
+                        MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0], &mut self.lps[0],
+                        &self.domains[0], &self.integral_cols, self.progress.lower_bound, self.progress.feastol,
                     );
                     if self.progress.upper_limit != kHighsInf {
                         self.propagate_root_redcost();
@@ -2271,9 +2304,11 @@ impl HighsMipSolverData {
             let mut centre = (compute_centre && !self.analytic_center_computed)
                 .then(|| self.start_analytic_center_computation(ms, &tg));
             self.get_lp_mut().set_iteration_limit(kHighsIInf);
-            self.lps[0].load_model((&*ms).into(), &self.domains[0]);
-            self.get_domain_mut().clear_changed_cols();
-            self.lps[0].set_objective_limit((&*ms).into(), self.progress.upper_limit);
+            let inputs = search_inputs!(self, false);
+            let view = MipView::Serial(ms, &inputs);
+            self.lps[0].load_model(view, &self.domains[0]);
+            self.domains[0].clear_changed_cols();
+            self.lps[0].set_objective_limit(view, self.progress.upper_limit);
             self.progress.update_lower_bound(ms, self.progress.lower_bound.max(self.get_domain().get_objective_lower_bound()), true, true);
             self.print_display_line(ms, kSolutionSourceNone);
             if !ms.submip {
@@ -2313,20 +2348,19 @@ impl HighsMipSolverData {
                 self.get_cut_pool_mut().separate_lp_cuts_after_restart(&mut cuts);
                 self.get_lp_mut().add_cuts(&mut cuts);
                 status = self.evaluate_root_lp(ms);
-                self.lps[0].remove_obsolete_rows((&*ms).into(), Some(&mut self.cutpools[0]));
+                self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), Some(&mut self.cutpools[0]));
                 if status == LpStatus::kInfeasible { return; }
             }
             self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));
             self.progress.last_disptime = -kHighsInf;
             self.progress.disptime = 0.0;
-            let first = self.firstlpsol.clone();
+            let (heuristics, lp, mut active) = self.root_heuristics(ms);
+            let first = active.context.plan().firstlpsol;
             if ms.options().mip_heuristic_run_zi_round {
-                let (heuristics, mut cliques, _, mut active) = self.root_heuristics(ms);
-                heuristics.zi_round(&mut active, &mut cliques, &first);
+                heuristics.zi_round(&mut active, first);
             }
-            let (heuristics, mut cliques, lp, mut active) = self.root_heuristics(ms);
-            heuristics.randomized_rounding(&mut active, Some(&mut cliques), &first);
-            if ms.options().mip_heuristic_run_shifting { heuristics.shifting(&mut active, lp, &mut cliques, &first); }
+            heuristics.randomized_rounding(&mut active, first);
+            if ms.options().mip_heuristic_run_shifting { heuristics.shifting(&mut active, lp, first); }
             HighsPrimalHeuristics::merge_statistics(ms, self, 0);
             status = self.evaluate_root_lp(ms);
             if status == LpStatus::kInfeasible { return; }
@@ -2364,8 +2398,8 @@ impl HighsMipSolverData {
                 if rounds >= 5 && !ms.submip && let Some(result) = centre.take() {
                     if self.check_limits(ms, 0) { return; }
                     self.finish_analytic_center_computation(ms, &tg, result);
-                    let (heuristics, mut cliques, _, mut active) = self.root_heuristics(ms);
-                    heuristics.central_rounding(&mut active, &mut cliques);
+                    let (heuristics, _, mut active) = self.root_heuristics(ms);
+                    heuristics.central_rounding(&mut active);
                     HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                     if self.check_limits(ms, 0) { return; }
                     status = self.evaluate_root_lp(ms);
@@ -2414,22 +2448,22 @@ impl HighsMipSolverData {
             self.rootlpsolobj = self.get_lp().get_objective();
             self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));
             if ms.options().mip_heuristic_run_zi_round {
-                let first = self.firstlpsol.clone();
-                let (heuristics, mut cliques, _, mut active) = self.root_heuristics(ms);
-                heuristics.zi_round(&mut active, &mut cliques, &first);
+                let (heuristics, _, mut active) = self.root_heuristics(ms);
+                let first = active.context.plan().firstlpsol;
+                heuristics.zi_round(&mut active, first);
                 HighsPrimalHeuristics::merge_statistics(ms, self, 0);
             }
             if ms.options().mip_heuristic_run_shifting {
-                let root = self.rootlpsol.clone();
-                let (heuristics, mut cliques, lp, mut active) = self.root_heuristics(ms);
-                heuristics.shifting(&mut active, lp, &mut cliques, &root);
+                let (heuristics, lp, mut active) = self.root_heuristics(ms);
+                let root = active.context.plan().rootlpsol;
+                heuristics.shifting(&mut active, lp, root);
                 HighsPrimalHeuristics::merge_statistics(ms, self, 0);
             }
             if let Some(result) = centre {
                 if self.check_limits(ms, 0) { return; }
                 self.finish_analytic_center_computation(ms, &tg, result);
-                let (heuristics, mut cliques, _, mut active) = self.root_heuristics(ms);
-                heuristics.central_rounding(&mut active, &mut cliques);
+                let (heuristics, _, mut active) = self.root_heuristics(ms);
+                heuristics.central_rounding(&mut active);
                 HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                 if self.check_limits(ms, 0) || self.reevaluate_root(ms, &mut sepa, &mut rounds, &mut status) { return; }
             }
@@ -2442,17 +2476,17 @@ impl HighsMipSolverData {
             'heuristics: {
                 if self.rootlpsol.is_empty() || (self.progress.upper_limit != kHighsInf && !self.more_heuristics_allowed(ms.submip)) { break 'heuristics; }
                 if ms.options().mip_heuristic_run_root_reduced_cost {
-                    let (heuristics, mut cliques, _, mut active) = self.root_heuristics(ms);
-                    heuristics.root_reduced_cost(&mut active, &mut cliques);
+                    let (heuristics, _, mut active) = self.root_heuristics(ms);
+                    heuristics.root_reduced_cost(&mut active);
                     HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                 }
                 if self.check_limits(ms, 0) || self.reevaluate_root(ms, &mut sepa, &mut rounds, &mut status) { return; }
                 if self.progress.upper_limit != kHighsInf && !self.more_heuristics_allowed(ms.submip) { break 'heuristics; }
                 if self.check_limits(ms, 0) { return; }
                 if ms.options().mip_heuristic_run_rens {
-                    let root = self.rootlpsol.clone();
-                    let (heuristics, cliques, lp, mut active) = self.root_heuristics(ms);
-                    heuristics.RENS(&mut active, lp, &mut Some(cliques), &root);
+                    let (heuristics, lp, mut active) = self.root_heuristics(ms);
+                    let root = active.context.plan().rootlpsol;
+                    heuristics.RENS(&mut active, lp, root);
                     HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                 }
                 let before = rounds;
@@ -2462,8 +2496,8 @@ impl HighsMipSolverData {
                 }
                 if self.progress.upper_limit != kHighsInf || ms.submip { break 'heuristics; }
                 if self.check_limits(ms, 0) { return; }
-                let (heuristics, mut cliques, lp, mut active) = self.root_heuristics(ms);
-                heuristics.feasibility_pump(&mut active, lp, &mut cliques);
+                let (heuristics, lp, mut active) = self.root_heuristics(ms);
+                heuristics.feasibility_pump(&mut active, lp);
                 HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                 if self.check_limits(ms, 0) || self.evaluate_root_lp(ms) == LpStatus::kInfeasible { return; }
             }
@@ -2478,7 +2512,7 @@ impl HighsMipSolverData {
             }
             self.remove_fixed_indices();
             if self.get_lp().get_lp_solver().get_basis().valid {
-                self.lps[0].remove_obsolete_rows((&*ms).into(), Some(&mut self.cutpools[0]));
+                self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), Some(&mut self.cutpools[0]));
             }
             self.rootlpsolobj = self.get_lp().get_objective();
             self.print_display_line(ms, kSolutionSourceNone);
@@ -2502,7 +2536,7 @@ impl HighsMipSolverData {
                     if status == LpStatus::kInfeasible { return; }
                 }
                 let estimate = if HighsLpRelaxation::scaled_optimal(status) {
-                    self.get_lp().compute_best_estimate((&*ms).into(), &self.pseudocosts[0])
+                    self.get_lp().compute_best_estimate(MipView::Serial(ms, &search_inputs!(self, false)), &self.pseudocosts[0])
                 } else { self.progress.lower_bound };
                 self.nodequeue.emplace_node(Vec::new(), Vec::new(), self.progress.lower_bound, estimate, 1);
             }
@@ -3055,7 +3089,8 @@ fn restart_returns_cut_without_installed_data() {
     lp.col_lower_ = vec![0.; 2];
     lp.col_upper_ = vec![1.; 2];
     lp.integrality_ = vec![HighsVarType::kInteger; 2];
-    lp.row_lower_ = vec![-kHighsInf];
+    // Both directions are locked so rounding cannot close the root before restart.
+    lp.row_lower_ = vec![1.];
     lp.row_upper_ = vec![3.];
     lp.a_matrix_.start_ = vec![0, 1, 2];
     lp.a_matrix_.index_ = vec![0, 0];
@@ -3071,18 +3106,16 @@ fn restart_returns_cut_without_installed_data() {
     solver.presolve_with_data(Some(&mut data), -1);
     data.run_setup(&mut solver, None);
 
+    let inputs = search_inputs!(data, false);
+    data.lps[0].load_model(MipView::Serial(&solver, &inputs), &data.domains[0]);
+    assert_eq!(data.evaluate_root_lp(&solver), LpStatus::kOptimal);
+    assert_eq!(data.get_lp().get_objective(), -1.5);
+
     // The relaxation carries the extra cut x + y <= 1.
-    lp.integrality_.clear();
-    lp.num_row_ = 2;
-    lp.row_lower_.push(-kHighsInf);
-    lp.row_upper_.push(1.);
-    lp.a_matrix_.start_ = vec![0, 2, 4];
-    lp.a_matrix_.index_ = vec![0, 1, 0, 1];
-    lp.a_matrix_.value_ = vec![2., 1., 2., 1.];
-    lp.set_matrix_dimensions();
-    data.lps[0].get_lp_solver_mut().pass_model(lp);
+    data.lps[0].get_lp_solver_mut().add_row(-kHighsInf, 1., 2, &[0, 1], &[1., 1.]);
     data.perform_restart(&mut solver);
     assert_eq!(data.num_restarts, 1);
+    assert_eq!(solver.model().row_lower_, [1.]);
     assert_eq!(solver.model().row_upper_, [3.]);
     assert_eq!(data.progress.post_solve_stack.get_orig_row_indices(), &[0]);
     assert_eq!(data.get_cut_pool().get_num_cuts(), 1);

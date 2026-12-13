@@ -152,9 +152,9 @@ impl Separator for HighsPathSeparator {
     ) {
         let lp_relaxation: &HighsLpRelaxation = lp_relaxation;
         let mip = domain.solver;
-        let mipdata = mip.mipdata();
-        let feastol = mipdata.progress.feastol;
-        let epsilon = mipdata.progress.epsilon;
+        let mipdata = mip.plan();
+        let feastol = mip.progress().feastol;
+        let epsilon = mip.progress().epsilon;
         let lp = lp_relaxation.get_lp();
         let lp_solution = lp_relaxation.get_solution();
         let num_row = lp.num_row_ as usize;

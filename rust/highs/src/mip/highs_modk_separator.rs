@@ -70,9 +70,9 @@ impl Separator for HighsModkSeparator {
     ) {
         let lp_relaxation: &HighsLpRelaxation = lp_relaxation;
         let mipsolver = domain.solver;
-        let mipdata = mipsolver.mipdata();
-        let feastol = mipdata.progress.feastol;
-        let epsilon = mipdata.progress.epsilon;
+        let mipdata = mipsolver.plan();
+        let feastol = mipsolver.progress().feastol;
+        let epsilon = mipsolver.progress().epsilon;
         let lp = lp_relaxation.get_lp();
         let num_row = lp.num_row_ as usize;
         let num_col = lp.num_col_;

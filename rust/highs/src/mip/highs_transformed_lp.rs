@@ -6,7 +6,7 @@ use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_implications::{BoundRules, HighsImplications, VarBound};
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
-use crate::mip::highs_mip_worker::MipView;
+use crate::mip::highs_separator::CutView;
 use crate::mip::highs_separation::SeparationInput;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
@@ -48,7 +48,8 @@ pub struct HighsTransformedLp {
 
 impl HighsTransformedLp {
     pub(super) fn new(
-        mip: MipView<'_>,
+        mip: CutView<'_>,
+        nodequeue: &super::highs_node_queue::HighsNodeQueue,
         local: &HighsCutPool,
         lprelaxation: &HighsLpRelaxation,
         implications: &mut SeparationInput<'_, HighsImplications>,
@@ -69,8 +70,8 @@ impl HighsTransformedLp {
             bound_types: Vec::new(),
             vectorsum: HighsSparseVectorSum::default(),
         };
-        let mipdata = mip.mipdata();
-        let feastol = mipdata.progress.feastol;
+        let mipdata = mip.plan();
+        let feastol = mip.progress().feastol;
         let lp_solution = lprelaxation.get_lp_solver().get_solution();
 
         let num_transformed_col = (lprelaxation.num_cols() + lprelaxation.num_rows()) as usize;
@@ -91,7 +92,7 @@ impl HighsTransformedLp {
             let col = mipdata.continuous_cols[k];
             let c = col as usize;
             if let SeparationInput::Serial(implications) = implications {
-                implications.cleanup_varbounds(col, master.as_deref_mut().unwrap_or(globaldom), cliques, mipdata.progress.upper_limit, false);
+                implications.cleanup_varbounds(col, master.as_deref_mut().unwrap_or(globaldom), cliques, mip.progress().upper_limit, false);
             }
 
             if globaldom.infeasible() {
@@ -107,14 +108,14 @@ impl HighsTransformedLp {
             if t.simple_ub_dist[c] <= feastol {
                 t.simple_ub_dist[c] = 0.0;
             }
-            t.best_vub[c] = implications.get_best_vub(mipdata.nodequeue, col, lp_solution, &mut bestub, globaldom);
+            t.best_vub[c] = implications.get_best_vub(nodequeue, col, lp_solution, &mut bestub, globaldom);
 
             let mut bestlb = globaldom.col_lower_[c];
             t.simple_lb_dist[c] = lp_solution.col_value[c] - bestlb;
             if t.simple_lb_dist[c] <= feastol {
                 t.simple_lb_dist[c] = 0.0;
             }
-            t.best_vlb[c] = implications.get_best_vlb(mipdata.nodequeue, col, lp_solution, &mut bestlb, globaldom);
+            t.best_vlb[c] = implications.get_best_vlb(nodequeue, col, lp_solution, &mut bestlb, globaldom);
 
             t.lb_dist[c] = lp_solution.col_value[c] - bestlb;
             if t.lb_dist[c] <= feastol {
@@ -135,7 +136,7 @@ impl HighsTransformedLp {
             let mut bestlb = globaldom.col_lower_[c];
 
             if let SeparationInput::Serial(implications) = implications {
-                implications.cleanup_varbounds(col, master.as_deref_mut().unwrap_or(globaldom), cliques, mipdata.progress.upper_limit, false);
+                implications.cleanup_varbounds(col, master.as_deref_mut().unwrap_or(globaldom), cliques, mip.progress().upper_limit, false);
             }
 
             if globaldom.infeasible() {
@@ -155,8 +156,8 @@ impl HighsTransformedLp {
                 && (HighsIntegers::nearest_integer(lp_solution.col_value[c]) as f64 - lp_solution.col_value[c]).abs()
                     < feastol
             {
-                t.best_vub[c] = implications.get_best_vub(mipdata.nodequeue, col, lp_solution, &mut bestub, globaldom);
-                t.best_vlb[c] = implications.get_best_vlb(mipdata.nodequeue, col, lp_solution, &mut bestlb, globaldom);
+                t.best_vub[c] = implications.get_best_vub(nodequeue, col, lp_solution, &mut bestub, globaldom);
+                t.best_vlb[c] = implications.get_best_vlb(nodequeue, col, lp_solution, &mut bestlb, globaldom);
 
                 t.lb_dist[c] = lp_solution.col_value[c] - bestlb;
                 if t.lb_dist[c] <= feastol {
@@ -224,7 +225,7 @@ impl HighsTransformedLp {
 
     pub(super) fn transform(
         &mut self,
-        mip: MipView<'_>,
+        mip: CutView<'_>,
         local: &HighsCutPool,
         lprelaxation: &HighsLpRelaxation,
         globaldom: &HighsDomain,
@@ -242,8 +243,7 @@ impl HighsTransformedLp {
 
         let mut tmp_rhs = HighsCDouble::from(*rhs);
 
-        let mipdata = mip.mipdata();
-        let feastol = mipdata.progress.feastol;
+        let feastol = mip.progress().feastol;
         let slack_offset = lprelaxation.num_cols();
 
         let mut num_nz = inds.len() as HighsInt;
@@ -483,7 +483,7 @@ impl HighsTransformedLp {
             }
 
             let max_error = 0.0;
-            let epsilon = mipdata.progress.epsilon;
+            let epsilon = mip.progress().epsilon;
             self.vectorsum
                 .cleanup(|col: HighsInt, val: f64| term_is_zero(val, get_lb(col), get_ub(col), epsilon));
             if max_error > feastol {
@@ -606,7 +606,7 @@ impl HighsTransformedLp {
 
     pub(super) fn untransform(
         &mut self,
-        mip: MipView<'_>,
+        mip: CutView<'_>,
         local: &HighsCutPool,
         lprelaxation: &HighsLpRelaxation,
         globaldom: &HighsDomain,
@@ -689,8 +689,8 @@ impl HighsTransformedLp {
             *rhs = f64::from(tmp_rhs).round();
         } else {
             let mut abort = false;
-            let epsilon = mip.mipdata().progress.epsilon;
-            let feastol = mip.mipdata().progress.feastol;
+            let epsilon = mip.progress().epsilon;
+            let feastol = mip.progress().feastol;
             self.vectorsum.cleanup(|col: HighsInt, val: f64| {
                 debug_assert!(col < mip.num_col());
                 let c = col as usize;
