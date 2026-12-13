@@ -1575,8 +1575,7 @@ impl HEkkPrimal {
         // Perform pivoting
         ekk.transform_for_update(&mut self.col_aq, &mut self.row_ep, self.variable_in, &mut self.row_out);
         ekk.update_pivots(self.variable_in, self.row_out, self.move_out);
-        let row_out = [self.row_out];
-        ekk.update_factor(&mut self.col_aq, &mut self.row_ep, &row_out, &mut self.rebuild_reason);
+        ekk.update_factor(&[(&self.col_aq, &self.row_ep, self.row_out)], &mut self.rebuild_reason);
         if ekk.status_.has_dual_steepest_edge_weights {
             ekk.dev_debug_dual_steepest_edge_weights("after  update");
         }

@@ -113,7 +113,7 @@ impl HighsSplitDeque {
         }
     }
 
-    pub fn pop(&self) -> Status {
+    pub(super) fn pop(&self) -> Status {
         let mut s = self.state.lock().unwrap();
         if s.head == 0 {
             return Status::Empty;
@@ -132,7 +132,7 @@ impl HighsSplitDeque {
     }
 
     /// Removes the stolen task at the head once it is finished
-    pub fn pop_stolen(&self) {
+    pub(super) fn pop_stolen(&self) {
         let mut s = self.state.lock().unwrap();
         s.tasks.pop();
         s.head -= 1;
@@ -154,7 +154,7 @@ impl HighsSplitDeque {
 
     /// Runs a task taken from another worker, as the root of this worker's
     /// tasks until it finishes
-    pub fn run_stolen_task(&self, task: Arc<HighsTask>) {
+    pub(super) fn run_stolen_task(&self, task: Arc<HighsTask>) {
         let prev_root_task = self.set_root_task(Some(task.clone()));
         let current_head = self.state.lock().unwrap().head;
         let result = catch_unwind(AssertUnwindSafe(|| task.run()));
@@ -188,7 +188,7 @@ impl HighsSplitDeque {
 
     /// Steals from the worker that took `task` until the task is finished or
     /// that worker has nothing left; returns whether the task is finished
-    pub fn leapfrog_stolen_task(&self, task: &HighsTask) -> bool {
+    pub(super) fn leapfrog_stolen_task(&self, task: &HighsTask) -> bool {
         if task.is_finished() {
             return true;
         }

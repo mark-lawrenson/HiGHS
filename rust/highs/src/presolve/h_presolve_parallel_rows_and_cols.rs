@@ -142,7 +142,8 @@ impl HPresolve {
                 } else if fix.is_none() && (int_i || int_j) && (scale * (du - dl)).abs() < 1. - self.primal_feastol {
                     continue;
                 }
-                for nz in self.get_column_vector(c) {
+                let mut cursor = self.column_cursor(c);
+                while let Some(nz) = self.next_column_entry(&mut cursor) {
                     let Some(p) = self.find_nonzero(nz.index() as usize, d as HighsInt) else {
                         continue 'candidate;
                     };

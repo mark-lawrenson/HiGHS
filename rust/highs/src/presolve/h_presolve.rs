@@ -13,7 +13,8 @@ use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_linear_sum_bounds::HighsLinearSumBounds;
 use crate::util::highs_matrix_slice::{
-    HighsTripletListSlice, HighsTripletTreeSliceInOrder, HighsTripletTreeSlicePreOrder,
+    HighsSliceNonzero, HighsTripletListSlice, HighsTripletTreeSliceInOrder, HighsTripletTreeSlicePreOrder,
+    ListCursor, PreOrderCursor,
 };
 use crate::util::highs_splay::{highs_splay, highs_splay_link, highs_splay_unlink};
 use crate::util::highs_timer::HighsTimer;
@@ -359,7 +360,8 @@ impl HPresolve {
         }
         // Removing a lock can enable dual fixing in another equation even
         // when that equation's own coefficients did not change.
-        for nz in self.get_column_vector(c) {
+        let mut cursor = self.column_cursor(c);
+        while let Some(nz) = self.next_column_entry(&mut cursor) {
             if self.num_single_equation_checked == 0 {
                 break;
             }
@@ -870,7 +872,8 @@ impl HPresolve {
             let (lo, hi) = (lp.col_lower_[c], lp.col_upper_[c]);
             lp.col_upper_[c] -= constant;
             lp.col_lower_[c] -= constant;
-            for nz in self.get_column_vector(c) {
+            let mut cursor = self.column_cursor(c);
+            while let Some(nz) = self.next_column_entry(&mut cursor) {
                 self.implied_row_bounds
                     .updated_var_lower(nz.index(), col, nz.value(), lo);
                 self.implied_row_bounds
@@ -879,7 +882,8 @@ impl HPresolve {
             let (lo, hi) = (self.impl_col_lower[c], self.impl_col_upper[c]);
             self.impl_col_lower[c] -= constant;
             self.impl_col_upper[c] -= constant;
-            for nz in self.get_column_vector(c) {
+            let mut cursor = self.column_cursor(c);
+            while let Some(nz) = self.next_column_entry(&mut cursor) {
                 self.implied_row_bounds.updated_impl_var_lower(
                     nz.index(),
                     col,
@@ -1282,10 +1286,17 @@ impl HPresolve {
         Result::kOk
     }
 
-    pub(super) fn get_column_vector(&self, c: usize) -> HighsTripletListSlice {
+    pub(super) fn column_cursor(&self, c: usize) -> ListCursor {
+        ListCursor::new(self.colhead[c])
+    }
+    pub(super) fn next_column_entry(&self, cursor: &mut ListCursor) -> Option<HighsSliceNonzero> {
+        let p = cursor.next(&self.a_next)?;
+        Some(HighsSliceNonzero { index_: self.a_row[p], value_: self.a_value[p] })
+    }
+    pub(super) fn get_column_vector(&self, c: usize) -> HighsTripletListSlice<'_> {
         HighsTripletListSlice::new(&self.a_row, &self.a_value, &self.a_next, self.colhead[c])
     }
-    pub(super) fn get_row_vector(&self, r: usize) -> HighsTripletTreeSlicePreOrder {
+    pub(super) fn get_row_vector(&self, r: usize) -> HighsTripletTreeSlicePreOrder<'_> {
         HighsTripletTreeSlicePreOrder::new(
             &self.a_col,
             &self.a_value,
@@ -1525,9 +1536,10 @@ impl HPresolve {
             return self.check_limits(stack);
         }
         if !self.mipsolver.is_null() {
-            for nz in self.get_row_vector(r) {
-                let c = nz.index() as usize;
-                let v = nz.value();
+            let mut cursor = PreOrderCursor::new(self.rowroot[r]);
+            while let Some(p) = cursor.next(&self.ar_left, &self.ar_right) {
+                let c = self.a_col[p] as usize;
+                let v = self.a_value[p];
                 if self.model().integrality_[c] == HighsVarType::kContinuous
                     || self.model().col_upper_[c] != self.model().col_lower_[c] + 1.0
                 {
@@ -1672,9 +1684,9 @@ impl HPresolve {
                 return self.check_limits(stack);
             }
         }
-        let mut it = self.get_row_vector(r);
-        while it.next().is_some() {
-            checked!(self.update_col_implied_bounds(stack, it.position() as usize));
+        let mut cursor = PreOrderCursor::new(self.rowroot[r]);
+        while let Some(p) = cursor.next(&self.ar_left, &self.ar_right) {
+            checked!(self.update_col_implied_bounds(stack, p));
         }
         self.extract_var_bounds(r);
         self.check_limits(stack)
@@ -1738,7 +1750,8 @@ impl HPresolve {
         let free = self.impl_col_lower[c] >= self.model().col_lower_[c] - self.primal_feastol
             && self.impl_col_upper[c] <= self.model().col_upper_[c] + self.primal_feastol;
         if (free && sign * old < sign * bound - self.primal_feastol) || (sign * old).max(sign * value) > sign * bound {
-            for nz in self.get_column_vector(c) {
+            let mut cursor = self.column_cursor(c);
+            while let Some(nz) = self.next_column_entry(&mut cursor) {
                 if lower {
                     self.implied_row_bounds
                         .updated_impl_var_lower(nz.index(), c as HighsInt, nz.value(), old, source);
@@ -1832,7 +1845,8 @@ impl HPresolve {
         if diff <= 0.0 && lp.col_lower_[c].abs() == kHighsInf {
             return Result::kDualInfeasible;
         }
-        for nz in self.get_column_vector(c) {
+        let mut cursor = self.column_cursor(c);
+        while let Some(nz) = self.next_column_entry(&mut cursor) {
             if lower {
                 self.implied_row_bounds
                     .updated_var_lower(nz.index(), c as HighsInt, nz.value(), old);

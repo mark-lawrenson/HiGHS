@@ -54,10 +54,10 @@ fn fib(n: i64) -> i64 {
         return fib_sequential(n);
     }
     let mut n1 = 0;
-    // SAFETY: synced below, before n1 is read or goes out of scope
-    unsafe { parallel::spawn(|| n1 = fib(n - 1)) };
-    let n2 = fib(n - 2);
-    parallel::sync();
+    let n2 = parallel::TaskGroup::scope(|group| {
+        group.spawn(|| n1 = fib(n - 1));
+        fib(n - 2)
+    });
     n1 + n2
 }
 
@@ -306,8 +306,7 @@ fn one_thread_runs_tasks_serially_newest_first() {
     assert_eq!(parallel::num_threads(), 1);
     assert_eq!(parallel::thread_num(), 0);
     let order = Mutex::new(Vec::new());
-    {
-        let tg = parallel::TaskGroup::new();
+    parallel::TaskGroup::scope(|tg| {
         for i in 0..5 {
             let order = &order;
             tg.spawn(move || order.lock().unwrap().push(i));
@@ -315,8 +314,25 @@ fn one_thread_runs_tasks_serially_newest_first() {
         assert!(order.lock().unwrap().is_empty());
         tg.sync();
         assert_eq!(*order.lock().unwrap(), vec![4]);
-        tg.task_wait();
-    }
+    });
     assert_eq!(*order.lock().unwrap(), vec![4, 3, 2, 1, 0]);
+    HighsTaskExecutor::shutdown(true);
+}
+
+#[test]
+fn scoped_panic_cancels_pending_work_before_returning() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    HighsTaskExecutor::shutdown(true);
+    parallel::initialize_scheduler(1);
+    let calls = AtomicI32::new(0);
+    let result = std::panic::catch_unwind(|| {
+        parallel::TaskGroup::scope(|group| {
+            group.spawn(|| { calls.fetch_add(1, Ordering::Relaxed); });
+            group.spawn(|| panic!("task failed"));
+        });
+    });
+    assert!(result.is_err());
+    assert_eq!(HighsTaskExecutor::get_this_worker_deque().get_current_head(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
     HighsTaskExecutor::shutdown(true);
 }

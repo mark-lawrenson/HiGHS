@@ -860,9 +860,8 @@ pub fn solve_qp(
     _message: &str,
 ) -> HighsStatus {
     use crate::highs_api::highs_external_api::{HighsExternalApi, highs_extras};
-    // SAFETY: Highs owns the model and options throughout this synchronous solve.
-    let model = unsafe { &mut *solver_object.model_ };
-    let options = unsafe { &*solver_object.options_ };
+    let model = &mut *solver_object.model_;
+    let options = solver_object.options_;
     debug_assert!(model.lp_.a_matrix_.is_colwise());
     let hessian = &mut model.hessian_;
     let dim = if hessian.dim_ > 0 {
@@ -876,8 +875,7 @@ pub fn solve_qp(
         crate::io::highs_io::highs_log_dev(&options.log_options, HighsLogType::kError,
             &format!("Hessian dimension = {dim} is incompatible with matrix dimension = {}\n", model.lp_.num_col_));
         solver_object.model_status_ = HighsModelStatus::kModelError;
-        // SAFETY: the solution is a distinct Highs member, as above.
-        let solution = unsafe { &mut *solver_object.solution_ };
+        let solution = &mut *solver_object.solution_;
         solution.value_valid = false;
         solution.dual_valid = false;
         return HighsStatus::kError;
@@ -908,17 +906,16 @@ pub fn solve_qp(
     if !profiling.is_null() {
         unsafe { (*profiling).stop(clock) };
     }
-    // SAFETY: reborrow the disjoint Highs members after the solver released them.
-    let model = unsafe { &mut *solver_object.model_ };
+    let model = &mut *solver_object.model_;
     if hipo {
         model.hessian_.oracle_.call_ = oracle_call;
     }
     if status == HighsStatus::kError {
         return status;
     }
-    let options = unsafe { &*solver_object.options_ };
-    let solution = unsafe { &*solver_object.solution_ };
-    let info = unsafe { &mut *solver_object.highs_info_ };
+    let options = solver_object.options_;
+    let solution = &*solver_object.solution_;
+    let info = &mut *solver_object.highs_info_;
     info.objective_function_value = model.objective_value(&solution.col_value);
     crate::lp_data::highs_solution::get_qp_kkt_failures(options, model, solution, info);
     info.valid = true;

@@ -61,40 +61,16 @@ pub struct StabilizerOrbitWorkspace {
     pub link_compression_stack: Vec<HighsInt>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct StabilizerOrbits {
     pub orbit_cols: Vec<HighsInt>,
     pub orbit_starts: Vec<HighsInt>,
     pub stabilized_cols: Vec<HighsInt>,
-    // SAFETY: the symmetries live in the MIP solver's data for the whole
-    // solve, which outlives every node holding these orbits.
-    pub symmetries: *const HighsSymmetries,
-}
-
-// SAFETY: as in the C++, the orbits and the symmetries they point to are only
-// read once they are shared.
-unsafe impl Send for StabilizerOrbits {}
-unsafe impl Sync for StabilizerOrbits {}
-
-impl Default for StabilizerOrbits {
-    fn default() -> Self {
-        StabilizerOrbits {
-            orbit_cols: Vec::new(),
-            orbit_starts: Vec::new(),
-            stabilized_cols: Vec::new(),
-            symmetries: std::ptr::null(),
-        }
-    }
 }
 
 impl StabilizerOrbits {
-    fn symmetries(&self) -> &HighsSymmetries {
-        // SAFETY: see the field.
-        unsafe { &*self.symmetries }
-    }
-
-    pub fn orbital_fixing(&self, domain: &mut HighsDomain) -> HighsInt {
-        let mut num_fixed = self.symmetries().propagate_orbitopes(domain);
+    pub fn orbital_fixing(&self, symmetries: &HighsSymmetries, domain: &mut HighsDomain) -> HighsInt {
+        let mut num_fixed = symmetries.propagate_orbitopes(domain);
         if domain.infeasible() || self.orbit_cols.is_empty() {
             return num_fixed;
         }
@@ -158,8 +134,8 @@ impl StabilizerOrbits {
         num_fixed
     }
 
-    pub fn is_stabilized(&self, col: HighsInt) -> bool {
-        self.symmetries().column_position[col as usize] == -1 || self.stabilized_cols.binary_search(&col).is_ok()
+    pub fn is_stabilized(&self, symmetries: &HighsSymmetries, col: HighsInt) -> bool {
+        symmetries.column_position[col as usize] == -1 || self.stabilized_cols.binary_search(&col).is_ok()
     }
 }
 
@@ -841,7 +817,6 @@ impl HighsSymmetries {
                 stabilizer_orbits.orbit_cols.push(pc);
             }
         }
-        stabilizer_orbits.symmetries = self as *const HighsSymmetries;
         pdqsort(&mut stabilizer_orbits.stabilized_cols);
         if !stabilizer_orbits.orbit_cols.is_empty() {
             let cp = &self.column_position;
@@ -881,9 +856,7 @@ type GraphTriplets = HighsHashTable<(HighsInt, HighsInt, HighsUInt)>;
 
 /// `HighsSymmetryDetection`.
 pub struct HighsSymmetryDetection {
-    // SAFETY: the model passed to `load_model_as_graph` is the MIP solver's,
-    // which outlives the detection run on it.
-    model: *const HighsLp,
+    binary_columns: Vec<bool>,
     // compressed graph storage
     g_start: Vec<HighsInt>,
     g_end: Vec<HighsInt>,
@@ -932,13 +905,10 @@ pub struct HighsSymmetryDetection {
     node_stack: Vec<Node>,
 }
 
-// SAFETY: see `model`; the detection runs as one task that reads the model.
-unsafe impl Send for HighsSymmetryDetection {}
-
 impl Default for HighsSymmetryDetection {
     fn default() -> Self {
         HighsSymmetryDetection {
-            model: std::ptr::null(),
+            binary_columns: Vec::new(),
             g_start: Vec::new(),
             g_end: Vec::new(),
             g_edge: Vec::new(),
@@ -1017,11 +987,6 @@ fn partition_point(v: &[HighsInt], mut pred: impl FnMut(HighsInt) -> bool) -> us
 }
 
 impl HighsSymmetryDetection {
-    fn model(&self) -> &HighsLp {
-        // SAFETY: see the field.
-        unsafe { &*self.model }
-    }
-
     #[inline]
     fn cell_size(&self, cell: HighsInt) -> HighsInt {
         self.current_partition_links[cell as usize] - cell
@@ -1566,7 +1531,6 @@ impl HighsSymmetryDetection {
     }
 
     pub fn load_model_as_graph(&mut self, model: &HighsLp, epsilon: f64) {
-        self.model = model as *const HighsLp;
         self.num_col = model.num_col_;
         self.num_row = model.num_row_;
         self.num_vertices = self.num_row + self.num_col;
@@ -1627,7 +1591,11 @@ impl HighsSymmetryDetection {
         // give each column a number that is distinct based on its bounds,
         // cost and integrality, the same for columns that agree on them
         let mut index_offset = self.num_col + 1;
+        self.binary_columns.resize(num_col, false);
         for i in 0..num_col {
+            self.binary_columns[i] = model.col_lower_[i] == 0.0
+                && model.col_upper_[i] == 1.0
+                && model.integrality_[i] != HighsVarType::kContinuous;
             let matrix_col: [u32; 5] = [
                 coloring.color(model.col_cost_[i]),
                 coloring.color(model.col_lower_[i]),
@@ -1640,10 +1608,7 @@ impl HighsSymmetryDetection {
 
             if column_cell == 0 {
                 column_cell = column_set.size() as HighsInt;
-                if model.col_lower_[i] != 0.0
-                    || model.col_upper_[i] != 1.0
-                    || model.integrality_[i] == HighsVarType::kContinuous
-                {
+                if !self.binary_columns[i] {
                     column_cell += index_offset;
                 }
                 *column_set.index_mut(&matrix_col) = column_cell;
@@ -1798,16 +1763,7 @@ impl HighsSymmetryDetection {
         }
 
         let col = self.current_partition[pos as usize] as usize;
-        let model = self.model();
-
-        if model.col_lower_[col] != 0.0
-            || model.col_upper_[col] != 1.0
-            || model.integrality_[col] == HighsVarType::kContinuous
-        {
-            return false;
-        }
-
-        true
+        self.binary_columns[col]
     }
 
     fn compute_component_data(&mut self, symmetries: &HighsSymmetries) -> ComponentData {
@@ -1921,16 +1877,12 @@ impl HighsSymmetryDetection {
         if component_size == 1 {
             return false;
         }
-        let model = self.model();
         let nac = self.num_active_cols as usize;
 
         // check that the component acts only on binary variables
         for i in cd.component_starts[c]..cd.component_starts[c + 1] {
             let col = cd.component_sets[i as usize] as usize;
-            if model.integrality_[col] == HighsVarType::kContinuous
-                || model.col_lower_[col] != 0.0
-                || model.col_upper_[col] != 1.0
-            {
+            if !self.binary_columns[col] {
                 return false;
             }
         }

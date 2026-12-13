@@ -1,16 +1,15 @@
 //! Port of `highs/util/HighsDataStack.h`.
 
-use std::any::TypeId;
-use std::mem::MaybeUninit;
+#![forbid(unsafe_code)]
 
-/// A stack of values stored as their bytes, as the C++ memcpys them.
+use std::any::Any;
+use std::sync::Arc;
+
+/// Postsolve bookmarks are byte offsets in the C++ layout. Keep those offsets
+/// but share immutable, typed values between independent postsolve cursors.
 #[derive(Clone, Debug, Default)]
 pub struct HighsDataStack {
-    // Padding bytes in reduction structs are not necessarily initialized.
-    data: Vec<MaybeUninit<u8>>,
-    // Keep byte offsets for postsolve, but never reinterpret an arbitrary
-    // offset or a different type as a valid Rust value.
-    records: Vec<(usize, TypeId)>,
+    records: Vec<(usize, Arc<dyn Any + Send + Sync>)>,
     cursor: usize,
 }
 
@@ -19,64 +18,29 @@ impl HighsDataStack {
         self.cursor = self.records.len();
     }
 
-    fn append<T: Copy>(&mut self, r: &[T]) {
-        let offset = self.data.len();
-        self.data
-            .resize(offset + size_of_val(r), MaybeUninit::uninit());
-        // SAFETY: the new tail fits the entire slice, including its padding.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                r.as_ptr().cast(),
-                self.data[offset..].as_mut_ptr(),
-                size_of_val(r),
-            );
-        }
-    }
-
-    fn previous<T: 'static>(&mut self) -> &[MaybeUninit<u8>] {
-        let (end, ty) = self.records[self.cursor - 1];
-        assert_eq!(ty, TypeId::of::<T>());
+    fn previous<T: 'static>(&mut self) -> &T {
+        let value = self.records[self.cursor - 1].1.downcast_ref().expect("wrong postsolve record type");
         self.cursor -= 1;
-        let start = if self.cursor == 0 {
-            0
-        } else {
-            self.records[self.cursor - 1].0
-        };
-        &self.data[start..end]
+        value
     }
 
     pub fn push<T: Copy + Send + Sync + 'static>(&mut self, r: &T) {
-        self.append(std::slice::from_ref(r));
-        self.records.push((self.data.len(), TypeId::of::<T>()));
+        self.records.push((self.get_current_data_size() + size_of::<T>(), Arc::new(*r)));
     }
 
     pub fn pop<T: Copy + 'static>(&mut self, r: &mut T) {
-        let bytes = self.previous::<T>();
-        // SAFETY: previous verified the exact Copy type recorded by push.
-        *r = unsafe { bytes.as_ptr().cast::<T>().read_unaligned() };
+        *r = *self.previous::<T>();
     }
 
     /// `push(const std::vector<T>&)`: the elements, then their count as a `size_t`.
     pub fn push_vec<T: Copy + Send + Sync + 'static>(&mut self, r: &[T]) {
-        self.append(r);
-        self.append(&[r.len()]);
-        self.records.push((self.data.len(), TypeId::of::<Vec<T>>()));
+        let end = self.get_current_data_size() + size_of_val(r) + size_of::<usize>();
+        self.records.push((end, Arc::new(r.to_vec())));
     }
 
     /// `pop(std::vector<T>&)`.
     pub fn pop_vec<T: Copy + 'static>(&mut self, r: &mut Vec<T>) {
-        let bytes = self.previous::<Vec<T>>();
-        let offset = bytes.len() - size_of::<usize>();
-        // SAFETY: push_vec appended a usize after the typed slice.
-        let count = unsafe { bytes[offset..].as_ptr().cast::<usize>().read_unaligned() };
-        r.clear();
-        r.reserve(count);
-        // SAFETY: the checked record holds count valid T values and the
-        // destination has room for all of them, including any padding.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), r.as_mut_ptr().cast(), offset);
-            r.set_len(count);
-        }
+        r.clone_from(self.previous::<Vec<T>>());
     }
 
     pub fn set_position(&mut self, position: usize) {
@@ -84,7 +48,7 @@ impl HighsDataStack {
     }
 
     pub fn get_current_data_size(&self) -> usize {
-        self.data.len()
+        self.records.last().map_or(0, |record| record.0)
     }
 }
 

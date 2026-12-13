@@ -50,10 +50,6 @@ pub struct HVectorBase<Real: HVectorReal> {
     pub cwork: Vec<HighsBool>,
     /// integer working buffer for UPDATE
     pub iwork: Vec<HighsInt>,
-    /// Allows vectors to be linked for PAMI
-    // SAFETY: set only by HEkkDualMulti to vectors it owns, which outlive the
-    // update that follows the links; null otherwise.
-    pub next: *mut HVectorBase<Real>,
     /// Flag to indicate whether to pack or not
     pub pack_flag: bool,
     /// Number of nonzeros packed
@@ -63,11 +59,6 @@ pub struct HVectorBase<Real: HVectorReal> {
     /// Packed values
     pub pack_value: Vec<Real>,
 }
-
-// SAFETY: `next` is only followed by the thread that set it, during an
-// update; the vectors themselves are plain data.
-unsafe impl<Real: HVectorReal + Send> Send for HVectorBase<Real> {}
-unsafe impl<Real: HVectorReal + Sync> Sync for HVectorBase<Real> {}
 
 impl<Real: HVectorReal> Default for HVectorBase<Real> {
     fn default() -> Self {
@@ -80,7 +71,6 @@ impl<Real: HVectorReal> Default for HVectorBase<Real> {
             synthetic_tick: 0.0,
             cwork: Vec::new(),
             iwork: Vec::new(),
-            next: core::ptr::null_mut(),
             pack_flag: false,
             pack_count: 0,
             pack_index: Vec::new(),
@@ -108,7 +98,6 @@ impl<Real: HVectorReal> HVectorBase<Real> {
 
         self.pack_flag = false;
         self.synthetic_tick = 0.0;
-        self.next = core::ptr::null_mut();
     }
 
     /// Clear the vector
@@ -131,7 +120,6 @@ impl<Real: HVectorReal> HVectorBase<Real> {
         self.pack_flag = false;
         self.count = 0;
         self.synthetic_tick = 0.0;
-        self.next = core::ptr::null_mut();
     }
 
     /// Zero values in Vector.array that do not exceed kHighsTiny in

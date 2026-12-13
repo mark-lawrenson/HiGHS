@@ -6,23 +6,50 @@
 //! nor is quadChooseFinalWorkGroupQuad, which nothing calls.
 use std::collections::BTreeSet;
 
+use crate::ext::pdqsort::pdqsort::pdqsort;
 use crate::lp_data::h_const::*;
 use crate::simplex::h_ekk::{f64_max, f64_min, HEkk};
 use crate::simplex::h_simplex_debug::{debug_dual_chuzc_fail_quad0, debug_dual_chuzc_fail_quad1};
-use crate::simplex::highs_simplex_analysis::HighsSimplexAnalysis;
 use crate::simplex::simplex_timer::*;
 use crate::util::h_vector::HVector;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_utils::highs_is_infinity;
-use crate::ext::pdqsort::pdqsort::pdqsort;
 
 pub const kInitialTotalChange: f64 = 1e-12;
 pub const kInitialRemainTheta: f64 = 1e100;
 pub const kMaxSelectTheta: f64 = 1e18;
 
+/// The only solver data shared between pricing tasks.
+#[derive(Clone, Copy)]
+pub(super) struct PricingData<'a> {
+    work_move: &'a [i8],
+    work_dual: &'a [f64],
+    ta: f64,
+    td: f64,
+}
+
+fn pivot_tolerance(update_count: HighsInt) -> f64 {
+    if update_count < 10 {
+        1e-9
+    } else if update_count < 20 {
+        3e-8
+    } else {
+        1e-6
+    }
+}
+
+impl<'a> PricingData<'a> {
+    pub(super) fn new(ekk: &'a HEkk) -> Self {
+        Self {
+            work_move: &ekk.basis_.nonbasicMove_,
+            work_dual: &ekk.info_.workDual_,
+            ta: pivot_tolerance(ekk.info_.update_count),
+            td: ekk.options().dual_feasibility_tolerance,
+        }
+    }
+}
+
 pub struct HEkkDualRow {
-    // SAFETY: the HEkk outlives the HEkkDual that owns this row.
-    pub ekk_instance_: *mut HEkk,
     pub work_size: HighsInt,
     pub free_list: BTreeSet<HighsInt>,
     pub pack_count: HighsInt,
@@ -36,13 +63,11 @@ pub struct HEkkDualRow {
     pub work_count: HighsInt,
     pub work_data: Vec<(HighsInt, f64)>,
     pub work_group: Vec<HighsInt>,
-    pub analysis: *mut HighsSimplexAnalysis,
 }
 
 impl HEkkDualRow {
-    pub fn new(simplex: *mut HEkk) -> Self {
+    pub fn new() -> Self {
         HEkkDualRow {
-            ekk_instance_: simplex,
             work_size: -1,
             free_list: BTreeSet::new(),
             pack_count: 0,
@@ -56,20 +81,7 @@ impl HEkkDualRow {
             work_count: 0,
             work_data: Vec::new(),
             work_group: Vec::new(),
-            analysis: std::ptr::null_mut(),
         }
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    fn ekk<'a>(&self) -> &'a mut HEkk {
-        // SAFETY: see ekk_instance_.
-        unsafe { &mut *self.ekk_instance_ }
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    fn analysis<'a>(&self) -> &'a mut HighsSimplexAnalysis {
-        // SAFETY: points at the analysis_ of the HEkk (see ekk_instance_).
-        unsafe { &mut *self.analysis }
     }
 
     pub fn setup_slice(&mut self, size: HighsInt) {
@@ -79,12 +91,9 @@ impl HEkkDualRow {
         self.pack_value.resize(size as usize, 0.0);
         self.work_count = 0;
         self.work_data.resize(size as usize, (0, 0.0));
-        self.analysis = &mut self.ekk().analysis_;
     }
 
-    pub fn setup(&mut self) {
-        let ekk = self.ekk();
-        let num_tot = ekk.lp_.num_col_ + ekk.lp_.num_row_;
+    pub fn setup(&mut self, num_tot: HighsInt) {
         self.setup_slice(num_tot);
         self.free_list.clear();
     }
@@ -104,24 +113,16 @@ impl HEkkDualRow {
         }
     }
 
-    pub fn choose_possible(&mut self) {
-        // SAFETY: all slices read the same HEkk during pricing. Only their
-        // own packs change until the task group has joined.
-        let ekk = unsafe { &*self.ekk_instance_ };
-        let uc = ekk.info_.update_count;
-        let ta = if uc < 10 {
-            1e-9
-        } else if uc < 20 {
-            3e-8
-        } else {
-            1e-6
-        };
-        let td = ekk.options().dual_feasibility_tolerance;
+    pub(super) fn choose_possible(&mut self, data: PricingData<'_>) {
+        let PricingData {
+            work_move,
+            work_dual,
+            ta,
+            td,
+        } = data;
         let move_out: HighsInt = if self.work_delta < 0.0 { -1 } else { 1 };
         self.work_theta = kHighsInf;
         self.work_count = 0;
-        let work_move = &ekk.basis_.nonbasicMove_;
-        let work_dual = &ekk.info_.workDual_;
         for i in 0..self.pack_count as usize {
             let i_col = self.pack_index[i];
             let move_ = work_move[i_col as usize] as HighsInt;
@@ -145,9 +146,8 @@ impl HEkkDualRow {
         self.work_theta = f64_min(self.work_theta, other_row.work_theta);
     }
 
-    pub fn choose_final(&mut self) -> HighsInt {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
+    pub fn choose_final(&mut self, ekk: &mut HEkk) -> HighsInt {
+        let analysis = &mut ekk.analysis_;
         // 1. Reduce by large step BFRT
         analysis.simplex_timer_start(Chuzc3Clock);
         let mut full_count = self.work_count;
@@ -178,7 +178,8 @@ impl HEkkDualRow {
         analysis.max_quad_chuzc_size = std::cmp::max(self.work_count, analysis.max_quad_chuzc_size);
         analysis.simplex_timer_start(Chuzc4Clock);
         analysis.simplex_timer_start(Chuzc4a0Clock);
-        let choose_ok = self.choose_final_work_group_quad();
+        let choose_ok = self.choose_final_work_group_quad(ekk);
+        let analysis = &mut ekk.analysis_;
         analysis.simplex_timer_stop(Chuzc4a0Clock);
         if !choose_ok {
             analysis.simplex_timer_stop(Chuzc4Clock);
@@ -190,7 +191,11 @@ impl HEkkDualRow {
         analysis.simplex_timer_start(Chuzc4bClock);
         let mut break_index: HighsInt = -1;
         let mut break_group: HighsInt = -1;
-        self.choose_final_large_alpha(&mut break_index, &mut break_group);
+        self.choose_final_large_alpha(
+            &ekk.info_.numTotPermutation_,
+            &mut break_index,
+            &mut break_group,
+        );
         analysis.simplex_timer_stop(Chuzc4bClock);
         analysis.simplex_timer_start(Chuzc4cClock);
         let move_out: HighsInt = if self.work_delta < 0.0 { -1 } else { 1 };
@@ -198,7 +203,8 @@ impl HEkkDualRow {
         self.work_pivot = self.work_data[break_index as usize].0;
         let wp = self.work_pivot as usize;
         let work_move_pivot = ekk.basis_.nonbasicMove_[wp] as HighsInt;
-        self.work_alpha = self.work_data[break_index as usize].1 * move_out as f64 * work_move_pivot as f64;
+        self.work_alpha =
+            self.work_data[break_index as usize].1 * move_out as f64 * work_move_pivot as f64;
         if ekk.info_.workDual_[wp] * work_move_pivot as f64 > 0.0 {
             self.work_theta = ekk.info_.workDual_[wp] / self.work_alpha;
         } else {
@@ -214,7 +220,8 @@ impl HEkkDualRow {
         for i in 0..self.work_group[break_group as usize] as usize {
             let i_col = self.work_data[i].0;
             let move_ = ekk.basis_.nonbasicMove_[i_col as usize] as f64;
-            self.work_data[self.work_count as usize] = (i_col, move_ * ekk.info_.workRange_[i_col as usize]);
+            self.work_data[self.work_count as usize] =
+                (i_col, move_ * ekk.info_.workRange_[i_col as usize]);
             self.work_count += 1;
         }
         if self.work_theta == 0.0 {
@@ -229,8 +236,7 @@ impl HEkkDualRow {
         0
     }
 
-    pub fn choose_final_work_group_quad(&mut self) -> bool {
-        let ekk = self.ekk();
+    fn choose_final_work_group_quad(&mut self, ekk: &HEkk) -> bool {
         let td = ekk.options().dual_feasibility_tolerance;
         let full_count = self.work_count;
         self.work_count = 0;
@@ -258,7 +264,10 @@ impl HEkkDualRow {
             }
             self.work_group.push(self.work_count);
             select_theta = remain_theta;
-            if self.work_count == prev_work_count && prev_select_theta == select_theta && prev_remain_theta == remain_theta {
+            if self.work_count == prev_work_count
+                && prev_select_theta == select_theta
+                && prev_remain_theta == remain_theta
+            {
                 let num_var = ekk.lp_.num_col_ + ekk.lp_.num_row_;
                 debug_dual_chuzc_fail_quad0(
                     ekk.options(),
@@ -296,9 +305,12 @@ impl HEkkDualRow {
     }
 
     /// chooseFinalLargeAlpha on this row's workCount, workData and workGroup
-    pub fn choose_final_large_alpha(&self, break_index: &mut HighsInt, break_group: &mut HighsInt) {
-        let ekk = self.ekk();
-        let work_num_tot_permutation = &ekk.info_.numTotPermutation_;
+    fn choose_final_large_alpha(
+        &self,
+        work_num_tot_permutation: &[HighsInt],
+        break_index: &mut HighsInt,
+        break_group: &mut HighsInt,
+    ) {
         let mut final_compare = 0.0;
         for i in 0..self.work_count as usize {
             final_compare = f64_max(final_compare, self.work_data[i].1);
@@ -333,8 +345,7 @@ impl HEkkDualRow {
         }
     }
 
-    pub fn update_flip(&mut self, bfrt_column: &mut HVector) {
-        let ekk = self.ekk();
+    pub fn update_flip(&self, ekk: &mut HEkk, bfrt_column: &mut HVector) {
         let mut dual_objective_value_change = 0.0;
         bfrt_column.clear();
         for i in 0..self.work_count as usize {
@@ -349,25 +360,24 @@ impl HEkkDualRow {
         ekk.info_.updated_dual_objective_value += dual_objective_value_change;
     }
 
-    pub fn update_dual(&mut self, theta: f64) {
-        let ekk = self.ekk();
-        self.analysis().simplex_timer_start(UpdateDualClock);
+    pub fn update_dual(&self, ekk: &mut HEkk, theta: f64) {
+        ekk.analysis_.simplex_timer_start(UpdateDualClock);
         let mut dual_objective_value_change = 0.0;
         for i in 0..self.pack_count as usize {
             let i_col = self.pack_index[i] as usize;
             ekk.info_.workDual_[i_col] -= theta * self.pack_value[i];
             let delta_dual = theta * self.pack_value[i];
             let local_value = ekk.info_.workValue_[i_col];
-            let mut local_dual_objective_change = ekk.basis_.nonbasicFlag_[i_col] as f64 * (-local_value * delta_dual);
+            let mut local_dual_objective_change =
+                ekk.basis_.nonbasicFlag_[i_col] as f64 * (-local_value * delta_dual);
             local_dual_objective_change *= ekk.cost_scale_;
             dual_objective_value_change += local_dual_objective_change;
         }
         ekk.info_.updated_dual_objective_value += dual_objective_value_change;
-        self.analysis().simplex_timer_stop(UpdateDualClock);
+        ekk.analysis_.simplex_timer_stop(UpdateDualClock);
     }
 
-    pub fn create_freelist(&mut self) {
-        let ekk = self.ekk();
+    pub fn create_freelist(&mut self, ekk: &HEkk) {
         self.free_list.clear();
         for i in 0..(ekk.lp_.num_col_ + ekk.lp_.num_row_) as usize {
             if ekk.basis_.nonbasicFlag_[i] != 0
@@ -379,30 +389,22 @@ impl HEkkDualRow {
         }
     }
 
-    pub fn create_freemove(&mut self, row_ep: &HVector) {
+    pub fn create_freemove(&self, ekk: &mut HEkk, row_ep: &HVector) {
         if !self.free_list.is_empty() {
-            let ekk = self.ekk();
-            let uc = ekk.info_.update_count;
-            let ta = if uc < 10 {
-                1e-9
-            } else if uc < 20 {
-                3e-8
-            } else {
-                1e-6
-            };
+            let ta = pivot_tolerance(ekk.info_.update_count);
             let move_out: HighsInt = if self.work_delta < 0.0 { -1 } else { 1 };
             for &i_var in self.free_list.iter() {
                 debug_assert!(i_var < ekk.lp_.num_col_ + ekk.lp_.num_row_);
                 let alpha = ekk.lp_.a_matrix_.compute_dot_hvector(row_ep, i_var);
                 if alpha.abs() > ta {
-                    ekk.basis_.nonbasicMove_[i_var as usize] = if alpha * move_out as f64 > 0.0 { 1 } else { -1 };
+                    ekk.basis_.nonbasicMove_[i_var as usize] =
+                        if alpha * move_out as f64 > 0.0 { 1 } else { -1 };
                 }
             }
         }
     }
 
-    pub fn debug_choose_column_infeasibilities(&self) -> HighsInt {
-        let ekk = self.ekk();
+    pub fn debug_choose_column_infeasibilities(&self, ekk: &HEkk) -> HighsInt {
         if ekk.options().highs_debug_level < kHighsDebugLevelCheap {
             return 0;
         }
@@ -424,9 +426,8 @@ impl HEkkDualRow {
         num_infeasibility
     }
 
-    pub fn delete_freemove(&mut self) {
+    pub fn delete_freemove(&self, ekk: &mut HEkk) {
         if !self.free_list.is_empty() {
-            let ekk = self.ekk();
             for &i_var in self.free_list.iter() {
                 ekk.basis_.nonbasicMove_[i_var as usize] = 0;
             }
@@ -439,8 +440,7 @@ impl HEkkDualRow {
         }
     }
 
-    pub fn compute_devex_weight(&mut self, _slice: HighsInt) {
-        let ekk = self.ekk();
+    pub fn compute_devex_weight(&mut self, ekk: &HEkk) {
         self.computed_edge_weight = 0.0;
         for el_n in 0..self.pack_count as usize {
             let vr_n = self.pack_index[el_n] as usize;

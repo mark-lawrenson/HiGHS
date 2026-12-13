@@ -1202,18 +1202,11 @@ impl HFactor {
         self.rhs_ = rhs;
     }
 
-    /// Update according to B'=B+(a_q-Be_p)e_p^T. i_row holds the pivotal
-    /// row, or one per linked update when aq.next is set (HEkkDualMulti)
+    /// Update according to B'=B+(a_q-Be_p)e_p^T.
     pub fn update(&mut self, aq: &HVector, ep: &HVector, i_row: &[HighsInt], hint: &mut HighsInt) {
         // Updating implies a change of basis. Since the refactorizaion info
         // no longer corresponds to the current basis, it must be invalidated
         self.refactor_info_.clear();
-        // Special case
-        if !aq.next.is_null() {
-            self.update_cft(aq, ep, i_row);
-            return;
-        }
-
         if self.update_method == kUpdateMethodFt {
             self.update_ft(aq, ep, i_row[0]);
         }
@@ -2996,40 +2989,23 @@ impl HFactor {
         }
     }
 
-    pub(crate) fn update_cft(&mut self, aq: &HVector, ep: &HVector, i_row: &[HighsInt]) {
+    pub(crate) fn update_cft(&mut self, pivots: &[(&HVector, &HVector, HighsInt)]) {
         // In the major update loop, the prefix
         //
         // c(p) = current working pivot
         // p(p) = previous pivot  (0 =< pp < cp)
-        let mut aq_work: Vec<&HVector> = Vec::new();
-        let mut ep_work: Vec<&HVector> = Vec::new();
-        {
-            let mut aq_p: *const HVector = aq;
-            let mut ep_p: *const HVector = ep;
-            while !aq_p.is_null() {
-                // SAFETY: the linked vectors belong to HEkkDualMulti, which
-                // keeps them alive for this update
-                unsafe {
-                    aq_work.push(&*aq_p);
-                    ep_work.push(&*ep_p);
-                    aq_p = (*aq_p).next;
-                    ep_p = (*ep_p).next;
-                }
-            }
-        }
-        let num_update = aq_work.len();
+        let num_update = pivots.len();
 
         // Pivot related buffers
         let pf_np0 = self.pf_pivot_index.len();
         let mut p_logic = vec![0 as HighsInt; num_update];
         let mut p_value = vec![0.0f64; num_update];
         let mut p_alpha = vec![0.0f64; num_update];
-        for cp in 0..num_update {
-            let c_row = i_row[cp];
+        for (cp, &(aq, _, c_row)) in pivots.iter().enumerate() {
             let i_logic = self.u_pivot_lookup[c_row as usize];
             p_logic[cp] = i_logic;
             p_value[cp] = self.u_pivot_value[i_logic as usize];
-            p_alpha[cp] = aq_work[cp].array[c_row as usize];
+            p_alpha[cp] = aq.array[c_row as usize];
         }
 
         // Temporary U pointers
@@ -3041,19 +3017,19 @@ impl HFactor {
         let mut sorted_pp: Vec<(HighsInt, HighsInt)> = Vec::new();
 
         // Major update loop
-        for cp in 0..num_update {
+        for (cp, &(aq, ep, row)) in pivots.iter().enumerate() {
             // 1. Expand partial FTRAN result to buffer
             self.iwork.clear();
-            for i in 0..aq_work[cp].pack_count as usize {
-                let index = aq_work[cp].pack_index[i];
-                let value = aq_work[cp].pack_value[i];
+            for i in 0..aq.pack_count as usize {
+                let index = aq.pack_index[i];
+                let value = aq.pack_value[i];
                 self.iwork.push(index);
                 self.dwork[index as usize] = value;
             }
 
             // 2. Update partial FTRAN result by recent FT matrix
             for pp in 0..cp {
-                let p_row = i_row[pp] as usize;
+                let p_row = pivots[pp].2 as usize;
                 let mut value = self.dwork[p_row];
                 let pf_pp = pp + pf_np0;
                 for i in self.pf_start[pf_pp] as usize..self.pf_start[pf_pp + 1] as usize {
@@ -3064,8 +3040,8 @@ impl HFactor {
             }
 
             // 3. Store the partial FTRAN result to matrix U
-            let ppaq = self.dwork[i_row[cp] as usize]; // pivot of the partial aq
-            self.dwork[i_row[cp] as usize] = 0.0;
+            let ppaq = self.dwork[row as usize]; // pivot of the partial aq
+            self.dwork[row as usize] = 0.0;
             let u_start_x = t_start[cp];
             for n in 0..self.iwork.len() {
                 let index = self.iwork[n] as usize;
@@ -3082,9 +3058,9 @@ impl HFactor {
 
             // 4. Expand partial BTRAN result to buffer
             self.iwork.clear();
-            for i in 0..ep_work[cp].pack_count as usize {
-                let index = ep_work[cp].pack_index[i];
-                let value = ep_work[cp].pack_value[i];
+            for i in 0..ep.pack_count as usize {
+                let index = ep.pack_index[i];
+                let value = ep.pack_value[i];
                 self.iwork.push(index);
                 self.dwork[index as usize] = value;
             }
@@ -3092,12 +3068,13 @@ impl HFactor {
             // 5. Delete logical later rows (in logical order)
             for isort in 0..cp {
                 let pp = sorted_pp[isort].1 as usize;
-                let p_row = i_row[pp] as usize;
+                let (_, previous_ep, previous_row) = pivots[pp];
+                let p_row = previous_row as usize;
                 let multiplier = -p_value[pp] * self.dwork[p_row];
                 if self.dwork[p_row].abs() > kHighsTiny {
-                    for i in 0..ep_work[pp].pack_count as usize {
-                        let index = ep_work[pp].pack_index[i];
-                        let value = ep_work[pp].pack_value[i];
+                    for i in 0..previous_ep.pack_count as usize {
+                        let index = previous_ep.pack_index[i];
+                        let value = previous_ep.pack_value[i];
                         self.iwork.push(index);
                         self.dwork[index as usize] += value * multiplier;
                     }
@@ -3107,7 +3084,7 @@ impl HFactor {
 
             // 6. Update partial BTRAN result by recent U columns
             for pp in 0..cp {
-                let kpivot = i_row[pp] as usize;
+                let kpivot = pivots[pp].2 as usize;
                 let mut value = self.dwork[kpivot];
                 for k in t_start[pp] as usize..t_start[pp + 1] as usize {
                     value -= self.dwork[self.u_index[k] as usize] * self.u_value[k];
@@ -3127,7 +3104,7 @@ impl HFactor {
             t_pivot[cp] = ppaq + thex * p_value[cp];
 
             // 7. Store BTRAN result to FT elimination, update logic helper
-            self.dwork[i_row[cp] as usize] = 0.0;
+            self.dwork[row as usize] = 0.0;
             let pivot_multiplier = -p_value[cp];
             for n in 0..self.iwork.len() {
                 let index = self.iwork[n] as usize;
@@ -3138,7 +3115,7 @@ impl HFactor {
                     self.pf_value.push(value * pivot_multiplier);
                 }
             }
-            self.pf_pivot_index.push(i_row[cp]);
+            self.pf_pivot_index.push(row);
             self.u_total_x += self.pf_index.len() as HighsInt - *self.pf_start.last().unwrap();
             self.pf_start.push(self.pf_index.len() as HighsInt);
 
@@ -3151,7 +3128,7 @@ impl HFactor {
         // Now modify the U matrix
         for cp in 0..num_update {
             // 1. Delete pivotal row from U
-            let c_index = i_row[cp];
+            let c_index = pivots[cp].2;
             let c_logic = p_logic[cp] as usize;
             self.u_total_x -= self.ur_lastp[c_logic] - self.ur_start[c_logic];
             for k in self.ur_start[c_logic] as usize..self.ur_lastp[c_logic] as usize {

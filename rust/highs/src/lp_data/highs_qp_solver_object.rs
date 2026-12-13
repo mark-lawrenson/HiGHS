@@ -7,28 +7,27 @@ use crate::lp_data::highs_options::HighsOptions;
 use crate::model::highs_model::HighsModel;
 use crate::util::highs_timer::HighsTimer;
 
-// SAFETY: Highs owns the referenced members and keeps them in place for the solve.
-pub struct HighsQpSolverObject {
-    pub model_: *mut HighsModel,
-    pub basis_: *mut HighsBasis,
-    pub solution_: *mut HighsSolution,
-    pub highs_info_: *mut HighsInfo,
-    pub callback_: *mut HighsCallback,
-    pub options_: *mut HighsOptions,
-    pub timer_: *mut HighsTimer,
+pub struct HighsQpSolverObject<'a> {
+    pub model_: &'a mut HighsModel,
+    pub basis_: &'a mut HighsBasis,
+    pub solution_: &'a mut HighsSolution,
+    pub highs_info_: &'a mut HighsInfo,
+    pub callback_: &'a mut HighsCallback,
+    pub options_: &'a HighsOptions,
+    pub timer_: &'a HighsTimer,
     pub profiling_: *mut HighsProfiling,
     pub model_status_: HighsModelStatus,
 }
 
-impl HighsQpSolverObject {
+impl<'a> HighsQpSolverObject<'a> {
     pub fn new(
-        model: &mut HighsModel,
-        basis: &mut HighsBasis,
-        solution: &mut HighsSolution,
-        highs_info: &mut HighsInfo,
-        callback: &mut HighsCallback,
-        options: &mut HighsOptions,
-        timer: &mut HighsTimer,
+        model: &'a mut HighsModel,
+        basis: &'a mut HighsBasis,
+        solution: &'a mut HighsSolution,
+        highs_info: &'a mut HighsInfo,
+        callback: &'a mut HighsCallback,
+        options: &'a HighsOptions,
+        timer: &'a HighsTimer,
     ) -> Self {
         Self {
             model_: model,

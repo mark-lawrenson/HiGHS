@@ -1,8 +1,4 @@
 //! Port of `check/TestQpOracle.cpp`.
-// Every test here panics in a todo!() until the code it calls is ported.
-//
-// The overload of passHessian that takes an oracle has the C API's name,
-// pass_hessian_oracle; the oracle takes the raw pointers of the C++.
 use highs::highs_api::highs::*;
 use highs::io::highs_io::*;
 use highs::lp_data::h_const::*;
@@ -15,8 +11,7 @@ use highs::model::highs_model::*;
 use highs::util::highs_int::*;
 use highs::util::highs_random::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
 
 const dev_run: bool = false;
 const inf: f64 = kHighsInf;
@@ -31,17 +26,6 @@ fn solvers() -> Vec<&'static str> {
     vec![kQpAsmString, kHipoString]
 }
 
-/// Gives a closure the signature of HighsHessianFunctionType.
-fn hessian_oracle<F>(f: F) -> Option<HighsHessianFunctionType>
-where
-    F: Fn(HighsInt, *const HighsInt, *const HighsInt, *const f64, *mut HighsInt, *mut HighsInt, *mut f64, *mut c_void) -> HighsInt
-        + Send
-        + Sync
-        + 'static,
-{
-    Some(Arc::new(f))
-}
-
 /// What the customised oracle of hessian-oracle-check is told to get wrong.
 #[derive(Default)]
 struct OracleFaults {
@@ -52,137 +36,98 @@ struct OracleFaults {
     product_error: AtomicBool,
 }
 
-// User-supplied Hessian oracle is called with one of three value for call_type:
-//
-// kHessianOracleCallTypeEntry
-//
-// Set *hessian_x_value as Hessian entry (*x_index, *hessian_x_index)
-//
-// Return 0 if the Hessian entry is available, otherwise, return a nonzero value
-//
-// kHessianOracleCallTypeColumn
-//
-// Set *hessian_x_num_entries, *hessian_x_index and *hessian_x_value as Hessian
-// column *x_index, where *hessian_x_index contains the *hessian_x_num_entries
-// indices of the column nonzeros, and their values are assumed to be scattered
-// in *hessian_x_value
-//
-// Return 0 if the Hessian column is available, otherwise, return a nonzero
-// value
-//
-// kHessianOracleCallTypeProduct
-//
-// Set *hessian_x_value as the values of the product between the Hessian and
-// vector which is either
-//
-// * a full vector *x_value (if x_index is nullptr)
-//
-// * a scattered vector *x_value with *x_num_entries of nonzeros in *x_index
-//
-// Return 0 if the Hessian product is available, otherwise, return a
-// nonzero value - in which case the oracle is not valid
-//
-// With `faults` None this is oracleCallSquareHessian, otherwise
-// oracleCallSquareHessianCustomised.
-//
-// SAFETY: the pointers are those HiGHS passes for call_type, and hessian_p is
-// a HighsHessian that outlives the oracle.
-fn square_hessian_oracle_body(
-    faults: Option<&OracleFaults>,
-    call_type: HighsInt,
-    x_num_entries: *const HighsInt,
-    x_index: *const HighsInt,
-    x_value: *const f64,
-    hessian_x_num_entries: *mut HighsInt,
-    hessian_x_index: *mut HighsInt,
-    hessian_x_value: *mut f64,
-    hessian_p: *mut c_void,
-) -> HighsInt {
-    assert!(kHessianOracleCallTypeMin <= call_type && call_type <= kHessianOracleCallTypeMax);
-    unsafe {
-        let hessian: HighsHessian = (*(hessian_p as *const HighsHessian)).clone();
-        assert_eq!(hessian.format_, HessianFormat::kSquare);
-        let get = |f: fn(&OracleFaults) -> &AtomicBool| faults.map_or(false, |x| f(x).load(Ordering::Relaxed));
-
-        // Lambda for adding multiple of Hessian column into hessian_x_value
-        let add_scaled_qcol = |i_col: HighsInt, x_value: f64| {
-            for i_el in hessian.start_[i_col as usize]..hessian.start_[i_col as usize + 1] {
-                let i_row = hessian.index_[i_el as usize];
-                *hessian_x_value.add(i_row as usize) += hessian.value_[i_el as usize] * x_value;
+fn square_hessian_oracle_body(hessian: &HighsHessian, faults: &OracleFaults, request: HessianRequest<'_>) -> bool {
+    assert_eq!(hessian.format_, HessianFormat::kSquare);
+    let column = |col: HighsInt| hessian.start_[col as usize]..hessian.start_[col as usize + 1];
+    let dim = hessian.dim_ as usize;
+    match request {
+        HessianRequest::HasProduct => return !faults.no_product_call.load(Ordering::Relaxed),
+        HessianRequest::Entry { col, row, value } => {
+            assert!((0..hessian.dim_).contains(&col));
+            assert!((0..hessian.dim_).contains(&row));
+            *value = 0.0;
+            if faults.no_entry_call.load(Ordering::Relaxed) {
+                return false;
             }
-        };
-
-        if call_type == kHessianOracleCallTypeEntry {
-            assert!(x_num_entries.is_null());
-            assert!(x_value.is_null());
-            assert!(!x_index.is_null());
-            assert!(hessian_x_num_entries.is_null());
-            assert!(!hessian_x_index.is_null());
-            assert!(!hessian_x_value.is_null());
-            if get(|x| &x.no_entry_call) {
-                *hessian_x_value = 0.0;
-                return -1;
-            }
-            let i_col = *x_index;
-            let i_row = *hessian_x_index;
-            // Zero Qx value in case the Hessian entry requested is zero
-            *hessian_x_value = 0.0;
-            for i_el in hessian.start_[i_col as usize]..hessian.start_[i_col as usize + 1] {
-                if hessian.index_[i_el as usize] == i_row {
-                    *hessian_x_value = hessian.value_[i_el as usize];
-                    return 0;
+            for k in column(col) {
+                if hessian.index_[k as usize] == row {
+                    *value = hessian.value_[k as usize];
+                    break;
                 }
             }
-        } else if call_type == kHessianOracleCallTypeColumn {
-            // Get the entries in column iCol
-            assert!(x_num_entries.is_null());
-            assert!(x_value.is_null());
-            assert!(!x_index.is_null());
-            assert!(!hessian_x_num_entries.is_null());
-            assert!(!hessian_x_index.is_null());
-            assert!(!hessian_x_value.is_null());
-            if get(|x| &x.no_column_call) {
-                return -1;
+        }
+        HessianRequest::Column { col, count, indices, values } => {
+            assert!((0..hessian.dim_).contains(&col));
+            assert!(indices.len() >= dim && values.len() >= dim);
+            if faults.no_column_call.load(Ordering::Relaxed) {
+                return false;
             }
-            *hessian_x_num_entries = 0;
-            let i_col = *x_index;
-            if get(|x| &x.column_error) && i_col == 1 {
-                return 0;
+            *count = 0;
+            if faults.column_error.load(Ordering::Relaxed) && col == 1 {
+                return true;
             }
-            for i_el in hessian.start_[i_col as usize]..hessian.start_[i_col as usize + 1] {
-                *hessian_x_index.add(*hessian_x_num_entries as usize) = hessian.index_[i_el as usize];
-                *hessian_x_value.add(*hessian_x_num_entries as usize) = hessian.value_[i_el as usize];
-                *hessian_x_num_entries += 1;
+            for k in column(col) {
+                indices[*count as usize] = hessian.index_[k as usize];
+                values[*count as usize] = hessian.value_[k as usize];
+                *count += 1;
             }
-        } else {
-            assert!(x_index.is_null() || *x_num_entries >= 0);
-            assert!(hessian_x_index.is_null());
-            assert!(!hessian_x_value.is_null());
-            if get(|x| &x.no_product_call) {
-                return -1;
+        }
+        HessianRequest::Product { indices, x, output } => {
+            assert_eq!(x.len(), dim);
+            assert_eq!(output.len(), dim);
+            if faults.no_product_call.load(Ordering::Relaxed) {
+                return false;
             }
-            if get(|x| &x.product_error) && !x_num_entries.is_null() && *x_num_entries == 4 {
-                return 0;
+            if faults.product_error.load(Ordering::Relaxed) && indices.is_some_and(|i| i.len() == 4) {
+                return true;
             }
-            if x_index.is_null() {
-                // Simple product with full vector x, full vector q_x
-                for i_col in 0..hessian.dim_ {
-                    add_scaled_qcol(i_col, *x_value.add(i_col as usize));
+            let mut add_column = |col: HighsInt| {
+                for k in column(col) {
+                    let row = hessian.index_[k as usize];
+                    output[row as usize] += hessian.value_[k as usize] * x[col as usize];
+                }
+            };
+            if let Some(indices) = indices {
+                for &col in indices {
+                    add_column(col);
                 }
             } else {
-                // x is scattered with x_num_entries entries in rows x_index
-                for i_x in 0..*x_num_entries {
-                    let i_col = *x_index.add(i_x as usize);
-                    add_scaled_qcol(i_col, *x_value.add(i_col as usize));
+                for col in 0..hessian.dim_ {
+                    add_column(col);
                 }
             }
         }
     }
-    0
+    true
 }
 
-fn oracle_call_square_hessian() -> Option<HighsHessianFunctionType> {
-    hessian_oracle(|t, a, b, c, d, e, f, p| square_hessian_oracle_body(None, t, a, b, c, d, e, f, p))
+fn oracle_call_square_hessian(hessian: HighsHessian) -> HighsHessianFunctionType {
+    let faults = OracleFaults::default();
+    Arc::new(move |request| square_hessian_oracle_body(&hessian, &faults, request))
+}
+
+#[test]
+fn cloned_model_owns_oracle_until_cleared() {
+    let square = Arc::new(get_hessian5().to_square());
+    let weak = Arc::downgrade(&square);
+    let mut model = HighsModel::default();
+    model.hessian_ = get_hessian5();
+    add_vars(&mut model);
+    let mut h = Highs::default();
+    assert_eq!(h.pass_model(model.lp_), HighsStatus::kOk);
+    let faults = OracleFaults::default();
+    let callback = move |request: HessianRequest<'_>| square_hessian_oracle_body(&square, &faults, request);
+    assert_eq!(h.pass_hessian_oracle(5, Some(Arc::new(callback))), HighsStatus::kOk);
+    let mut cloned = h.get_model().clone();
+    drop(h);
+    let oracle = &mut cloned.hessian_.oracle_;
+    assert_eq!(oracle.diagonal(0), 5.0);
+    let mut result = [0.; 5];
+    oracle.product_sparse(1, Some(&[0, 3]), &[2., 0., 0., 9., 0.], &mut result);
+    assert_eq!(result, [10., 2., 0., -2., 4.]);
+    assert!(weak.upgrade().is_some());
+    oracle.clear();
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]
@@ -210,18 +155,9 @@ fn hessian_oracle_check() {
     let hessian = &mut model.hessian_;
     hessian.value_[zero_diagonal_el] = 0.0;
 
-    // The oracle reads the square Hessian through a raw pointer while the
-    // test changes it, so every access goes through that pointer.
-    let square_hessian_p: *mut HighsHessian = Box::into_raw(Box::new(hessian.to_square()));
-    macro_rules! square_hessian {
-        () => {
-            // SAFETY: square_hessian_p is freed at the end of the test,
-            // after its last use by an oracle.
-            unsafe { &mut *square_hessian_p }
-        };
-    }
+    let square = Arc::new(Mutex::new(hessian.to_square()));
     if dev_run {
-        square_hessian!().print("");
+        square.lock().unwrap().print("");
     }
 
     // Now define the triangular instance without the explicit diagonal
@@ -242,10 +178,12 @@ fn hessian_oracle_check() {
     // No oracle defined returns error
     assert_eq!(h.check_hessian_oracle(false), HighsStatus::kError);
 
-    assert_eq!(
-        h.pass_hessian_oracle(lp.num_col_, oracle_call_square_hessian(), square_hessian_p as *mut c_void, None),
-        HighsStatus::kOk
-    );
+    let oracle: HighsHessianFunctionType = {
+        let square = square.clone();
+        let faults = OracleFaults::default();
+        Arc::new(move |request| square_hessian_oracle_body(&square.lock().unwrap(), &faults, request))
+    };
+    assert_eq!(h.pass_hessian_oracle(lp.num_col_, Some(oracle)), HighsStatus::kOk);
 
     // Check the method to extract Hessian entries from the oracle
     //
@@ -270,27 +208,30 @@ fn hessian_oracle_check() {
     // Test the asymmetry check:
     //
     // By replacing the zero (2, 4) entry with a nonzero
-    let zero_el = square_hessian!().num_nz();
+    let zero_el = square.lock().unwrap().num_nz();
     let zero_entry_row: HighsInt = 2;
     let zero_entry_col: HighsInt = 4;
     assert_eq!(h.get_model().hessian_.oracle_.entry(zero_entry_row, zero_entry_col), 0.0);
 
     // Replacing the zero (2, 4) entry with a nonzero
-    square_hessian!().start_[zero_entry_col as usize + 1] += 1;
-    square_hessian!().index_.push(zero_entry_row);
-    square_hessian!().value_.push(1.0);
+    let mut matrix = square.lock().unwrap();
+    matrix.start_[zero_entry_col as usize + 1] += 1;
+    matrix.index_.push(zero_entry_row);
+    matrix.value_.push(1.0);
     if dev_run {
-        square_hessian!().print("Added nonzero");
+        matrix.print("Added nonzero");
     }
+    drop(matrix);
     // Asymmetry yields error
     assert_eq!(h.check_hessian_oracle(true), HighsStatus::kError);
 
     // Remove the nonzero from the (2, 4) entry
-    square_hessian!().start_[zero_entry_col as usize + 1] -= 1;
-    square_hessian!().index_.resize(zero_el as usize, 0);
-    square_hessian!().value_.resize(zero_el as usize, 0.0);
+    let mut matrix = square.lock().unwrap();
+    matrix.start_[zero_entry_col as usize + 1] -= 1;
+    matrix.index_.resize(zero_el as usize, 0);
+    matrix.value_.resize(zero_el as usize, 0.0);
     if dev_run {
-        square_hessian!().print("Reversion 0");
+        matrix.print("Reversion 0");
     }
 
     // By perturbing the (0, 3) entry by less than the asymmetry
@@ -298,34 +239,39 @@ fn hessian_oracle_check() {
     let nonzero_entry_row: HighsInt = 0;
     let nonzero_entry_col: HighsInt = 3;
     let mut nonzero_el: HighsInt = -1;
-    for i_el in square_hessian!().start_[nonzero_entry_col as usize]
-        ..square_hessian!().start_[nonzero_entry_col as usize + 1]
+    for i_el in matrix.start_[nonzero_entry_col as usize]
+        ..matrix.start_[nonzero_entry_col as usize + 1]
     {
-        if square_hessian!().index_[i_el as usize] == nonzero_entry_row {
+        if matrix.index_[i_el as usize] == nonzero_entry_row {
             nonzero_el = i_el;
             break;
         }
     }
     assert!(nonzero_el >= 0);
     let nonzero_el = nonzero_el as usize;
+    drop(matrix);
     let nonzero_value = h.get_model().hessian_.oracle_.entry(nonzero_entry_row, nonzero_entry_col);
+    let mut matrix = square.lock().unwrap();
     assert_ne!(nonzero_value, 0.0);
-    assert_eq!(square_hessian!().index_[nonzero_el], nonzero_entry_row);
-    assert_eq!(square_hessian!().value_[nonzero_el], nonzero_value);
+    assert_eq!(matrix.index_[nonzero_el], nonzero_entry_row);
+    assert_eq!(matrix.value_[nonzero_el], nonzero_value);
 
-    square_hessian!().value_[nonzero_el] += 0.5 * kSquareHessianAsymmetryTolerance;
+    matrix.value_[nonzero_el] += 0.5 * kSquareHessianAsymmetryTolerance;
     if dev_run {
-        square_hessian!().print("Perturbed nonzero");
+        matrix.print("Perturbed nonzero");
     }
+    drop(matrix);
     // Perturbed nonzero yields warning
     assert_eq!(h.check_hessian_oracle(false), HighsStatus::kWarning);
     // Restore the nonzero value
-    square_hessian!().value_[nonzero_el] = nonzero_value;
+    let mut matrix = square.lock().unwrap();
+    matrix.value_[nonzero_el] = nonzero_value;
 
     if dev_run {
-        square_hessian!().print("Reversion 1");
+        matrix.print("Reversion 1");
     }
 
+    drop(matrix);
     // Oracle should be OK
     let mut status = h.check_hessian_oracle(false);
     if dev_run {
@@ -336,25 +282,11 @@ fn hessian_oracle_check() {
     // Define a customisable oracle to test recovery from absence of
     // entry or column calls, error handling and code coveage
     let faults = Arc::new(OracleFaults::default());
-    let oracle_call_square_hessian_customised = {
+    let customised: HighsHessianFunctionType = {
         let faults = faults.clone();
-        move || {
-            let faults = faults.clone();
-            hessian_oracle(move |t, a, b, c, d, e, f, p| {
-                square_hessian_oracle_body(Some(&faults), t, a, b, c, d, e, f, p)
-            })
-        }
+        Arc::new(move |request| square_hessian_oracle_body(&square.lock().unwrap(), &faults, request))
     };
-
-    assert_eq!(
-        h.pass_hessian_oracle(
-            lp.num_col_,
-            oracle_call_square_hessian_customised(),
-            square_hessian_p as *mut c_void,
-            None
-        ),
-        HighsStatus::kOk
-    );
+    assert_eq!(h.pass_hessian_oracle(lp.num_col_, Some(customised.clone())), HighsStatus::kOk);
 
     let check_log = |h: &Highs, status: HighsStatus, insert: &str| {
         if dev_run {
@@ -416,8 +348,7 @@ fn hessian_oracle_check() {
     assert_eq!(status, HighsStatus::kError);
 
     // Code coverage of code testing for passing an invalid Hessian oracle
-    status =
-        h.pass_hessian_oracle(0, oracle_call_square_hessian_customised(), square_hessian_p as *mut c_void, None);
+    status = h.pass_hessian_oracle(0, Some(customised.clone()));
     assert_eq!(status, HighsStatus::kWarning);
     if dev_run {
         println!(
@@ -426,19 +357,11 @@ fn hessian_oracle_check() {
         );
     }
 
-    status = h.pass_hessian_oracle(
-        lp.num_col_,
-        oracle_call_square_hessian_customised(),
-        square_hessian_p as *mut c_void,
-        None,
-    );
+    status = h.pass_hessian_oracle(lp.num_col_, Some(customised));
     assert_eq!(status, HighsStatus::kError);
     if dev_run {
         println!("Check for passing invalid Hessian oracle has status {}\n", h.highs_status_to_string(status));
     }
-    drop(h);
-    // SAFETY: the Highs holding the oracle is gone.
-    drop(unsafe { Box::from_raw(square_hessian_p) });
 }
 
 #[test]
@@ -482,11 +405,10 @@ fn hessian_oracle_primal1() {
     h.set_option_value("output_flag", dev_run);
     assert_eq!(h.read_model(&filename), HighsStatus::kOk);
     let lp = h.get_model().lp_.clone();
-    let mut square_hessian = Box::new(h.get_model().hessian_.to_square());
-    let square_hessian_p: *mut HighsHessian = &mut *square_hessian;
+    let square_hessian = h.get_model().hessian_.to_square();
     assert_eq!(h.pass_model(lp.clone()), HighsStatus::kOk);
     assert_eq!(
-        h.pass_hessian_oracle(lp.num_col_, oracle_call_square_hessian(), square_hessian_p as *mut c_void, None),
+        h.pass_hessian_oracle(lp.num_col_, Some(oracle_call_square_hessian(square_hessian))),
         HighsStatus::kOk
     );
     let mut optimal_obective_value = kHighsInf;
@@ -648,8 +570,7 @@ fn test_uncon_con_oracle_solve(hessian: &HighsHessian) {
 
 fn test_oracle_solve(model: &HighsModel) {
     let lp = &model.lp_;
-    // Boxed, as the oracle holds a pointer to it
-    let mut local_hessian = Box::new(model.hessian_.clone());
+    let mut local_hessian = model.hessian_.clone();
     let mut h = Highs::default();
     h.set_option_value("output_flag", dev_run);
     h.set_option_value("solver", kQpAsmString);
@@ -683,12 +604,12 @@ fn test_oracle_solve(model: &HighsModel) {
         } else {
             assert_eq!(h.pass_model(lp.clone()), HighsStatus::kOk);
             if internal_test_oracle {
-                assert_eq!(h.pass_hessian((*local_hessian).clone()), HighsStatus::kOk);
+                assert_eq!(h.pass_hessian(local_hessian.clone()), HighsStatus::kOk);
                 assert_eq!(h.set_option_value("test_qp_oracle", true), HighsStatus::kOk);
             } else {
-                let oracle_data = &mut *local_hessian as *mut HighsHessian as *mut c_void;
                 assert_eq!(local_hessian.format_, HessianFormat::kSquare);
-                let return_status = h.pass_hessian_oracle(lp.num_col_, oracle_call_square_hessian(), oracle_data, None);
+                let oracle = oracle_call_square_hessian(local_hessian.clone());
+                assert_eq!(h.pass_hessian_oracle(lp.num_col_, Some(oracle)), HighsStatus::kOk);
             }
         }
         assert_eq!(h.run(), HighsStatus::kOk);
@@ -711,7 +632,7 @@ fn test_oracle_solve(model: &HighsModel) {
             break;
         }
         if k == 1 {
-            *local_hessian = local_hessian.to_square();
+            local_hessian = local_hessian.to_square();
         }
     }
 
@@ -726,24 +647,21 @@ fn issue_3678() {
     let lb = [0.0, 0.0];
     let ub = [10.0, 10.0];
     h.add_cols(2, &c, &lb, &ub, 0, &[], &[], &[]);
-    let oracle = hessian_oracle(|_, _, _, _, _, _, _, _| 0 as HighsInt);
-    assert_eq!(h.pass_hessian_oracle(5, oracle, std::ptr::null_mut(), None), HighsStatus::kError);
+    assert_eq!(h.pass_hessian_oracle(5, Some(Arc::new(|_| true))), HighsStatus::kError);
 }
 
 #[test]
 fn test_3790() {
     let triangular_hessian = get_hessian5();
-    let mut square_hessian = Box::new(triangular_hessian.to_square());
+    let square_hessian = triangular_hessian.to_square();
     let dim = square_hessian.dim_;
     let multiplier = 2.0;
     let shift = 1.0;
-    let hessian_p: *mut HighsHessian = &mut *square_hessian;
     let mut oracle = HessianOracle::default();
     oracle.dim_ = dim;
     oracle.multiplier_ = multiplier;
     oracle.shift_ = shift;
-    oracle.call_ = oracle_call_square_hessian();
-    oracle.data_ = hessian_p as *mut c_void;
+    oracle.call_ = Some(oracle_call_square_hessian(square_hessian.clone()));
 
     let mut random = HighsRandom::new(0);
     let mut value = vec![0.0; dim as usize];

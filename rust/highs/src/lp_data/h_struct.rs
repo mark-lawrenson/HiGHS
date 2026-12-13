@@ -5,7 +5,6 @@
 //! in `impl` blocks of those modules.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::Arc;
 
 use crate::lp_data::h_const::*;
@@ -439,23 +438,24 @@ pub struct HighsUserScaleData {
     pub applied: bool,
 }
 
-/// The C++ `std::function<HighsInt(call_type, x_num_entries*, x_index*, x_value*,
-/// hessian_x_num_entries*, hessian_x_index*, hessian_x_value*, void*)>`. The
-/// pointers are those of the C++: what each points to depends on `call_type`.
-pub type HighsHessianFunctionType = Arc<
-    dyn Fn(
-            HighsInt,
-            *const HighsInt,
-            *const HighsInt,
-            *const f64,
-            *mut HighsInt,
-            *mut HighsInt,
-            *mut f64,
-            *mut c_void,
-        ) -> HighsInt
-        + Send
-        + Sync,
->;
+/// A request for the unscaled Hessian. Only the product is required.
+pub enum HessianRequest<'a> {
+    /// Check product support without computing a product.
+    HasProduct,
+    Entry { col: HighsInt, row: HighsInt, value: &'a mut f64 },
+    /// Write the first `count` indices and values in packed order.
+    Column {
+        col: HighsInt,
+        count: &'a mut HighsInt,
+        indices: &'a mut [HighsInt],
+        values: &'a mut [f64],
+    },
+    /// Add Qx to `output`. `x` is dense or scattered at the listed indices.
+    Product { indices: Option<&'a [HighsInt]>, x: &'a [f64], output: &'a mut [f64] },
+}
+
+/// Return false for unsupported requests. Model clones share the closure and its captures.
+pub type HighsHessianFunctionType = Arc<dyn Fn(HessianRequest<'_>) -> bool + Send + Sync>;
 
 /// Oracle to obtain values of Q' = multiplier_*Q + shift_*I and form products with
 /// Q', by calling a user-supplied function (call_) to form products with Q and then
@@ -468,16 +468,11 @@ pub struct HessianOracle {
     /// No regularization
     pub shift_: f64,
     pub call_: Option<HighsHessianFunctionType>,
-    pub data_: *mut c_void,
 }
-
-// SAFETY: data_ is the user's pointer, passed back to the user's own function.
-unsafe impl Send for HessianOracle {}
-unsafe impl Sync for HessianOracle {}
 
 impl Default for HessianOracle {
     fn default() -> Self {
-        HessianOracle { dim_: 0, multiplier_: 1.0, shift_: 0.0, call_: None, data_: std::ptr::null_mut() }
+        HessianOracle { dim_: 0, multiplier_: 1.0, shift_: 0.0, call_: None }
     }
 }
 

@@ -21,7 +21,7 @@ use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::highs_mip_worker::HighsMipWorker;
 use crate::mip::highs_node_queue::{HighsNodeQueue, OpenNode};
 use crate::mip::highs_pseudocost::HighsPseudocost;
-use crate::presolve::highs_symmetry::{HighsSymmetries, StabilizerOrbitWorkspace, StabilizerOrbits};
+use crate::presolve::highs_symmetry::{StabilizerOrbitWorkspace, StabilizerOrbits};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_int::HighsInt;
@@ -205,7 +205,7 @@ impl HighsSearch {
         match &curr_node.stabilizer_orbits {
             None => return true,
             Some(o) => {
-                if o.orbit_cols.is_empty() || o.is_stabilized(branch_col) {
+                if o.orbit_cols.is_empty() || o.is_stabilized(&self.mipsolver().mipdata().symmetries, branch_col) {
                     return true;
                 }
             }
@@ -645,7 +645,7 @@ impl HighsSearch {
         self.localdom.propagate();
 
         if !self.inheuristic && !self.localdom.infeasible() {
-            let sym = self.get_symmetries();
+            let sym = &self.ms().mipdata().symmetries;
             if sym.num_perms > 0
                 && self.nodestack[top].stabilizer_orbits.is_none()
                 && parent.as_ref().map_or(true, |p| !p.has_orbits || !p.orbit_cols_empty)
@@ -654,7 +654,7 @@ impl HighsSearch {
                 self.nodestack[top].stabilizer_orbits = Some(orbits);
             }
             if let Some(o) = self.nodestack[top].stabilizer_orbits.clone() {
-                o.orbital_fixing(&mut self.localdom);
+                o.orbital_fixing(sym, &mut self.localdom);
             } else {
                 sym.propagate_orbitopes(&mut self.localdom);
             }
@@ -1297,11 +1297,6 @@ impl HighsSearch {
         false
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn get_symmetries<'a>(&self) -> &'a mut HighsSymmetries {
-        &mut self.md().symmetries
-    }
-
     /// `addIncumbent(sol, solobj, solution_source, print_display_line = true)`.
     pub fn add_incumbent(&mut self, sol: &[f64], solobj: f64, solution_source: i32, print_display_line: bool) -> bool {
         if self.md().parallel_lock_active() {
@@ -1446,10 +1441,11 @@ impl HighsSearch {
                     self.localdom.propagate();
                     if !self.localdom.infeasible() && old_num_domchgs != self.localdom.get_num_domain_changes() {
                         let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
+                        let sym = &self.ms().mipdata().symmetries;
                         if let Some(o) = orbits {
-                            o.orbital_fixing(&mut self.localdom);
+                            o.orbital_fixing(sym, &mut self.localdom);
                         } else {
-                            self.get_symmetries().propagate_orbitopes(&mut self.localdom);
+                            sym.propagate_orbitopes(&mut self.localdom);
                         }
                     }
                     if self.localdom.infeasible() {
@@ -1491,13 +1487,13 @@ impl HighsSearch {
                 }
             }
             if !prune {
-                self.get_symmetries().propagate_orbitopes(&mut self.localdom);
+                self.ms().mipdata().symmetries.propagate_orbitopes(&mut self.localdom);
                 prune = self.localdom.infeasible();
             }
             let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
             if !prune && pass_stabilizer {
                 if let Some(o) = &orbits {
-                    o.orbital_fixing(&mut self.localdom);
+                    o.orbital_fixing(&self.ms().mipdata().symmetries, &mut self.localdom);
                     prune = self.localdom.infeasible();
                 }
             }
@@ -1631,10 +1627,11 @@ impl HighsSearch {
         self.localdom.propagate();
 
         if !self.localdom.infeasible() {
+            let sym = &self.ms().mipdata().symmetries;
             if orbital_fixing {
-                orbits.as_ref().unwrap().orbital_fixing(&mut self.localdom);
+                orbits.as_ref().unwrap().orbital_fixing(sym, &mut self.localdom);
             } else {
-                self.get_symmetries().propagate_orbitopes(&mut self.localdom);
+                sym.propagate_orbitopes(&mut self.localdom);
             }
         }
 

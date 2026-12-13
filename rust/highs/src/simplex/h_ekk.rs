@@ -2503,9 +2503,9 @@ impl HEkk {
         self.info_.workValue_[i] = if move_ == 1 { self.info_.workLower_[i] } else { self.info_.workUpper_[i] };
     }
 
-    pub fn update_factor(&mut self, column: &mut HVector, row_ep: &mut HVector, i_row: &[HighsInt], hint: &mut HighsInt) {
+    pub fn update_factor(&mut self, pivots: &[(&HVector, &HVector, HighsInt)], hint: &mut HighsInt) {
         self.analysis_.simplex_timer_start(UpdateFactorClock);
-        self.simplex_nla_.update(column, row_ep, i_row, hint);
+        self.simplex_nla_.update(pivots, hint);
         self.status_.has_invert = true;
         if self.info_.update_count >= self.info_.update_limit {
             *hint = kRebuildReasonUpdateLimitReached;

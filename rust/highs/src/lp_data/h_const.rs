@@ -424,13 +424,6 @@ pub const kIisStatusMaybeInConflict: i32 = 0;
 pub const kIisStatusInConflict: i32 = 1;
 pub const kIisStatusMax: i32 = kIisStatusInConflict;
 
-pub type HessianOracleCallType = i32;
-pub const kHessianOracleCallTypeMin: i32 = 0;
-pub const kHessianOracleCallTypeEntry: i32 = kHessianOracleCallTypeMin;
-pub const kHessianOracleCallTypeColumn: i32 = 1;
-pub const kHessianOracleCallTypeProduct: i32 = 2;
-pub const kHessianOracleCallTypeMax: i32 = kHessianOracleCallTypeProduct;
-
 pub type MipChooseSubMipRecord = i32;
 pub const kMipRecord: i32 = -1;
 pub const kChooseRecord: i32 = 0;

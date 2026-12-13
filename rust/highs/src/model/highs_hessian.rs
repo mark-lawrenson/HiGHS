@@ -4,7 +4,7 @@
 
 use crate::lp_data::h_const::*;
 use crate::io::highs_io::HighsLogOptions;
-use crate::lp_data::h_struct::HessianOracle;
+use crate::lp_data::h_struct::{HessianOracle, HessianRequest};
 use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::highs_status::HighsStatus;
 use crate::util::highs_c_double::HighsCDouble;
@@ -625,21 +625,10 @@ impl HighsHessian {
 
 impl HessianOracle {
     pub fn clear(&mut self) {
-        self.dim_ = 0;
-        self.multiplier_ = 1.0;
-        self.shift_ = 0.0;
-        self.call_ = None;
-        self.data_ = std::ptr::null_mut();
+        *self = Self::default();
     }
     pub fn has_product_call(&self) -> bool {
-        debug_assert!(self.call_.is_some());
-        let Some(call) = &self.call_ else { return false };
-        // A Hessian oracle is valid if it has product call
-        let mut num_nz: HighsInt = 0;
-        let mut index: HighsInt = 0;
-        let mut value: f64 = 0.0;
-        let pv = &mut value as *mut f64;
-        call(kHessianOracleCallTypeProduct, &mut num_nz, &mut index, pv, std::ptr::null_mut(), std::ptr::null_mut(), pv, self.data_) == 0
+        self.call_.as_ref().is_some_and(|call| call(HessianRequest::HasProduct))
     }
     pub fn diagonal(&self, i: HighsInt) -> f64 {
         self.entry(i, i)
@@ -647,18 +636,7 @@ impl HessianOracle {
     pub fn entry(&self, i: HighsInt, j: HighsInt) -> f64 {
         let call = self.call_.as_ref().expect("Hessian oracle call");
         let mut entry: f64 = 0.0;
-        let mut hessian_x_index: HighsInt = j;
-        let status = call(
-            kHessianOracleCallTypeEntry,
-            std::ptr::null(),
-            &i,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            &mut hessian_x_index,
-            &mut entry,
-            self.data_,
-        );
-        if status != 0 {
+        if !call(HessianRequest::Entry { col: i, row: j, value: &mut entry }) {
             let mut num_entries: HighsInt = 0;
             let mut index: Vec<HighsInt> = vec![0; self.dim_ as usize];
             let mut value: Vec<f64> = vec![0.0; self.dim_ as usize];
@@ -674,17 +652,7 @@ impl HessianOracle {
     pub fn get_packed_column(&self, col: HighsInt, col_num_entries: &mut HighsInt, col_index: &mut [HighsInt], col_value: &mut [f64]) {
         debug_assert!(col >= 0 && col < self.dim_);
         let call = self.call_.as_ref().expect("Hessian oracle call");
-        let status = call(
-            kHessianOracleCallTypeColumn,
-            std::ptr::null(),
-            &col,
-            std::ptr::null(),
-            col_num_entries,
-            col_index.as_mut_ptr(),
-            col_value.as_mut_ptr(),
-            self.data_,
-        );
-        if status != 0 {
+        if !call(HessianRequest::Column { col, count: col_num_entries, indices: col_index, values: col_value }) {
             let mut x_value: Vec<f64> = vec![0.0; self.dim_ as usize];
             x_value[col as usize] = 1.0;
             self.product_sparse(1, Some(std::slice::from_ref(&col)), &x_value, col_value);
@@ -731,64 +699,34 @@ impl HessianOracle {
             col_value[col_index[i_el] as usize] = col_packed[i_el];
         }
     }
-    /// `product(const std::vector<double>&, std::vector<double>&)`
-    pub fn product(&self, x_value: &[f64], hessian_x_value: &mut Vec<f64>) {
+    pub fn product(&self, x_value: &[f64], hessian_x_value: &mut [f64]) {
         debug_assert!(self.dim_ as usize == x_value.len());
         debug_assert!(self.dim_ as usize == hessian_x_value.len());
         self.product_full(x_value, hessian_x_value);
     }
-    /// `product(const double* x_value, double* hessian_x_value)`: x is full.
     pub fn product_full(&self, x_value: &[f64], hessian_x_value: &mut [f64]) {
-        let call = self.call_.as_ref().expect("Hessian oracle call");
-        call(
-            kHessianOracleCallTypeProduct,
-            std::ptr::null(),
-            std::ptr::null(),
-            x_value.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hessian_x_value.as_mut_ptr(),
-            self.data_,
-        );
-        self.scale_and_shift(None, None, x_value, hessian_x_value);
+        self.apply_product(None, x_value, hessian_x_value);
     }
-    /// `product(x_num_entries, x_index, x_value, hessian_x_value)`: x_index None
-    /// is the C++ nullptr (x full).
+    /// Only the first `x_num_entries` scattered indices are active. `None` means dense.
     pub fn product_sparse(&self, x_num_entries: HighsInt, x_index: Option<&[HighsInt]>, x_value: &[f64], hessian_x_value: &mut [f64]) {
-        let call = self.call_.as_ref().expect("Hessian oracle call");
         if x_num_entries == 0 {
             return;
         }
-        if let Some(x_index) = x_index {
-            debug_assert!(x_num_entries > 0);
-            call(
-                kHessianOracleCallTypeProduct,
-                &x_num_entries,
-                x_index.as_ptr(),
-                x_value.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                hessian_x_value.as_mut_ptr(),
-                self.data_,
-            );
-            self.scale_and_shift(Some(&x_num_entries), Some(x_index), x_value, hessian_x_value);
-        } else {
-            self.product_full(x_value, hessian_x_value);
-        }
+        let indices = x_index.map(|index| &index[..x_num_entries as usize]);
+        self.apply_product(indices, x_value, hessian_x_value);
     }
-    pub fn scale_and_shift(&self, x_num_entries: Option<&HighsInt>, x_index: Option<&[HighsInt]>, x_value: &[f64], hessian_x_value: &mut [f64]) {
-        // Compute multiplier_*Qx + shift_*x
+    fn apply_product(&self, x_index: Option<&[HighsInt]>, x_value: &[f64], hessian_x_value: &mut [f64]) {
+        let call = self.call_.as_ref().expect("Hessian oracle call");
+        call(HessianRequest::Product { indices: x_index, x: x_value, output: hessian_x_value });
         if self.multiplier_ != 1.0 {
-            for i_row in 0..self.dim_ as usize {
-                hessian_x_value[i_row] *= self.multiplier_;
+            for value in &mut hessian_x_value[..self.dim_ as usize] {
+                *value *= self.multiplier_;
             }
         }
         if self.shift_ != 0.0 {
             if let Some(x_index) = x_index {
-                let n = *x_num_entries.expect("x_num_entries");
-                debug_assert!(n > 0);
-                for i_x in 0..n as usize {
-                    let i_row = x_index[i_x] as usize;
+                for &index in x_index {
+                    let i_row = index as usize;
                     hessian_x_value[i_row] += self.shift_ * x_value[i_row];
                 }
             } else {

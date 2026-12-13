@@ -223,7 +223,7 @@ impl HighsTaskExecutor {
 
     /// Waits for a task of `local_deque` that a thief took, stealing back
     /// from the thief meanwhile, and removes it from the deque
-    pub fn sync_stolen_task(local_deque: &HighsSplitDeque, stolen_task: &HighsTask) {
+    pub(super) fn sync_stolen_task(local_deque: &HighsSplitDeque, stolen_task: &HighsTask) {
         if !local_deque.leapfrog_stolen_task(stolen_task) {
             stolen_task.wait_finished();
         }

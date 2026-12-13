@@ -9,7 +9,7 @@ use crate::lp_data::h_const::*;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
 use crate::simplex::h_ekk::{f64_max, f64_min, HEkk};
 use crate::simplex::h_ekk_dual_rhs::HEkkDualRHS;
-use crate::simplex::h_ekk_dual_row::HEkkDualRow;
+use crate::simplex::h_ekk_dual_row::{HEkkDualRow, PricingData};
 use crate::simplex::h_ekk_primal::HEkkPrimal;
 use crate::simplex::highs_simplex_analysis::{kIterationReportLogType, HighsSimplexAnalysis};
 use crate::simplex::simplex_const::*;
@@ -57,17 +57,6 @@ pub struct MFinish {
     pub basicValue: f64,
     pub EdWt: f64,
     pub choice: usize,
-}
-
-struct PricingRow<'a>(&'a mut HEkkDualRow);
-// SAFETY: pack only reads the owning HEkk through the row's back-pointer.
-// Each task has an exclusive row and joins before any change to HEkk.
-unsafe impl Send for PricingRow<'_> {}
-impl PricingRow<'_> {
-    fn pack(self, row: &HVector, offset: HighsInt) {
-        self.0.choose_makepack(row, offset);
-        self.0.choose_possible();
-    }
 }
 
 pub struct HEkkDual {
@@ -163,7 +152,7 @@ impl HEkkDual {
             col_DSE: HVector::default(),
             dev_row_ep: HVector::default(),
             dev_col_DSE: HVector::default(),
-            dualRow: HEkkDualRow::new(ekk),
+            dualRow: HEkkDualRow::new(),
             dualInfeasCount: 0,
             dualRHS: HEkkDualRHS::new(ekk),
             row_out: 0,
@@ -195,7 +184,7 @@ impl HEkkDual {
             multi_finish: Vec::new(),
         };
         dual.initialise_instance();
-        dual.dualRow.setup();
+        dual.dualRow.setup(dual.solver_num_tot);
         dual.dualRHS.setup();
         if dual.ekk().info_.simplex_strategy != kSimplexStrategyDualPlain {
             dual.initialise_instance_parallel();
@@ -478,7 +467,7 @@ impl HEkkDual {
         self.row_ap.setup(self.solver_num_col);
         self.dev_row_ep.setup(self.solver_num_row);
         self.dev_col_DSE.setup(self.solver_num_row);
-        self.dualRow.setup();
+        self.dualRow.setup(self.solver_num_tot);
         self.dualRHS.setup();
     }
 
@@ -537,7 +526,7 @@ impl HEkkDual {
         }
         // Create the multiple HEkkDualRow instances: one for each column
         // slice
-        self.slice_dualRow.resize_with(pass_num_slice as usize, || HEkkDualRow::new(self.ekk_instance_));
+        self.slice_dualRow.resize_with(pass_num_slice as usize, HEkkDualRow::new);
         // Initialise the column slices
         self.init_slice(pass_num_slice);
         self.multi_iteration = 0;
@@ -806,7 +795,7 @@ impl HEkkDual {
             return;
         }
         highs_log_dev(log_options, HighsLogType::kDetailed, "dual-phase-2-start\n");
-        self.dualRow.create_freelist();
+        self.dualRow.create_freelist(ekk);
         if !ekk.info_.valid_backtracking_basis_ {
             ekk.put_backtracking_basis();
         }
@@ -1062,15 +1051,14 @@ impl HEkkDual {
         if self.rebuild_reason == 0 {
             // Prepare the flips before sharing the factor. Only the three
             // independent solves run concurrently, never writes to HEkk.
-            self.dualRow.update_flip(&mut self.col_BFRT);
             let ekk = self.ekk();
+            self.dualRow.update_flip(ekk, &mut self.col_BFRT);
             let info = &mut ekk.info_;
             let nla = &ekk.simplex_nla_;
             self.col_aq.clear();
             self.col_aq.pack_flag = true;
             ekk.lp_.a_matrix_.collect_aj(&mut self.col_aq, self.variable_in, 1.0);
-            {
-                let group = TaskGroup::new();
+            TaskGroup::scope(|group| {
                 group.spawn(|| {
                     nla.unapply_basis_matrix_row_scale(&mut self.col_DSE);
                     nla.ftran_in_scaled_space(&mut self.col_DSE, info.row_DSE_density, None);
@@ -1079,8 +1067,7 @@ impl HEkkDual {
                     group.spawn(|| nla.ftran(&mut self.col_BFRT, info.col_BFRT_density, None));
                 }
                 nla.ftran(&mut self.col_aq, info.col_aq_density, None);
-                group.task_wait();
-            }
+            });
             self.alpha_col = self.col_aq.array[self.row_out as usize];
             let mut aq = info.col_aq_density;
             let mut bfrt = info.col_BFRT_density;
@@ -1291,7 +1278,7 @@ impl HEkkDual {
         a.simplex_timer_start(Chuzc0Clock);
         self.dualRow.clear();
         self.dualRow.work_delta = self.delta_primal;
-        self.dualRow.create_freemove(row_ep);
+        self.dualRow.create_freemove(ekk, row_ep);
         a.simplex_timer_stop(Chuzc0Clock);
         a.simplex_timer_start(Chuzc1Clock);
         self.dualRow.choose_makepack(&self.row_ap, 0);
@@ -1301,14 +1288,14 @@ impl HEkkDual {
         let mut chuzc_pass: HighsInt = 0;
         loop {
             a.simplex_timer_start(Chuzc2Clock);
-            self.dualRow.choose_possible();
+            self.dualRow.choose_possible(PricingData::new(ekk));
             a.simplex_timer_stop(Chuzc2Clock);
             self.variable_in = -1;
             if self.dualRow.work_theta <= 0.0 || self.dualRow.work_count == 0 {
                 self.rebuild_reason = kRebuildReasonPossiblyDualUnbounded;
                 return;
             }
-            let choose_column_fail = self.dualRow.choose_final() != 0;
+            let choose_column_fail = self.dualRow.choose_final(ekk) != 0;
             if choose_column_fail {
                 self.rebuild_reason = kRebuildReasonChooseColumnFail;
                 return;
@@ -1346,14 +1333,14 @@ impl HEkkDual {
             chuzc_pass += 1;
         }
         a.simplex_timer_start(Chuzc5Clock);
-        self.dualRow.delete_freemove();
+        self.dualRow.delete_freemove(ekk);
         a.simplex_timer_stop(Chuzc5Clock);
         self.variable_in = self.dualRow.work_pivot;
         self.alpha_row = self.dualRow.work_alpha;
         self.theta_dual = self.dualRow.work_theta;
         if self.edge_weight_mode == EdgeWeightMode::kDevex && !self.new_devex_framework {
             a.simplex_timer_start(DevexWtClock);
-            self.dualRow.compute_devex_weight(-1);
+            self.dualRow.compute_devex_weight(ekk);
             self.computed_edge_weight = self.dualRow.computed_edge_weight;
             self.computed_edge_weight = f64_max(1.0, self.computed_edge_weight);
             a.simplex_timer_stop(DevexWtClock);
@@ -1369,19 +1356,18 @@ impl HEkkDual {
             return;
         }
         let ekk = self.ekk();
-        let analysis = self.analysis();
-
-        analysis.simplex_timer_start(Chuzc0Clock);
+        ekk.analysis_.simplex_timer_start(Chuzc0Clock);
         self.dualRow.clear();
         self.dualRow.work_delta = self.delta_primal;
-        self.dualRow.create_freemove(row_ep);
-        analysis.simplex_timer_stop(Chuzc0Clock);
+        self.dualRow.create_freemove(ekk, row_ep);
+        ekk.analysis_.simplex_timer_stop(Chuzc0Clock);
 
         let local_density = 1.0 * row_ep.count as f64 * self.inv_solver_num_row;
         let mut use_col_price = false;
         let mut use_row_price_w_switch = false;
         ekk.choose_price_technique(ekk.info_.price_strategy, local_density, &mut use_col_price, &mut use_row_price_w_switch);
 
+        let analysis = &mut ekk.analysis_;
         if analysis.analyse_simplex_summary_data {
             let row_ep_count = row_ep.count;
             if use_col_price {
@@ -1397,11 +1383,14 @@ impl HEkkDual {
         }
         analysis.simplex_timer_start(PriceChuzc1Clock);
         // Row_ep:         PACK + CC1
-        {
-            let group = TaskGroup::new();
-            let row = PricingRow(&mut self.dualRow);
+        TaskGroup::scope(|group| {
+            let data = PricingData::new(ekk);
+            let row = &mut self.dualRow;
             let offset = self.solver_num_col;
-            group.spawn(move || row.pack(row_ep, offset));
+            group.spawn(move || {
+                row.choose_makepack(row_ep, offset);
+                row.choose_possible(data);
+            });
             // Row_ap: PRICE + PACK + CC1
             let density = ekk.info_.row_ap_density;
             for (i, (ap, row)) in self.slice_row_ap.iter_mut().zip(&mut self.slice_dualRow).enumerate().rev() {
@@ -1410,7 +1399,6 @@ impl HEkkDual {
                 let start = self.slice_start[i];
                 row.clear();
                 row.work_delta = self.delta_primal;
-                let row = PricingRow(row);
                 group.spawn(move || {
                     ap.clear();
                     if use_col_price {
@@ -1420,12 +1408,13 @@ impl HEkkDual {
                     } else {
                         ar.price_by_row(false, ap, row_ep, kDebugReportOff);
                     }
-                    row.pack(ap, start);
+                    row.choose_makepack(ap, start);
+                    row.choose_possible(data);
                 });
             }
-            group.task_wait();
-        }
+        });
 
+        let analysis = &mut ekk.analysis_;
         if analysis.analyse_simplex_summary_data {
             // Determine the nonzero count of the whole row
             let mut row_ap_count: HighsInt = 0;
@@ -1450,7 +1439,7 @@ impl HEkkDual {
         }
 
         // Choose column 2, This only happens if didn't go out
-        let return_code = self.dualRow.choose_final();
+        let return_code = self.dualRow.choose_final(ekk);
         if return_code != 0 {
             // Only returns -1, if not zero
             debug_assert!(return_code == -1);
@@ -1465,22 +1454,22 @@ impl HEkkDual {
         if self.slice_num == 0 {
             // This check is only done for serial code - since
             // packIndex/Value is distributed
-            let num_infeasibility = self.dualRow.debug_choose_column_infeasibilities();
+            let num_infeasibility = self.dualRow.debug_choose_column_infeasibilities(ekk);
             if num_infeasibility != 0 {
                 highs_log_dev(
                     &self.options().log_options,
                     HighsLogType::kError,
                     &format!("chooseFinal would create {} dual infeasibilities\n", num_infeasibility),
                 );
-                analysis.simplex_timer_stop(Chuzc4dClock);
+                ekk.analysis_.simplex_timer_stop(Chuzc4dClock);
                 self.rebuild_reason = kRebuildReasonChooseColumnFail;
                 return;
             }
         }
 
-        analysis.simplex_timer_start(Chuzc5Clock);
-        self.dualRow.delete_freemove();
-        analysis.simplex_timer_stop(Chuzc5Clock);
+        ekk.analysis_.simplex_timer_start(Chuzc5Clock);
+        self.dualRow.delete_freemove(ekk);
+        ekk.analysis_.simplex_timer_stop(Chuzc5Clock);
 
         self.variable_in = self.dualRow.work_pivot;
         self.alpha_row = self.dualRow.work_alpha;
@@ -1489,13 +1478,13 @@ impl HEkkDual {
         if self.edge_weight_mode == EdgeWeightMode::kDevex && !self.new_devex_framework {
             // When using Devex, unless a new framework is to be used, get
             // the exact weight for the pivotal row
-            analysis.simplex_timer_start(DevexWtClock);
+            ekk.analysis_.simplex_timer_start(DevexWtClock);
             // Determine the partial sums of the exact Devex weight. First
             // the partial sum for row_ep
-            self.dualRow.compute_devex_weight(-1);
+            self.dualRow.compute_devex_weight(ekk);
             // Second the partial sums for the slices of row_ap
             for i in 0..self.slice_num as usize {
-                self.slice_dualRow[i].compute_devex_weight(i as HighsInt);
+                self.slice_dualRow[i].compute_devex_weight(ekk);
             }
             // Accumulate the partial sums
             self.computed_edge_weight = self.dualRow.computed_edge_weight;
@@ -1503,7 +1492,7 @@ impl HEkkDual {
                 self.computed_edge_weight += self.slice_dualRow[i].computed_edge_weight;
             }
             self.computed_edge_weight = f64_max(1.0, self.computed_edge_weight);
-            analysis.simplex_timer_stop(DevexWtClock);
+            ekk.analysis_.simplex_timer_stop(DevexWtClock);
         }
     }
 
@@ -1511,14 +1500,14 @@ impl HEkkDual {
         let ekk = self.ekk();
         let a = self.analysis();
         a.simplex_timer_start(Chuzc5Clock);
-        self.dualRow.delete_freemove();
+        self.dualRow.delete_freemove(ekk);
         a.simplex_timer_stop(Chuzc5Clock);
         ekk.unit_btran_iterative_refinement(self.row_out, row_ep);
         ekk.tableau_row_price(true, row_ep, &mut self.row_ap, kDebugReportOff);
         a.simplex_timer_start(Chuzc0Clock);
         self.dualRow.clear();
         self.dualRow.work_delta = self.delta_primal;
-        self.dualRow.create_freemove(row_ep);
+        self.dualRow.create_freemove(ekk, row_ep);
         a.simplex_timer_stop(Chuzc0Clock);
         a.simplex_timer_start(Chuzc1Clock);
         self.dualRow.choose_makepack(&self.row_ap, 0);
@@ -1561,7 +1550,7 @@ impl HEkkDual {
         if time_update_ftran_bfrt {
             a.simplex_timer_start(FtranBfrtClock);
         }
-        self.dualRow.update_flip(&mut self.col_BFRT);
+        self.dualRow.update_flip(ekk, &mut self.col_BFRT);
         if self.col_BFRT.count != 0 {
             if a.analyse_simplex_summary_data {
                 a.operation_record_before(kSimplexNlaFtranBfrt, &self.col_BFRT, ekk.info_.col_BFRT_density);
@@ -1630,11 +1619,11 @@ impl HEkkDual {
             let amount = -ekk.info_.workDual_[vi];
             self.shift_cost(self.variable_in, amount);
         } else {
-            self.dualRow.update_dual(self.theta_dual);
+            self.dualRow.update_dual(ekk, self.theta_dual);
             if ekk.info_.simplex_strategy != kSimplexStrategyDualPlain && self.slice_PRICE != 0 {
                 // Update the slice-by-slice copy of dual variables
                 for i in 0..self.slice_num as usize {
-                    self.slice_dualRow[i].update_dual(self.theta_dual);
+                    self.slice_dualRow[i].update_dual(ekk, self.theta_dual);
                 }
             }
         }
@@ -1747,7 +1736,7 @@ impl HEkkDual {
         ekk.update_pivots(self.variable_in, self.row_out, self.move_out);
         ekk.iteration_count_ += 1;
         let mut rebuild_reason = self.rebuild_reason;
-        ekk.update_factor(&mut self.col_aq, &mut self.row_ep, &[self.row_out], &mut rebuild_reason);
+        ekk.update_factor(&[(&self.col_aq, &self.row_ep, self.row_out)], &mut rebuild_reason);
         self.rebuild_reason = rebuild_reason;
         ekk.update_matrix(self.variable_in, self.variable_out);
         self.dualRow.delete_freelist(self.variable_in);

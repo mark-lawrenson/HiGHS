@@ -52,6 +52,35 @@ fn assignment_cliques() -> [[CliqueVar; 4]; 3] {
 }
 
 #[test]
+fn parallel_detection_uses_the_loaded_graph() {
+    use highs::parallel::highs_parallel::TaskGroup;
+
+    let mut lp = build_assignment_model();
+    let mut detection = HighsSymmetryDetection::default();
+    detection.load_model_as_graph(&lp, 1e-8);
+    assert!(detection.initialize_detection());
+    // Reusing the source LP must not change the graph handed to the task.
+    lp.integrality_.fill(HighsVarType::kContinuous);
+
+    HighsTaskExecutor::initialize(2);
+    let (send, receive) = std::sync::mpsc::channel();
+    let group = TaskGroup::new();
+    group.spawn(move || {
+        let mut result = HighsSymmetries::default();
+        detection.run(&mut result, None, kHighsInf);
+        send.send(result).unwrap();
+    });
+    // Receive before sync so the submitting thread cannot run the task.
+    let result = receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    group.sync();
+    drop(group);
+    HighsTaskExecutor::shutdown(true);
+    assert_eq!(result.orbitopes.len(), 1);
+    assert_eq!(result.orbitopes[0].num_rows, 3);
+    assert_eq!(result.orbitopes[0].row_length, 4);
+}
+
+#[test]
 fn symmetry_orbitope_detection() {
     let lp = build_assignment_model();
 

@@ -619,8 +619,6 @@ impl Highs {
         &mut self,
         dim: HighsInt,
         oracle_call: Option<HighsHessianFunctionType>,
-        oracle_data: *mut c_void,
-        c_oracle_call: Option<HighsCHessianFunctionType>,
     ) -> HighsStatus {
         self.log_header();
         let log = &self.options_.log_options;
@@ -637,16 +635,8 @@ impl Highs {
         let mut hessian = HighsHessian::default();
         let oracle = &mut hessian.oracle_;
         oracle.dim_ = dim;
-        oracle.call_ = if let Some(call) = c_oracle_call.flatten() {
-            Some(std::sync::Arc::new(move |kind, n, i, x, m, j, y, data| {
-                // SAFETY: forward the oracle buffers unchanged to the caller's C callback.
-                unsafe { call(kind, n, i, x, m, j, y, data) }
-            }))
-        } else {
-            oracle_call
-        };
-        oracle.data_ = oracle_data;
-        if oracle.call_.is_none() || !oracle.is_valid() {
+        oracle.call_ = oracle_call;
+        if !oracle.is_valid() {
             highs_log_user(log, HighsLogType::kError, "Cannot solve QP when Hessian oracle has no product call\n");
             return HighsStatus::kError;
         }
@@ -6606,7 +6596,7 @@ impl Highs {
         debug_assert!(self.model_.lp_.a_matrix_.is_colwise());
         let mut solver_object = crate::lp_data::highs_qp_solver_object::HighsQpSolverObject::new(
             &mut self.model_, &mut self.basis_, &mut self.solution_, &mut self.info_,
-            &mut self.callback_, &mut self.options_, &mut self.timer_,
+            &mut self.callback_, &self.options_, &self.timer_,
         );
         solver_object.set_profiling(self.profiling_);
         let status = crate::lp_data::highs_solve::solve_qp(&mut solver_object, message);

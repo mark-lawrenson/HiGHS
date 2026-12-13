@@ -42,7 +42,8 @@ impl HPresolve {
         }
         // SAFETY: this check runs only on integer columns of the active MIP.
         let small = unsafe { (*self.options).small_matrix_value };
-        for nz in self.get_column_vector(c) {
+        let mut cursor = self.column_cursor(c);
+        while let Some(nz) = self.next_column_entry(&mut cursor) {
             let r = nz.index() as usize;
             let scale = 1. / nz.value();
             if !self.row_coefficients_integral(r, scale) {

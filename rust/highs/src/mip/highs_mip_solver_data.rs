@@ -32,7 +32,7 @@ use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
 use crate::presolve::highs_symmetry::{HighsSymmetries, HighsSymmetryDetection, StabilizerOrbits};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use crate::util::highs_utils::{fractionality, highs_sparse_transpose};
 use crate::highs_api::highs::Highs;
 use crate::io::highs_io::{highs_double_to_string, highs_fprintf_string, highs_log_dev, highs_log_user, HighsOutput};
@@ -93,14 +93,6 @@ pub const kSolutionSourceTrivialU: i32 = 17; // u
 pub const kSolutionSourceTrivialZ: i32 = 18; // z
 pub const kSolutionSourceCleanup: i32 = 19;
 pub const kSolutionSourceCount: i32 = 20;
-
-/// `HighsMipSolverData::SymmetryDetectionData`.
-#[derive(Default)]
-pub struct SymmetryDetectionData {
-    pub sym_detection: HighsSymmetryDetection,
-    pub symmetries: HighsSymmetries,
-    pub detection_time: f64,
-}
 
 pub struct HighsMipSolverData {
     // SAFETY: the solver owns this data (`mipdata_`) and does not move while
@@ -616,39 +608,37 @@ impl HighsMipSolverData {
         }
     }
 
-    pub fn start_symmetry_detection(&mut self, task_group: &TaskGroup, sym_data: &mut Option<Box<SymmetryDetectionData>>) {
-        // SAFETY: see the field `mipsolver`.
-        let ms = unsafe { &*self.mipsolver };
-        let mut data = Box::new(SymmetryDetectionData::default());
-        data.sym_detection.load_model_as_graph(&self.presolved_model, ms.options().small_matrix_value);
-        self.detect_symmetries = data.sym_detection.initialize_detection();
-
-        if self.detect_symmetries {
-            let p = SendPtr(&mut *data as *mut SymmetryDetectionData);
-            let msp = SendPtr(self.mipsolver);
-            *sym_data = Some(data);
-            task_group.spawn(move || {
-                let (p, msp) = (p, msp);
-                // SAFETY: the box is kept in sym_data until finishSymmetryDetection
-                // syncs the task group.
-                let d = unsafe { &mut *p.0 };
-                let ms = unsafe { &*msp.0 };
-                let start_time = ms.timer_.get_wall_time();
-                d.sym_detection.run(&mut d.symmetries, Some(&ms.timer_), ms.options().time_limit);
-                d.detection_time = ms.timer_.get_wall_time() - start_time;
-            });
-        } else {
-            *sym_data = None;
+    fn start_symmetry_detection(&mut self, task_group: &TaskGroup) -> Option<mpsc::Receiver<(HighsSymmetries, f64)>> {
+        if !self.detect_symmetries {
+            return None;
         }
+        let mut detection = HighsSymmetryDetection::default();
+        detection.load_model_as_graph(&self.presolved_model, self.mipsolver().options().small_matrix_value);
+        self.detect_symmetries = detection.initialize_detection();
+        if !self.detect_symmetries {
+            return None;
+        }
+        let timer = self.mipsolver().timer_.clone();
+        let limit = self.mipsolver().options().time_limit;
+        let (send, result) = mpsc::channel();
+        task_group.spawn(move || {
+            let mut symmetries = HighsSymmetries::default();
+            let start = timer.get_wall_time();
+            detection.run(&mut symmetries, Some(&timer), limit);
+            // A restart or an early return can discard this root's result.
+            let _ = send.send((symmetries, timer.get_wall_time() - start));
+        });
+        Some(result)
     }
-    pub fn finish_symmetry_detection(&mut self, task_group: &TaskGroup, sym_data: &mut Option<Box<SymmetryDetectionData>>) {
+
+    fn finish_symmetry_detection(&mut self, task_group: &TaskGroup, result: mpsc::Receiver<(HighsSymmetries, f64)>) {
         task_group.sync();
 
         // SAFETY: see the field `mipsolver`.
         let ms = unsafe { &*self.mipsolver };
-        let data = sym_data.as_mut().expect("symmetry detection data");
-        self.symmetries = std::mem::take(&mut data.symmetries);
-        let symmetry_time = if ms.options().timeless_log { String::new() } else { format!(" {:.1}s", data.detection_time) };
+        let (symmetries, elapsed) = result.recv().expect("symmetry detection completed");
+        self.symmetries = symmetries;
+        let symmetry_time = if ms.options().timeless_log { String::new() } else { format!(" {elapsed:.1}s") };
         let log = &ms.options().log_options;
         highs_log_user(log, HighsLogType::kInfo, &format!("\nSymmetry detection completed in{}\n", symmetry_time));
 
@@ -679,8 +669,6 @@ impl HighsMipSolverData {
                 ),
             );
         }
-        *sym_data = None;
-
         for orbitope in self.symmetries.orbitopes.iter_mut() {
             orbitope.determine_orbitope_type(&mut self.cliquetable);
         }
@@ -2053,7 +2041,7 @@ impl HighsMipSolverData {
             self.get_domain_mut().propagate();
             if let Some(orbits) = &self.global_orbits {
                 if !self.domains[0].infeasible() {
-                    orbits.orbital_fixing(&mut self.domains[0]);
+                    orbits.orbital_fixing(&self.symmetries, &mut self.domains[0]);
                 }
             }
             if self.get_domain().infeasible() {
@@ -2145,10 +2133,9 @@ impl HighsMipSolverData {
         if self.num_restarts == 0 {
             max_rounds = max_rounds.min((2.0 * (self.max_tree_size_log2 as f64).sqrt()) as HighsInt);
         }
-        let mut sym_data = None;
         let tg = TaskGroup::new();
         loop {
-            if self.detect_symmetries { self.start_symmetry_detection(&tg, &mut sym_data); }
+            let symmetry = self.start_symmetry_detection(&tg);
             if compute_centre && !self.analytic_center_computed { self.start_analytic_center_computation(&tg); }
             self.get_lp_mut().set_iteration_limit(kHighsIInf);
             self.get_lp_mut().load_model();
@@ -2363,8 +2350,8 @@ impl HighsMipSolverData {
                         return;
                     }
                 }
-                if self.detect_symmetries {
-                    self.finish_symmetry_detection(&tg, &mut sym_data);
+                if let Some(result) = symmetry {
+                    self.finish_symmetry_detection(&tg, result);
                     status = self.evaluate_root_lp(worker);
                     if status == LpStatus::kInfeasible { return; }
                 }
@@ -2941,9 +2928,7 @@ impl HighsMipSolverData {
     }
 }
 
-/// A pointer a spawned task may carry: the C++ lambdas of the analytic
-/// centre and symmetry detection capture `this` and `symData`, and the task
-/// group's `sync` ends them before either is touched again.
+/// The analytic centre task captures solver data until `sync`.
 struct SendPtr<T>(*mut T);
 unsafe impl<T> Send for SendPtr<T> {}
 

@@ -28,10 +28,10 @@ fn dense_update(values: &mut [f64], start: usize, update: &(impl Fn(usize, &mut 
     }
     let mid = values.len() / 2;
     let (left, right) = values.split_at_mut(mid);
-    let group = TaskGroup::new();
-    group.spawn(move || dense_update(right, start + mid, update));
-    dense_update(left, start, update);
-    group.task_wait();
+    TaskGroup::scope(|group| {
+        group.spawn(move || dense_update(right, start + mid, update));
+        dense_update(left, start, update);
+    });
 }
 
 impl HEkkDual {
@@ -205,8 +205,7 @@ impl HEkkDual {
         let nla = &ekk.simplex_nla_;
         let density = ekk.info_.row_ep_density;
         let steepest = self.edge_weight_mode == EdgeWeightMode::kSteepestEdge;
-        {
-            let group = TaskGroup::new();
+        TaskGroup::scope(|group| {
             for ch in self.multi_choice.iter_mut().rev().filter(|ch| ch.row_out >= 0) {
                 if analysis.analyse_simplex_summary_data {
                     analysis.operation_record_before_count(kSimplexNlaBtranEp, 1, density);
@@ -224,8 +223,7 @@ impl HEkkDual {
                     ch.infeasEdWt = if steepest { work_ep.norm2() } else { updated };
                 });
             }
-            group.task_wait();
-        }
+        });
 
         if analysis.analyse_simplex_summary_data {
             for ch in self.multi_choice.iter().filter(|ch| ch.row_out >= 0) {
@@ -330,10 +328,10 @@ impl HEkkDual {
             let amount = -ekk.info_.workDual_[vi];
             self.shift_cost(self.variable_in, amount);
         } else {
-            self.dualRow.update_dual(self.theta_dual);
+            self.dualRow.update_dual(ekk, self.theta_dual);
             if self.slice_PRICE != 0 {
                 for i in 0..self.slice_num as usize {
-                    self.slice_dualRow[i].update_dual(self.theta_dual);
+                    self.slice_dualRow[i].update_dual(ekk, self.theta_dual);
                 }
             }
         }
@@ -343,7 +341,7 @@ impl HEkkDual {
 
         // 2. Apply global bound flip
         let c = self.multi_finish[self.multi_nFinish as usize].choice;
-        self.dualRow.update_flip(&mut self.multi_choice[c].col_BFRT);
+        self.dualRow.update_flip(ekk, &mut self.multi_choice[c].col_BFRT);
 
         // 3. Apply local bound flips
         let a_matrix = &ekk.lp_.a_matrix_;
@@ -451,29 +449,27 @@ impl HEkkDual {
         let row_count = row.count;
         let update_rows_in_dense = row_count < 0 || row_count as f64 > 0.1 * self.solver_num_row as f64;
         let steepest = self.edge_weight_mode == EdgeWeightMode::kSteepestEdge;
-        let group = update_rows_in_dense.then(TaskGroup::new);
-        for ch in before.iter_mut().chain(after).filter(|ch| ch.row_out >= 0) {
-            let pivot_x = a_matrix.compute_dot(&ch.row_ep.array, self.variable_in);
-            if pivot_x.abs() < kHighsTiny {
-                continue;
-            }
-            let xp = -pivot_x / self.alpha_row;
-            let mut update = move || {
-                ch.row_ep.saxpy(xp, row);
-                ch.row_ep.tight();
-                if steepest {
-                    ch.infeasEdWt = ch.row_ep.norm2();
+        TaskGroup::scope(|group| {
+            for ch in before.iter_mut().chain(after).filter(|ch| ch.row_out >= 0) {
+                let pivot_x = a_matrix.compute_dot(&ch.row_ep.array, self.variable_in);
+                if pivot_x.abs() < kHighsTiny {
+                    continue;
                 }
-            };
-            if let Some(group) = &group {
-                group.spawn(update);
-            } else {
-                update();
+                let xp = -pivot_x / self.alpha_row;
+                let mut update = move || {
+                    ch.row_ep.saxpy(xp, row);
+                    ch.row_ep.tight();
+                    if steepest {
+                        ch.infeasEdWt = ch.row_ep.norm2();
+                    }
+                };
+                if update_rows_in_dense {
+                    group.spawn(update);
+                } else {
+                    update();
+                }
             }
-        }
-        if let Some(group) = group {
-            group.task_wait();
-        }
+        });
         analysis.simplex_timer_stop(UpdateRowClock);
     }
 
@@ -616,14 +612,12 @@ impl HEkkDual {
         }
 
         // Perform FTRAN
-        {
+        TaskGroup::scope(|group| {
             let nla = &ekk.simplex_nla_;
-            let group = TaskGroup::new();
             for (rhs, density) in multi_vector.into_iter().rev() {
                 group.spawn(move || nla.ftran(rhs, density, None));
             }
-            group.task_wait();
-        }
+        });
 
         // Update ticks
         for i_fn in 0..nf {
@@ -862,21 +856,15 @@ impl HEkkDual {
         let ekk = self.ekk();
         // 9. Update the factor by CFT
         let nf = self.multi_nFinish as usize;
-        let mut i_rows: Vec<HighsInt> = vec![0; nf];
-        for i_ch in 0..nf.saturating_sub(1) {
-            let c0 = self.multi_finish[i_ch].choice;
-            let c1 = self.multi_finish[i_ch + 1].choice;
-            let next_ep: *mut HVector = &mut self.multi_choice[c1].row_ep;
-            let next_aq: *mut HVector = &mut self.multi_choice[c1].col_aq;
-            self.multi_choice[c0].row_ep.next = next_ep;
-            self.multi_choice[c0].col_aq.next = next_aq;
-            i_rows[i_ch] = self.multi_finish[i_ch].row_out;
-        }
         if nf > 0 {
-            i_rows[nf - 1] = self.multi_finish[nf - 1].row_out;
-            let c0 = self.multi_finish[0].choice;
-            let ch = &mut self.multi_choice[c0];
-            ekk.update_factor(&mut ch.col_aq, &mut ch.row_ep, &i_rows, &mut self.rebuild_reason);
+            let pivots: Vec<_> = self.multi_finish[..nf]
+                .iter()
+                .map(|finish| {
+                    let choice = &self.multi_choice[finish.choice];
+                    (&choice.col_aq, &choice.row_ep, finish.row_out)
+                })
+                .collect();
+            ekk.update_factor(&pivots, &mut self.rebuild_reason);
         }
 
         // Determine whether to reinvert based on the synthetic clock

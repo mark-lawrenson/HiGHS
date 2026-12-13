@@ -63,16 +63,3 @@ pub type HighsCCallbackType = Option<
         *mut c_void,
     ),
 >;
-
-pub type HighsCHessianFunctionType = Option<
-    unsafe extern "C" fn(
-        HighsInt,
-        *const HighsInt,
-        *const HighsInt,
-        *const f64,
-        *mut HighsInt,
-        *mut HighsInt,
-        *mut f64,
-        *mut c_void,
-    ) -> HighsInt,
->;

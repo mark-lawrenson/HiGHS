@@ -217,16 +217,18 @@ impl HSimplexNla {
         self.factor_.ftran_call(rhs, expected_density, factor_timer_clock_pointer);
     }
 
-    /// i_row: the pivotal row, or one per linked update when aq.next is set
-    pub fn update(&mut self, aq: &mut HVector, ep: &mut HVector, i_row: &[HighsInt], hint: &mut HighsInt) {
+    /// One pivot or a PAMI batch in minor iteration order.
+    pub fn update(&mut self, pivots: &[(&HVector, &HVector, HighsInt)], hint: &mut HighsInt) {
+        let (aq, ep, mut pivot_row) = pivots[0];
         self.report_pack_value("  pack: aq Bf ", aq, false);
         self.report_pack_value("  pack: ep Bf ", ep, false);
         self.factor_.refactor_info_.clear();
-        if !self.update_.valid_ {
-            self.factor_.update(aq, ep, i_row, hint);
-        } else {
-            let mut pivot_row = i_row[0];
+        if self.update_.valid_ {
             *hint = self.update_.update(aq, &mut pivot_row);
+        } else if pivots.len() > 1 {
+            self.factor_.update_cft(pivots);
+        } else {
+            self.factor_.update(aq, ep, &[pivot_row], hint);
         }
     }
 

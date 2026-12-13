@@ -1,18 +1,10 @@
 //! Port of `highs/util/HighsMatrixSlice.h`.
 //!
-//! Ported by presolve, its only user, with the coordinator's agreement.
-//!
-//! Each slice is an iterator over `HighsSliceNonzero`. As in the C++, it holds
-//! raw pointers into its owner's arrays, so the owner (HPresolve) can change
-//! the matrix while it iterates. Like the C++ range-for, an iterator advances
-//! lazily: the links of the current node are read when the next element is
-//! asked for, after the loop body ran. `position()` is the C++
-//! `iterator::position()`, the node of the element last returned.
+//! Read-only iterators borrow their storage. A loop that edits the matrix keeps
+//! only a cursor and borrows the current links for each step, after the loop body.
 
 use crate::util::highs_int::HighsInt;
 
-/// `HighsSliceNonzero`: the index and value the iterator points at, read when
-/// the element is returned.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HighsSliceNonzero {
     pub index_: HighsInt,
@@ -20,351 +12,238 @@ pub struct HighsSliceNonzero {
 }
 
 impl HighsSliceNonzero {
-    #[inline]
     pub fn index(&self) -> HighsInt {
         self.index_
     }
-    #[inline]
     pub fn value(&self) -> f64 {
         self.value_
     }
 }
 
-// SAFETY (all slices below): the pointers point into vectors of the slice's
-// creator, which are neither reallocated nor freed while the slice is used, as
-// in the C++.
-
-#[inline(always)]
-unsafe fn rd<T: Copy>(p: *const T, i: HighsInt) -> T {
-    *p.add(i as usize)
-}
-
-/// `HighsMatrixSlice<HighsEmptySlice>`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HighsEmptySlice;
 
 impl Iterator for HighsEmptySlice {
     type Item = HighsSliceNonzero;
-    fn next(&mut self) -> Option<HighsSliceNonzero> {
+    fn next(&mut self) -> Option<Self::Item> {
         None
     }
 }
 
-/// `HighsMatrixSlice<HighsCompressedSlice>`.
 #[derive(Clone, Copy, Debug)]
-pub struct HighsCompressedSlice {
-    index: *const HighsInt,
-    value: *const f64,
-    len: HighsInt,
-    pos: HighsInt,
+pub struct HighsCompressedSlice<'a> {
+    index: &'a [HighsInt],
+    value: &'a [f64],
 }
 
-impl HighsCompressedSlice {
-    pub fn new(index: &[HighsInt], value: &[f64], len: HighsInt) -> Self {
-        HighsCompressedSlice { index: index.as_ptr(), value: value.as_ptr(), len, pos: 0 }
+impl<'a> HighsCompressedSlice<'a> {
+    pub fn new(index: &'a [HighsInt], value: &'a [f64], len: HighsInt) -> Self {
+        Self { index: &index[..len as usize], value: &value[..len as usize] }
     }
 }
 
-impl Iterator for HighsCompressedSlice {
+impl Iterator for HighsCompressedSlice<'_> {
     type Item = HighsSliceNonzero;
-    fn next(&mut self) -> Option<HighsSliceNonzero> {
-        if self.pos >= self.len {
-            return None;
-        }
-        // SAFETY: see above.
-        let nz = unsafe { HighsSliceNonzero { index_: rd(self.index, self.pos), value_: rd(self.value, self.pos) } };
-        self.pos += 1;
-        Some(nz)
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(HighsSliceNonzero { index_: *self.index.split_off_first()?, value_: *self.value.split_off_first()? })
     }
 }
 
-/// `HighsMatrixSlice<HighsIndexedSlice>`: indices into dense values.
 #[derive(Clone, Copy, Debug)]
-pub struct HighsIndexedSlice {
-    index: *const HighsInt,
-    dense_values: *const f64,
-    len: HighsInt,
-    pos: HighsInt,
+pub struct HighsIndexedSlice<'a> {
+    index: &'a [HighsInt],
+    dense_values: &'a [f64],
 }
 
-impl HighsIndexedSlice {
-    pub fn new(index: &[HighsInt], dense_values: &[f64], len: HighsInt) -> Self {
-        HighsIndexedSlice { index: index.as_ptr(), dense_values: dense_values.as_ptr(), len, pos: 0 }
+impl<'a> HighsIndexedSlice<'a> {
+    pub fn new(index: &'a [HighsInt], dense_values: &'a [f64], len: HighsInt) -> Self {
+        Self { index: &index[..len as usize], dense_values }
     }
 }
 
-impl Iterator for HighsIndexedSlice {
+impl Iterator for HighsIndexedSlice<'_> {
     type Item = HighsSliceNonzero;
-    fn next(&mut self) -> Option<HighsSliceNonzero> {
-        if self.pos >= self.len {
-            return None;
-        }
-        // SAFETY: see above.
-        let nz = unsafe {
-            let i = rd(self.index, self.pos);
-            HighsSliceNonzero { index_: i, value_: rd(self.dense_values, i) }
-        };
-        self.pos += 1;
-        Some(nz)
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = *self.index.split_off_first()?;
+        Some(HighsSliceNonzero { index_: i, value_: self.dense_values[i as usize] })
     }
 }
 
-/// `HighsMatrixSlice<HighsTripletListSlice>`: a linked list of triplets.
 #[derive(Clone, Copy, Debug)]
-pub struct HighsTripletListSlice {
-    node_index: *const HighsInt,
-    node_value: *const f64,
-    node_next: *const HighsInt,
-    current_node: HighsInt,
+pub(crate) struct ListCursor {
+    node: HighsInt,
     started: bool,
 }
 
-impl HighsTripletListSlice {
-    pub fn new(node_index: &[HighsInt], node_value: &[f64], node_next: &[HighsInt], head: HighsInt) -> Self {
-        HighsTripletListSlice {
-            node_index: node_index.as_ptr(),
-            node_value: node_value.as_ptr(),
-            node_next: node_next.as_ptr(),
-            current_node: head,
-            started: false,
+impl ListCursor {
+    pub(crate) fn new(head: HighsInt) -> Self {
+        Self { node: head, started: false }
+    }
+
+    pub(crate) fn next(&mut self, links: &[HighsInt]) -> Option<usize> {
+        if self.started && self.node != -1 {
+            self.node = links[self.node as usize];
         }
+        self.started = true;
+        (self.node != -1).then_some(self.node as usize)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HighsTripletListSlice<'a> {
+    index: &'a [HighsInt],
+    value: &'a [f64],
+    links: &'a [HighsInt],
+    cursor: ListCursor,
+}
+
+impl<'a> HighsTripletListSlice<'a> {
+    pub fn new(index: &'a [HighsInt], value: &'a [f64], links: &'a [HighsInt], head: HighsInt) -> Self {
+        Self { index, value, links, cursor: ListCursor::new(head) }
     }
 
     pub fn position(&self) -> HighsInt {
-        self.current_node
+        self.cursor.node
     }
 }
 
-impl Iterator for HighsTripletListSlice {
+impl Iterator for HighsTripletListSlice<'_> {
     type Item = HighsSliceNonzero;
-    fn next(&mut self) -> Option<HighsSliceNonzero> {
-        // SAFETY: see above.
-        unsafe {
-            if self.started {
-                if self.current_node == -1 {
-                    return None;
-                }
-                self.current_node = rd(self.node_next, self.current_node);
-            }
-            self.started = true;
-            if self.current_node == -1 {
-                return None;
-            }
-            Some(HighsSliceNonzero {
-                index_: rd(self.node_index, self.current_node),
-                value_: rd(self.node_value, self.current_node),
-            })
-        }
+    fn next(&mut self) -> Option<Self::Item> {
+        let p = self.cursor.next(self.links)?;
+        Some(HighsSliceNonzero { index_: self.index[p], value_: self.value[p] })
     }
 }
 
-/// `HighsMatrixSlice<HighsTripletTreeSlicePreOrder>`.
 #[derive(Clone, Debug)]
-pub struct HighsTripletTreeSlicePreOrder {
-    node_index: *const HighsInt,
-    node_value: *const f64,
-    node_left: *const HighsInt,
-    node_right: *const HighsInt,
-    stack: Vec<HighsInt>,
-    current_node: HighsInt,
+pub(crate) struct PreOrderCursor {
+    node: HighsInt,
     started: bool,
+    stack: Vec<HighsInt>,
 }
 
-impl HighsTripletTreeSlicePreOrder {
-    pub fn new(
-        node_index: &[HighsInt],
-        node_value: &[f64],
-        node_left: &[HighsInt],
-        node_right: &[HighsInt],
-        root: HighsInt,
-    ) -> Self {
-        let mut stack = Vec::new();
-        // avoid allocation if there are no elements
-        if root != -1 {
-            stack.reserve(16);
-            stack.push(-1);
-        }
-        HighsTripletTreeSlicePreOrder {
-            node_index: node_index.as_ptr(),
-            node_value: node_value.as_ptr(),
-            node_left: node_left.as_ptr(),
-            node_right: node_right.as_ptr(),
-            stack,
-            current_node: root,
-            started: false,
-        }
+impl PreOrderCursor {
+    pub(crate) fn new(root: HighsInt) -> Self {
+        Self { node: root, started: false, stack: Vec::with_capacity(if root == -1 { 0 } else { 16 }) }
     }
 
-    pub fn position(&self) -> HighsInt {
-        self.current_node
-    }
-}
-
-impl Iterator for HighsTripletTreeSlicePreOrder {
-    type Item = HighsSliceNonzero;
-    fn next(&mut self) -> Option<HighsSliceNonzero> {
-        // SAFETY: see above.
-        unsafe {
-            if self.started {
-                if self.current_node == -1 {
-                    return None;
-                }
-                let c = self.current_node;
-                let l = rd(self.node_left, c);
-                let r = rd(self.node_right, c);
-                if l != -1 {
-                    if r != -1 {
-                        self.stack.push(r);
-                    }
-                    self.current_node = l;
-                } else if r != -1 {
-                    self.current_node = r;
-                } else {
-                    self.current_node = self.stack.pop().unwrap();
-                }
+    pub(crate) fn next(&mut self, left: &[HighsInt], right: &[HighsInt]) -> Option<usize> {
+        if self.started && self.node != -1 {
+            let p = self.node as usize;
+            if right[p] != -1 {
+                self.stack.push(right[p]);
             }
-            self.started = true;
-            if self.current_node == -1 {
-                return None;
-            }
-            Some(HighsSliceNonzero {
-                index_: rd(self.node_index, self.current_node),
-                value_: rd(self.node_value, self.current_node),
-            })
+            self.node = if left[p] != -1 { left[p] } else { self.stack.pop().unwrap_or(-1) };
         }
+        self.started = true;
+        (self.node != -1).then_some(self.node as usize)
     }
 }
 
-/// `HighsMatrixSlice<HighsTripletTreeSliceInOrder>`.
 #[derive(Clone, Debug)]
-pub struct HighsTripletTreeSliceInOrder {
-    node_index: *const HighsInt,
-    node_value: *const f64,
-    node_left: *const HighsInt,
-    node_right: *const HighsInt,
+pub struct HighsTripletTreeSlicePreOrder<'a> {
+    index: &'a [HighsInt],
+    value: &'a [f64],
+    left: &'a [HighsInt],
+    right: &'a [HighsInt],
+    cursor: PreOrderCursor,
+}
+
+impl<'a> HighsTripletTreeSlicePreOrder<'a> {
+    pub fn new(index: &'a [HighsInt], value: &'a [f64], left: &'a [HighsInt], right: &'a [HighsInt], root: HighsInt) -> Self {
+        Self { index, value, left, right, cursor: PreOrderCursor::new(root) }
+    }
+
+    pub fn position(&self) -> HighsInt {
+        self.cursor.node
+    }
+}
+
+impl Iterator for HighsTripletTreeSlicePreOrder<'_> {
+    type Item = HighsSliceNonzero;
+    fn next(&mut self) -> Option<Self::Item> {
+        let p = self.cursor.next(self.left, self.right)?;
+        Some(HighsSliceNonzero { index_: self.index[p], value_: self.value[p] })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HighsTripletTreeSliceInOrder<'a> {
+    index: &'a [HighsInt],
+    value: &'a [f64],
+    left: &'a [HighsInt],
+    right: &'a [HighsInt],
     stack: Vec<HighsInt>,
-    current_node: HighsInt,
+    node: HighsInt,
     started: bool,
 }
 
-impl HighsTripletTreeSliceInOrder {
-    pub fn new(
-        node_index: &[HighsInt],
-        node_value: &[f64],
-        node_left: &[HighsInt],
-        node_right: &[HighsInt],
-        root: HighsInt,
-    ) -> Self {
-        let mut s = HighsTripletTreeSliceInOrder {
-            node_index: node_index.as_ptr(),
-            node_value: node_value.as_ptr(),
-            node_left: node_left.as_ptr(),
-            node_right: node_right.as_ptr(),
-            stack: Vec::new(),
-            current_node: root,
-            started: false,
-        };
-        // avoid allocation if there are no elements
-        if root == -1 {
-            return s;
-        }
-        s.stack.reserve(16);
-        s.stack.push(-1);
-        // SAFETY: see above.
-        unsafe {
-            while rd(s.node_left, s.current_node) != -1 {
-                s.stack.push(s.current_node);
-                s.current_node = rd(s.node_left, s.current_node);
-            }
-        }
-        s
+impl<'a> HighsTripletTreeSliceInOrder<'a> {
+    pub fn new(index: &'a [HighsInt], value: &'a [f64], left: &'a [HighsInt], right: &'a [HighsInt], root: HighsInt) -> Self {
+        let stack = Vec::with_capacity(if root == -1 { 0 } else { 16 });
+        let mut it = Self { index, value, left, right, stack, node: root, started: false };
+        it.descend();
+        it
     }
 
-    pub fn position(&self) -> HighsInt {
-        self.current_node
-    }
-}
-
-impl Iterator for HighsTripletTreeSliceInOrder {
-    type Item = HighsSliceNonzero;
-    fn next(&mut self) -> Option<HighsSliceNonzero> {
-        // SAFETY: see above.
-        unsafe {
-            if self.started {
-                if self.current_node == -1 {
-                    return None;
-                }
-                let r = rd(self.node_right, self.current_node);
-                if r != -1 {
-                    self.current_node = r;
-                    while rd(self.node_left, self.current_node) != -1 {
-                        self.stack.push(self.current_node);
-                        self.current_node = rd(self.node_left, self.current_node);
-                    }
-                } else {
-                    self.current_node = self.stack.pop().unwrap();
-                }
-            }
-            self.started = true;
-            if self.current_node == -1 {
-                return None;
-            }
-            Some(HighsSliceNonzero {
-                index_: rd(self.node_index, self.current_node),
-                value_: rd(self.node_value, self.current_node),
-            })
-        }
-    }
-}
-
-/// `HighsMatrixSlice<HighsTripletPositionSlice>`: the triplets at a list of
-/// positions.
-#[derive(Clone, Copy, Debug)]
-pub struct HighsTripletPositionSlice {
-    node_index: *const HighsInt,
-    node_value: *const f64,
-    node_positions: *const HighsInt,
-    len: HighsInt,
-    pos: HighsInt,
-    current_node: HighsInt,
-}
-
-impl HighsTripletPositionSlice {
-    pub fn new(node_index: &[HighsInt], node_value: &[f64], node_positions: &[HighsInt], len: HighsInt) -> Self {
-        HighsTripletPositionSlice {
-            node_index: node_index.as_ptr(),
-            node_value: node_value.as_ptr(),
-            node_positions: node_positions.as_ptr(),
-            len,
-            pos: 0,
-            current_node: 0,
+    fn descend(&mut self) {
+        while self.node != -1 && self.left[self.node as usize] != -1 {
+            self.stack.push(self.node);
+            self.node = self.left[self.node as usize];
         }
     }
 
     pub fn position(&self) -> HighsInt {
-        self.current_node
+        self.node
     }
 }
 
-impl Iterator for HighsTripletPositionSlice {
+impl Iterator for HighsTripletTreeSliceInOrder<'_> {
     type Item = HighsSliceNonzero;
-    fn next(&mut self) -> Option<HighsSliceNonzero> {
-        if self.pos >= self.len {
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.started && self.node != -1 {
+            self.node = self.right[self.node as usize];
+            if self.node == -1 {
+                self.node = self.stack.pop().unwrap_or(-1);
+            } else {
+                self.descend();
+            }
+        }
+        self.started = true;
+        if self.node == -1 {
             return None;
         }
-        // SAFETY: see above.
-        let nz = unsafe {
-            self.current_node = rd(self.node_positions, self.pos);
-            HighsSliceNonzero {
-                index_: rd(self.node_index, self.current_node),
-                value_: rd(self.node_value, self.current_node),
-            }
-        };
-        self.pos += 1;
-        Some(nz)
+        let p = self.node as usize;
+        Some(HighsSliceNonzero { index_: self.index[p], value_: self.value[p] })
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HighsTripletPositionSlice<'a> {
+    index: &'a [HighsInt],
+    value: &'a [f64],
+    positions: &'a [HighsInt],
+    node: HighsInt,
+}
+
+impl<'a> HighsTripletPositionSlice<'a> {
+    pub fn new(index: &'a [HighsInt], value: &'a [f64], positions: &'a [HighsInt], len: HighsInt) -> Self {
+        Self { index, value, positions: &positions[..len as usize], node: 0 }
+    }
+
+    pub fn position(&self) -> HighsInt {
+        self.node
+    }
+}
+
+impl Iterator for HighsTripletPositionSlice<'_> {
+    type Item = HighsSliceNonzero;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.node = *self.positions.split_off_first()?;
+        let p = self.node as usize;
+        Some(HighsSliceNonzero { index_: self.index[p], value_: self.value[p] })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,6 +253,27 @@ mod tests {
     const RIGHT: [HighsInt; 6] = [1, -1, 4, -1, 5, -1];
     const INDEX: [HighsInt; 6] = [0, 10, 20, 30, 40, 50];
     const VALUE: [f64; 6] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5];
+
+    #[test]
+    fn cursors_follow_links_after_mutation() {
+        let mut next = vec![1, -1];
+        let mut list = ListCursor::new(0);
+        assert_eq!(list.next(&next), Some(0));
+        next = vec![2, -1, 1];
+        assert_eq!(list.next(&next), Some(2));
+        assert_eq!(list.next(&next), Some(1));
+        assert_eq!(list.next(&next), None);
+
+        let mut tree = PreOrderCursor::new(2);
+        let mut left = LEFT;
+        assert_eq!(tree.next(&left, &RIGHT), Some(2));
+        left[2] = 1;
+        assert_eq!(tree.next(&left, &RIGHT), Some(1));
+        assert_eq!(tree.next(&left, &RIGHT), Some(4));
+        left[4] = -1;
+        assert_eq!(tree.next(&left, &RIGHT), Some(5));
+        assert_eq!(tree.next(&left, &RIGHT), None);
+    }
 
     #[test]
     fn tree_orders() {

@@ -374,21 +374,17 @@ mod hipo {
         }
     }
     pub fn solve_qp_hipo(s: &mut HighsQpSolverObject) -> HighsStatus {
-        // SAFETY: Highs owns the distinct solver-object members for this solve.
-        unsafe {
-            let model = &*s.model_;
-            solve_hipo(
-                &*s.options_,
-                &*s.timer_,
-                &model.lp_,
-                &model.hessian_,
-                &mut *s.basis_,
-                &mut *s.solution_,
-                &mut s.model_status_,
-                &mut *s.highs_info_,
-                &mut *s.callback_,
-            )
-        }
+        solve_hipo(
+            s.options_,
+            s.timer_,
+            &s.model_.lp_,
+            &s.model_.hessian_,
+            s.basis_,
+            s.solution_,
+            &mut s.model_status_,
+            s.highs_info_,
+            s.callback_,
+        )
     }
     fn solve_hipo(
         options: &HighsOptions,

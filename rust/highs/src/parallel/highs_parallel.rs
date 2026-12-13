@@ -1,13 +1,7 @@
 //! Port of `highs/parallel/HighsParallel.h`.
 //!
-//! `TaskGroup<'a>` spawns tasks that may borrow anything that lives for
-//! `'a`: like the C++ destructor, dropping the group cancels the tasks not
-//! yet started and waits for all of them. A group must therefore be dropped,
-//! not leaked with `std::mem::forget`.
-//!
-//! The free `spawn` borrows the same way but has no group to wait for it,
-//! so it is `unsafe`: the caller must `sync` it before its borrows end, as
-//! the C++ callers do.
+//! Owned groups accept only self-contained tasks. Borrowing tasks run in
+//! `TaskGroup::scope`, which keeps ownership of the group until all tasks finish.
 
 use std::marker::PhantomData;
 
@@ -35,16 +29,8 @@ pub fn thread_num() -> HighsInt {
     HighsTaskExecutor::get_this_worker_deque().get_owner_id()
 }
 
-/// `spawn(f)` on this thread's deque.
-///
-/// # Safety
-/// The task must be popped by `sync` before anything `f` borrows ends.
-pub unsafe fn spawn<'a, F: FnOnce() + Send + 'a>(f: F) {
-    unsafe { HighsTaskExecutor::get_this_worker_deque().push(Box::new(f)) }
-}
-
 /// `sync(localDeque)`: runs the newest task, or waits for it if it was stolen
-pub fn sync_deque(local_deque: &HighsSplitDeque) {
+fn sync_deque(local_deque: &HighsSplitDeque) {
     match local_deque.pop() {
         Status::Empty => debug_assert!(false, "sync on an empty deque"),
         Status::Overflown => {}
@@ -53,36 +39,60 @@ pub fn sync_deque(local_deque: &HighsSplitDeque) {
     }
 }
 
-pub fn sync() {
-    sync_deque(&HighsTaskExecutor::get_this_worker_deque());
-}
-
 pub struct TaskGroup<'a> {
     worker_deque: std::sync::Arc<HighsSplitDeque>,
     deque_head: i32,
-    _borrows: PhantomData<std::cell::Cell<&'a ()>>,
+    // Only the owning worker may push or pop. Keep the task lifetime invariant.
+    _borrows: PhantomData<std::rc::Rc<std::cell::Cell<&'a ()>>>,
 }
 
-impl Default for TaskGroup<'_> {
+impl Default for TaskGroup<'static> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<'a> TaskGroup<'a> {
+impl TaskGroup<'static> {
     pub fn new() -> Self {
+        Self::on_current_worker()
+    }
+}
+
+impl<'a> TaskGroup<'a> {
+    fn on_current_worker() -> Self {
         let worker_deque = HighsTaskExecutor::get_this_worker_deque();
         let deque_head = worker_deque.get_current_head();
         TaskGroup { worker_deque, deque_head, _borrows: PhantomData }
     }
 
+    /// Wait for all work before returning, cancelling pending tasks on unwind.
+    /// The caller cannot forget the group or borrow data local to `body`.
+    ///
+    /// ```compile_fail
+    /// use highs::parallel::highs_parallel::TaskGroup;
+    /// TaskGroup::scope(|group| {
+    ///     let local = String::from("temporary");
+    ///     group.spawn(|| println!("{local}"));
+    /// });
+    /// ```
+    pub fn scope<R>(body: impl FnOnce(&Self) -> R) -> R {
+        let group = Self::on_current_worker();
+        let result = body(&group);
+        group.task_wait();
+        result
+    }
+
     pub fn spawn<F: FnOnce() + Send + 'a>(&self, f: F) {
-        // SAFETY: drop waits for every task of the group
+        // An outer group can have synced its own tasks during this scope.
+        // Never enqueue below the point that this group drains to.
+        assert!(self.worker_deque.get_current_head() >= self.deque_head);
+        // SAFETY: Only scope constructs non-static groups and it never hands
+        // ownership to the caller. Drop drains the deque even during unwind.
         unsafe { self.worker_deque.push(Box::new(f)) }
     }
 
     pub fn sync(&self) {
-        debug_assert!(self.worker_deque.get_current_head() > self.deque_head);
+        assert!(self.worker_deque.get_current_head() > self.deque_head);
         sync_deque(&self.worker_deque);
     }
 
@@ -103,10 +113,20 @@ impl Drop for TaskGroup<'_> {
     fn drop(&mut self) {
         self.cancel();
         let prev_root = self.worker_deque.set_root_task(None);
-        self.task_wait();
+        // A stolen task may already have panicked. Drain all siblings before
+        // propagating a panic, so none can still access borrowed data.
+        let mut panic = None;
+        while self.worker_deque.get_current_head() > self.deque_head {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.sync())) {
+                panic.get_or_insert(payload);
+            }
+        }
         self.worker_deque.set_root_task(prev_root);
         // an Interrupt while already unwinding would abort
         if !std::thread::panicking() {
+            if let Some(payload) = panic {
+                std::panic::resume_unwind(payload);
+            }
             self.worker_deque.check_interrupt();
         }
     }
@@ -118,17 +138,17 @@ pub fn for_each<F: Fn(HighsInt, HighsInt) + Sync>(start: HighsInt, end: HighsInt
     if end - start <= grain_size {
         f(start, end);
     } else {
-        let tg = TaskGroup::new();
-        loop {
-            let split = (start + end) >> 1;
-            let split_end = end;
-            tg.spawn(move || for_each(split, split_end, f, grain_size));
-            end = split;
-            if end - start <= grain_size {
-                break;
+        TaskGroup::scope(|tg| {
+            loop {
+                let split = (start + end) >> 1;
+                let split_end = end;
+                tg.spawn(move || for_each(split, split_end, f, grain_size));
+                end = split;
+                if end - start <= grain_size {
+                    break;
+                }
             }
-        }
-        f(start, end);
-        tg.task_wait();
+            f(start, end);
+        });
     }
 }
