@@ -6,6 +6,7 @@
 //! the public entry points move the caller's vectors in and back out, and where
 //! the C++ repoints `vals` at the copy, the vectors are swapped. The data every
 //! step reads and writes is the same as in the C++.
+#![forbid(unsafe_code)]
 
 use crate::ext::pdqsort::pdqsort::{pdqsort, pdqsort_branchless_by, pdqsort_by};
 use crate::lp_data::h_const::{kHighsInf, kHighsInvMacheps, kHighsTiny};
@@ -77,12 +78,9 @@ fn update_violation_and_norm(
 
 /// Helper class to compute single-row relaxations from the current LP
 /// relaxation by substituting bounds and aggregating rows
-pub struct HighsCutGeneration {
-    // SAFETY: the C++ holds `const HighsLpRelaxation&` and `HighsCutPool&`. A
-    // separator creates the cut generation for one call and both outlive it; the
-    // separator keeps using them alongside, so references would alias.
-    lp_relaxation: *const HighsLpRelaxation,
-    cutpool: *mut HighsCutPool,
+pub struct HighsCutGeneration<'a> {
+    lp_relaxation: &'a HighsLpRelaxation,
+    cutpool: &'a mut HighsCutPool,
     randgen: HighsRandom,
     cover: Vec<HighsInt>,
     coverweight: HighsCDouble,
@@ -113,8 +111,8 @@ pub struct HighsCutGeneration {
     tmp_solval: Vec<f64>,
 }
 
-impl HighsCutGeneration {
-    pub fn new(lp_relaxation: &HighsLpRelaxation, cutpool: &mut HighsCutPool) -> HighsCutGeneration {
+impl<'a> HighsCutGeneration<'a> {
+    pub fn new(lp_relaxation: &'a HighsLpRelaxation, cutpool: &'a mut HighsCutPool) -> Self {
         let mipsolver = lp_relaxation.get_mip_solver();
         // random_seed + numLpIterations + numCuts is an int64_t, converted to
         // the unsigned seed
@@ -152,15 +150,8 @@ impl HighsCutGeneration {
         }
     }
 
-    fn lp_relaxation(&self) -> &'static HighsLpRelaxation {
-        // SAFETY: see the field. The lifetime is not tied to self so that the
-        // relaxation can be read while fields of self are borrowed mutably.
-        unsafe { &*self.lp_relaxation }
-    }
-
-    fn cutpool(&mut self) -> &'static mut HighsCutPool {
-        // SAFETY: see the field.
-        unsafe { &mut *self.cutpool }
+    pub(super) fn num_cuts(&self) -> HighsInt {
+        self.cutpool.get_num_cuts()
     }
 
     fn determine_cover(&mut self, lp_sol: bool) -> bool {
@@ -240,7 +231,7 @@ impl HighsCutGeneration {
             });
         } else {
             // the current solution
-            let nodequeue = &self.lp_relaxation().get_mip_solver().mipdata().nodequeue;
+            let nodequeue = &self.lp_relaxation.get_mip_solver().mipdata().nodequeue;
             let complementation = &self.complementation;
 
             pdqsort_by(&mut self.cover[coversize..max_cover_size], |&i, &j| {
@@ -482,7 +473,7 @@ impl HighsCutGeneration {
     }
 }
 
-impl HighsCutGeneration {
+impl HighsCutGeneration<'_> {
     fn separate_lifted_mixed_integer_cover(&mut self) -> bool {
         let feastol = self.feastol;
         let epsilon = self.epsilon;
@@ -1114,7 +1105,7 @@ impl HighsCutGeneration {
                 continue;
             }
 
-            if self.integral_support && !self.lp_relaxation().is_col_integral(self.inds[iu]) {
+            if self.integral_support && !self.lp_relaxation.is_col_integral(self.inds[iu]) {
                 self.integral_support = false;
             }
         }
@@ -1238,7 +1229,7 @@ impl HighsCutGeneration {
 
         self.initial_scale = self.scale(max_abs_val);
 
-        let lp_relaxation = self.lp_relaxation();
+        let lp_relaxation = self.lp_relaxation;
         self.isintegral.resize(rowlen, false);
         for i in 0..rowlen {
             // we do not want to have integral variables with small coefficients as
@@ -1396,7 +1387,7 @@ impl HighsCutGeneration {
         ints_positive: bool,
     ) -> bool {
         let feastol = self.feastol;
-        let lp_relaxation = self.lp_relaxation();
+        let lp_relaxation = self.lp_relaxation;
         let mipsolver = lp_relaxation.get_mip_solver();
 
         self.rowlen = self.inds.len() as HighsInt;
@@ -1478,7 +1469,7 @@ impl HighsCutGeneration {
     /// the original space, the tightening of its coefficients and its addition
     /// to the pool.
     fn add_cut_if_violated(&mut self, globaldom: &HighsDomain, rhs_: &mut f64) -> bool {
-        let lp_relaxation = self.lp_relaxation();
+        let lp_relaxation = self.lp_relaxation;
         let rowlen = self.rowlen as usize;
 
         // finally determine the violation of the cut in the original space
@@ -1497,7 +1488,7 @@ impl HighsCutGeneration {
         // if the cut is violated by a small factor above the feasibility
         // tolerance, add it to the cutpool
         let integral = self.integral_support && self.integral_coefficients;
-        let cutindex = self.cutpool().add_cut(
+        let cutindex = self.cutpool.add_cut(
             lp_relaxation.get_mip_solver(),
             &mut self.inds,
             &mut self.vals,
@@ -1533,7 +1524,7 @@ impl HighsCutGeneration {
 
     fn generate_conflict_on_row(&mut self, localdomain: &HighsDomain, globaldom: &HighsDomain, proofrhs: &mut f64) -> bool {
         let feastol = self.feastol;
-        let mipsolver = self.lp_relaxation().get_mip_solver();
+        let mipsolver = self.lp_relaxation.get_mip_solver();
         self.rhs = cd(*proofrhs);
         self.rowlen = self.inds.len() as HighsInt;
         let rowlen = self.rowlen as usize;
@@ -1628,7 +1619,7 @@ impl HighsCutGeneration {
         globaldom.tighten_coefficients(&mut self.inds, &mut self.vals, proofrhs);
 
         let cutindex =
-            self.cutpool().add_cut(mipsolver, &mut self.inds, &mut self.vals, *proofrhs, cutintegral, true, true, true);
+            self.cutpool.add_cut(mipsolver, &mut self.inds, &mut self.vals, *proofrhs, cutintegral, true, true, true);
 
         // only return true if cut was accepted by the cutpool, i.e. not a
         // duplicate of a cut already in the pool
@@ -1653,7 +1644,7 @@ impl HighsCutGeneration {
     }
 
     fn finalize_and_add_cut_on_row(&mut self, globaldom: &HighsDomain, rhs_: &mut f64) -> bool {
-        let lp_relaxation = self.lp_relaxation();
+        let lp_relaxation = self.lp_relaxation;
         let mipsolver = lp_relaxation.get_mip_solver();
         self.complementation.clear();
         self.rowlen = self.inds.len() as HighsInt;

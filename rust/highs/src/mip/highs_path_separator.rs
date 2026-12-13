@@ -1,4 +1,5 @@
 //! Port of `highs/mip/HighsPathSeparator.cpp`, `highs/mip/HighsPathSeparator.h`.
+#![forbid(unsafe_code)]
 
 use crate::lp_data::h_const::{kHighsInf, kHighsTiny};
 use crate::mip::highs_cut_generation::HighsCutGeneration;
@@ -148,7 +149,6 @@ impl Separator for HighsPathSeparator {
         trans_lp: &mut HighsTransformedLp,
         cutpool: &mut HighsCutPool,
     ) {
-        let lp_relaxation_ptr: *mut HighsLpRelaxation = lp_relaxation;
         let lp_relaxation: &HighsLpRelaxation = lp_relaxation;
         let mip = lp_relaxation.get_mip_solver();
         let mipdata = mip.mipdata();
@@ -294,9 +294,7 @@ impl Separator for HighsPathSeparator {
             col_out_arcs[c].1 = out_arc_rows.len() as HighsInt;
         }
 
-        // SAFETY: the cut generation keeps pointers to the relaxation and the
-        // pool, which outlive it, as the C++ keeps references.
-        let mut cut_gen = HighsCutGeneration::new(unsafe { &*lp_relaxation_ptr }, cutpool);
+        let mut cut_gen = HighsCutGeneration::new(lp_relaxation, cutpool);
         let mut base_row_inds: Vec<HighsInt> = Vec::new();
         let mut base_row_vals: Vec<f64> = Vec::new();
         let mut current_path: [HighsInt; maxPathLen] = [0; maxPathLen];
@@ -322,7 +320,7 @@ impl Separator for HighsPathSeparator {
 
             for s in 0..2 {
                 debug_assert!(lp_aggregator.is_empty());
-                lp_aggregator.add_row(start_row, scales[s]);
+                lp_aggregator.add_row(lp_relaxation, start_row, scales[s]);
 
                 current_path[0] = start_row;
                 let mut curr_path_len: usize = 1;
@@ -334,7 +332,7 @@ impl Separator for HighsPathSeparator {
                 aggregated_path.clear();
 
                 while curr_path_len != maxPathLen {
-                    lp_aggregator.get_current_aggregation(&mut base_row_inds, &mut base_row_vals, false);
+                    lp_aggregator.get_current_aggregation(lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
                     let base_row_len = base_row_inds.len();
                     let mut added_substitution_rows = false;
 
@@ -358,6 +356,7 @@ impl Separator for HighsPathSeparator {
                         if col_substitutions[col as usize].0 != -1 {
                             added_substitution_rows = true;
                             lp_aggregator.add_row(
+                                lp_relaxation,
                                 col_substitutions[col as usize].0,
                                 -base_row_vals[j] / col_substitutions[col as usize].1,
                             );
@@ -419,7 +418,7 @@ impl Separator for HighsPathSeparator {
                     let mut rhs = 0.;
                     success = cut_gen.generate_cut(trans_lp, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
 
-                    lp_aggregator.get_current_aggregation(&mut base_row_inds, &mut base_row_vals, true);
+                    lp_aggregator.get_current_aggregation(lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
                     if !aggregated_path.is_empty() || best_out_arc_col != -1 || best_in_arc_col != -1 {
                         aggregated_path.push((base_row_inds.clone(), base_row_vals.clone()));
                     }
@@ -470,7 +469,7 @@ impl Separator for HighsPathSeparator {
                     let (row, weight) = found.unwrap();
 
                     current_path[curr_path_len] = row;
-                    lp_aggregator.add_row(row, weight);
+                    lp_aggregator.add_row(lp_relaxation, row, weight);
                     curr_path_len += 1;
                 }
 
@@ -620,11 +619,8 @@ impl Separator for HighsPathSeparator {
                                     inds.truncate(num_inds);
 
                                     if trans_lp.untransform(&mut cut_vals, &mut inds, &mut rhs, false) {
-                                        let globaldom: *const _ = trans_lp.get_globaldom();
-                                        // SAFETY: the global domain outlives
-                                        // the transformed LP.
                                         success |= cut_gen.finalize_and_add_cut(
-                                            unsafe { &*globaldom },
+                                            trans_lp.get_globaldom(),
                                             &mut inds,
                                             &mut cut_vals,
                                             &mut rhs,

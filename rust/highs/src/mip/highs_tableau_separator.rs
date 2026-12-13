@@ -1,4 +1,5 @@
 //! Port of `highs/mip/HighsTableauSeparator.cpp`, `highs/mip/HighsTableauSeparator.h`.
+#![forbid(unsafe_code)]
 
 use crate::ext::pdqsort::pdqsort::{pdqsort_branchless_by, pdqsort_by};
 use crate::lp_data::h_const::kHighsInf;
@@ -77,13 +78,11 @@ impl Separator for HighsTableauSeparator {
         trans_lp: &mut HighsTransformedLp,
         cutpool: &mut HighsCutPool,
     ) {
-        let lp_relaxation_ptr: *mut HighsLpRelaxation = lp_relaxation;
         if !lp_relaxation.get_lp_solver().has_invert() {
             return;
         }
 
-        // SAFETY: the solver outlives its LP relaxation.
-        let mip: &HighsMipSolver = unsafe { &*(lp_relaxation.get_mip_solver() as *const HighsMipSolver) };
+        let mip = lp_relaxation.get_mip_solver();
         if cutpool.get_num_available_cuts() > mip.options().mip_pool_soft_limit {
             return;
         }
@@ -92,11 +91,6 @@ impl Separator for HighsTableauSeparator {
 
         let num_row = lp_relaxation.num_rows();
         let num_col = lp_relaxation.num_cols();
-
-        let cutpool_ptr: *mut HighsCutPool = cutpool;
-        // SAFETY: the cut generation keeps pointers to the relaxation and the
-        // pool, which outlive it, as the C++ keeps references.
-        let mut cut_gen = HighsCutGeneration::new(unsafe { &*lp_relaxation_ptr }, unsafe { &mut *cutpool_ptr });
 
         let mut base_row_inds: Vec<HighsInt> = Vec::new();
         let mut base_row_vals: Vec<f64> = Vec::new();
@@ -232,25 +226,27 @@ impl Separator for HighsTableauSeparator {
         pdqsort_branchless_by(&mut fractional_basisvars, |a, b| a.score > b.score);
         let mut best_score = -1.0;
 
-        let cutpool_count = || unsafe { (*cutpool_ptr).get_num_cuts() };
-        let num_cuts = cutpool_count();
+        let mip = lp_relaxation.get_mip_solver();
+        let mut cut_gen = HighsCutGeneration::new(lp_relaxation, cutpool);
+        let num_cuts = cut_gen.num_cuts();
         let best_score_fac = [0.0025, 0.01];
 
         for fracvar in &fractional_basisvars {
-            if cutpool_count() - num_cuts >= 1000 {
+            let added = cut_gen.num_cuts() - num_cuts;
+            if added >= 1000 {
                 break;
             }
 
-            if fracvar.score < best_score_fac[(cutpool_count() - num_cuts >= 50) as usize] * best_score {
+            if fracvar.score < best_score_fac[(added >= 50) as usize] * best_score {
                 break;
             }
 
             debug_assert!(lp_aggregator.is_empty());
             for row_weight in &fracvar.row_ep {
-                lp_aggregator.add_row(row_weight.0, row_weight.1);
+                lp_aggregator.add_row(lp_relaxation, row_weight.0, row_weight.1);
             }
 
-            lp_aggregator.get_current_aggregation(&mut base_row_inds, &mut base_row_vals, false);
+            lp_aggregator.get_current_aggregation(lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
 
             // size_t arithmetic: the difference wraps when negative
             if 10usize.wrapping_mul(base_row_inds.len().wrapping_sub(fracvar.row_ep.len()))
@@ -276,8 +272,8 @@ impl Separator for HighsTableauSeparator {
                 }
             }
 
-            mipdata.debug_solution.check_row_aggregation(
-                unsafe { (*lp_relaxation_ptr).get_lp_solver().get_lp() },
+            mip.mipdata().debug_solution.check_row_aggregation(
+                lp_relaxation.get_lp_solver().get_lp(),
                 &base_row_inds,
                 &base_row_vals,
             );
@@ -288,7 +284,7 @@ impl Separator for HighsTableauSeparator {
                 break;
             }
 
-            lp_aggregator.get_current_aggregation(&mut base_row_inds, &mut base_row_vals, true);
+            lp_aggregator.get_current_aggregation(lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
             rhs = 0.;
             cut_gen.generate_cut(trans_lp, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
             if trans_lp.get_globaldom().infeasible() {
@@ -296,7 +292,7 @@ impl Separator for HighsTableauSeparator {
             }
 
             lp_aggregator.clear();
-            if best_score == -1.0 && cutpool_count() != num_cuts {
+            if best_score == -1.0 && cut_gen.num_cuts() != num_cuts {
                 best_score = fracvar.score;
             }
         }

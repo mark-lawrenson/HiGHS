@@ -1,4 +1,5 @@
 //! Port of `highs/mip/HighsModkSeparator.cpp`, `highs/mip/HighsModkSeparator.h`.
+#![forbid(unsafe_code)]
 
 use crate::ext::pdqsort::pdqsort::pdqsort;
 use crate::mip::highs_cut_generation::HighsCutGeneration;
@@ -17,21 +18,28 @@ fn separate_mod_k_cuts<const K: u32>(
     int_system_value: &[i64],
     int_system_index: &[HighsInt],
     int_system_start: &[HighsInt],
-    cutpool: *const HighsCutPool,
+    cut_gen: &mut HighsCutGeneration<'_>,
     num_col: HighsInt,
-    found_mod_k_cut: impl FnMut(&mut Vec<SolutionEntry>, i32),
+    mut found_mod_k_cut: impl FnMut(&mut HighsCutGeneration<'_>, u32, &[SolutionEntry]),
 ) -> bool {
     let mut gfk_solve = HighsGFkSolve::default();
-
-    // SAFETY: the pool outlives the call; the cut generation adds to it
-    // through its own pointer while this one only reads the count.
-    let num_cuts = unsafe { (*cutpool).get_num_cuts() };
+    let num_cuts = cut_gen.num_cuts();
 
     gfk_solve.from_csc::<K, 1, i64>(int_system_value, int_system_index, int_system_start, num_col + 1);
     gfk_solve.set_rhs::<K, 1, i32>(num_col, 1, 0);
-    gfk_solve.solve::<K, 1>(found_mod_k_cut);
+    // Equal weights represent different cuts for different moduli.
+    let mut used_weights: HighsHashTable<Vec<SolutionEntry>> = HighsHashTable::default();
+    gfk_solve.solve::<K, 1>(|weights, _| {
+        if weights.is_empty() {
+            return;
+        }
+        pdqsort(weights.as_mut_slice());
+        if used_weights.insert_key(weights.clone()) {
+            found_mod_k_cut(cut_gen, K, weights);
+        }
+    });
 
-    unsafe { (*cutpool).get_num_cuts() != num_cuts }
+    cut_gen.num_cuts() != num_cuts
 }
 
 pub struct HighsModkSeparator {
@@ -85,9 +93,7 @@ impl Separator for HighsModkSeparator {
             }
         }
 
-        let cutpool_ptr: *mut HighsCutPool = cutpool;
-        // SAFETY: see separate_mod_k_cuts.
-        let mut cut_gen = HighsCutGeneration::new(lp_relaxation, unsafe { &mut *cutpool_ptr });
+        let mut cut_gen = HighsCutGeneration::new(lp_relaxation, cutpool);
 
         let mut integral_scales: Vec<(HighsInt, f64)> = Vec::new();
         let mut int_system_value: Vec<i64> = Vec::new();
@@ -223,31 +229,16 @@ impl Separator for HighsModkSeparator {
             return;
         }
 
-        let mut used_weights: HighsHashTable<Vec<SolutionEntry>> = HighsHashTable::default();
-        let mut found_cut = |used_weights: &mut HighsHashTable<Vec<SolutionEntry>>,
-                             k: u32,
-                             weights: &mut Vec<SolutionEntry>,
-                             _rhs_index: i32| {
-            // cuts which come from a single row can already be found with the
-            // aggregation heuristic
-            if weights.is_empty() {
-                return;
-            }
-
-            pdqsort(weights.as_mut_slice());
-            if !used_weights.insert_key(weights.clone()) {
-                return;
-            }
-
+        let mut found_cut = |cut_gen: &mut HighsCutGeneration<'_>, k: u32, weights: &[SolutionEntry]| {
             debug_assert!(lp_aggregator.is_empty());
             for w in weights.iter() {
                 let weight = integral_scales[w.index as usize].1
                     * ((w.weight.wrapping_mul(k - 1) % k) as f64 / k as f64);
                 let row = integral_scales[w.index as usize].0;
-                lp_aggregator.add_row(row, weight);
+                lp_aggregator.add_row(lp_relaxation, row, weight);
             }
 
-            lp_aggregator.get_current_aggregation(&mut inds, &mut vals, false);
+            lp_aggregator.get_current_aggregation(lp_relaxation, &mut inds, &mut vals, false);
 
             let mut rhs = 0.0;
             cut_gen.generate_cut(trans_lp, &mut inds, &mut vals, &mut rhs, true);
@@ -257,11 +248,11 @@ impl Separator for HighsModkSeparator {
                 for w in weights.iter() {
                     let weight = integral_scales[w.index as usize].1 * (w.weight as f64 / k as f64);
                     let row = integral_scales[w.index as usize].0;
-                    lp_aggregator.add_row(row, weight);
+                    lp_aggregator.add_row(lp_relaxation, row, weight);
                 }
             }
 
-            lp_aggregator.get_current_aggregation(&mut inds, &mut vals, true);
+            lp_aggregator.get_current_aggregation(lp_relaxation, &mut inds, &mut vals, true);
 
             rhs = 0.0;
             cut_gen.generate_cut(trans_lp, &mut inds, &mut vals, &mut rhs, true);
@@ -270,24 +261,9 @@ impl Separator for HighsModkSeparator {
         };
 
         let (v, ix, st) = (&int_system_value, &int_system_index, &int_system_start);
-        let uw = &mut used_weights;
-        if separate_mod_k_cuts::<2>(v, ix, st, cutpool_ptr, num_col, |w, r| found_cut(uw, 2, w, r)) {
-            return;
-        }
-
-        uw.clear();
-        if separate_mod_k_cuts::<3>(v, ix, st, cutpool_ptr, num_col, |w, r| found_cut(uw, 3, w, r)) {
-            return;
-        }
-
-        uw.clear();
-        if separate_mod_k_cuts::<5>(v, ix, st, cutpool_ptr, num_col, |w, r| found_cut(uw, 5, w, r)) {
-            return;
-        }
-
-        uw.clear();
-        if separate_mod_k_cuts::<7>(v, ix, st, cutpool_ptr, num_col, |w, r| found_cut(uw, 7, w, r)) {
-            return;
-        }
+        let _ = separate_mod_k_cuts::<2>(v, ix, st, &mut cut_gen, num_col, &mut found_cut)
+            || separate_mod_k_cuts::<3>(v, ix, st, &mut cut_gen, num_col, &mut found_cut)
+            || separate_mod_k_cuts::<5>(v, ix, st, &mut cut_gen, num_col, &mut found_cut)
+            || separate_mod_k_cuts::<7>(v, ix, st, &mut cut_gen, num_col, &mut found_cut);
     }
 }

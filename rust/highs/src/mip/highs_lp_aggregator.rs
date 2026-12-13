@@ -1,4 +1,5 @@
 //! Port of `highs/mip/HighsLpAggregator.cpp`, `highs/mip/HighsLpAggregator.h`.
+#![forbid(unsafe_code)]
 
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::util::highs_int::HighsInt;
@@ -8,12 +9,6 @@ use crate::util::highs_utils::term_is_zero;
 /// Helper class to compute single-row relaxations from the current LP
 /// relaxation by substituting bounds and aggregating rows
 pub struct HighsLpAggregator {
-    // SAFETY: the C++ holds `const HighsLpRelaxation&`. The aggregator is created
-    // by HighsSeparation for one separation round, during which the relaxation
-    // outlives it; the separators get the same relaxation by `&mut` alongside, so
-    // a reference would alias.
-    lprelaxation: *const HighsLpRelaxation,
-
     vectorsum: HighsSparseVectorSum,
 }
 
@@ -21,18 +16,11 @@ impl HighsLpAggregator {
     pub fn new(lprelaxation: &HighsLpRelaxation) -> HighsLpAggregator {
         let mut vectorsum = HighsSparseVectorSum::default();
         vectorsum.set_dimension(lprelaxation.get_lp_solver().get_lp().num_row_ + lprelaxation.get_lp_solver().get_lp().num_col_);
-        HighsLpAggregator { lprelaxation, vectorsum }
-    }
-
-    fn lprelaxation(&self) -> &HighsLpRelaxation {
-        // SAFETY: see the field.
-        unsafe { &*self.lprelaxation }
+        HighsLpAggregator { vectorsum }
     }
 
     /// add an LP row to the aggregation using the given weight
-    pub fn add_row(&mut self, row: HighsInt, weight: f64) {
-        // SAFETY: see the field.
-        let lprelaxation = unsafe { &*self.lprelaxation };
+    pub fn add_row(&mut self, lprelaxation: &HighsLpRelaxation, row: HighsInt, weight: f64) {
         let (inds, vals) = lprelaxation.get_row(row);
         let len = inds.len();
 
@@ -45,9 +33,9 @@ impl HighsLpAggregator {
 
     /// returns the current aggregation of LP rows. The aggregation includes slack
     /// variables so that it is always an equation with right hand side 0.
-    pub fn get_current_aggregation(&mut self, inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, negate: bool) {
-        // SAFETY: see the field.
-        let lprelaxation = unsafe { &*self.lprelaxation };
+    pub fn get_current_aggregation(
+        &mut self, lprelaxation: &HighsLpRelaxation, inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, negate: bool,
+    ) {
         let mipsolver = lprelaxation.get_mip_solver();
         let droptol = mipsolver.options().small_matrix_value;
         let domain = mipsolver.mipdata().get_domain();
