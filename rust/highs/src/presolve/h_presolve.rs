@@ -1321,11 +1321,70 @@ impl HPresolve {
             self.unlink(p);
         }
     }
-    fn scale_integer_equation(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
+    fn probe_single_equation(
+        &mut self,
+        stack: &mut HighsPostsolveStack,
+        r: usize,
+        positions: &[usize],
+        bin: usize,
+    ) -> Result {
+        let row = r as HighsInt;
+        let bin_col = self.a_col[bin];
+        let bin_coef = self.a_value[bin];
+        // Substituting a column can invalidate the implied bounds of later columns.
+        let bounds: Vec<_> = positions.iter().map(|&p| {
+            let col = self.a_col[p];
+            (self.implied_row_bounds.get_impl_var_lower(row, col), self.implied_row_bounds.get_impl_var_upper(row, col))
+        }).collect();
+        for (&p, (lower, upper)) in positions.iter().zip(bounds) {
+            let col = self.a_col[p];
+            if col == bin_col {
+                continue;
+            }
+            // Avoid cascading clique fixings while traversing the stored row.
+            self.presolve_clique_table.eliminate_col(col);
+            let c = col as usize;
+            let fixed = self.model().col_lower_[c];
+            if fixed == self.model().col_upper_[c] {
+                stack.removed_fixed_col(col, fixed, 0., []);
+                checked!(self.remove_fixed_col(c, fixed));
+                continue;
+            }
+            let same_sign = bin_coef.is_sign_negative() == self.a_value[p].is_sign_negative();
+            let bound = if same_sign { upper } else { lower };
+            let scale = if same_sign { lower - upper } else { -(lower - upper) };
+            let offset = bound - self.model().col_lower_[bin_col as usize] * scale;
+            stack.doubleton_equation(-1, col, bin_col, 1., -scale, offset, lower, upper, 0., false, false, RowType::kEq, []);
+            checked!(self.substitute(c, bin_col as usize, offset, scale, None));
+        }
+        self.remove_row(r);
+        checked!(self.check_limits(stack));
+        self.remove_row_singletons(stack)
+    }
+
+    fn presolve_integer_equation(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
         use crate::util::highs_integers::HighsIntegers;
         use crate::util::highs_utils::fractionality;
 
         let mut positions = self.get_row_positions(r);
+        // SAFETY: the MIP solver and its options outlive row presolve.
+        let small = unsafe { (*self.options).small_matrix_value };
+        let lo = self.implied_row_bounds.get_sum_lower(r as HighsInt, 0.);
+        let hi = self.implied_row_bounds.get_sum_upper(r as HighsInt, 0.);
+        let rhs = self.model().row_upper_[r];
+        // A unit-width integer spanning half the activity range forces all other terms to their endpoints.
+        if lo != -kHighsInf && hi != kHighsInf && (lo + hi - 2. * rhs).abs() <= small {
+            let magnitude = (hi - rhs).abs();
+            for &p in &positions {
+                let c = self.a_col[p] as usize;
+                if (self.a_value[p].abs() - magnitude).abs() <= small
+                    && self.model().integrality_[c] == HighsVarType::kInteger
+                    && (self.model().col_upper_[c] - self.model().col_lower_[c] - 1.).abs() <= self.primal_feastol
+                {
+                    return self.probe_single_equation(stack, r, &positions, p);
+                }
+            }
+        }
         let mut values = Vec::with_capacity(positions.len());
         for &p in &positions {
             if self.model().integrality_[self.a_col[p] as usize] == HighsVarType::kContinuous {
@@ -1333,8 +1392,6 @@ impl HPresolve {
             }
             values.push(self.a_value[p]);
         }
-        // SAFETY: the MIP solver and its options outlive row presolve.
-        let small = unsafe { (*self.options).small_matrix_value };
         let mut scale = HighsIntegers::integral_scale(&values, small, small);
         if scale == 0. || scale > 1e3 {
             return Result::kOk;
@@ -1548,7 +1605,7 @@ impl HPresolve {
         }
         if !self.mipsolver.is_null() {
             if lower == upper {
-                checked!(self.scale_integer_equation(stack, r));
+                checked!(self.presolve_integer_equation(stack, r));
             } else {
                 checked!(self.tighten_mip_row(stack, r));
             }

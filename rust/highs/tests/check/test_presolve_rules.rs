@@ -1145,6 +1145,57 @@ fn presolve_test_solver(
 }
 
 #[test]
+fn simple_probing_single_equation() {
+    highs_parallel::initialize_scheduler(1);
+    // The near miss is still centred, but b=0 allows the four variables to sum to 0.05.
+    for (coef, rhs) in [(3.9, 0.05), (4., 0.)] {
+        let lp = mip_lp(
+            ObjSense::kMinimize,
+            &[1., 2., 3., 4., 5.],
+            &[0.; 5],
+            &[1.; 5],
+            &[C, C, I, C, C],
+            &[rhs],
+            &[rhs],
+            &[0, 1, 2, 3, 4, 5],
+            &[0; 5],
+            &[1., 1., -coef, 1., 1.],
+        );
+        let mut highs = Highs::default();
+        highs.set_option_value("output_flag", false);
+        let mut callback = HighsCallback::new(&mut highs);
+        let options = highs.get_options().clone();
+        let solution = HighsSolution::default();
+        let mut profiling = HighsProfiling::default();
+        let mut solver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
+        let mut presolve = HPresolve::default();
+        // Stop after the first rule, before the empty binary column is optimized away.
+        presolve.set_input_mip(&mut solver, 1);
+        let stack = &mut mipdata(&mut solver).post_solve_stack;
+        let status = presolve.run(stack);
+        if coef != 4. {
+            assert!(matches!(status, HighsModelStatus::kOptimal | HighsModelStatus::kNotset));
+            assert!(stack.reductions.iter().all(|&(kind, _)| kind != ReductionType::kDoubletonEquation));
+            continue;
+        }
+        assert_eq!(stack.num_reductions(), 4);
+        assert_eq!(status, HighsModelStatus::kNotset);
+        assert!(stack.reductions.iter().all(|&(kind, _)| kind == ReductionType::kDoubletonEquation));
+        assert_eq!(stack.get_orig_col_index(0), 2);
+        assert_eq!(presolve.model().num_row_, 0);
+        assert_eq!(presolve.model().col_cost_, [15.]);
+        for b in [0., 1.] {
+            let mut sol = HighsSolution::default();
+            sol.value_valid = true;
+            sol.col_value = vec![b];
+            stack.undo_primal(&options, &mut sol, -1, false);
+            assert_eq!(sol.col_value, [b; 5]);
+        }
+    }
+    HighsTaskExecutor::shutdown(true);
+}
+
+#[test]
 fn restart_returns_cuts_to_pool_with_presolve_off() {
     highs_parallel::initialize_scheduler(1);
     let lp = mip_lp(
