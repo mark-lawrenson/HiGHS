@@ -208,7 +208,7 @@ pub fn form_simplex_lp_basis_and_factor(
         debug_assert!(lp.is_scaled_ == passed_scaled);
         return HighsStatus::kOk;
     }
-    ekk_instance.move_lp(lp, solver_object.callback_, options, solver_object.timer_);
+    ekk_instance.move_lp(lp, options, solver_object.timer_);
     if !ekk_instance.status_.has_basis {
         let call_status = ekk_instance.set_basis_from(basis);
         return_status = interpret_call_status(&options.log_options, call_status, return_status, "setBasis");

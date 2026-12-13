@@ -35,11 +35,8 @@ use crate::util::highs_hash::HighsHashHelpers;
 use crate::util::highs_utils::{highs_is_infinity, nearest_power_of_two_scale, HighsIndexCollection};
 
 pub struct HEkk {
-    // SAFETY: callback_, options_ and timer_ point into the Highs that owns
-    // this HEkk; Highs sets them with set_pointers and outlives the HEkk.
-    pub callback_: *mut HighsCallback,
-    pub options_: *mut HighsOptions,
-    pub timer_: *mut HighsTimer,
+    // LP-local settings include temporary strategy and debug overrides.
+    pub(super) options_: HighsOptions,
     pub analysis_: HighsSimplexAnalysis,
 
     pub lp_: HighsLp,
@@ -129,9 +126,7 @@ impl Default for HEkk {
     /// The C++ constructor's member initialisers.
     fn default() -> Self {
         HEkk {
-            callback_: std::ptr::null_mut(),
-            options_: std::ptr::null_mut(),
-            timer_: std::ptr::null_mut(),
+            options_: HighsOptions::default(),
             analysis_: HighsSimplexAnalysis::default(),
             lp_: HighsLp::default(),
             lp_name_: String::new(),
@@ -201,14 +196,7 @@ impl Default for HEkk {
 impl HEkk {
     #[inline]
     pub fn options(&self) -> &HighsOptions {
-        // SAFETY: see options_.
-        unsafe { &*self.options_ }
-    }
-
-    #[inline]
-    pub fn timer(&self) -> &mut HighsTimer {
-        // SAFETY: see timer_.
-        unsafe { &mut *self.timer_ }
+        &self.options_
     }
 
     pub fn get_simplex_basis(&self) -> &SimplexBasis {
@@ -326,7 +314,6 @@ impl HEkk {
         self.clear_ekk_dualize();
         self.clear_ekk_data();
         self.clear_ekk_dual_edge_weight_data();
-        self.clear_ekk_pointers();
         self.basis_.clear();
         self.simplex_nla_.clear();
         self.clear_ekk_all_status();
@@ -363,12 +350,6 @@ impl HEkk {
     pub fn clear_ray_records(&mut self) {
         self.dual_ray_record_.clear();
         self.primal_ray_record_.clear();
-    }
-
-    pub fn clear_ekk_pointers(&mut self) {
-        self.callback_ = std::ptr::null_mut();
-        self.options_ = std::ptr::null_mut();
-        self.timer_ = std::ptr::null_mut();
     }
 
     pub fn clear_ekk_lp(&mut self) {
@@ -620,24 +601,22 @@ impl HEkk {
     pub fn move_lp(
         &mut self,
         incumbent_lp: &mut HighsLp,
-        callback: &mut HighsCallback,
-        options: &mut HighsOptions,
-        timer: &mut HighsTimer,
+        options: &HighsOptions,
+        timer: &HighsTimer,
     ) {
         // Move the incumbent LP to EKK
         self.lp_ = incumbent_lp.take_moved();
         incumbent_lp.is_moved_ = true;
         self.status_.has_ar_matrix = false;
         self.simplex_in_scaled_space_ = self.lp_.is_scaled_;
-        self.set_pointers(callback, options, timer);
+        self.options_.clone_from(options);
+        // The run clock stays running throughout simplex. Keep its original
+        // start and accumulated time so LP changes never reset the limit.
+        let run = &mut self.analysis_.timer_;
+        run.clock_start[0] = timer.clock_start[0];
+        run.clock_time[0] = timer.clock_time[0];
+        run.printf_flag = timer.printf_flag;
         self.initialise_ekk();
-    }
-
-    pub fn set_pointers(&mut self, callback: *mut HighsCallback, options: *mut HighsOptions, timer: *mut HighsTimer) {
-        self.callback_ = callback;
-        self.options_ = options;
-        self.timer_ = timer;
-        self.analysis_.timer_ = self.timer_;
     }
 
     /// Either the constraint matrix or a scaled copy (a member of HEkk),
@@ -872,7 +851,7 @@ impl HEkk {
         HighsStatus::kOk
     }
 
-    pub fn undualize(&mut self) -> HighsStatus {
+    pub fn undualize(&mut self, callback: &mut HighsCallback) -> HighsStatus {
         if !self.status_.is_dualized {
             return HighsStatus::kOk;
         }
@@ -1008,7 +987,7 @@ impl HEkk {
         self.status_.has_nla = false;
         self.status_.has_invert = false;
         let mut primal_solve_iteration_count = -self.iteration_count_;
-        let return_status = self.solve(false);
+        let return_status = self.solve(callback, false);
         primal_solve_iteration_count += self.iteration_count_;
         highs_log_user(
             &self.options().log_options,
@@ -1267,10 +1246,8 @@ impl HEkk {
             debug_assert!(self.lp_factor_row_compatible());
         } else {
             debug_assert!(self.info_.factor_pivot_threshold >= self.options().factor_pivot_threshold);
-            let mut nla = std::mem::take(&mut self.simplex_nla_);
             let matrix = Self::factor_matrix(&self.lp_, &self.scaled_a_matrix_);
-            nla.setup(self.options(), matrix, self.info_.factor_pivot_threshold);
-            self.simplex_nla_ = nla;
+            self.simplex_nla_.setup(&self.options_, matrix, self.info_.factor_pivot_threshold);
             debug_assert!(self.nla().debug_check_data(self.options(), matrix, "After HSimplexNla::setup") == HighsDebugStatus::kOk);
             self.status_.has_nla = true;
         }
@@ -1396,7 +1373,7 @@ impl HEkk {
     }
 
     pub fn set_simplex_options(&mut self) {
-        let options = unsafe { &*self.options_ };
+        let options = &self.options_;
         self.info_.dual_edge_weight_strategy = options.simplex_dual_edge_weight_strategy;
         self.info_.price_strategy = options.simplex_price_strategy;
         self.info_.dual_simplex_cost_perturbation_multiplier = options.dual_simplex_cost_perturbation_multiplier;
@@ -1408,7 +1385,7 @@ impl HEkk {
     }
 
     pub fn update_simplex_options(&mut self) {
-        let options = unsafe { &*self.options_ };
+        let options = &self.options_;
         self.info_.dual_simplex_cost_perturbation_multiplier = options.dual_simplex_cost_perturbation_multiplier;
         self.info_.primal_simplex_bound_perturbation_multiplier = options.primal_simplex_bound_perturbation_multiplier;
     }
@@ -1965,7 +1942,7 @@ impl HEkk {
         if !perturb || self.info_.dual_simplex_cost_perturbation_multiplier == 0.0 {
             return;
         }
-        let log_options = unsafe { &(*self.options_).log_options };
+        let log_options = &self.options_.log_options;
         let num_col = self.lp_.num_col_ as usize;
         let mut num_original_nonzero_cost: HighsInt = 0;
         highs_log_dev(log_options, HighsLogType::kInfo, &format!("Cost perturbation for {}\n", self.lp_.model_name_));
@@ -2611,7 +2588,7 @@ fn setup_buffer_for_dim(buffer: &mut HVector, dim: HighsInt) {
 
 // HEkk.cpp, from computeInfeasibilitiesForReporting() to the end, and solve().
 impl HEkk {
-    pub fn solve(&mut self, force_phase2: bool) -> HighsStatus {
+    pub fn solve(&mut self, callback: &mut HighsCallback, force_phase2: bool) -> HighsStatus {
         self.debug_initialise();
         self.initialise_analysis();
         self.initialise_control();
@@ -2648,8 +2625,7 @@ impl HEkk {
         self.info_.allow_cost_perturbation = true;
         self.info_.allow_bound_perturbation = true;
 
-        // SAFETY: options_ points into the owning Highs (see the struct).
-        let options = unsafe { &*self.options_ };
+        let options = &self.options_;
         HEkk::choose_simplex_strategy_threads(options, &mut self.info_);
         let simplex_strategy = self.info_.simplex_strategy;
         let log_options = &options.log_options;
@@ -2663,9 +2639,9 @@ impl HEkk {
                 &format!("Using {}\n", self.simplex_strategy_to_string(kSimplexStrategyPrimal)),
             );
             let mut primal_solver = HEkkPrimal::new(self);
-            call_status = primal_solver.solve(self, force_phase2);
+            call_status = primal_solver.solve(self, callback, force_phase2);
             debug_assert!(self.called_return_from_solve_);
-            return_status = interpret_call_status(log_options, call_status, return_status, "HEkkPrimal::solve");
+            return_status = interpret_call_status(&self.options_.log_options, call_status, return_status, "HEkkPrimal::solve");
         } else {
             algorithm_name = "dual";
             report_simplex_phase_iterations(log_options, self.iteration_count_, &mut self.info_, true);
@@ -2712,20 +2688,21 @@ impl HEkk {
                 );
             }
             let mut dual_solver = HEkkDual::new(self);
-            call_status = dual_solver.solve(force_phase2);
+            call_status = dual_solver.solve(self, callback, force_phase2);
             drop(dual_solver);
             debug_assert!(self.called_return_from_solve_);
-            return_status = interpret_call_status(log_options, call_status, return_status, "HEkkDual::solve");
+            return_status = interpret_call_status(&self.options_.log_options, call_status, return_status, "HEkkDual::solve");
 
-            if self.model_status_ == HighsModelStatus::kUnboundedOrInfeasible && !options.allow_unbounded_or_infeasible {
+            if self.model_status_ == HighsModelStatus::kUnboundedOrInfeasible && !self.options_.allow_unbounded_or_infeasible {
                 let mut primal_solver = HEkkPrimal::new(self);
-                call_status = primal_solver.solve(self, false);
+                call_status = primal_solver.solve(self, callback, false);
                 drop(primal_solver);
                 debug_assert!(self.called_return_from_solve_);
-                return_status = interpret_call_status(log_options, call_status, return_status, "HEkkPrimal::solve");
+                return_status = interpret_call_status(&self.options_.log_options, call_status, return_status, "HEkkPrimal::solve");
             }
         }
 
+        let log_options = &self.options_.log_options;
         report_simplex_phase_iterations(log_options, self.iteration_count_, &mut self.info_, false);
         if return_status == HighsStatus::kError {
             return self.return_from_ekk_solve(return_status);
@@ -2866,9 +2843,8 @@ impl HEkk {
         self.invalidate_dual_max_sum_infeasibility_record();
     }
 
-    pub fn bailout(&mut self) -> bool {
-        // SAFETY: options_, timer_ and callback_ point into the owning Highs.
-        let options = unsafe { &*self.options_ };
+    pub fn bailout(&mut self, callback: &mut HighsCallback) -> bool {
+        let options = &self.options_;
         if self.solve_bailout_ {
             debug_assert!(matches!(
                 self.model_status_,
@@ -2877,28 +2853,24 @@ impl HEkk {
                     | HighsModelStatus::kObjectiveBound
                     | HighsModelStatus::kObjectiveTarget
             ));
-        } else if options.time_limit < kHighsInf && self.timer().read(0) > options.time_limit {
+        } else if options.time_limit < kHighsInf && self.analysis_.timer_.read(0) > options.time_limit {
             self.solve_bailout_ = true;
             self.model_status_ = HighsModelStatus::kTimeLimit;
         } else if self.iteration_count_ >= options.simplex_iteration_limit {
             self.solve_bailout_ = true;
             self.model_status_ = HighsModelStatus::kIterationLimit;
-        } else {
-            let callback = unsafe { &mut *self.callback_ };
-            if callback.user_callback.is_some() && callback.active[kCallbackSimplexInterrupt as usize] != 0 {
-                if self.iteration_count_ > self.info_.last_callback_iteration_count
-                    && self.iteration_count_ % options.simplex_callback_frequency == 0
-                {
-                    callback.clear_highs_callback_output();
-                    callback.data_out.simplex_iteration_count = self.iteration_count_;
-                    if callback.callback_action(kCallbackSimplexInterrupt, "Simplex interrupt") {
-                        highs_log_dev(&options.log_options, HighsLogType::kInfo, "User interrupt\n");
-                        self.solve_bailout_ = true;
-                        self.model_status_ = HighsModelStatus::kInterrupt;
-                    }
-                    self.info_.last_callback_iteration_count = self.iteration_count_;
-                }
+        } else if callback.callback_active(kCallbackSimplexInterrupt)
+            && self.iteration_count_ > self.info_.last_callback_iteration_count
+            && self.iteration_count_ % options.simplex_callback_frequency == 0
+        {
+            callback.clear_highs_callback_output();
+            callback.data_out.simplex_iteration_count = self.iteration_count_;
+            if callback.callback_action(kCallbackSimplexInterrupt, "Simplex interrupt") {
+                highs_log_dev(&options.log_options, HighsLogType::kInfo, "User interrupt\n");
+                self.solve_bailout_ = true;
+                self.model_status_ = HighsModelStatus::kInterrupt;
             }
+            self.info_.last_callback_iteration_count = self.iteration_count_;
         }
         self.solve_bailout_
     }
@@ -3035,8 +3007,7 @@ impl HEkk {
 
 
     pub fn initialise_analysis(&mut self) {
-        // SAFETY: options_ points into the owning Highs.
-        let options = unsafe { &*self.options_ };
+        let options = &self.options_;
         self.analysis_.setup(&self.lp_name_, &self.lp_, options, self.iteration_count_);
     }
 

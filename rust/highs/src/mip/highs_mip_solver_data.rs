@@ -1029,7 +1029,7 @@ impl HighsMipSolverData {
 
         let fresh = HighsDomain::new(self.mipsolver);
         self.domains[0].assign_from(&fresh);
-        self.domains[0].compute_row_activities();
+        self.domains[0].setup_propagation(ms, &self.ar_start_, &self.ar_index_, &self.ar_value_, None);
     }
     pub fn save_report_mip_solution(&mut self, new_upper_limit: f64) {
         let non_improving = new_upper_limit >= self.upper_limit;
@@ -1416,9 +1416,8 @@ impl HighsMipSolverData {
         }
 
         // compute row activities and propagate all rows once
-        self.objective_function.setup_clique_partition(&self.domains[0], &mut self.cliquetable);
-        self.domains[0].setup_objective_propagation();
-        self.domains[0].compute_row_activities();
+        self.objective_function.setup_clique_partition(&model.col_cost_, &mut self.cliquetable);
+        self.domains[0].setup_propagation(ms, &self.ar_start_, &self.ar_index_, &self.ar_value_, Some(&self.objective_function));
         self.domains[0].propagate();
         if self.domains[0].infeasible() {
             ms.modelstatus_ = HighsModelStatus::kInfeasible;

@@ -1,18 +1,15 @@
 //! Port of `mip/HighsObjectiveFunction.h` and `mip/HighsObjectiveFunction.cpp`.
-use crate::lp_data::highs_lp::HighsLp;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::kHighsTiny;
 use crate::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
 use crate::util::highs_hash::HighsHashHelpers;
 use crate::util::highs_integers::HighsIntegers;
 use crate::util::std_algo::partition;
-use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::util::highs_int::HighsInt;
 
+#[derive(Clone, Default)]
 pub struct HighsObjectiveFunction {
-    // SAFETY: the model of the MIP solver, which outlives `mipdata_`.
-    pub model: *const HighsLp,
     pub obj_int_scale: f64,
     pub num_integral: HighsInt,
     pub num_binary: HighsInt,
@@ -24,11 +21,9 @@ pub struct HighsObjectiveFunction {
 
 impl HighsObjectiveFunction {
     pub fn new(mipsolver: &HighsMipSolver) -> Self {
-        let model_ptr = mipsolver.model_;
         let model = mipsolver.model();
         let ncol = model.num_col_ as usize;
         let mut s = HighsObjectiveFunction {
-            model: model_ptr,
             obj_int_scale: 0.0,
             num_integral: 0,
             num_binary: 0,
@@ -73,21 +68,19 @@ impl HighsObjectiveFunction {
         s
     }
 
-    pub fn setup_clique_partition(&mut self, _globaldom: &HighsDomain, clique_table: &mut HighsCliqueTable) {
+    pub fn setup_clique_partition(&mut self, costs: &[f64], clique_table: &mut HighsCliqueTable) {
         // skip if not more than 1 binary column is present
         if self.num_binary <= 1 {
             return;
         }
-        // SAFETY: see the field.
-        let model = unsafe { &*self.model };
         let nb = self.num_binary as usize;
 
         let mut clqvars: Vec<CliqueVar> = Vec::new();
         for &col in &self.objective_nonzeros[..nb] {
-            clqvars.push(CliqueVar::new(col, (model.col_cost_[col as usize] < 0.0) as HighsInt));
+            clqvars.push(CliqueVar::new(col, (costs[col as usize] < 0.0) as HighsInt));
         }
 
-        clique_table.clique_partition_objective(&model.col_cost_, &mut clqvars, &mut self.clique_partition_start);
+        clique_table.clique_partition_objective(costs, &mut clqvars, &mut self.clique_partition_start);
         let num_partitions = self.clique_partition_start.len() as HighsInt - 1;
         if num_partitions == self.num_binary {
             self.clique_partition_start.truncate(1);
@@ -115,7 +108,7 @@ impl HighsObjectiveFunction {
             });
 
             for i in 0..nb {
-                self.objective_vals[i] = model.col_cost_[self.objective_nonzeros[i] as usize];
+                self.objective_vals[i] = costs[self.objective_nonzeros[i] as usize];
             }
         }
     }

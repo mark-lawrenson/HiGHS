@@ -168,8 +168,6 @@ fn analyse_set_create_error(
     HighsStatus::kError
 }
 
-/// `ekk_instance_.options_` and `.timer_` point into this struct, so a `Highs`
-/// must not move while it solves.
 pub struct Highs {
     pub solution_: HighsSolution,
     pub basis_: HighsBasis,

@@ -66,9 +66,7 @@ pub struct AnIterOpRec {
 }
 
 pub struct HighsSimplexAnalysis {
-    // SAFETY: points at the HighsTimer of the Highs that owns the HEkk that owns
-    // this, set by HEkk before setup().
-    pub timer_: *mut HighsTimer,
+    pub(super) timer_: HighsTimer,
 
     pub thread_simplex_clocks: Vec<HighsTimerClock>,
     pub thread_factor_clocks: Vec<HighsTimerClock>,
@@ -242,7 +240,7 @@ pub struct HighsSimplexAnalysis {
 impl Default for HighsSimplexAnalysis {
     fn default() -> Self {
         HighsSimplexAnalysis {
-            timer_: std::ptr::null_mut(),
+            timer_: HighsTimer::default(),
             thread_simplex_clocks: Vec::new(),
             thread_factor_clocks: Vec::new(),
             has_serial_factor_clocks: false,
@@ -552,8 +550,7 @@ impl HighsSimplexAnalysis {
             self.AnIterTraceIterDl = 1;
             self.AnIterTrace = vec![AnIterTraceRec::default(); kAnIterTraceMaxNumRec as usize + 2];
             self.AnIterTrace[0].iteration = self.AnIterIt0;
-            // SAFETY: see timer_.
-            self.AnIterTrace[0].time = unsafe { (*self.timer_).get_wall_time() };
+            self.AnIterTrace[0].time = self.timer_.get_wall_time();
             initialise_value_distribution("Primal step summary", "", 1e-16, 1e16, 10.0, &mut self.primal_step_distribution);
             initialise_value_distribution("Dual step summary", "", 1e-16, 1e16, 10.0, &mut self.dual_step_distribution);
             initialise_value_distribution("Simplex pivot summary", "", 1e-8, 1e16, 10.0, &mut self.simplex_pivot_distribution);
@@ -587,7 +584,7 @@ impl HighsSimplexAnalysis {
     }
 
     fn new_clock_set(&self) -> Vec<HighsTimerClock> {
-        (0..num_threads()).map(|_| HighsTimerClock { timer_pointer_: self.timer_, clock_: Vec::new() }).collect()
+        (0..num_threads()).map(|_| HighsTimerClock::new(&self.timer_)).collect()
     }
 
     pub fn setup_simplex_time(&mut self, options: &HighsOptions) {
@@ -641,8 +638,7 @@ impl HighsSimplexAnalysis {
             return;
         }
         let (clock, i) = self.simplex_clock(simplex_clock, thread_id);
-        // SAFETY: see timer_.
-        unsafe { (*clock.timer_pointer_).start(i as HighsInt) };
+        clock.timer.borrow_mut().start(i as HighsInt);
     }
 
     pub fn simplex_timer_stop(&mut self, simplex_clock: HighsInt) {
@@ -654,8 +650,7 @@ impl HighsSimplexAnalysis {
             return;
         }
         let (clock, i) = self.simplex_clock(simplex_clock, thread_id);
-        // SAFETY: see timer_.
-        unsafe { (*clock.timer_pointer_).stop(i as HighsInt) };
+        clock.timer.borrow_mut().stop(i as HighsInt);
     }
 
     pub fn simplex_timer_running(&self, simplex_clock: HighsInt) -> bool {
@@ -663,8 +658,7 @@ impl HighsSimplexAnalysis {
             return false;
         }
         let (clock, i) = self.simplex_clock(simplex_clock, 0);
-        // SAFETY: see timer_.
-        unsafe { (&*clock.timer_pointer_).clock_start[i] < 0.0 }
+        clock.timer.borrow().running(i as HighsInt)
     }
 
     pub fn simplex_timer_num_call(&self, simplex_clock: HighsInt) -> HighsInt {
@@ -672,8 +666,7 @@ impl HighsSimplexAnalysis {
             return -1;
         }
         let (clock, i) = self.simplex_clock(simplex_clock, 0);
-        // SAFETY: see timer_.
-        unsafe { (&*clock.timer_pointer_).clock_num_call[i] }
+        clock.timer.borrow().clock_num_call[i]
     }
 
     pub fn simplex_timer_read(&self, simplex_clock: HighsInt) -> f64 {
@@ -681,8 +674,7 @@ impl HighsSimplexAnalysis {
             return -1.0;
         }
         let (clock, i) = self.simplex_clock(simplex_clock, 0);
-        // SAFETY: see timer_.
-        unsafe { (*clock.timer_pointer_).read(i as HighsInt) }
+        clock.timer.borrow().read(i as HighsInt)
     }
 
     pub fn get_thread_factor_timer_clock_pointer(&self) -> Option<&HighsTimerClock> {
@@ -792,8 +784,7 @@ impl HighsSimplexAnalysis {
         self.highs_run_time = if self.timeless_log {
             self.highs_run_time + 1.0
         } else {
-            // SAFETY: see timer_.
-            unsafe { (*self.timer_).read(0) }
+            self.timer_.read(0)
         };
         if !force && self.highs_run_time < self.last_user_log_time + self.delta_user_log_time {
             return;
@@ -990,8 +981,7 @@ impl HighsSimplexAnalysis {
         self.AnIterTraceNumRec += 1;
         let rec = &mut self.AnIterTrace[self.AnIterTraceNumRec as usize];
         rec.iteration = self.simplex_iteration_count;
-        // SAFETY: see timer_.
-        rec.time = unsafe { (*self.timer_).get_wall_time() };
+        rec.time = self.timer_.get_wall_time();
         rec.multi = self.average_fraction_of_possible_minor_iterations_performed.max(0.0);
         rec.density[kSimplexNlaFtran as usize] = self.col_aq_density;
         rec.density[kSimplexNlaBtranEp as usize] = self.row_ep_density;
@@ -1265,8 +1255,7 @@ impl HighsSimplexAnalysis {
         use crate::util::factor_timer::*;
         debug_assert!(self.analyse_factor_time);
         let report = |clocks: &HighsTimerClock| {
-            // SAFETY: see timer_.
-            let timer = unsafe { &*clocks.timer_pointer_ };
+            let timer = clocks.timer.borrow();
             let clock = |i: HighsInt| clocks.clock_[i as usize];
             let list = |stamp, indices: &[HighsInt]| {
                 let total = timer.read(clock(FactorInvert)) + timer.read(clock(FactorFtran)) + timer.read(clock(FactorBtran));
@@ -1330,14 +1319,14 @@ impl HighsSimplexAnalysis {
             report(clock);
         }
         if threads > 1 {
-            let mut all = HighsTimerClock { timer_pointer_: self.timer_, clock_: Vec::new() };
+            let mut all = HighsTimerClock::new(&self.timer_);
             FactorTimer.initialise_factor_clocks(&mut all);
-            // SAFETY: the solver owns the timer and the worker solves have finished.
-            let timer = unsafe { &mut *self.timer_ };
+            let timer = all.timer.get_mut();
             for clocks in &self.thread_factor_clocks {
+                let source = clocks.timer.borrow();
                 for (&dest, &src) in all.clock_.iter().zip(&clocks.clock_) {
-                    timer.clock_num_call[dest as usize] += timer.clock_num_call[src as usize];
-                    timer.clock_time[dest as usize] += timer.clock_time[src as usize];
+                    timer.clock_num_call[dest as usize] += source.clock_num_call[src as usize];
+                    timer.clock_time[dest as usize] += source.clock_time[src as usize];
                 }
             }
             println!("reportFactorTimer: HFactor clocks for all {threads} threads");

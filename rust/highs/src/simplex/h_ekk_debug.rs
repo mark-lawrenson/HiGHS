@@ -92,8 +92,7 @@ impl HEkk {
     }
 
     pub fn debug_reporting(&mut self, save_mod_recover: HighsInt, log_dev_level: HighsInt) {
-        // SAFETY: the owning Highs lends HEkk its options for the solve.
-        let options = unsafe { &mut *self.options_ };
+        let options = &mut self.options_;
         let saved = &mut self.debug_saved;
         if save_mod_recover == -1 {
             saved.output_flag = options.output_flag;
@@ -122,8 +121,7 @@ impl HEkk {
     }
 
     pub fn time_reporting(&mut self, save_mod_recover: HighsInt) {
-        // SAFETY: the owning Highs lends HEkk its options for the solve.
-        let options = unsafe { &mut *self.options_ };
+        let options = &mut self.options_;
         if save_mod_recover == -1 {
             self.debug_saved.time_analysis_level = options.highs_analysis_level;
         } else if save_mod_recover == 0 {

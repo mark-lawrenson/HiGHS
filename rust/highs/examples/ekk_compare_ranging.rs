@@ -25,8 +25,8 @@ fn main() {
     let Highs { model_, basis_, solution_, info_, ekk_instance_, callback_, options_, timer_, .. } = &mut hh;
     let mut so = HighsLpSolverObject::new(&mut model_.lp_, basis_, solution_, info_, ekk_instance_, callback_, options_, timer_);
     let ekk = &mut *so.ekk_instance_;
-    ekk.move_lp(so.lp_, so.callback_, so.options_, so.timer_);
-    ekk.solve(false);
+    ekk.move_lp(so.lp_, so.options_, so.timer_);
+    ekk.solve(so.callback_, false);
     so.model_status_ = ekk.model_status_;
     let sol = ekk.get_solution();
     let mut o = highs::util::highs_c_double::HighsCDouble::from(ekk.lp_.offset_);

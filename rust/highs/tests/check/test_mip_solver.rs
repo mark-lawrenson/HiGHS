@@ -1753,9 +1753,9 @@ fn parallel_mip_determinism() {
         // Keep the records after run() so we can compare both schedules.
         highs::parallel::highs_parallel::initialize_scheduler(2);
         highs.profiling_.initialize(true, false);
-        highs.set_option_value("mip_rel_gap", 0);
-        highs.set_option_value("threads", 2);
-        highs.set_option_value("parallel", kHighsOnString);
+        assert_eq!(highs.set_option_value("mip_rel_gap", 0.0), HighsStatus::kOk);
+        assert_eq!(highs.set_option_value("threads", 2), HighsStatus::kOk);
+        assert_eq!(highs.set_option_value("parallel", kHighsOnString), HighsStatus::kOk);
         let simulate = i % 2 == 0;
         assert_eq!(highs.set_option_value("mip_search_simulate_concurrency", simulate), HighsStatus::kOk);
         assert_eq!(highs.get_options().mip_search_simulate_concurrency, simulate);
@@ -1765,10 +1765,18 @@ fn parallel_mip_determinism() {
         solve(&mut highs, kHighsOffString, require_model_status, optimal_objective, -1.0);
         lp_iters[i as usize] = highs.get_info().simplex_iteration_count;
         // Scheduling can change the thread that solves each LP, not the total.
-        let clock = highs::lp_data::h_const::kSubSolverDuSimplexBasis as usize;
-        let calls: i32 = highs.profiling_.record.iter().map(|r| r.num_call[clock]).sum();
-        assert!(calls > 0);
-        assert_eq!(calls, *expected_calls.get_or_insert(calls));
+        let calls = |records: &[highs::lp_data::h_struct::HighsProfilingRecord]| {
+            (kSubSolverDuSimplexBasis..=kSubSolverPrSimplexNoBasis)
+                .map(|clock| records.iter().map(|r| r.num_call[clock as usize]).sum::<i32>())
+                .collect::<Vec<_>>()
+        };
+        let profile = &highs.profiling_;
+        if simulate {
+            assert_eq!(profile.record[1].num_call[kSubSolverDuSimplexBasis as usize], 0);
+        }
+        let totals = (calls(&profile.record), calls(&profile.submip_record));
+        assert!(totals.0[0] > 0 && totals.1[0] > 0);
+        assert_eq!(&totals, expected_calls.get_or_insert_with(|| totals.clone()));
         if i > 0 {
             assert!(lp_iters[i as usize] == lp_iters[0]);
         }

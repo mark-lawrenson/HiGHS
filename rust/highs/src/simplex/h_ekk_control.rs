@@ -73,7 +73,7 @@ impl HEkk {
         let costly_dse_iteration =
             info.costly_DSE_measure > k_costly_dse_measure_limit && info.row_DSE_density > k_costly_dse_minimum_density;
         info.costly_DSE_frequency = (1.0 - kRunningAverageMultiplier) * info.costly_DSE_frequency;
-        let log_options = unsafe { &(*self.options_).log_options };
+        let log_options = &self.options_.log_options;
         if costly_dse_iteration {
             info.num_costly_DSE_iteration += 1;
             info.costly_DSE_frequency += kRunningAverageMultiplier * 1.0;

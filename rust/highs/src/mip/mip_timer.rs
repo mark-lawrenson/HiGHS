@@ -156,8 +156,7 @@ pub struct MipTimer;
 
 impl MipTimer {
     pub fn initialise_mip_clocks(&self, mip_timer_clock: &mut HighsTimerClock, thread_mip_clock_offset: HighsInt) {
-        // SAFETY: see the field of HighsTimerClock.
-        let timer_pointer = unsafe { &mut *mip_timer_clock.timer_pointer_ };
+        let timer_pointer = mip_timer_clock.timer.get_mut();
         let clock = &mut mip_timer_clock.clock_;
 
         clock.resize(kLastMipClock as usize, 0);
@@ -244,8 +243,7 @@ impl MipTimer {
         k_mip_clock_ideal: HighsInt,
         tolerance_percent_report_: f64,
     ) -> bool {
-        // SAFETY: see the field of HighsTimerClock.
-        let timer_pointer = unsafe { &*mip_timer_clock.timer_pointer_ };
+        let timer_pointer = mip_timer_clock.timer.borrow();
         if !timer_pointer.printf_flag {
             return false;
         }
@@ -266,8 +264,7 @@ impl MipTimer {
         header: bool,
         end_line: bool,
     ) {
-        // SAFETY: see the field of HighsTimerClock.
-        let timer_pointer = unsafe { &*mip_timer_clock.timer_pointer_ };
+        let timer_pointer = mip_timer_clock.timer.borrow();
         if !timer_pointer.printf_flag {
             return;
         }
@@ -378,8 +375,7 @@ impl MipTimer {
     }
 
     pub fn report_fj_clock(&self, model: &str, mip_timer_clock: &HighsTimerClock) {
-        // SAFETY: see the field of HighsTimerClock.
-        let timer_pointer = unsafe { &*mip_timer_clock.timer_pointer_ };
+        let timer_pointer = mip_timer_clock.timer.borrow();
         if !timer_pointer.printf_flag {
             return;
         }

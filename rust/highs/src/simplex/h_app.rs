@@ -142,7 +142,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
     let basis = &mut *solver_object.basis_;
     let ekk_instance = &mut *solver_object.ekk_instance_;
     debug_assert!(incumbent_lp.is_scaled_ == was_scaled);
-    ekk_instance.move_lp(incumbent_lp, solver_object.callback_, options, solver_object.timer_);
+    ekk_instance.move_lp(incumbent_lp, options, solver_object.timer_);
     if !ekk_instance.status_.has_basis {
         if basis.valid {
             let call_status = ekk_instance.set_basis_from(basis);
@@ -176,10 +176,10 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
     let mut solved_unscaled_lp = false;
     if !incumbent_lp.scale_.has_scaling {
         solve_unscaled_lp = true;
-        return_status = ekk_instance.solve(false);
+        return_status = ekk_instance.solve(solver_object.callback_, false);
         solved_unscaled_lp = true;
         ekk_instance.unpermute();
-        ekk_instance.undualize();
+        ekk_instance.undualize(solver_object.callback_);
         debug_assert!(!ekk_instance.status_.is_permuted && !ekk_instance.status_.is_dualized);
         if options.cost_scale_factor != 0 {
             let cost_scale_factor = 2.0f64.powf(-(options.cost_scale_factor as f64));
@@ -201,9 +201,9 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
         {
             debug_assert!(incumbent_lp.scale_.has_scaling);
             debug_assert!(incumbent_lp.is_scaled_);
-            return_status = ekk_instance.solve(false);
+            return_status = ekk_instance.solve(solver_object.callback_, false);
             ekk_instance.unpermute();
-            ekk_instance.undualize();
+            ekk_instance.undualize(solver_object.callback_);
             debug_assert!(!ekk_instance.status_.is_permuted && !ekk_instance.status_.is_dualized);
             if options.cost_scale_factor != 0 {
                 let cost_scale_factor = 2.0f64.powf(-(options.cost_scale_factor as f64));
@@ -289,7 +289,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
         );
         debug_assert!(!incumbent_lp.is_moved_);
         debug_assert!(!incumbent_lp.is_scaled_);
-        ekk_instance.move_lp(incumbent_lp, solver_object.callback_, options, solver_object.timer_);
+        ekk_instance.move_lp(incumbent_lp, options, solver_object.timer_);
         solve_unscaled_lp = true;
         if scaled_model_status == HighsModelStatus::kInfeasible
             && ekk_instance.exit_algorithm_ == SimplexAlgorithm::kDual
@@ -311,7 +311,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
             if num_unscaled_primal_infeasibilities == 0
                 || scaled_model_status == HighsModelStatus::kObjectiveTarget
             {
-                options.simplex_strategy = kSimplexStrategyPrimal;
+                ekk_instance.options_.simplex_strategy = kSimplexStrategyPrimal;
                 if scaled_model_status == HighsModelStatus::kObjectiveTarget {
                     highs_log_dev(
                         &options.log_options,
@@ -337,7 +337,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
                         ),
                     );
                 }
-                options.simplex_strategy = kSimplexStrategyDual;
+                ekk_instance.options_.simplex_strategy = kSimplexStrategyDual;
                 if (ekk_instance.status_.has_basis || basis.valid)
                     && !ekk_instance.status_.has_dual_steepest_edge_weights
                 {
@@ -349,21 +349,21 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
             let force_phase2 = options.simplex_unscaled_solution_strategy != kSimplexUnscaledSolutionStrategyDirect
                 && scaled_model_status != HighsModelStatus::kObjectiveTarget;
             debug_assert!(force_phase2 == !force_phase1);
-            return_status = ekk_instance.solve(force_phase2);
+            return_status = ekk_instance.solve(solver_object.callback_, force_phase2);
             solved_unscaled_lp = true;
             if scaled_model_status != HighsModelStatus::kObjectiveBound
                 && ekk_instance.model_status_ == HighsModelStatus::kObjectiveBound
             {
                 let objective_bound_refinement = ekk_instance.info_.num_dual_infeasibilities > 0;
                 if objective_bound_refinement {
-                    options.simplex_strategy = kSimplexStrategyPrimal;
-                    return_status = ekk_instance.solve(force_phase2);
+                    ekk_instance.options_.simplex_strategy = kSimplexStrategyPrimal;
+                    return_status = ekk_instance.solve(solver_object.callback_, force_phase2);
                 }
             }
             // undo.reset(): restored in reverse order of saving
             ekk_instance.info_.dual_edge_weight_strategy = saved_dual_edge_weight_strategy;
             options.dual_simplex_cost_perturbation_multiplier = saved_cost_perturbation_multiplier;
-            options.simplex_strategy = saved_simplex_strategy;
+            ekk_instance.options_.simplex_strategy = saved_simplex_strategy;
         }
     }
     if solved_unscaled_lp {

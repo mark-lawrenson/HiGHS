@@ -12,8 +12,8 @@ fn main() {
     h.options_.simplex_scale_strategy = 0;
     h.options_.less_infeasible_DSE_check = false;
     let ekk = &mut h.ekk_instance_;
-    ekk.move_lp(&mut h.model_.lp_, &mut h.callback_, &mut h.options_, &mut h.timer_);
-    let st = ekk.solve(false);
+    ekk.move_lp(&mut h.model_.lp_, &h.options_, &h.timer_);
+    let st = ekk.solve(&mut h.callback_, false);
     let sol = ekk.get_solution();
     let (mut hc, mut hd) = (0u64, 0u64);
     for v in &sol.col_value { hc = hc.wrapping_mul(1000003) ^ v.to_bits(); }

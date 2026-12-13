@@ -6,18 +6,18 @@
 use crate::parallel::highs_parallel::TaskGroup;
 use crate::io::highs_io::{c_format_g, highs_log_dev, highs_log_user};
 use crate::lp_data::h_const::*;
+use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
 use crate::simplex::h_ekk::{f64_max, f64_min, HEkk};
 use crate::simplex::h_ekk_dual_rhs::HEkkDualRHS;
 use crate::simplex::h_ekk_dual_row::{HEkkDualRow, PricingData};
 use crate::simplex::h_ekk_primal::HEkkPrimal;
-use crate::simplex::highs_simplex_analysis::{kIterationReportLogType, HighsSimplexAnalysis};
+use crate::simplex::highs_simplex_analysis::kIterationReportLogType;
 use crate::simplex::simplex_const::*;
 use crate::simplex::simplex_timer::*;
 use crate::util::h_vector::HVector;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_utils::highs_is_infinity;
-use crate::lp_data::highs_options::HighsOptions;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_sparse_matrix::{kDebugReportOff, kHyperPriceDensity, HighsSparseMatrix};
 use crate::util::h_factor_const::kNumericalTroubleTolerance;
@@ -64,13 +64,10 @@ pub struct HEkkDual {
     pub num_devex_iterations: HighsInt,
     pub new_devex_framework: bool,
     pub minor_new_devex_framework: bool,
-    // SAFETY: the HEkk that builds this HEkkDual on its stack outlives it.
-    pub ekk_instance_: *mut HEkk,
     pub solver_num_row: HighsInt,
     pub solver_num_col: HighsInt,
     pub solver_num_tot: HighsInt,
     pub inv_solver_num_row: f64,
-    pub analysis: *mut HighsSimplexAnalysis,
     pub initial_basis_is_logical_: bool,
     pub edge_weight_mode: EdgeWeightMode,
     pub allow_dual_steepest_edge_to_devex_switch: bool,
@@ -123,18 +120,15 @@ pub struct HEkkDual {
 
 impl HEkkDual {
     pub fn new(simplex: &mut HEkk) -> Self {
-        let ekk: *mut HEkk = simplex;
         let mut dual = HEkkDual {
             algorithm: SimplexAlgorithm::kDual,
             num_devex_iterations: 0,
             new_devex_framework: false,
             minor_new_devex_framework: false,
-            ekk_instance_: ekk,
             solver_num_row: 0,
             solver_num_col: 0,
             solver_num_tot: 0,
             inv_solver_num_row: 0.0,
-            analysis: std::ptr::null_mut(),
             initial_basis_is_logical_: false,
             edge_weight_mode: EdgeWeightMode::kDantzig,
             allow_dual_steepest_edge_to_devex_switch: false,
@@ -183,51 +177,31 @@ impl HEkkDual {
             multi_choice: Vec::new(),
             multi_finish: Vec::new(),
         };
-        dual.initialise_instance();
+        dual.initialise_instance(simplex);
         dual.dualRow.setup(dual.solver_num_tot);
         dual.dualRHS.setup(dual.solver_num_row);
-        if dual.ekk().info_.simplex_strategy != kSimplexStrategyDualPlain {
-            dual.initialise_instance_parallel();
+        if simplex.info_.simplex_strategy != kSimplexStrategyDualPlain {
+            dual.initialise_instance_parallel(simplex);
         }
         dual
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn ekk<'a>(&self) -> &'a mut HEkk {
-        // SAFETY: see ekk_instance_.
-        unsafe { &mut *self.ekk_instance_ }
-    }
-
-    pub(crate) fn options<'a>(&self) -> &'a HighsOptions {
-        // SAFETY: see ekk_instance_; the options outlive the solve.
-        unsafe { &*(*self.ekk_instance_).options_ }
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn analysis<'a>(&self) -> &'a mut HighsSimplexAnalysis {
-        // SAFETY: points at the analysis_ of the HEkk (see ekk_instance_).
-        unsafe { &mut *self.analysis }
-    }
-
-    pub fn solve(&mut self, pass_force_phase2: bool) -> HighsStatus {
-        let ekk = self.ekk();
-        self.initialise_solve();
-        if self.debug_dual_simplex("Initialise", true) == HighsDebugStatus::kLogicalError {
+    pub fn solve(&mut self, ekk: &mut HEkk, callback: &mut HighsCallback, pass_force_phase2: bool) -> HighsStatus {
+        self.initialise_solve(ekk);
+        if self.debug_dual_simplex(ekk, "Initialise", true) == HighsDebugStatus::kLogicalError {
             return ekk.return_from_solve(HighsStatus::kError);
         }
         if ekk.is_unconstrained_lp() {
             return ekk.return_from_solve(HighsStatus::kError);
         }
-        let options = unsafe { &*ekk.options_ };
-        let log_options = &options.log_options;
-        if !self.dual_info_ok() {
-            highs_log_dev(log_options, HighsLogType::kError, "HPrimalDual::solve has error in dual information\n");
+        if !self.dual_info_ok(ekk) {
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kError, "HPrimalDual::solve has error in dual information\n");
             return ekk.return_from_solve(HighsStatus::kError);
         }
-        self.possibly_use_li_dual_steepest_edge();
+        self.possibly_use_li_dual_steepest_edge(ekk);
         debug_assert!(ekk.status_.has_invert);
         if !ekk.status_.has_invert {
-            highs_log_dev(log_options, HighsLogType::kError, "HDual:: Should enter solve with INVERT\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kError, "HDual:: Should enter solve with INVERT\n");
             return ekk.return_from_solve(HighsStatus::kError);
         }
         ekk.initialise_cost(SimplexAlgorithm::kDual, kSolvePhaseUnknown, false);
@@ -235,11 +209,11 @@ impl HEkkDual {
         ekk.compute_simplex_dual_infeasible();
         let dual_feasible_with_unperturbed_costs = ekk.info_.num_dual_infeasibilities == 0;
         self.force_phase2 = pass_force_phase2
-            || ekk.info_.max_dual_infeasibility * ekk.info_.max_dual_infeasibility < options.dual_feasibility_tolerance;
+            || ekk.info_.max_dual_infeasibility * ekk.info_.max_dual_infeasibility < ekk.options().dual_feasibility_tolerance;
         if ekk.debug_dual_feasible && !dual_feasible_with_unperturbed_costs {
             let info = &ekk.info_;
             highs_log_dev(
-                log_options,
+                &ekk.options().log_options,
                 HighsLogType::kWarning,
                 &format!(
                     "Basis should be dual feasible, but duals without cost perturbation have num / max / sum = {:4} / {} / {} infeasibilities",
@@ -251,7 +225,7 @@ impl HEkkDual {
             if !self.force_phase2 {
                 let basis = &ekk.basis_;
                 highs_log_dev(
-                    log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     &format!(
                         " !!Not forcing phase 2!! basis Id = {}; update count = {}; name = {}\n",
@@ -259,7 +233,7 @@ impl HEkkDual {
                     ),
                 );
             } else {
-                highs_log_dev(log_options, HighsLogType::kWarning, "\n");
+                highs_log_dev(&ekk.options().log_options, HighsLogType::kWarning, "\n");
             }
         }
         let no_simplex_dual_infeasibilities = dual_feasible_with_unperturbed_costs || self.force_phase2;
@@ -268,7 +242,7 @@ impl HEkkDual {
             && ekk.info_.max_primal_infeasibility < 1e-3;
         if near_optimal {
             highs_log_dev(
-                log_options,
+                &ekk.options().log_options,
                 HighsLogType::kDetailed,
                 &format!(
                     "Dual feasible with unperturbed costs and num / max / sum primal infeasibilities of {} / {} / {}, so near-optimal\n",
@@ -280,10 +254,10 @@ impl HEkkDual {
         }
         let perturb_costs = !near_optimal;
         if !perturb_costs {
-            highs_log_dev(log_options, HighsLogType::kDetailed, "Near-optimal, so don't use cost perturbation\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "Near-optimal, so don't use cost perturbation\n");
         }
         ekk.initialise_cost(SimplexAlgorithm::kDual, kSolvePhaseUnknown, perturb_costs);
-        if ekk.bailout() {
+        if ekk.bailout(callback) {
             return ekk.return_from_solve(HighsStatus::kWarning);
         }
         if ekk.status_.has_dual_steepest_edge_weights {
@@ -298,7 +272,7 @@ impl HEkkDual {
                     ekk.status_.has_dual_steepest_edge_weights = true;
                 } else if near_optimal {
                     highs_log_dev(
-                        log_options,
+                        &ekk.options().log_options,
                         HighsLogType::kDetailed,
                         "Basis is not logical, but near-optimal, so use Devex rather than compute steepest edge weights\n",
                     );
@@ -306,7 +280,7 @@ impl HEkkDual {
                     debug_assert!(!ekk.status_.has_dual_steepest_edge_weights);
                 } else {
                     highs_log_dev(
-                        log_options,
+                        &ekk.options().log_options,
                         HighsLogType::kDetailed,
                         "Basis is not logical, so compute steepest edge weights\n",
                     );
@@ -315,14 +289,14 @@ impl HEkkDual {
                 }
             }
             if self.edge_weight_mode == EdgeWeightMode::kDevex {
-                self.initialise_devex_framework();
+                self.initialise_devex_framework(ekk);
             }
         }
         ekk.info_.backtracking_basis_edge_weight_.resize(self.solver_num_tot as usize, 0.0);
 
         if perturb_costs {
             ekk.compute_dual();
-            self.compute_dual_infeasibilities_with_fixed_variable_flips();
+            self.compute_dual_infeasibilities_with_fixed_variable_flips(ekk);
             self.dualInfeasCount = ekk.info_.num_dual_infeasibilities;
         }
         if self.force_phase2 {
@@ -339,7 +313,7 @@ impl HEkkDual {
             if self.solve_phase == kSolvePhaseUnknown {
                 ekk.initialise_bound(SimplexAlgorithm::kDual, kSolvePhaseUnknown, false);
                 ekk.initialise_nonbasic_value_and_move();
-                self.compute_dual_infeasibilities_with_fixed_variable_flips();
+                self.compute_dual_infeasibilities_with_fixed_variable_flips(ekk);
                 self.dualInfeasCount = ekk.info_.num_dual_infeasibilities;
                 self.solve_phase = if self.dualInfeasCount > 0 { kSolvePhase1 } else { kSolvePhase2 };
                 if ekk.info_.backtracking_ {
@@ -350,14 +324,14 @@ impl HEkkDual {
             }
             debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
             if self.solve_phase == kSolvePhase1 {
-                self.analysis().simplex_timer_start(SimplexDualPhase1Clock);
-                self.solve_phase1();
-                self.analysis().simplex_timer_stop(SimplexDualPhase1Clock);
+                ekk.analysis_.simplex_timer_start(SimplexDualPhase1Clock);
+                self.solve_phase1(ekk, callback);
+                ekk.analysis_.simplex_timer_stop(SimplexDualPhase1Clock);
                 ekk.info_.dual_phase1_iteration_count += ekk.iteration_count_ - it0;
             } else if self.solve_phase == kSolvePhase2 {
-                self.analysis().simplex_timer_start(SimplexDualPhase2Clock);
-                self.solve_phase2();
-                self.analysis().simplex_timer_stop(SimplexDualPhase2Clock);
+                ekk.analysis_.simplex_timer_start(SimplexDualPhase2Clock);
+                self.solve_phase2(ekk, callback);
+                ekk.analysis_.simplex_timer_stop(SimplexDualPhase2Clock);
                 ekk.info_.dual_phase2_iteration_count += ekk.iteration_count_ - it0;
             } else {
                 ekk.model_status_ = HighsModelStatus::kSolveError;
@@ -388,9 +362,9 @@ impl HEkkDual {
             if self.solve_phase == kSolvePhasePrimalInfeasibleCleanup {
                 ekk.compute_simplex_infeasible();
             }
-            if ekk.dual_simplex_cleanup_level_ > options.max_dual_simplex_cleanup_level {
+            if ekk.dual_simplex_cleanup_level_ > ekk.options().max_dual_simplex_cleanup_level {
                 highs_log_dev(
-                    log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     &format!(
                         "HEkkDual:: Cannot use level {} primal simplex cleanup for {} dual infeasibilities\n",
@@ -404,7 +378,7 @@ impl HEkkDual {
                 };
             } else {
                 highs_log_dev(
-                    log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kInfo,
                     &format!(
                         "HEkkDual:: Using primal simplex to try to clean up num / max / sum = {} / {} / {} dual infeasibilities\n",
@@ -414,17 +388,17 @@ impl HEkkDual {
                     ),
                 );
                 let mut return_status = HighsStatus::kOk;
-                self.analysis().simplex_timer_start(SimplexPrimalPhase2Clock);
+                ekk.analysis_.simplex_timer_start(SimplexPrimalPhase2Clock);
                 let save = ekk.info_.primal_simplex_bound_perturbation_multiplier;
                 ekk.info_.primal_simplex_bound_perturbation_multiplier = 0.0;
                 let call_status = {
                     let mut primal_solver = HEkkPrimal::new(ekk);
-                    primal_solver.solve(ekk, true)
+                    primal_solver.solve(ekk, callback, true)
                 };
                 ekk.info_.primal_simplex_bound_perturbation_multiplier = save;
-                self.analysis().simplex_timer_stop(SimplexPrimalPhase2Clock);
+                ekk.analysis_.simplex_timer_stop(SimplexPrimalPhase2Clock);
                 debug_assert!(ekk.called_return_from_solve_);
-                return_status = interpret_call_status(log_options, call_status, return_status, "HEkkPrimal::solve");
+                return_status = interpret_call_status(&ekk.options().log_options, call_status, return_status, "HEkkPrimal::solve");
                 ekk.called_return_from_solve_ = false;
                 if return_status != HighsStatus::kOk {
                     return ekk.return_from_solve(return_status);
@@ -434,7 +408,7 @@ impl HEkkDual {
                     && info.num_primal_infeasibilities + info.num_dual_infeasibilities != 0
                 {
                     highs_log_dev(
-                        log_options,
+                        &ekk.options().log_options,
                         HighsLogType::kWarning,
                         &format!(
                             "HEkkDual:: Primal simplex clean up yields optimality, but with {} (max {}) primal infeasibilities and {} (max {}) dual infeasibilities\n",
@@ -453,13 +427,11 @@ impl HEkkDual {
         ekk.return_from_solve(HighsStatus::kOk)
     }
 
-    pub fn initialise_instance(&mut self) {
-        let ekk = self.ekk();
+    pub fn initialise_instance(&mut self, ekk: &mut HEkk) {
         self.solver_num_col = ekk.lp_.num_col_;
         self.solver_num_row = ekk.lp_.num_row_;
         self.solver_num_tot = self.solver_num_col + self.solver_num_row;
         self.inv_solver_num_row = 1.0 / self.solver_num_row as f64;
-        self.analysis = &mut ekk.analysis_;
         self.col_DSE.setup(self.solver_num_row);
         self.col_BFRT.setup(self.solver_num_row);
         self.col_aq.setup(self.solver_num_row);
@@ -471,8 +443,7 @@ impl HEkkDual {
         self.dualRHS.setup(self.solver_num_row);
     }
 
-    pub fn initialise_instance_parallel(&mut self) {
-        let ekk = self.ekk();
+    pub fn initialise_instance_parallel(&mut self, ekk: &mut HEkk) {
         // No need to call this with kSimplexStrategyDualPlain
         if ekk.info_.simplex_strategy == kSimplexStrategyDualPlain {
             return;
@@ -486,7 +457,7 @@ impl HEkkDual {
             debug_assert!(pass_num_slice > 0);
             if pass_num_slice <= 0 {
                 highs_log_dev(
-                    &self.options().log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     &format!(
                         "SIP trying to use using {} slices due to concurrency ({}) being too small: results unpredictable\n",
@@ -515,7 +486,7 @@ impl HEkkDual {
             debug_assert!(pass_num_slice > 0);
             if pass_num_slice <= 0 {
                 highs_log_dev(
-                    &self.options().log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     &format!(
                         "PAMI trying to use using {} slices due to concurrency ({}) being too small: results unpredictable\n",
@@ -528,12 +499,11 @@ impl HEkkDual {
         // slice
         self.slice_dualRow.resize_with(pass_num_slice as usize, HEkkDualRow::new);
         // Initialise the column slices
-        self.init_slice(pass_num_slice);
+        self.init_slice(ekk, pass_num_slice);
         self.multi_iteration = 0;
     }
 
-    pub fn init_slice(&mut self, initial_num_slice: HighsInt) {
-        let ekk = self.ekk();
+    pub fn init_slice(&mut self, ekk: &mut HEkk, initial_num_slice: HighsInt) {
         // Number of slices
         self.slice_num = initial_num_slice;
         if self.slice_num < 1 {
@@ -542,7 +512,7 @@ impl HEkkDual {
         debug_assert!(self.slice_num <= kHighsSlicedLimit);
         if self.slice_num > kHighsSlicedLimit {
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kWarning,
                 &format!(
                     "WARNING: {} = slice_num > kHighsSlicedLimit = {} so truncating slice_num\n",
@@ -595,17 +565,15 @@ impl HEkkDual {
         }
     }
 
-    pub fn initialise_solve(&mut self) {
-        let ekk = self.ekk();
-        let options = self.options();
-        let objective_bound = options.objective_bound;
+    pub fn initialise_solve(&mut self, ekk: &mut HEkk) {
+        let objective_bound = ekk.options().objective_bound;
         self.objective_bound_ = if objective_bound < kHighsInf {
             (ekk.lp_.sense_ as HighsInt) as f64 * objective_bound
         } else {
             kHighsInf
         };
-        self.Tp = options.primal_feasibility_tolerance;
-        self.Td = options.dual_feasibility_tolerance;
+        self.Tp = ekk.options().primal_feasibility_tolerance;
+        self.Td = ekk.options().dual_feasibility_tolerance;
         self.num_exact_objective_bound_call_ = 0;
         self.initial_basis_is_logical_ = true;
         for i_row in 0..self.solver_num_row as usize {
@@ -614,7 +582,7 @@ impl HEkkDual {
                 break;
             }
         }
-        self.interpret_dual_edge_weight_strategy(ekk.info_.dual_edge_weight_strategy);
+        self.interpret_dual_edge_weight_strategy(ekk, ekk.info_.dual_edge_weight_strategy);
         ekk.model_status_ = HighsModelStatus::kNotset;
         ekk.solve_bailout_ = false;
         ekk.called_return_from_solve_ = false;
@@ -622,73 +590,70 @@ impl HEkkDual {
         self.rebuild_reason = kRebuildReasonNo;
     }
 
-    fn iterate_by_strategy(&mut self) {
-        match self.ekk().info_.simplex_strategy {
-            s if s == kSimplexStrategyDualTasks => self.iterate_tasks(),
-            s if s == kSimplexStrategyDualMulti => self.iterate_multi(),
-            _ => self.iterate(),
+    fn iterate_by_strategy(&mut self, ekk: &mut HEkk) {
+        match ekk.info_.simplex_strategy {
+            s if s == kSimplexStrategyDualTasks => self.iterate_tasks(ekk),
+            s if s == kSimplexStrategyDualMulti => self.iterate_multi(ekk),
+            _ => self.iterate(ekk),
         }
     }
 
-    fn report_not_solved(&self, rebuild_reason: HighsInt, phase_message: &str) {
-        let log_options = &self.options().log_options;
+    fn report_not_solved(&self, ekk: &mut HEkk, rebuild_reason: HighsInt, phase_message: &str) {
         if rebuild_reason == kRebuildReasonChooseColumnFail {
             highs_log_user(
-                log_options,
+                &ekk.options().log_options,
                 HighsLogType::kError,
                 "Dual simplex ratio test failed due to excessive dual values: consider scaling down the LP objective coefficients\n",
             );
         } else {
             highs_log_user(
-                log_options,
+                &ekk.options().log_options,
                 HighsLogType::kError,
                 "Dual simplex detected excessive primal values: consider scaling down the LP bounds\n",
             );
         }
-        highs_log_dev(log_options, HighsLogType::kInfo, phase_message);
+        highs_log_dev(&ekk.options().log_options, HighsLogType::kInfo, phase_message);
     }
 
-    pub fn solve_phase1(&mut self) {
-        let ekk = self.ekk();
-        let log_options = &self.options().log_options;
+    pub fn solve_phase1(&mut self, ekk: &mut HEkk, callback: &mut HighsCallback) {
         ekk.status_.has_primal_objective_value = false;
         ekk.status_.has_dual_objective_value = false;
         self.rebuild_reason = kRebuildReasonNo;
         debug_assert!(self.solve_phase == kSolvePhase1);
         debug_assert!(!ekk.solve_bailout_);
-        if ekk.bailout() {
+        if ekk.bailout(callback) {
             return;
         }
-        highs_log_dev(log_options, HighsLogType::kDetailed, "dual-phase-1-start\n");
+        highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "dual-phase-1-start\n");
         ekk.initialise_bound(SimplexAlgorithm::kDual, self.solve_phase, false);
         ekk.initialise_nonbasic_value_and_move();
         self.dualRow.free_list.clear();
         if !ekk.info_.valid_backtracking_basis_ {
             ekk.put_backtracking_basis();
         }
-        self.analysis().simplex_timer_start(IterateClock);
+        ekk.analysis_.simplex_timer_start(IterateClock);
         loop {
-            self.analysis().simplex_timer_start(IterateDualRebuildClock);
-            self.rebuild();
-            self.analysis().simplex_timer_stop(IterateDualRebuildClock);
+            ekk.analysis_.simplex_timer_start(IterateDualRebuildClock);
+            self.rebuild(ekk);
+            ekk.analysis_.simplex_timer_stop(IterateDualRebuildClock);
             if self.solve_phase == kSolvePhaseError {
                 ekk.model_status_ = HighsModelStatus::kSolveError;
                 return;
             }
             if self.solve_phase == kSolvePhaseUnknown {
-                self.analysis().simplex_timer_stop(IterateClock);
+                ekk.analysis_.simplex_timer_stop(IterateClock);
                 return;
             }
-            if ekk.bailout() {
+            if ekk.bailout(callback) {
                 break;
             }
             loop {
-                if self.debug_dual_simplex("Before iteration", false) == HighsDebugStatus::kLogicalError {
+                if self.debug_dual_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError {
                     self.solve_phase = kSolvePhaseError;
                     return;
                 }
-                self.iterate_by_strategy();
-                if ekk.bailout() {
+                self.iterate_by_strategy(ekk);
+                if ekk.bailout(callback) {
                     break;
                 }
                 debug_assert!(self.solve_phase != kSolvePhaseTabooBasis);
@@ -708,29 +673,29 @@ impl HEkkDual {
                 break;
             }
         }
-        self.analysis().simplex_timer_stop(IterateClock);
+        ekk.analysis_.simplex_timer_stop(IterateClock);
         if ekk.solve_bailout_ {
             return;
         }
         if self.row_out == kNoRowChosen {
-            highs_log_dev(log_options, HighsLogType::kDetailed, "dual-phase-1-optimal\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "dual-phase-1-optimal\n");
             if ekk.info_.dual_objective_value == 0.0 {
                 self.solve_phase = kSolvePhase2;
             } else {
-                self.assess_phase1_optimality();
+                self.assess_phase1_optimality(ekk);
             }
         } else if self.rebuild_reason == kRebuildReasonChooseColumnFail
             || self.rebuild_reason == kRebuildReasonExcessivePrimalValue
         {
             self.solve_phase = kSolvePhaseError;
-            self.report_not_solved(self.rebuild_reason, "dual-phase-1-not-solved\n");
+            self.report_not_solved(ekk, self.rebuild_reason, "dual-phase-1-not-solved\n");
             ekk.model_status_ = HighsModelStatus::kSolveError;
         } else if self.variable_in == -1 {
-            highs_log_dev(log_options, HighsLogType::kInfo, "dual-phase-1-unbounded\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kInfo, "dual-phase-1-unbounded\n");
             if ekk.info_.costs_perturbed {
-                self.cleanup();
+                self.cleanup(ekk);
                 highs_log_dev(
-                    log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     "Cleaning up cost perturbation when unbounded in phase 1\n",
                 );
@@ -739,12 +704,12 @@ impl HEkkDual {
                 }
             } else {
                 self.solve_phase = kSolvePhaseError;
-                highs_log_dev(log_options, HighsLogType::kInfo, "dual-phase-1-not-solved\n");
+                highs_log_dev(&ekk.options().log_options, HighsLogType::kInfo, "dual-phase-1-not-solved\n");
                 ekk.model_status_ = HighsModelStatus::kSolveError;
             }
         }
         let no_debug = ekk.info_.num_dual_infeasibilities > 0 && ekk.model_status_ == HighsModelStatus::kNotset;
-        if !no_debug && self.debug_dual_simplex("End of solvePhase1", false) == HighsDebugStatus::kLogicalError {
+        if !no_debug && self.debug_dual_simplex(ekk, "End of solvePhase1", false) == HighsDebugStatus::kLogicalError {
             self.solve_phase = kSolvePhaseError;
             return;
         }
@@ -754,7 +719,7 @@ impl HEkkDual {
             || self.solve_phase == kSolvePhaseError;
         if !solve_phase_ok {
             highs_log_dev(
-                log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!(
                     "HEkkDual::solvePhase1 solve_phase == {} (solve call {}; iter {})\n",
@@ -767,13 +732,13 @@ impl HEkkDual {
             ekk.initialise_bound(SimplexAlgorithm::kDual, kSolvePhase2, false);
             ekk.initialise_nonbasic_value_and_move();
             if self.solve_phase == kSolvePhase2 {
-                if ekk.dual_simplex_phase1_cleanup_level_ < self.options().max_dual_simplex_phase1_cleanup_level {
+                if ekk.dual_simplex_phase1_cleanup_level_ < ekk.options().max_dual_simplex_phase1_cleanup_level {
                     ekk.info_.allow_cost_shifting = true;
                     ekk.info_.allow_cost_perturbation = true;
                 }
                 if !ekk.info_.allow_cost_perturbation {
                     highs_log_dev(
-                        log_options,
+                        &ekk.options().log_options,
                         HighsLogType::kWarning,
                         "Moving to phase 2, but not allowing cost perturbation\n",
                     );
@@ -782,60 +747,58 @@ impl HEkkDual {
         }
     }
 
-    pub fn solve_phase2(&mut self) {
-        let ekk = self.ekk();
-        let log_options = &self.options().log_options;
+    pub fn solve_phase2(&mut self, ekk: &mut HEkk, callback: &mut HighsCallback) {
         self.multi_chooseAgain = 1;
         ekk.status_.has_primal_objective_value = false;
         ekk.status_.has_dual_objective_value = false;
         self.rebuild_reason = kRebuildReasonNo;
         self.solve_phase = kSolvePhase2;
         ekk.solve_bailout_ = false;
-        if ekk.bailout() {
+        if ekk.bailout(callback) {
             return;
         }
-        highs_log_dev(log_options, HighsLogType::kDetailed, "dual-phase-2-start\n");
+        highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "dual-phase-2-start\n");
         self.dualRow.create_freelist(ekk);
         if !ekk.info_.valid_backtracking_basis_ {
             ekk.put_backtracking_basis();
         }
-        self.analysis().simplex_timer_start(IterateClock);
+        ekk.analysis_.simplex_timer_start(IterateClock);
         loop {
-            self.analysis().simplex_timer_start(IterateDualRebuildClock);
-            self.rebuild();
-            self.analysis().simplex_timer_stop(IterateDualRebuildClock);
+            ekk.analysis_.simplex_timer_start(IterateDualRebuildClock);
+            self.rebuild(ekk);
+            ekk.analysis_.simplex_timer_stop(IterateDualRebuildClock);
             if self.solve_phase == kSolvePhaseError {
                 ekk.model_status_ = HighsModelStatus::kSolveError;
                 return;
             }
             if self.solve_phase == kSolvePhaseUnknown {
-                self.analysis().simplex_timer_stop(IterateClock);
+                ekk.analysis_.simplex_timer_stop(IterateClock);
                 return;
             }
-            if ekk.bailout() {
+            if ekk.bailout(callback) {
                 break;
             }
-            if self.bailout_on_dual_objective() {
+            if self.bailout_on_dual_objective(ekk) {
                 break;
             }
             if self.dualInfeasCount > 0 {
                 break;
             }
             loop {
-                if self.debug_dual_simplex("Before iteration", false) == HighsDebugStatus::kLogicalError {
+                if self.debug_dual_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError {
                     self.solve_phase = kSolvePhaseError;
                     return;
                 }
-                self.iterate_by_strategy();
-                if ekk.bailout() {
+                self.iterate_by_strategy(ekk);
+                if ekk.bailout(callback) {
                     break;
                 }
-                if self.bailout_on_dual_objective() {
+                if self.bailout_on_dual_objective(ekk) {
                     break;
                 }
                 debug_assert!(self.solve_phase != kSolvePhaseTabooBasis);
                 if self.rebuild_reason == kRebuildReasonPossiblyDualUnbounded {
-                    self.assess_possibly_dual_unbounded();
+                    self.assess_possibly_dual_unbounded(ekk);
                 }
                 if self.rebuild_reason != 0 {
                     break;
@@ -853,43 +816,42 @@ impl HEkkDual {
                 break;
             }
         }
-        self.analysis().simplex_timer_stop(IterateClock);
+        ekk.analysis_.simplex_timer_stop(IterateClock);
         if ekk.solve_bailout_ {
             return;
         }
         if self.dualInfeasCount > 0 {
-            highs_log_dev(log_options, HighsLogType::kDetailed, "dual-phase-2-found-free\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "dual-phase-2-found-free\n");
             self.solve_phase = kSolvePhase1;
         } else if self.row_out == kNoRowChosen {
-            highs_log_dev(log_options, HighsLogType::kDetailed, "dual-phase-2-optimal\n");
-            self.cleanup();
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "dual-phase-2-optimal\n");
+            self.cleanup(ekk);
             if self.dualInfeasCount > 0 {
                 self.solve_phase = kSolvePhaseOptimalCleanup;
             } else {
                 self.solve_phase = kSolvePhaseOptimal;
-                highs_log_dev(log_options, HighsLogType::kDetailed, "problem-optimal\n");
+                highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "problem-optimal\n");
                 ekk.model_status_ = HighsModelStatus::kOptimal;
             }
         } else if self.rebuild_reason == kRebuildReasonChooseColumnFail
             || self.rebuild_reason == kRebuildReasonExcessivePrimalValue
         {
             self.solve_phase = kSolvePhaseError;
-            self.report_not_solved(self.rebuild_reason, "dual-phase-2-not-solved\n");
+            self.report_not_solved(ekk, self.rebuild_reason, "dual-phase-2-not-solved\n");
             ekk.model_status_ = HighsModelStatus::kSolveError;
         } else {
             debug_assert!(ekk.model_status_ == HighsModelStatus::kInfeasible);
             debug_assert!(self.solve_phase == kSolvePhaseExit);
-            highs_log_dev(log_options, HighsLogType::kInfo, "problem-primal-infeasible\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kInfo, "problem-primal-infeasible\n");
         }
         if self.solve_phase != kSolvePhaseOptimalCleanup
-            && self.debug_dual_simplex("End of solvePhase2", false) == HighsDebugStatus::kLogicalError
+            && self.debug_dual_simplex(ekk, "End of solvePhase2", false) == HighsDebugStatus::kLogicalError
         {
             self.solve_phase = kSolvePhaseError;
         }
     }
 
-    pub fn rebuild(&mut self) {
-        let ekk = self.ekk();
+    pub fn rebuild(&mut self, ekk: &mut HEkk) {
         ekk.clear_bad_basis_change_taboo_flag();
         let refactor_basis_matrix = ekk.rebuild_refactor(self.rebuild_reason);
         let local_rebuild_reason = self.rebuild_reason;
@@ -916,16 +878,16 @@ impl HEkkDual {
             self.solve_phase = kSolvePhaseUnknown;
             return;
         }
-        self.analysis().simplex_timer_start(CorrectDualClock);
+        ekk.analysis_.simplex_timer_start(CorrectDualClock);
         let mut count = self.dualInfeasCount;
-        self.correct_dual_infeasibilities(&mut count);
+        self.correct_dual_infeasibilities(ekk, &mut count);
         self.dualInfeasCount = count;
-        self.analysis().simplex_timer_stop(CorrectDualClock);
+        ekk.analysis_.simplex_timer_stop(CorrectDualClock);
         ekk.compute_primal();
-        self.analysis().simplex_timer_start(CollectPrIfsClock);
+        ekk.analysis_.simplex_timer_start(CollectPrIfsClock);
         self.dualRHS.create_array_of_primal_infeasibilities(ekk);
         self.dualRHS.create_infeas_list(ekk, ekk.info_.col_aq_density);
-        self.analysis().simplex_timer_stop(CollectPrIfsClock);
+        ekk.analysis_.simplex_timer_stop(CollectPrIfsClock);
         ekk.compute_dual_objective_value(self.solve_phase);
         if check_updated_objective_value {
             let correction = ekk.info_.dual_objective_value - previous_dual_objective_value;
@@ -934,7 +896,7 @@ impl HEkkDual {
         ekk.info_.updated_dual_objective_value = ekk.info_.dual_objective_value;
         if !ekk.info_.run_quiet {
             ekk.compute_infeasibilities_for_reporting(SimplexAlgorithm::kDual, self.solve_phase);
-            self.report_rebuild(local_rebuild_reason);
+            self.report_rebuild(ekk, local_rebuild_reason);
         }
         ekk.reset_synthetic_clock();
         ekk.invalidate_primal_infeasibility_record();
@@ -942,25 +904,23 @@ impl HEkkDual {
         ekk.status_.has_fresh_rebuild = true;
     }
 
-    pub fn cleanup(&mut self) {
-        let ekk = self.ekk();
-        let options = self.options();
+    pub fn cleanup(&mut self, ekk: &mut HEkk) {
         if self.solve_phase == kSolvePhase1 {
             ekk.dual_simplex_phase1_cleanup_level_ += 1;
-            let excessive = ekk.dual_simplex_phase1_cleanup_level_ > options.max_dual_simplex_phase1_cleanup_level;
+            let excessive = ekk.dual_simplex_phase1_cleanup_level_ > ekk.options().max_dual_simplex_phase1_cleanup_level;
             if excessive {
                 highs_log_dev(
-                    &options.log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kError,
                     &format!(
                         "Dual simplex cleanup level has exceeded limit of {}\n",
-                        options.max_dual_simplex_phase1_cleanup_level
+                        ekk.options().max_dual_simplex_phase1_cleanup_level
                     ),
                 );
                 debug_assert!(!excessive);
             }
         }
-        highs_log_dev(&options.log_options, HighsLogType::kDetailed, "dual-cleanup-shift\n");
+        highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "dual-cleanup-shift\n");
         ekk.initialise_cost(SimplexAlgorithm::kDual, kSolvePhaseUnknown, false);
         ekk.info_.allow_cost_perturbation = false;
         ekk.initialise_bound(SimplexAlgorithm::kDual, self.solve_phase, false);
@@ -974,84 +934,80 @@ impl HEkkDual {
             if self.solve_phase == kSolvePhase1 {
                 ekk.compute_simplex_lp_dual_infeasible();
             }
-            self.report_rebuild(kRebuildReasonCleanup);
+            self.report_rebuild(ekk, kRebuildReasonCleanup);
         }
     }
 
-    pub fn iterate(&mut self) {
-        let ekk = self.ekk();
+    pub fn iterate(&mut self, ekk: &mut HEkk) {
         if ekk.debug_solve_report_ {
             ekk.debug_iteration_report_ = ekk.iteration_count_ >= 0 && ekk.iteration_count_ <= 100;
             if ekk.debug_iteration_report_ {
                 print!("HEkkDual::iterate Debug iteration {}\n", ekk.iteration_count_);
             }
         }
-        let a = self.analysis();
-        a.simplex_timer_start(IterateChuzrClock);
-        self.choose_row();
-        a.simplex_timer_stop(IterateChuzrClock);
-        a.simplex_timer_start(IterateChuzcClock);
+        ekk.analysis_.simplex_timer_start(IterateChuzrClock);
+        self.choose_row(ekk);
+        ekk.analysis_.simplex_timer_stop(IterateChuzrClock);
+        ekk.analysis_.simplex_timer_start(IterateChuzcClock);
         let mut row_ep = std::mem::take(&mut self.row_ep);
-        self.choose_column(&mut row_ep);
-        a.simplex_timer_stop(IterateChuzcClock);
-        if self.is_bad_basis_change() {
+        self.choose_column(ekk, &mut row_ep);
+        ekk.analysis_.simplex_timer_stop(IterateChuzcClock);
+        if self.is_bad_basis_change(ekk) {
             self.row_ep = row_ep;
             return;
         }
-        a.simplex_timer_start(IterateFtranClock);
-        self.update_ftran_bfrt();
-        self.update_ftran();
+        ekk.analysis_.simplex_timer_start(IterateFtranClock);
+        self.update_ftran_bfrt(ekk);
+        self.update_ftran(ekk);
         if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
-            self.update_ftran_dse(&mut row_ep);
+            self.update_ftran_dse(ekk, &mut row_ep);
         }
-        a.simplex_timer_stop(IterateFtranClock);
-        a.simplex_timer_start(IterateVerifyClock);
-        self.update_verify();
-        a.simplex_timer_stop(IterateVerifyClock);
-        a.simplex_timer_start(IterateDualClock);
-        self.update_dual();
-        a.simplex_timer_stop(IterateDualClock);
-        a.simplex_timer_start(IteratePrimalClock);
-        self.update_primal(&mut row_ep);
-        a.simplex_timer_stop(IteratePrimalClock);
+        ekk.analysis_.simplex_timer_stop(IterateFtranClock);
+        ekk.analysis_.simplex_timer_start(IterateVerifyClock);
+        self.update_verify(ekk);
+        ekk.analysis_.simplex_timer_stop(IterateVerifyClock);
+        ekk.analysis_.simplex_timer_start(IterateDualClock);
+        self.update_dual(ekk);
+        ekk.analysis_.simplex_timer_stop(IterateDualClock);
+        ekk.analysis_.simplex_timer_start(IteratePrimalClock);
+        self.update_primal(ekk, &mut row_ep);
+        ekk.analysis_.simplex_timer_stop(IteratePrimalClock);
         self.row_ep = row_ep;
         ekk.status_.has_primal_objective_value = false;
-        a.simplex_timer_start(IteratePivotsClock);
-        self.update_pivots();
-        a.simplex_timer_stop(IteratePivotsClock);
+        ekk.analysis_.simplex_timer_start(IteratePivotsClock);
+        self.update_pivots(ekk);
+        ekk.analysis_.simplex_timer_stop(IteratePivotsClock);
         if self.new_devex_framework {
-            a.simplex_timer_start(IterateDevexIzClock);
-            self.initialise_devex_framework();
-            a.simplex_timer_stop(IterateDevexIzClock);
+            ekk.analysis_.simplex_timer_start(IterateDevexIzClock);
+            self.initialise_devex_framework(ekk);
+            ekk.analysis_.simplex_timer_stop(IterateDevexIzClock);
         }
-        self.iteration_analysis();
+        self.iteration_analysis(ekk);
     }
 
-    pub fn iterate_tasks(&mut self) {
+    pub fn iterate_tasks(&mut self, ekk: &mut HEkk) {
         self.slice_PRICE = 1;
 
         // Group 1
-        self.choose_row();
+        self.choose_row(ekk);
 
         // Disable slice when too sparse
         if 1.0 * self.row_ep.count as f64 * self.inv_solver_num_row < 0.01 {
             self.slice_PRICE = 0;
         }
 
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(Group1Clock);
+        ekk.analysis_.simplex_timer_start(Group1Clock);
         let mut row_ep = std::mem::take(&mut self.row_ep);
         if self.slice_PRICE != 0 {
-            self.choose_column_slice(&row_ep);
+            self.choose_column_slice(ekk, &row_ep);
         } else {
-            self.choose_column(&mut row_ep);
+            self.choose_column(ekk, &mut row_ep);
         }
         self.row_ep = row_ep;
         self.col_DSE.copy(&self.row_ep);
         if self.rebuild_reason == 0 {
             // Prepare the flips before sharing the factor. Only the three
             // independent solves run concurrently, never writes to HEkk.
-            let ekk = self.ekk();
             self.dualRow.update_flip(ekk, &mut self.col_BFRT);
             let info = &ekk.info_;
             let nla = ekk.nla();
@@ -1079,110 +1035,103 @@ impl HEkkDual {
             ekk.info_.col_BFRT_density = bfrt;
             ekk.info_.row_DSE_density = dse;
         }
-        analysis.simplex_timer_stop(Group1Clock);
+        ekk.analysis_.simplex_timer_stop(Group1Clock);
 
-        self.update_verify();
-        self.update_dual();
+        self.update_verify(ekk);
+        self.update_dual(ekk);
         let mut col_dse = std::mem::take(&mut self.col_DSE);
-        self.update_primal(&mut col_dse);
+        self.update_primal(ekk, &mut col_dse);
         self.col_DSE = col_dse;
-        self.update_pivots();
+        self.update_pivots(ekk);
     }
 
-    pub fn iteration_analysis_data(&mut self) {
-        let ekk = self.ekk();
-        let a = self.analysis();
-        let cost_scale_factor = 2.0f64.powf(-(self.options().cost_scale_factor as f64));
+    pub fn iteration_analysis_data(&mut self, ekk: &mut HEkk) {
+        let cost_scale_factor = 2.0f64.powf(-(ekk.options().cost_scale_factor as f64));
         let info = &ekk.info_;
-        a.simplex_strategy = info.simplex_strategy;
-        a.edge_weight_mode = self.edge_weight_mode;
-        a.solve_phase = self.solve_phase;
-        a.simplex_iteration_count = ekk.iteration_count_;
-        a.devex_iteration_count = self.num_devex_iterations;
-        a.pivotal_row_index = self.row_out;
-        a.leaving_variable = self.variable_out;
-        a.entering_variable = self.variable_in;
-        a.rebuild_reason = self.rebuild_reason;
-        a.reduced_rhs_value = 0.0;
-        a.reduced_cost_value = 0.0;
-        a.edge_weight = 0.0;
-        a.primal_delta = self.delta_primal;
-        a.primal_step = self.theta_primal;
-        a.dual_step = self.theta_dual * cost_scale_factor;
-        a.pivot_value_from_column = self.alpha_col;
-        a.pivot_value_from_row = self.alpha_row;
-        a.factor_pivot_threshold = info.factor_pivot_threshold;
-        a.numerical_trouble = self.numericalTrouble;
-        a.edge_weight_error = ekk.edge_weight_error_;
-        a.objective_value = info.updated_dual_objective_value;
+        ekk.analysis_.simplex_strategy = info.simplex_strategy;
+        ekk.analysis_.edge_weight_mode = self.edge_weight_mode;
+        ekk.analysis_.solve_phase = self.solve_phase;
+        ekk.analysis_.simplex_iteration_count = ekk.iteration_count_;
+        ekk.analysis_.devex_iteration_count = self.num_devex_iterations;
+        ekk.analysis_.pivotal_row_index = self.row_out;
+        ekk.analysis_.leaving_variable = self.variable_out;
+        ekk.analysis_.entering_variable = self.variable_in;
+        ekk.analysis_.rebuild_reason = self.rebuild_reason;
+        ekk.analysis_.reduced_rhs_value = 0.0;
+        ekk.analysis_.reduced_cost_value = 0.0;
+        ekk.analysis_.edge_weight = 0.0;
+        ekk.analysis_.primal_delta = self.delta_primal;
+        ekk.analysis_.primal_step = self.theta_primal;
+        ekk.analysis_.dual_step = self.theta_dual * cost_scale_factor;
+        ekk.analysis_.pivot_value_from_column = self.alpha_col;
+        ekk.analysis_.pivot_value_from_row = self.alpha_row;
+        ekk.analysis_.factor_pivot_threshold = info.factor_pivot_threshold;
+        ekk.analysis_.numerical_trouble = self.numericalTrouble;
+        ekk.analysis_.edge_weight_error = ekk.edge_weight_error_;
+        ekk.analysis_.objective_value = info.updated_dual_objective_value;
         if self.solve_phase == kSolvePhase2 {
-            a.objective_value *= (ekk.lp_.sense_ as HighsInt) as f64;
+            ekk.analysis_.objective_value *= (ekk.lp_.sense_ as HighsInt) as f64;
         }
-        a.num_primal_infeasibility = info.num_primal_infeasibilities;
-        a.sum_primal_infeasibility = info.sum_primal_infeasibilities;
+        ekk.analysis_.num_primal_infeasibility = info.num_primal_infeasibilities;
+        ekk.analysis_.sum_primal_infeasibility = info.sum_primal_infeasibilities;
         if self.solve_phase == kSolvePhase1 {
-            a.num_dual_infeasibility = a.num_dual_phase_1_lp_dual_infeasibility;
-            a.sum_dual_infeasibility = a.sum_dual_phase_1_lp_dual_infeasibility;
+            ekk.analysis_.num_dual_infeasibility = ekk.analysis_.num_dual_phase_1_lp_dual_infeasibility;
+            ekk.analysis_.sum_dual_infeasibility = ekk.analysis_.sum_dual_phase_1_lp_dual_infeasibility;
         } else {
-            a.num_dual_infeasibility = info.num_dual_infeasibilities;
-            a.sum_dual_infeasibility = info.sum_dual_infeasibilities;
+            ekk.analysis_.num_dual_infeasibility = info.num_dual_infeasibilities;
+            ekk.analysis_.sum_dual_infeasibility = info.sum_dual_infeasibilities;
         }
         if self.edge_weight_mode == EdgeWeightMode::kDevex && self.num_devex_iterations == 0 {
-            a.num_devex_framework += 1;
+            ekk.analysis_.num_devex_framework += 1;
         }
-        a.col_aq_density = info.col_aq_density;
-        a.row_ep_density = info.row_ep_density;
-        a.row_ap_density = info.row_ap_density;
-        a.row_DSE_density = info.row_DSE_density;
-        a.col_basic_feasibility_change_density = info.col_basic_feasibility_change_density;
-        a.row_basic_feasibility_change_density = info.row_basic_feasibility_change_density;
-        a.col_BFRT_density = info.col_BFRT_density;
-        a.primal_col_density = info.primal_col_density;
-        a.dual_col_density = info.dual_col_density;
-        a.num_costly_DSE_iteration = info.num_costly_DSE_iteration;
-        a.costly_DSE_measure = info.costly_DSE_measure;
+        ekk.analysis_.col_aq_density = info.col_aq_density;
+        ekk.analysis_.row_ep_density = info.row_ep_density;
+        ekk.analysis_.row_ap_density = info.row_ap_density;
+        ekk.analysis_.row_DSE_density = info.row_DSE_density;
+        ekk.analysis_.col_basic_feasibility_change_density = info.col_basic_feasibility_change_density;
+        ekk.analysis_.row_basic_feasibility_change_density = info.row_basic_feasibility_change_density;
+        ekk.analysis_.col_BFRT_density = info.col_BFRT_density;
+        ekk.analysis_.primal_col_density = info.primal_col_density;
+        ekk.analysis_.dual_col_density = info.dual_col_density;
+        ekk.analysis_.num_costly_DSE_iteration = info.num_costly_DSE_iteration;
+        ekk.analysis_.costly_DSE_measure = info.costly_DSE_measure;
     }
 
-    pub fn iteration_analysis(&mut self) {
-        let ekk = self.ekk();
-        let make_iteration_report = self.analysis().analyse_simplex_runtime_data
-            && self.options().log_dev_level >= kIterationReportLogType as HighsInt;
+    pub fn iteration_analysis(&mut self, ekk: &mut HEkk) {
+        let make_iteration_report = ekk.analysis_.analyse_simplex_runtime_data
+            && ekk.options().log_dev_level >= kIterationReportLogType as HighsInt;
         if make_iteration_report {
             ekk.compute_infeasibilities_for_reporting(SimplexAlgorithm::kDual, self.solve_phase);
         }
-        self.iteration_analysis_data();
-        self.analysis().iteration_report();
+        self.iteration_analysis_data(ekk);
+        ekk.analysis_.iteration_report();
         if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
             let switch_to_devex = ekk.switch_to_devex();
             if switch_to_devex {
                 self.edge_weight_mode = EdgeWeightMode::kDevex;
-                self.initialise_devex_framework();
+                self.initialise_devex_framework(ekk);
             }
         }
-        if self.analysis().analyse_simplex_summary_data {
-            self.analysis().iteration_record();
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.iteration_record();
         }
     }
 
-    pub fn report_rebuild(&mut self, reason_for_rebuild: HighsInt) {
-        let ekk = self.ekk();
-        self.analysis().simplex_timer_start(ReportRebuildClock);
-        self.iteration_analysis_data();
-        let a = self.analysis();
-        a.rebuild_reason = reason_for_rebuild;
-        a.rebuild_reason_string = ekk.rebuild_reason(reason_for_rebuild);
-        if self.options().output_flag {
-            a.invert_report();
+    pub fn report_rebuild(&mut self, ekk: &mut HEkk, reason_for_rebuild: HighsInt) {
+        ekk.analysis_.simplex_timer_start(ReportRebuildClock);
+        self.iteration_analysis_data(ekk);
+        ekk.analysis_.rebuild_reason = reason_for_rebuild;
+        ekk.analysis_.rebuild_reason_string = ekk.rebuild_reason(reason_for_rebuild);
+        if ekk.options().output_flag {
+            ekk.analysis_.invert_report();
         }
-        a.simplex_timer_stop(ReportRebuildClock);
+        ekk.analysis_.simplex_timer_stop(ReportRebuildClock);
     }
 
-    pub fn choose_row(&mut self) {
+    pub fn choose_row(&mut self, ekk: &mut HEkk) {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
-        let a = self.analysis();
         ekk.apply_taboo_row_out(&mut self.dualRHS.work_infeasibility, 0.0);
         if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
             let return_status = ekk.dev_debug_dual_steepest_edge_weights("chooseRow");
@@ -1197,21 +1146,21 @@ impl HEkkDual {
                 self.rebuild_reason = kRebuildReasonPossiblyOptimal;
                 return;
             }
-            a.simplex_timer_start(BtranClock);
+            ekk.analysis_.simplex_timer_start(BtranClock);
             let row_ep = &mut self.row_ep;
             row_ep.clear();
             row_ep.count = 1;
             row_ep.index[0] = self.row_out;
             row_ep.array[self.row_out as usize] = 1.0;
             row_ep.pack_flag = true;
-            if a.analyse_simplex_summary_data {
-                a.operation_record_before(kSimplexNlaBtranEp, row_ep, ekk.info_.row_ep_density);
+            if ekk.analysis_.analyse_simplex_summary_data {
+                ekk.analysis_.operation_record_before(kSimplexNlaBtranEp, row_ep, ekk.info_.row_ep_density);
             }
-            ekk.nla().btran(row_ep, ekk.info_.row_ep_density, a.pointer_serial_factor_clocks());
-            if a.analyse_simplex_summary_data {
-                a.operation_record_after(kSimplexNlaBtranEp, row_ep);
+            ekk.nla().btran(row_ep, ekk.info_.row_ep_density, ekk.analysis_.pointer_serial_factor_clocks());
+            if ekk.analysis_.analyse_simplex_summary_data {
+                ekk.analysis_.operation_record_after(kSimplexNlaBtranEp, row_ep);
             }
-            a.simplex_timer_stop(BtranClock);
+            ekk.analysis_.simplex_timer_stop(BtranClock);
             if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
                 let ro = self.row_out as usize;
                 let updated_edge_weight = ekk.dual_edge_weight_[ro];
@@ -1221,7 +1170,7 @@ impl HEkkDual {
                     ekk.nla().row_ep2_norm_in_scaled_space(self.row_out, row_ep)
                 };
                 ekk.dual_edge_weight_[ro] = self.computed_edge_weight;
-                if self.accept_dual_steepest_edge_weight(updated_edge_weight) {
+                if self.accept_dual_steepest_edge_weight(ekk, updated_edge_weight) {
                     break;
                 }
             } else {
@@ -1244,10 +1193,10 @@ impl HEkkDual {
         ekk.info_.row_ep_density = d;
     }
 
-    pub fn accept_dual_steepest_edge_weight(&mut self, updated_edge_weight: f64) -> bool {
+    pub fn accept_dual_steepest_edge_weight(&mut self, ekk: &mut HEkk, updated_edge_weight: f64) -> bool {
         let accept_weight = updated_edge_weight >= kAcceptDseWeightThreshold * self.computed_edge_weight;
-        self.ekk().assess_dse_weight_error(self.computed_edge_weight, updated_edge_weight);
-        self.analysis().dual_steepest_edge_weight_error(self.computed_edge_weight, updated_edge_weight);
+        ekk.assess_dse_weight_error(self.computed_edge_weight, updated_edge_weight);
+        ekk.analysis_.dual_steepest_edge_weight_error(self.computed_edge_weight, updated_edge_weight);
         accept_weight
     }
 
@@ -1267,29 +1216,27 @@ impl HEkkDual {
         !accept_ratio || !accept_it
     }
 
-    pub fn choose_column(&mut self, row_ep: &mut HVector) {
+    pub fn choose_column(&mut self, ekk: &mut HEkk, row_ep: &mut HVector) {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
-        let a = self.analysis();
-        let growth_tolerance = self.options().dual_simplex_pivot_growth_tolerance;
+        let growth_tolerance = ekk.options().dual_simplex_pivot_growth_tolerance;
         ekk.tableau_row_price(false, row_ep, &mut self.row_ap, kDebugReportOff);
-        a.simplex_timer_start(Chuzc0Clock);
+        ekk.analysis_.simplex_timer_start(Chuzc0Clock);
         self.dualRow.clear();
         self.dualRow.work_delta = self.delta_primal;
         self.dualRow.create_freemove(ekk, row_ep);
-        a.simplex_timer_stop(Chuzc0Clock);
-        a.simplex_timer_start(Chuzc1Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzc0Clock);
+        ekk.analysis_.simplex_timer_start(Chuzc1Clock);
         self.dualRow.choose_makepack(&self.row_ap, 0);
         self.dualRow.choose_makepack(row_ep, self.solver_num_col);
         let row_ep_scale = ekk.get_value_scale(self.dualRow.pack_count, &self.dualRow.pack_value);
-        a.simplex_timer_stop(Chuzc1Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzc1Clock);
         let mut chuzc_pass: HighsInt = 0;
         loop {
-            a.simplex_timer_start(Chuzc2Clock);
+            ekk.analysis_.simplex_timer_start(Chuzc2Clock);
             self.dualRow.choose_possible(PricingData::new(ekk));
-            a.simplex_timer_stop(Chuzc2Clock);
+            ekk.analysis_.simplex_timer_stop(Chuzc2Clock);
             self.variable_in = -1;
             if self.dualRow.work_theta <= 0.0 || self.dualRow.work_count == 0 {
                 self.rebuild_reason = kRebuildReasonPossiblyDualUnbounded;
@@ -1307,7 +1254,7 @@ impl HEkkDual {
                 if scaled_value.abs() <= growth_tolerance {
                     if chuzc_pass == 0 {
                         ekk.analysis_.num_improve_choose_column_row_call += 1;
-                        self.improve_choose_column_row(row_ep);
+                        self.improve_choose_column_row(ekk, row_ep);
                     } else {
                         ekk.analysis_.num_remove_pivot_from_pack += 1;
                         let dr = &mut self.dualRow;
@@ -1332,22 +1279,22 @@ impl HEkkDual {
             }
             chuzc_pass += 1;
         }
-        a.simplex_timer_start(Chuzc5Clock);
+        ekk.analysis_.simplex_timer_start(Chuzc5Clock);
         self.dualRow.delete_freemove(ekk);
-        a.simplex_timer_stop(Chuzc5Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzc5Clock);
         self.variable_in = self.dualRow.work_pivot;
         self.alpha_row = self.dualRow.work_alpha;
         self.theta_dual = self.dualRow.work_theta;
         if self.edge_weight_mode == EdgeWeightMode::kDevex && !self.new_devex_framework {
-            a.simplex_timer_start(DevexWtClock);
+            ekk.analysis_.simplex_timer_start(DevexWtClock);
             self.dualRow.compute_devex_weight(ekk);
             self.computed_edge_weight = self.dualRow.computed_edge_weight;
             self.computed_edge_weight = f64_max(1.0, self.computed_edge_weight);
-            a.simplex_timer_stop(DevexWtClock);
+            ekk.analysis_.simplex_timer_stop(DevexWtClock);
         }
     }
 
-    pub fn choose_column_slice(&mut self, row_ep: &HVector) {
+    pub fn choose_column_slice(&mut self, ekk: &mut HEkk, row_ep: &HVector) {
         // Choose the index of a column to enter the basis (CHUZC) by
         // exploiting slices of the pivotal row - for SIP and PAMI
         //
@@ -1355,7 +1302,6 @@ impl HEkkDual {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
         ekk.analysis_.simplex_timer_start(Chuzc0Clock);
         self.dualRow.clear();
         self.dualRow.work_delta = self.delta_primal;
@@ -1367,21 +1313,20 @@ impl HEkkDual {
         let mut use_row_price_w_switch = false;
         ekk.choose_price_technique(ekk.info_.price_strategy, local_density, &mut use_col_price, &mut use_row_price_w_switch);
 
-        let analysis = &mut ekk.analysis_;
-        if analysis.analyse_simplex_summary_data {
+        if ekk.analysis_.analyse_simplex_summary_data {
             let row_ep_count = row_ep.count;
             if use_col_price {
-                analysis.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, 0.0);
-                analysis.num_col_price += 1;
+                ekk.analysis_.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, 0.0);
+                ekk.analysis_.num_col_price += 1;
             } else if use_row_price_w_switch {
-                analysis.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, ekk.info_.row_ep_density);
-                analysis.num_row_price_with_switch += 1;
+                ekk.analysis_.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, ekk.info_.row_ep_density);
+                ekk.analysis_.num_row_price_with_switch += 1;
             } else {
-                analysis.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, ekk.info_.row_ep_density);
-                analysis.num_row_price += 1;
+                ekk.analysis_.operation_record_before_count(kSimplexNlaPriceAp, row_ep_count, ekk.info_.row_ep_density);
+                ekk.analysis_.num_row_price += 1;
             }
         }
-        analysis.simplex_timer_start(PriceChuzc1Clock);
+        ekk.analysis_.simplex_timer_start(PriceChuzc1Clock);
         // Row_ep:         PACK + CC1
         TaskGroup::scope(|group| {
             let data = PricingData::new(ekk);
@@ -1414,14 +1359,13 @@ impl HEkkDual {
             }
         });
 
-        let analysis = &mut ekk.analysis_;
-        if analysis.analyse_simplex_summary_data {
+        if ekk.analysis_.analyse_simplex_summary_data {
             // Determine the nonzero count of the whole row
             let mut row_ap_count: HighsInt = 0;
             for i in 0..self.slice_num as usize {
                 row_ap_count += self.slice_row_ap[i].count;
             }
-            analysis.operation_record_after_count(kSimplexNlaPriceAp, row_ap_count);
+            ekk.analysis_.operation_record_after_count(kSimplexNlaPriceAp, row_ap_count);
         }
 
         // Join CC1 results here
@@ -1429,7 +1373,7 @@ impl HEkkDual {
             self.dualRow.choose_joinpack(&self.slice_dualRow[i]);
         }
 
-        analysis.simplex_timer_stop(PriceChuzc1Clock);
+        ekk.analysis_.simplex_timer_stop(PriceChuzc1Clock);
 
         // Infeasible we created before
         self.variable_in = -1;
@@ -1457,7 +1401,7 @@ impl HEkkDual {
             let num_infeasibility = self.dualRow.debug_choose_column_infeasibilities(ekk);
             if num_infeasibility != 0 {
                 highs_log_dev(
-                    &self.options().log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kError,
                     &format!("chooseFinal would create {} dual infeasibilities\n", num_infeasibility),
                 );
@@ -1496,72 +1440,66 @@ impl HEkkDual {
         }
     }
 
-    pub fn improve_choose_column_row(&mut self, row_ep: &mut HVector) {
-        let ekk = self.ekk();
-        let a = self.analysis();
-        a.simplex_timer_start(Chuzc5Clock);
+    pub fn improve_choose_column_row(&mut self, ekk: &mut HEkk, row_ep: &mut HVector) {
+        ekk.analysis_.simplex_timer_start(Chuzc5Clock);
         self.dualRow.delete_freemove(ekk);
-        a.simplex_timer_stop(Chuzc5Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzc5Clock);
         ekk.unit_btran_iterative_refinement(self.row_out, row_ep);
         ekk.tableau_row_price(true, row_ep, &mut self.row_ap, kDebugReportOff);
-        a.simplex_timer_start(Chuzc0Clock);
+        ekk.analysis_.simplex_timer_start(Chuzc0Clock);
         self.dualRow.clear();
         self.dualRow.work_delta = self.delta_primal;
         self.dualRow.create_freemove(ekk, row_ep);
-        a.simplex_timer_stop(Chuzc0Clock);
-        a.simplex_timer_start(Chuzc1Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzc0Clock);
+        ekk.analysis_.simplex_timer_start(Chuzc1Clock);
         self.dualRow.choose_makepack(&self.row_ap, 0);
         self.dualRow.choose_makepack(row_ep, self.solver_num_col);
-        a.simplex_timer_stop(Chuzc1Clock);
+        ekk.analysis_.simplex_timer_stop(Chuzc1Clock);
     }
 
-    pub fn update_ftran(&mut self) {
+    pub fn update_ftran(&mut self, ekk: &mut HEkk) {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
-        let a = self.analysis();
-        a.simplex_timer_start(FtranClock);
+        ekk.analysis_.simplex_timer_start(FtranClock);
         self.col_aq.clear();
         self.col_aq.pack_flag = true;
         ekk.lp_.a_matrix_.collect_aj(&mut self.col_aq, self.variable_in, 1.0);
-        if a.analyse_simplex_summary_data {
-            a.operation_record_before(kSimplexNlaFtran, &self.col_aq, ekk.info_.col_aq_density);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_before(kSimplexNlaFtran, &self.col_aq, ekk.info_.col_aq_density);
         }
-        ekk.nla().ftran(&mut self.col_aq, ekk.info_.col_aq_density, a.pointer_serial_factor_clocks());
-        if a.analyse_simplex_summary_data {
-            a.operation_record_after(kSimplexNlaFtran, &self.col_aq);
+        ekk.nla().ftran(&mut self.col_aq, ekk.info_.col_aq_density, ekk.analysis_.pointer_serial_factor_clocks());
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_after(kSimplexNlaFtran, &self.col_aq);
         }
         let local_col_aq_density = self.col_aq.count as f64 * self.inv_solver_num_row;
         let mut d = ekk.info_.col_aq_density;
         ekk.update_operation_result_density(local_col_aq_density, &mut d);
         ekk.info_.col_aq_density = d;
         self.alpha_col = self.col_aq.array[self.row_out as usize];
-        a.simplex_timer_stop(FtranClock);
+        ekk.analysis_.simplex_timer_stop(FtranClock);
     }
 
-    pub fn update_ftran_bfrt(&mut self) {
+    pub fn update_ftran_bfrt(&mut self, ekk: &mut HEkk) {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
-        let a = self.analysis();
         let time_update_ftran_bfrt = self.dualRow.work_count > 0;
         if time_update_ftran_bfrt {
-            a.simplex_timer_start(FtranBfrtClock);
+            ekk.analysis_.simplex_timer_start(FtranBfrtClock);
         }
         self.dualRow.update_flip(ekk, &mut self.col_BFRT);
         if self.col_BFRT.count != 0 {
-            if a.analyse_simplex_summary_data {
-                a.operation_record_before(kSimplexNlaFtranBfrt, &self.col_BFRT, ekk.info_.col_BFRT_density);
+            if ekk.analysis_.analyse_simplex_summary_data {
+                ekk.analysis_.operation_record_before(kSimplexNlaFtranBfrt, &self.col_BFRT, ekk.info_.col_BFRT_density);
             }
-            ekk.nla().ftran(&mut self.col_BFRT, ekk.info_.col_BFRT_density, a.pointer_serial_factor_clocks());
-            if a.analyse_simplex_summary_data {
-                a.operation_record_after(kSimplexNlaFtranBfrt, &self.col_BFRT);
+            ekk.nla().ftran(&mut self.col_BFRT, ekk.info_.col_BFRT_density, ekk.analysis_.pointer_serial_factor_clocks());
+            if ekk.analysis_.analyse_simplex_summary_data {
+                ekk.analysis_.operation_record_after(kSimplexNlaFtranBfrt, &self.col_BFRT);
             }
         }
         if time_update_ftran_bfrt {
-            a.simplex_timer_stop(FtranBfrtClock);
+            ekk.analysis_.simplex_timer_stop(FtranBfrtClock);
         }
         let local_col_bfrt_density = self.col_BFRT.count as f64 * self.inv_solver_num_row;
         let mut d = ekk.info_.col_BFRT_density;
@@ -1569,34 +1507,32 @@ impl HEkkDual {
         ekk.info_.col_BFRT_density = d;
     }
 
-    pub fn update_ftran_dse(&mut self, dse_vector: &mut HVector) {
+    pub fn update_ftran_dse(&mut self, ekk: &mut HEkk, dse_vector: &mut HVector) {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
-        let a = self.analysis();
-        a.simplex_timer_start(FtranDseClock);
-        if a.analyse_simplex_summary_data {
-            a.operation_record_before(kSimplexNlaFtranDse, dse_vector, ekk.info_.row_DSE_density);
+        ekk.analysis_.simplex_timer_start(FtranDseClock);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_before(kSimplexNlaFtranDse, dse_vector, ekk.info_.row_DSE_density);
         }
         ekk.nla().unapply_basis_matrix_row_scale(dse_vector);
-        ekk.nla().ftran_in_scaled_space(dse_vector, ekk.info_.row_DSE_density, a.pointer_serial_factor_clocks());
-        if a.analyse_simplex_summary_data {
-            a.operation_record_after(kSimplexNlaFtranDse, dse_vector);
+        ekk.nla().ftran_in_scaled_space(dse_vector, ekk.info_.row_DSE_density, ekk.analysis_.pointer_serial_factor_clocks());
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_after(kSimplexNlaFtranDse, dse_vector);
         }
-        a.simplex_timer_stop(FtranDseClock);
+        ekk.analysis_.simplex_timer_stop(FtranDseClock);
         let local_row_dse_density = dse_vector.count as f64 * self.inv_solver_num_row;
         let mut d = ekk.info_.row_DSE_density;
         ekk.update_operation_result_density(local_row_dse_density, &mut d);
         ekk.info_.row_DSE_density = d;
     }
 
-    pub fn update_verify(&mut self) {
+    pub fn update_verify(&mut self, ekk: &mut HEkk) {
         if self.rebuild_reason != 0 {
             return;
         }
         let mut numerical_trouble = self.numericalTrouble;
-        if self.ekk().reinvert_on_numerical_trouble(
+        if ekk.reinvert_on_numerical_trouble(
             "HEkkDual::updateVerify",
             &mut numerical_trouble,
             self.alpha_col,
@@ -1608,16 +1544,15 @@ impl HEkkDual {
         self.numericalTrouble = numerical_trouble;
     }
 
-    pub fn update_dual(&mut self) {
+    pub fn update_dual(&mut self, ekk: &mut HEkk) {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
         let vi = self.variable_in as usize;
         let vo = self.variable_out as usize;
         if self.theta_dual == 0.0 {
             let amount = -ekk.info_.workDual_[vi];
-            self.shift_cost(self.variable_in, amount);
+            self.shift_cost(ekk, self.variable_in, amount);
         } else {
             self.dualRow.update_dual(ekk, self.theta_dual);
             if ekk.info_.simplex_strategy != kSimplexStrategyDualPlain && self.slice_PRICE != 0 {
@@ -1644,14 +1579,13 @@ impl HEkkDual {
         }
         ekk.info_.workDual_[vi] = 0.0;
         ekk.info_.workDual_[vo] = -self.theta_dual;
-        self.shift_back(self.variable_out);
+        self.shift_back(ekk, self.variable_out);
     }
 
-    pub fn update_primal(&mut self, dse_vector: &mut HVector) {
+    pub fn update_primal(&mut self, ekk: &mut HEkk, dse_vector: &mut HVector) {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
         let ro = self.row_out as usize;
         if self.edge_weight_mode == EdgeWeightMode::kDevex {
             let updated_edge_weight = ekk.dual_edge_weight_[ro];
@@ -1698,8 +1632,8 @@ impl HEkkDual {
         ekk.total_synthetic_tick_ += dse_vector.synthetic_tick;
     }
 
-    pub fn shift_cost(&mut self, i_col: HighsInt, amount: f64) {
-        let info = &mut self.ekk().info_;
+    pub fn shift_cost(&mut self, ekk: &mut HEkk, i_col: HighsInt, amount: f64) {
+        let info = &mut ekk.info_;
         info.costs_shifted = true;
         debug_assert!(info.workShift_[i_col as usize] == 0.0);
         if amount == 0.0 {
@@ -1707,29 +1641,27 @@ impl HEkkDual {
         }
         info.workShift_[i_col as usize] = amount;
         let shift = amount.abs();
-        let a = self.analysis();
-        a.net_num_single_cost_shift += 1;
-        a.num_single_cost_shift += 1;
-        a.sum_single_cost_shift += shift;
-        a.max_single_cost_shift = f64_max(shift, a.max_single_cost_shift);
+        ekk.analysis_.net_num_single_cost_shift += 1;
+        ekk.analysis_.num_single_cost_shift += 1;
+        ekk.analysis_.sum_single_cost_shift += shift;
+        ekk.analysis_.max_single_cost_shift = f64_max(shift, ekk.analysis_.max_single_cost_shift);
     }
 
-    pub fn shift_back(&mut self, i_col: HighsInt) {
-        let info = &mut self.ekk().info_;
+    pub fn shift_back(&mut self, ekk: &mut HEkk, i_col: HighsInt) {
+        let info = &mut ekk.info_;
         let i = i_col as usize;
         if info.workShift_[i] == 0.0 {
             return;
         }
         info.workDual_[i] -= info.workShift_[i];
         info.workShift_[i] = 0.0;
-        self.analysis().net_num_single_cost_shift -= 1;
+        ekk.analysis_.net_num_single_cost_shift -= 1;
     }
 
-    pub fn update_pivots(&mut self) {
+    pub fn update_pivots(&mut self, ekk: &mut HEkk) {
         if self.rebuild_reason != 0 {
             return;
         }
-        let ekk = self.ekk();
         let mut row_out = self.row_out;
         ekk.transform_for_update(&mut self.col_aq, &mut self.row_ep, self.variable_in, &mut row_out);
         self.row_out = row_out;
@@ -1744,10 +1676,8 @@ impl HEkkDual {
             .update_pivots(ekk, self.row_out, ekk.info_.workValue_[self.variable_in as usize] + self.theta_primal);
     }
 
-    pub fn initialise_devex_framework(&mut self) {
-        let ekk = self.ekk();
-        let a = self.analysis();
-        a.simplex_timer_start(DevexIzClock);
+    pub fn initialise_devex_framework(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(DevexIzClock);
         let n = self.solver_num_tot as usize;
         ekk.info_.devex_index_.resize(n, 0);
         for vr_n in 0..n {
@@ -1758,10 +1688,10 @@ impl HEkkDual {
         self.num_devex_iterations = 0;
         self.new_devex_framework = false;
         self.minor_new_devex_framework = false;
-        a.simplex_timer_stop(DevexIzClock);
+        ekk.analysis_.simplex_timer_stop(DevexIzClock);
     }
 
-    pub fn interpret_dual_edge_weight_strategy(&mut self, dual_edge_weight_strategy: HighsInt) {
+    pub fn interpret_dual_edge_weight_strategy(&mut self, ekk: &mut HEkk, dual_edge_weight_strategy: HighsInt) {
         if dual_edge_weight_strategy == kSimplexEdgeWeightStrategyChoose {
             self.edge_weight_mode = EdgeWeightMode::kSteepestEdge;
             self.allow_dual_steepest_edge_to_devex_switch = true;
@@ -1775,7 +1705,7 @@ impl HEkkDual {
         } else {
             debug_assert!(1 == 0);
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!(
                     "HEkkDual::interpretDualEdgeWeightStrategy: unrecognised dual_edge_weight_strategy = {} - using dual steepest edge with possible switch to Devex\n",
@@ -1787,24 +1717,21 @@ impl HEkkDual {
         }
     }
 
-    pub fn possibly_use_li_dual_steepest_edge(&mut self) {
-        let ekk = self.ekk();
-        let options = self.options();
+    pub fn possibly_use_li_dual_steepest_edge(&mut self, ekk: &mut HEkk) {
         ekk.info_.store_squared_primal_infeasibility = true;
-        if options.less_infeasible_DSE_check
-            && is_less_infeasible_dse_candidate(&options.log_options, &ekk.lp_)
-            && options.less_infeasible_DSE_choose_row
+        if ekk.options().less_infeasible_DSE_check
+            && is_less_infeasible_dse_candidate(&ekk.options().log_options, &ekk.lp_)
+            && ekk.options().less_infeasible_DSE_choose_row
         {
             ekk.info_.store_squared_primal_infeasibility = false;
         }
     }
 
-    pub fn compute_dual_infeasibilities_with_fixed_variable_flips(&mut self) {
+    pub fn compute_dual_infeasibilities_with_fixed_variable_flips(&mut self, ekk: &mut HEkk) {
         let mut num_dual_infeasibility: HighsInt = 0;
         let mut max_dual_infeasibility = 0.0;
         let mut sum_dual_infeasibility = 0.0;
-        let ekk = self.ekk();
-        let dual_feasibility_tolerance = self.options().dual_feasibility_tolerance;
+        let dual_feasibility_tolerance = ekk.options().dual_feasibility_tolerance;
         let num_tot = (ekk.lp_.num_col_ + ekk.lp_.num_row_) as usize;
         let basis = &ekk.basis_;
         let info = &mut ekk.info_;
@@ -1833,11 +1760,9 @@ impl HEkkDual {
         info.sum_dual_infeasibilities = sum_dual_infeasibility;
     }
 
-    pub fn correct_dual_infeasibilities(&mut self, free_infeasibility_count: &mut HighsInt) {
-        let ekk = self.ekk();
-        let options = self.options();
+    pub fn correct_dual_infeasibilities(&mut self, ekk: &mut HEkk, free_infeasibility_count: &mut HighsInt) {
         *free_infeasibility_count = 0;
-        let dual_feasibility_tolerance = options.dual_feasibility_tolerance;
+        let dual_feasibility_tolerance = ekk.options().dual_feasibility_tolerance;
         let mut flip_dual_objective_value_change = 0.0;
         let mut shift_dual_objective_value_change = 0.0;
         let mut num_flip: HighsInt = 0;
@@ -1922,7 +1847,7 @@ impl HEkkDual {
             sum_shift += shift.abs();
             let direction = if mov == kNonbasicMoveUp as HighsInt { "  up" } else { "down" };
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kVerbose,
                 &format!(
                     "Move {}: cost shift = {}; objective change = {}\n",
@@ -1932,16 +1857,15 @@ impl HEkkDual {
                 ),
             );
         }
-        let analysis = self.analysis();
-        analysis.num_correct_dual_primal_flip += num_flip;
-        analysis.max_correct_dual_primal_flip = f64_max(max_flip, analysis.max_correct_dual_primal_flip);
-        analysis.min_correct_dual_primal_flip_dual_infeasibility = f64_min(
+        ekk.analysis_.num_correct_dual_primal_flip += num_flip;
+        ekk.analysis_.max_correct_dual_primal_flip = f64_max(max_flip, ekk.analysis_.max_correct_dual_primal_flip);
+        ekk.analysis_.min_correct_dual_primal_flip_dual_infeasibility = f64_min(
             min_dual_infeasibility_for_flip,
-            analysis.min_correct_dual_primal_flip_dual_infeasibility,
+            ekk.analysis_.min_correct_dual_primal_flip_dual_infeasibility,
         );
         if num_flip != 0 && self.force_phase2 {
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kDetailed,
                 &format!(
                     "Performed num / max / sum = {} / {} / {} flip(s) for num / min / max / sum dual infeasibility of {} / {} / {} / {}; objective change = {}\n",
@@ -1956,15 +1880,15 @@ impl HEkkDual {
                 ),
             );
         }
-        analysis.num_correct_dual_cost_shift += num_shift;
-        analysis.max_correct_dual_cost_shift = f64_max(max_shift, analysis.max_correct_dual_cost_shift);
-        analysis.max_correct_dual_cost_shift_dual_infeasibility = f64_max(
+        ekk.analysis_.num_correct_dual_cost_shift += num_shift;
+        ekk.analysis_.max_correct_dual_cost_shift = f64_max(max_shift, ekk.analysis_.max_correct_dual_cost_shift);
+        ekk.analysis_.max_correct_dual_cost_shift_dual_infeasibility = f64_max(
             max_dual_infeasibility_for_shift,
-            analysis.max_correct_dual_cost_shift_dual_infeasibility,
+            ekk.analysis_.max_correct_dual_cost_shift_dual_infeasibility,
         );
         if num_shift != 0 {
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kDetailed,
                 &format!(
                     "Performed num / max / sum = {} / {} / {} shift(s) for num / max / sum dual infeasibility of {} / {} / {}; objective change = {}\n",
@@ -1981,28 +1905,25 @@ impl HEkkDual {
         self.force_phase2 = false;
     }
 
-    pub fn proof_of_primal_infeasibility(&mut self) -> bool {
-        let ekk = self.ekk();
+    pub fn proof_of_primal_infeasibility(&mut self, ekk: &mut HEkk) -> bool {
         ekk.proof_of_primal_infeasibility_with(&mut self.row_ep, self.move_out, self.row_out)
     }
 
-    pub fn save_dual_ray(&mut self) {
+    pub fn save_dual_ray(&mut self, ekk: &mut HEkk) {
         debug_assert!(self.row_out >= 0);
         debug_assert!(self.move_out != kNoRaySign);
-        let ekk = self.ekk();
         ekk.dual_ray_record_.clear();
         ekk.dual_ray_record_.index = self.row_out;
         ekk.dual_ray_record_.sign = self.move_out;
     }
 
-    pub fn assess_phase1_optimality(&mut self) {
+    pub fn assess_phase1_optimality(&mut self, ekk: &mut HEkk) {
         debug_assert!(self.solve_phase == kSolvePhase1);
         debug_assert!(self.row_out == kNoRowChosen);
-        let ekk = self.ekk();
         debug_assert!(ekk.info_.dual_objective_value != 0.0);
         debug_assert!(ekk.status_.has_fresh_rebuild);
         highs_log_dev(
-            &self.options().log_options,
+            &ekk.options().log_options,
             HighsLogType::kInfo,
             &format!(
                 "Optimal in phase 1 but not jumping to phase 2 since dual objective is {:>10}: Costs perturbed = {}\n",
@@ -2011,12 +1932,12 @@ impl HEkkDual {
             ),
         );
         if ekk.info_.costs_perturbed {
-            self.cleanup();
-            self.assess_phase1_optimality_unperturbed();
+            self.cleanup(ekk);
+            self.assess_phase1_optimality_unperturbed(ekk);
         } else {
             debug_assert!(self.dualInfeasCount == 0);
             debug_assert!(ekk.info_.dual_objective_value != 0.0);
-            self.assess_phase1_optimality_unperturbed();
+            self.assess_phase1_optimality_unperturbed(ekk);
         }
         if self.dualInfeasCount > 0 {
             debug_assert!(self.solve_phase == kSolvePhase1);
@@ -2027,26 +1948,24 @@ impl HEkkDual {
                         && ekk.model_status_ == HighsModelStatus::kUnboundedOrInfeasible)
             );
             if self.solve_phase == kSolvePhase2 {
-                self.exit_phase1_reset_duals();
+                self.exit_phase1_reset_duals(ekk);
             }
         }
     }
 
-    pub fn assess_phase1_optimality_unperturbed(&mut self) {
-        let ekk = self.ekk();
-        let log_options = &self.options().log_options;
+    pub fn assess_phase1_optimality_unperturbed(&mut self, ekk: &mut HEkk) {
         debug_assert!(!ekk.info_.costs_perturbed);
         if self.dualInfeasCount == 0 {
             if ekk.info_.dual_objective_value == 0.0 {
                 highs_log_dev(
-                    log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kInfo,
                     "LP is dual feasible wrt Phase 2 bounds after removing cost perturbations so go to phase 2\n",
                 );
                 self.solve_phase = kSolvePhase2;
             } else {
                 highs_log_dev(
-                    log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kInfo,
                     &format!(
                         "LP is dual feasible wrt Phase 1 bounds after removing cost perturbations: dual objective is {:>10}\n",
@@ -2057,20 +1976,20 @@ impl HEkkDual {
                 let num_lp_dual_infeasibilities = ekk.analysis_.num_dual_phase_1_lp_dual_infeasibility;
                 if num_lp_dual_infeasibilities == 0 {
                     highs_log_dev(
-                        log_options,
+                        &ekk.options().log_options,
                         HighsLogType::kInfo,
                         "LP is dual feasible wrt Phase 2 bounds after removing cost perturbations so go to phase 2\n",
                     );
                     self.solve_phase = kSolvePhase2;
                 } else {
-                    self.report_on_possible_lp_dual_infeasibility();
+                    self.report_on_possible_lp_dual_infeasibility(ekk);
                     ekk.model_status_ = HighsModelStatus::kUnboundedOrInfeasible;
                     self.solve_phase = kSolvePhaseExit;
                 }
             }
         } else {
             highs_log_dev(
-                log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!(
                     "LP has {} dual feasibilities wrt Phase 1 bounds after removing cost perturbations so return to phase 1\n",
@@ -2081,13 +2000,11 @@ impl HEkkDual {
         }
     }
 
-    pub fn exit_phase1_reset_duals(&mut self) {
-        let ekk = self.ekk();
-        let log_options = &self.options().log_options;
+    pub fn exit_phase1_reset_duals(&mut self, ekk: &mut HEkk) {
         if ekk.info_.costs_perturbed {
-            highs_log_dev(log_options, HighsLogType::kInfo, "Costs are already perturbed in exitPhase1ResetDuals\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kInfo, "Costs are already perturbed in exitPhase1ResetDuals\n");
         } else {
-            highs_log_dev(log_options, HighsLogType::kDetailed, "Re-perturbing costs when optimal in phase 1\n");
+            highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "Re-perturbing costs when optimal in phase 1\n");
             ekk.initialise_cost(SimplexAlgorithm::kDual, kSolvePhase2, true);
             ekk.compute_dual();
         }
@@ -2111,7 +2028,7 @@ impl HEkkDual {
                     num_shift += 1;
                     sum_shift += shift.abs();
                     highs_log_dev(
-                        log_options,
+                        &ekk.options().log_options,
                         HighsLogType::kVerbose,
                         &format!(
                             "Variable {} is free: shift cost to zero dual of {}\n",
@@ -2124,7 +2041,7 @@ impl HEkkDual {
         }
         if num_shift != 0 {
             highs_log_dev(
-                log_options,
+                &ekk.options().log_options,
                 HighsLogType::kDetailed,
                 &format!(
                     "Performed {} cost shift(s) for free variables to zero dual values: total = {}\n",
@@ -2136,33 +2053,30 @@ impl HEkkDual {
         }
     }
 
-    pub fn report_on_possible_lp_dual_infeasibility(&mut self) {
-        let ekk = self.ekk();
+    pub fn report_on_possible_lp_dual_infeasibility(&mut self, ekk: &mut HEkk) {
         debug_assert!(self.solve_phase == kSolvePhase1);
         debug_assert!(self.row_out == kNoRowChosen);
         debug_assert!(!ekk.info_.costs_perturbed);
-        let analysis = &ekk.analysis_;
-        let lp_dual_status = if analysis.num_dual_phase_1_lp_dual_infeasibility != 0 {
+        let lp_dual_status = if ekk.analysis_.num_dual_phase_1_lp_dual_infeasibility != 0 {
             "infeasible"
         } else {
             "feasible"
         };
         highs_log_dev(
-            &self.options().log_options,
+            &ekk.options().log_options,
             HighsLogType::kInfo,
             &format!(
                 "LP is dual {} with dual phase 1 objective {:>10} and num / max / sum dual infeasibilities = {} / {:>9} / {:>9}\n",
                 lp_dual_status,
                 c_format_g(ekk.info_.dual_objective_value, 4),
-                analysis.num_dual_phase_1_lp_dual_infeasibility,
-                c_format_g(analysis.max_dual_phase_1_lp_dual_infeasibility, 4),
-                c_format_g(analysis.sum_dual_phase_1_lp_dual_infeasibility, 4)
+                ekk.analysis_.num_dual_phase_1_lp_dual_infeasibility,
+                c_format_g(ekk.analysis_.max_dual_phase_1_lp_dual_infeasibility, 4),
+                c_format_g(ekk.analysis_.sum_dual_phase_1_lp_dual_infeasibility, 4)
             ),
         );
     }
 
-    pub fn dual_info_ok(&self) -> bool {
-        let ekk = self.ekk();
+    pub fn dual_info_ok(&self, ekk: &HEkk) -> bool {
         let lp = &ekk.lp_;
         let lp_num_col = lp.num_col_;
         let lp_num_row = lp.num_row_;
@@ -2170,7 +2084,7 @@ impl HEkkDual {
         debug_assert!(dimensions_ok);
         if !dimensions_ok {
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kError,
                 &format!(
                     "LP-Solver dimension incompatibility ({}, {}) != ({}, {})\n",
@@ -2184,7 +2098,7 @@ impl HEkkDual {
         debug_assert!(dimensions_ok);
         if !dimensions_ok {
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kError,
                 &format!(
                     "LP-Factor dimension incompatibility ({}, {}) != ({}, {})\n",
@@ -2196,8 +2110,7 @@ impl HEkkDual {
         true
     }
 
-    pub fn bailout_on_dual_objective(&mut self) -> bool {
-        let ekk = self.ekk();
+    pub fn bailout_on_dual_objective(&mut self, ekk: &mut HEkk) -> bool {
         if ekk.solve_bailout_ {
             debug_assert!(
                 ekk.model_status_ == HighsModelStatus::kTimeLimit
@@ -2206,14 +2119,13 @@ impl HEkkDual {
             );
         } else if self.solve_phase == kSolvePhase2 {
             if ekk.info_.updated_dual_objective_value > self.objective_bound_ {
-                ekk.solve_bailout_ = self.reached_exact_objective_bound();
+                ekk.solve_bailout_ = self.reached_exact_objective_bound(ekk);
             }
         }
         ekk.solve_bailout_
     }
 
-    pub fn reached_exact_objective_bound(&mut self) -> bool {
-        let ekk = self.ekk();
+    pub fn reached_exact_objective_bound(&mut self, ekk: &mut HEkk) -> bool {
         let use_row_ap_density = f64_min(f64_max(ekk.info_.row_ap_density, 0.01), 1.0);
         let check_frequency = (1.0 / use_row_ap_density) as HighsInt;
         debug_assert!(check_frequency > 0);
@@ -2227,12 +2139,12 @@ impl HEkkDual {
         let perturbed_value_residual = perturbed_dual_objective_value - self.objective_bound_;
         let mut dual_col = HVector::default();
         let mut dual_row = HVector::default();
-        let exact_dual_objective_value = self.compute_exact_dual_objective_value(&mut dual_col, &mut dual_row);
+        let exact_dual_objective_value = self.compute_exact_dual_objective_value(ekk, &mut dual_col, &mut dual_row);
         let exact_value_residual = exact_dual_objective_value - self.objective_bound_;
         let action;
         if exact_dual_objective_value > self.objective_bound_ {
             highs_log_dev(
-                &self.options().log_options,
+                &ekk.options().log_options,
                 HighsLogType::kDetailed,
                 &format!(
                     "HEkkDual::solvePhase2: {:>12} = Objective > ObjectiveUB = {:>12}\n",
@@ -2253,7 +2165,7 @@ impl HEkkDual {
             }
             self.force_phase2 = false;
             let mut dual_infeas_count = self.dualInfeasCount;
-            self.correct_dual_infeasibilities(&mut dual_infeas_count);
+            self.correct_dual_infeasibilities(ekk, &mut dual_infeas_count);
             self.dualInfeasCount = dual_infeas_count;
             debug_assert!(!ekk.info_.costs_shifted);
             reached_exact_objective_bound = true;
@@ -2262,7 +2174,7 @@ impl HEkkDual {
             action = "No   DualUB bailout";
         }
         highs_log_dev(
-            &self.options().log_options,
+            &ekk.options().log_options,
             HighsLogType::kInfo,
             &format!(
                 "{} on iteration {}: Density {:>11}; Frequency {}: Residual(Perturbed = {}; Exact = {})\n",
@@ -2277,10 +2189,8 @@ impl HEkkDual {
         reached_exact_objective_bound
     }
 
-    pub fn compute_exact_dual_objective_value(&mut self, dual_col: &mut HVector, dual_row: &mut HVector) -> f64 {
-        let ekk = self.ekk();
-        let options = self.options();
-        let lp = &self.ekk().lp_;
+    pub fn compute_exact_dual_objective_value(&mut self, ekk: &mut HEkk, dual_col: &mut HVector, dual_row: &mut HVector) -> f64 {
+        let lp = &ekk.lp_;
         let sense: f64 = if lp.sense_ == ObjSense::kMinimize { 1.0 } else { -1.0 };
         dual_col.setup(lp.num_row_);
         dual_col.clear();
@@ -2306,10 +2216,11 @@ impl HEkkDual {
             lp.a_matrix_.price_by_column(quad_precision, dual_row, dual_col, kDebugReportOff);
         }
         ekk.compute_simplex_dual_infeasible();
+        let lp = &ekk.lp_;
         let info = &ekk.info_;
         if info.num_dual_infeasibilities > 0 {
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kInfo,
                 &format!(
                     "When computing exact dual objective, the unperturbed costs yield num / max / sum dual infeasibilities = {} / {} / {}\n",
@@ -2327,9 +2238,9 @@ impl HEkkDual {
                 continue;
             }
             let exact_dual = sense * lp.col_cost_[i_col] - dual_row.array[i_col];
-            let active_value = if exact_dual > options.small_matrix_value {
+            let active_value = if exact_dual > ekk.options().small_matrix_value {
                 lp.col_lower_[i_col]
-            } else if exact_dual < -options.small_matrix_value {
+            } else if exact_dual < -ekk.options().small_matrix_value {
                 lp.col_upper_[i_col]
             } else {
                 info.workValue_[i_col]
@@ -2342,7 +2253,7 @@ impl HEkkDual {
             norm_delta_dual += residual;
             if residual > 1e10 {
                 highs_log_dev(
-                    &options.log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     &format!(
                         "Col {:>4}: ExactDual = {:>11}; WorkDual = {:>11}; Residual = {:>11}\n",
@@ -2362,9 +2273,9 @@ impl HEkkDual {
             }
             let i_row = (i_var - lp.num_col_) as usize;
             let exact_dual = dual_col.array[i_row];
-            let active_value = if exact_dual > options.small_matrix_value {
+            let active_value = if exact_dual > ekk.options().small_matrix_value {
                 lp.row_lower_[i_row]
-            } else if exact_dual < -options.small_matrix_value {
+            } else if exact_dual < -ekk.options().small_matrix_value {
                 lp.row_upper_[i_row]
             } else {
                 -info.workValue_[iv]
@@ -2377,7 +2288,7 @@ impl HEkkDual {
             norm_delta_dual += residual;
             if residual > 1e10 {
                 highs_log_dev(
-                    &options.log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     &format!(
                         "Row {:>4}: ExactDual = {:>11}; WorkDual = {:>11}; Residual = {:>11}\n",
@@ -2393,7 +2304,7 @@ impl HEkkDual {
         let relative_delta = norm_delta_dual / f64_max(norm_dual, 1.0);
         if relative_delta > 1e-3 {
             highs_log_dev(
-                &options.log_options,
+                &ekk.options().log_options,
                 HighsLogType::kWarning,
                 &format!(
                     "||exact dual vector|| = {}; ||delta dual vector|| = {}: ratio = {}\n",
@@ -2406,8 +2317,8 @@ impl HEkkDual {
         f64::from(dual_objective)
     }
 
-    pub fn debug_dual_simplex(&mut self, message: &str, initialise: bool) -> HighsDebugStatus {
-        let return_status = self.ekk().debug_simplex(message, self.algorithm, self.solve_phase, initialise);
+    pub fn debug_dual_simplex(&mut self, ekk: &mut HEkk, message: &str, initialise: bool) -> HighsDebugStatus {
+        let return_status = ekk.debug_simplex(message, self.algorithm, self.solve_phase, initialise);
         if return_status == HighsDebugStatus::kLogicalError {
             return return_status;
         }
@@ -2417,24 +2328,23 @@ impl HEkkDual {
         HighsDebugStatus::kOk
     }
 
-    pub fn is_bad_basis_change(&mut self) -> bool {
-        self.ekk()
+    pub fn is_bad_basis_change(&mut self, ekk: &mut HEkk) -> bool {
+        ekk
             .is_bad_basis_change(SimplexAlgorithm::kDual, self.variable_in, self.row_out, self.rebuild_reason)
     }
 
-    pub fn assess_possibly_dual_unbounded(&mut self) {
+    pub fn assess_possibly_dual_unbounded(&mut self, ekk: &mut HEkk) {
         debug_assert!(self.rebuild_reason == kRebuildReasonPossiblyDualUnbounded);
         if self.solve_phase != kSolvePhase2 {
             return;
         }
-        let ekk = self.ekk();
         if !ekk.status_.has_fresh_rebuild {
             return;
         }
-        let proof_of_infeasibility = self.proof_of_primal_infeasibility();
+        let proof_of_infeasibility = self.proof_of_primal_infeasibility(ekk);
         if proof_of_infeasibility {
             self.solve_phase = kSolvePhaseExit;
-            self.save_dual_ray();
+            self.save_dual_ray(ekk);
             debug_assert!(ekk.model_status_ == HighsModelStatus::kNotset);
             ekk.model_status_ = HighsModelStatus::kInfeasible;
         } else {

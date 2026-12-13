@@ -7,7 +7,7 @@
 use crate::io::highs_io::highs_log_dev;
 use crate::lp_data::h_const::*;
 use crate::parallel::highs_parallel::TaskGroup;
-use crate::simplex::h_ekk::f64_max;
+use crate::simplex::h_ekk::{f64_max, HEkk};
 use crate::simplex::h_ekk_dual::HEkkDual;
 use crate::simplex::simplex_const::*;
 use crate::simplex::simplex_timer::*;
@@ -35,12 +35,12 @@ fn dense_update(values: &mut [f64], start: usize, update: &(impl Fn(usize, &mut 
 }
 
 impl HEkkDual {
-    pub fn iterate_multi(&mut self) {
+    pub fn iterate_multi(&mut self, ekk: &mut HEkk) {
         self.slice_PRICE = 1;
 
         // Report candidate
-        self.major_choose_row();
-        self.minor_choose_row();
+        self.major_choose_row(ekk);
+        self.minor_choose_row(ekk);
         if self.row_out == kNoRowChosen {
             self.rebuild_reason = kRebuildReasonPossiblyOptimal;
             return;
@@ -54,18 +54,18 @@ impl HEkkDual {
 
         let mut row_ep = std::mem::take(&mut self.multi_choice[c].row_ep);
         if self.slice_PRICE != 0 {
-            self.choose_column_slice(&row_ep);
+            self.choose_column_slice(ekk, &row_ep);
         } else {
-            self.choose_column(&mut row_ep);
+            self.choose_column(ekk, &mut row_ep);
         }
         self.multi_choice[c].row_ep = row_ep;
         // If we failed.
         if self.rebuild_reason != 0 {
             if self.multi_nFinish != 0 {
-                self.major_update();
+                self.major_update(ekk);
             } else {
                 highs_log_dev(
-                    &self.options().log_options,
+                    &ekk.options().log_options,
                     HighsLogType::kWarning,
                     &format!(
                         "PAMI skipping majorUpdate() due to multi_nFinish = {}; rebuild_reason = {}\n",
@@ -76,12 +76,11 @@ impl HEkkDual {
             return;
         }
 
-        self.minor_update();
-        self.major_update();
+        self.minor_update(ekk);
+        self.major_update(ekk);
     }
 
-    pub fn major_choose_row(&mut self) {
-        let ekk = self.ekk();
+    pub fn major_choose_row(&mut self, ekk: &mut HEkk) {
         // 0. Initial check to see if we need to do it again
         if ekk.info_.update_count == 0 {
             self.multi_chooseAgain = 1;
@@ -132,7 +131,7 @@ impl HEkkDual {
             }
 
             // 4. Parallel BTRAN and compute weight
-            self.major_choose_row_btran();
+            self.major_choose_row_btran(ekk);
 
             // 5. Update row densities
             for ich in 0..multi_num {
@@ -157,7 +156,7 @@ impl HEkkDual {
                     let updated_edge_weight = ekk.dual_edge_weight_[r];
                     ekk.dual_edge_weight_[r] = self.multi_choice[i].infeasEdWt;
                     self.computed_edge_weight = ekk.dual_edge_weight_[r];
-                    if !self.accept_dual_steepest_edge_weight(updated_edge_weight) {
+                    if !self.accept_dual_steepest_edge_weight(ekk, updated_edge_weight) {
                         self.multi_choice[i].row_out = kNoRowChosen;
                         count_wrong_ed_wt += 1;
                     }
@@ -197,18 +196,16 @@ impl HEkkDual {
         self.multi_nFinish = 0;
     }
 
-    pub fn major_choose_row_btran(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(BtranClock);
+    pub fn major_choose_row_btran(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(BtranClock);
 
-        let nla = ekk.nla();
+        let nla = ekk.simplex_nla_.solve(&ekk.lp_, &ekk.basis_.basicIndex_);
         let density = ekk.info_.row_ep_density;
         let steepest = self.edge_weight_mode == EdgeWeightMode::kSteepestEdge;
         TaskGroup::scope(|group| {
             for ch in self.multi_choice.iter_mut().rev().filter(|ch| ch.row_out >= 0) {
-                if analysis.analyse_simplex_summary_data {
-                    analysis.operation_record_before_count(kSimplexNlaBtranEp, 1, density);
+                if ekk.analysis_.analyse_simplex_summary_data {
+                    ekk.analysis_.operation_record_before_count(kSimplexNlaBtranEp, 1, density);
                 }
                 let i_row = ch.row_out;
                 let updated = ekk.dual_edge_weight_[i_row as usize];
@@ -225,16 +222,16 @@ impl HEkkDual {
             }
         });
 
-        if analysis.analyse_simplex_summary_data {
+        if ekk.analysis_.analyse_simplex_summary_data {
             for ch in self.multi_choice.iter().filter(|ch| ch.row_out >= 0) {
-                analysis.operation_record_after_count(kSimplexNlaBtranEp, ch.row_ep.count);
+                ekk.analysis_.operation_record_after_count(kSimplexNlaBtranEp, ch.row_ep.count);
             }
         }
 
-        analysis.simplex_timer_stop(BtranClock);
+        ekk.analysis_.simplex_timer_stop(BtranClock);
     }
 
-    pub fn minor_choose_row(&mut self) {
+    pub fn minor_choose_row(&mut self, ekk: &mut HEkk) {
         // 1. Find which to go out
         self.multi_iChoice = -1;
         let mut best_merit = 0.0;
@@ -256,7 +253,6 @@ impl HEkkDual {
         self.row_out = kNoRowChosen;
         if self.multi_iChoice != -1 {
             let ic = self.multi_iChoice as usize;
-            let ekk = self.ekk();
             // Assign useful variables
             self.row_out = self.multi_choice[ic].row_out;
             self.variable_out = ekk.basis_.basicIndex_[self.row_out as usize];
@@ -279,8 +275,7 @@ impl HEkkDual {
         }
     }
 
-    pub fn minor_update(&mut self) {
-        let ekk = self.ekk();
+    pub fn minor_update(&mut self, ekk: &mut HEkk) {
         // Minor update - store roll back data
         let nf = self.multi_nFinish as usize;
         let finish = &mut self.multi_finish[nf];
@@ -292,16 +287,16 @@ impl HEkkDual {
         }
 
         // Minor update - key parts
-        self.minor_update_dual();
-        self.minor_update_primal();
-        self.minor_update_pivots();
-        self.minor_update_rows();
+        self.minor_update_dual(ekk);
+        self.minor_update_primal(ekk);
+        self.minor_update_pivots(ekk);
+        self.minor_update_rows(ekk);
         if self.minor_new_devex_framework {
             self.minor_initialise_devex_framework();
         }
         self.multi_nFinish += 1;
         // Analyse the iteration: possibly report; possibly switch strategy
-        self.iteration_analysis_minor();
+        self.iteration_analysis_minor(ekk);
 
         // Minor update - check for the next iteration
         let mut count_remain: HighsInt = 0;
@@ -319,14 +314,13 @@ impl HEkkDual {
         }
     }
 
-    pub fn minor_update_dual(&mut self) {
-        let ekk = self.ekk();
+    pub fn minor_update_dual(&mut self, ekk: &mut HEkk) {
         let vi = self.variable_in as usize;
         let vo = self.variable_out as usize;
         // 1. Update the dual solution
         if self.theta_dual == 0.0 {
             let amount = -ekk.info_.workDual_[vi];
-            self.shift_cost(self.variable_in, amount);
+            self.shift_cost(ekk, self.variable_in, amount);
         } else {
             self.dualRow.update_dual(ekk, self.theta_dual);
             if self.slice_PRICE != 0 {
@@ -337,7 +331,7 @@ impl HEkkDual {
         }
         ekk.info_.workDual_[vi] = 0.0;
         ekk.info_.workDual_[vo] = -self.theta_dual;
-        self.shift_back(self.variable_out);
+        self.shift_back(ekk, self.variable_out);
 
         // 2. Apply global bound flip
         let c = self.multi_finish[self.multi_nFinish as usize].choice;
@@ -355,8 +349,7 @@ impl HEkkDual {
         }
     }
 
-    pub fn minor_update_primal(&mut self) {
-        let ekk = self.ekk();
+    pub fn minor_update_primal(&mut self, ekk: &mut HEkk) {
         let ic = self.multi_iChoice as usize;
         let nf = self.multi_nFinish as usize;
         let value_out = self.multi_choice[ic].baseValue;
@@ -417,8 +410,7 @@ impl HEkkDual {
         }
     }
 
-    pub fn minor_update_pivots(&mut self) {
-        let ekk = self.ekk();
+    pub fn minor_update_pivots(&mut self, ekk: &mut HEkk) {
         let nf = self.multi_nFinish as usize;
         ekk.update_pivots(self.variable_in, self.row_out, self.move_out);
         if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
@@ -437,10 +429,8 @@ impl HEkkDual {
         ekk.iteration_count_ += 1;
     }
 
-    pub fn minor_update_rows(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(UpdateRowClock);
+    pub fn minor_update_rows(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(UpdateRowClock);
         let a_matrix = &ekk.lp_.a_matrix_;
         let c_row = self.multi_finish[self.multi_nFinish as usize].choice;
         let (before, rest) = self.multi_choice.split_at_mut(c_row);
@@ -470,7 +460,7 @@ impl HEkkDual {
                 }
             }
         });
-        analysis.simplex_timer_stop(UpdateRowClock);
+        ekk.analysis_.simplex_timer_stop(UpdateRowClock);
     }
 
     pub fn minor_initialise_devex_framework(&mut self) {
@@ -481,7 +471,7 @@ impl HEkkDual {
         self.minor_new_devex_framework = false;
     }
 
-    pub fn major_update(&mut self) {
+    pub fn major_update(&mut self, ekk: &mut HEkk) {
         // 0. See if it's ready to perform a major update
         if self.rebuild_reason != 0 {
             self.multi_chooseAgain = 1;
@@ -489,12 +479,11 @@ impl HEkkDual {
         if self.multi_chooseAgain == 0 {
             return;
         }
-        let ekk = self.ekk();
 
         // Major update - FTRANs
-        self.major_update_ftran_prepare();
-        self.major_update_ftran_parallel();
-        self.major_update_ftran_final();
+        self.major_update_ftran_prepare(ekk);
+        self.major_update_ftran_parallel(ekk);
+        self.major_update_ftran_final(ekk);
 
         // Major update - check for roll back
         for i_fn in 0..self.multi_nFinish as usize {
@@ -511,22 +500,21 @@ impl HEkkDual {
                 kMultiNumericalTroubleTolerance,
             ) {
                 self.rebuild_reason = kRebuildReasonPossiblySingularBasis;
-                self.major_rollback();
+                self.major_rollback(ekk);
                 return;
             }
         }
 
         // Major update - primal and factor
-        self.major_update_primal();
-        self.major_update_factor();
+        self.major_update_primal(ekk);
+        self.major_update_factor(ekk);
         if self.new_devex_framework {
-            self.initialise_devex_framework();
+            self.initialise_devex_framework(ekk);
         }
-        self.iteration_analysis_major();
+        self.iteration_analysis_major(ekk);
     }
 
-    pub fn major_update_ftran_prepare(&mut self) {
-        let ekk = self.ekk();
+    pub fn major_update_ftran_prepare(&mut self, ekk: &mut HEkk) {
         let a_matrix = &ekk.lp_.a_matrix_;
         // Prepare FTRAN BFRT buffer
         self.col_BFRT.clear();
@@ -569,10 +557,8 @@ impl HEkkDual {
         }
     }
 
-    pub fn major_update_ftran_parallel(&mut self) {
-        let ekk = self.ekk();
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(FtranMixParClock);
+    pub fn major_update_ftran_parallel(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(FtranMixParClock);
         let nf = self.multi_nFinish as usize;
         let steepest = self.edge_weight_mode == EdgeWeightMode::kSteepestEdge;
 
@@ -586,8 +572,8 @@ impl HEkkDual {
             .collect();
         let mut multi_vector = Vec::with_capacity(2 * nf + 1);
         // BFRT first
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_before_count(kSimplexNlaFtranBfrt, self.col_BFRT.count, ekk.info_.col_aq_density);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_before_count(kSimplexNlaFtranBfrt, self.col_BFRT.count, ekk.info_.col_aq_density);
         }
         multi_vector.push((&mut self.col_BFRT, ekk.info_.col_aq_density));
         if steepest {
@@ -595,8 +581,8 @@ impl HEkkDual {
             for i_fn in 0..nf {
                 let c = self.multi_finish[i_fn].choice;
                 let row = choices[c].0.take().unwrap();
-                if analysis.analyse_simplex_summary_data {
-                    analysis.operation_record_before_count(kSimplexNlaFtranDse, row.count, ekk.info_.row_DSE_density);
+                if ekk.analysis_.analyse_simplex_summary_data {
+                    ekk.analysis_.operation_record_before_count(kSimplexNlaFtranDse, row.count, ekk.info_.row_DSE_density);
                 }
                 multi_vector.push((row, ekk.info_.row_DSE_density));
             }
@@ -605,8 +591,8 @@ impl HEkkDual {
         for i_fn in 0..nf {
             let c = self.multi_finish[i_fn].choice;
             let col = choices[c].1.take().unwrap();
-            if analysis.analyse_simplex_summary_data {
-                analysis.operation_record_before_count(kSimplexNlaFtran, col.count, ekk.info_.col_aq_density);
+            if ekk.analysis_.analyse_simplex_summary_data {
+                ekk.analysis_.operation_record_before_count(kSimplexNlaFtran, col.count, ekk.info_.col_aq_density);
             }
             multi_vector.push((col, ekk.info_.col_aq_density));
         }
@@ -627,8 +613,8 @@ impl HEkkDual {
         }
 
         // Update rates
-        if analysis.analyse_simplex_summary_data {
-            analysis.operation_record_after_count(kSimplexNlaFtranBfrt, self.col_BFRT.count);
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.operation_record_after_count(kSimplexNlaFtranBfrt, self.col_BFRT.count);
         }
         for i_fn in 0..nf {
             let ch = &self.multi_choice[self.multi_finish[i_fn].choice];
@@ -636,25 +622,24 @@ impl HEkkDual {
             let mut d = ekk.info_.col_aq_density;
             ekk.update_operation_result_density(local_col_aq_density, &mut d);
             ekk.info_.col_aq_density = d;
-            if analysis.analyse_simplex_summary_data {
-                analysis.operation_record_after_count(kSimplexNlaFtran, ch.col_aq.count);
+            if ekk.analysis_.analyse_simplex_summary_data {
+                ekk.analysis_.operation_record_after_count(kSimplexNlaFtran, ch.col_aq.count);
             }
             if steepest {
                 let local_row_dse_density = ch.row_ep.count as f64 / self.solver_num_row as f64;
                 let mut d = ekk.info_.row_DSE_density;
                 ekk.update_operation_result_density(local_row_dse_density, &mut d);
                 ekk.info_.row_DSE_density = d;
-                if analysis.analyse_simplex_summary_data {
-                    analysis.operation_record_after_count(kSimplexNlaFtranDse, ch.row_ep.count);
+                if ekk.analysis_.analyse_simplex_summary_data {
+                    ekk.analysis_.operation_record_after_count(kSimplexNlaFtranDse, ch.row_ep.count);
                 }
             }
         }
-        analysis.simplex_timer_stop(FtranMixParClock);
+        ekk.analysis_.simplex_timer_stop(FtranMixParClock);
     }
 
-    pub fn major_update_ftran_final(&mut self) {
-        let analysis = self.analysis();
-        analysis.simplex_timer_start(FtranMixFinalClock);
+    pub fn major_update_ftran_final(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.simplex_timer_start(FtranMixFinalClock);
         let nf = self.multi_nFinish as usize;
         let solver_num_row = self.solver_num_row;
         let update_ftran_in_dense = self.dualRHS.workCount < 0;
@@ -709,11 +694,10 @@ impl HEkkDual {
                 }
             }
         }
-        analysis.simplex_timer_stop(FtranMixFinalClock);
+        ekk.analysis_.simplex_timer_stop(FtranMixFinalClock);
     }
 
-    pub fn major_update_primal(&mut self) {
-        let ekk = self.ekk();
+    pub fn major_update_primal(&mut self, ekk: &mut HEkk) {
         let nf = self.multi_nFinish as usize;
         let solver_num_row = self.solver_num_row;
         let update_primal_in_dense = self.dualRHS.workCount < 0;
@@ -849,11 +833,10 @@ impl HEkkDual {
                 }
             }
         }
-        self.check_non_unit_weight_error("999");
+        self.check_non_unit_weight_error(ekk, "999");
     }
 
-    pub fn major_update_factor(&mut self) {
-        let ekk = self.ekk();
+    pub fn major_update_factor(&mut self, ekk: &mut HEkk) {
         // 9. Update the factor by CFT
         let nf = self.multi_nFinish as usize;
         if nf > 0 {
@@ -876,8 +859,7 @@ impl HEkkDual {
         }
     }
 
-    pub fn major_rollback(&mut self) {
-        let ekk = self.ekk();
+    pub fn major_rollback(&mut self, ekk: &mut HEkk) {
         for i_fn in (0..self.multi_nFinish as usize).rev() {
             let finish = &self.multi_finish[i_fn];
             let vi = finish.variable_in as usize;
@@ -907,10 +889,10 @@ impl HEkkDual {
         }
     }
 
-    pub fn check_non_unit_weight_error(&self, message: &str) -> bool {
+    pub fn check_non_unit_weight_error(&self, ekk: &mut HEkk, message: &str) -> bool {
         let mut error_found = false;
         if self.edge_weight_mode == EdgeWeightMode::kDantzig {
-            let edge_weight = &self.ekk().dual_edge_weight_;
+            let edge_weight = &ekk.dual_edge_weight_;
             let mut unit_wt_error = 0.0;
             for i_row in 0..self.solver_num_row as usize {
                 unit_wt_error += (edge_weight[i_row] - 1.0).abs();
@@ -927,50 +909,46 @@ impl HEkkDual {
         error_found
     }
 
-    pub fn iteration_analysis_minor_data(&mut self) {
-        let analysis = self.analysis();
-        analysis.multi_iteration_count = self.multi_iteration;
-        analysis.multi_chosen = self.multi_chosen;
-        analysis.multi_finished = self.multi_nFinish;
+    pub fn iteration_analysis_minor_data(&mut self, ekk: &mut HEkk) {
+        ekk.analysis_.multi_iteration_count = self.multi_iteration;
+        ekk.analysis_.multi_chosen = self.multi_chosen;
+        ekk.analysis_.multi_finished = self.multi_nFinish;
     }
 
-    pub fn iteration_analysis_minor(&mut self) {
+    pub fn iteration_analysis_minor(&mut self, ekk: &mut HEkk) {
         // Possibly report on the iteration. PAMI uses alpha_row but serial
         // solver uses alpha
         self.alpha_col = self.alpha_row;
-        self.iteration_analysis_data();
-        self.iteration_analysis_minor_data();
-        let analysis = self.analysis();
-        analysis.iteration_report();
-        if analysis.analyse_simplex_summary_data {
-            analysis.iteration_record();
+        self.iteration_analysis_data(ekk);
+        self.iteration_analysis_minor_data(ekk);
+        ekk.analysis_.iteration_report();
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.iteration_record();
         }
     }
 
-    pub fn iteration_analysis_major_data(&mut self) {
-        let info = &self.ekk().info_;
-        let analysis = self.analysis();
-        analysis.numerical_trouble = self.numericalTrouble;
-        analysis.min_concurrency = info.min_concurrency;
-        analysis.num_concurrency = info.num_concurrency;
-        analysis.max_concurrency = info.max_concurrency;
+    pub fn iteration_analysis_major_data(&mut self, ekk: &mut HEkk) {
+        let info = &ekk.info_;
+        ekk.analysis_.numerical_trouble = self.numericalTrouble;
+        ekk.analysis_.min_concurrency = info.min_concurrency;
+        ekk.analysis_.num_concurrency = info.num_concurrency;
+        ekk.analysis_.max_concurrency = info.max_concurrency;
     }
 
-    pub fn iteration_analysis_major(&mut self) {
-        self.iteration_analysis_major_data();
+    pub fn iteration_analysis_major(&mut self, ekk: &mut HEkk) {
+        self.iteration_analysis_major_data(ekk);
         // Possibly switch from DSE to Devex
         if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
-            let switch_to_devex = self.ekk().switch_to_devex();
+            let switch_to_devex = ekk.switch_to_devex();
             if switch_to_devex {
                 self.edge_weight_mode = EdgeWeightMode::kDevex;
                 // Set up the Devex framework
-                self.initialise_devex_framework();
+                self.initialise_devex_framework(ekk);
             }
         }
-        let analysis = self.analysis();
-        if analysis.analyse_simplex_summary_data {
-            analysis.iteration_record();
-            analysis.iteration_record_major();
+        if ekk.analysis_.analyse_simplex_summary_data {
+            ekk.analysis_.iteration_record();
+            ekk.analysis_.iteration_record_major();
         }
     }
 }

@@ -106,15 +106,13 @@ impl SimplexTimer {
             BtranFullClock, PriceFullClock, DevexWtClock, DevexUpdateWeightClock, DseUpdateWeightClock, UpdatePrimalClock,
             UpdateDualClock, UpdatePivotsClock, UpdateFactorClock, UpdateMatrixClock,
         ].map(|i| clocks.clock_[i as usize]);
-        // SAFETY: Highs owns the timer for the lifetime of these clocks.
-        let timer = unsafe { &*clocks.timer_pointer_ };
+        let timer = clocks.timer.borrow();
         let total = timer.clock_time[clocks.clock_[SimplexTotalClock as usize] as usize];
         timer.report_on_tolerance("SimplexInner", &list, total, if tolerance >= 0.0 { tolerance } else { 1e-8 })
     }
 
     pub fn initialise_simplex_clocks(&self, simplex_timer_clock: &mut HighsTimerClock) {
-        // SAFETY: timer_pointer_ points at the solver's HighsTimer, which outlives its clocks.
-        let timer_pointer = unsafe { &mut *simplex_timer_clock.timer_pointer_ };
+        let timer_pointer = simplex_timer_clock.timer.get_mut();
         let clock = &mut simplex_timer_clock.clock_;
         clock.resize(SimplexNumClock as usize, 0);
         clock[SimplexTotalClock as usize] = timer_pointer.clock_def("Simplex total");

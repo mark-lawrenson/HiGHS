@@ -5,6 +5,7 @@
 //! (`use_hyper_chuzc` is always set false in rebuild).
 use crate::io::highs_io::{c_format_g, highs_log_dev, HighsLogOptions};
 use crate::lp_data::h_const::*;
+use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
 use crate::simplex::h_ekk::{f64_max, f64_min, HEkk};
 use crate::simplex::h_ekk_dual::HEkkDual;
@@ -152,7 +153,7 @@ impl HEkkPrimal {
         primal
     }
 
-    pub fn solve(&mut self, ekk: &mut HEkk, pass_force_phase2: bool) -> HighsStatus {
+    pub fn solve(&mut self, ekk: &mut HEkk, callback: &mut HighsCallback, pass_force_phase2: bool) -> HighsStatus {
         // Initialise control data for a particular solve
         self.initialise_solve(ekk);
         // Assumes that the LP has a positive number of rows
@@ -220,7 +221,7 @@ impl HEkkPrimal {
 
         // Check whether the time/iteration limit has been reached. First
         // point at which a non-error return can occur
-        if ekk.bailout() {
+        if ekk.bailout(callback) {
             return ekk.return_from_solve(HighsStatus::kWarning);
         }
 
@@ -280,7 +281,7 @@ impl HEkkPrimal {
             debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
             if self.solve_phase == kSolvePhase1 {
                 // Phase 1
-                self.solve_phase1(ekk);
+                self.solve_phase1(ekk, callback);
                 debug_assert!(
                     self.solve_phase == kSolvePhase1
                         || self.solve_phase == kSolvePhase2
@@ -292,7 +293,7 @@ impl HEkkPrimal {
                 ekk.info_.primal_phase1_iteration_count += ekk.iteration_count_ - it0;
             } else if self.solve_phase == kSolvePhase2 {
                 // Phase 2
-                self.solve_phase2(ekk);
+                self.solve_phase2(ekk, callback);
                 debug_assert!(
                     self.solve_phase == kSolvePhaseOptimal
                         || self.solve_phase == kSolvePhase1
@@ -392,7 +393,7 @@ impl HEkkPrimal {
             ekk.info_.simplex_strategy = kSimplexStrategyDualPlain;
             let call_status = {
                 let mut dual_solver = HEkkDual::new(ekk);
-                dual_solver.solve(true)
+                dual_solver.solve(ekk, callback, true)
             };
             // Restore any bound perturbation
             ekk.info_.dual_simplex_cost_perturbation_multiplier = save_dual_simplex_cost_perturbation_multiplier;
@@ -519,13 +520,13 @@ impl HEkkPrimal {
         }
     }
 
-    fn solve_phase1(&mut self, ekk: &mut HEkk) {
+    fn solve_phase1(&mut self, ekk: &mut HEkk, callback: &mut HighsCallback) {
         // When starting a new phase the (updated) primal objective function
         // value isn't known
         ekk.status_.has_primal_objective_value = false;
         ekk.status_.has_dual_objective_value = false;
         // Possibly bail out immediately if iteration limit is current value
-        if ekk.bailout() {
+        if ekk.bailout(callback) {
             return;
         }
         highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "primal-phase1-start\n");
@@ -548,7 +549,7 @@ impl HEkkPrimal {
             if self.solve_phase == kSolvePhaseUnknown {
                 return;
             }
-            if ekk.bailout() {
+            if ekk.bailout(callback) {
                 return;
             }
             debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
@@ -560,7 +561,7 @@ impl HEkkPrimal {
 
             loop {
                 self.iterate(ekk);
-                if ekk.bailout() {
+                if ekk.bailout(callback) {
                     return;
                 }
                 if self.solve_phase == kSolvePhaseError {
@@ -620,13 +621,13 @@ impl HEkkPrimal {
         }
     }
 
-    fn solve_phase2(&mut self, ekk: &mut HEkk) {
+    fn solve_phase2(&mut self, ekk: &mut HEkk, callback: &mut HighsCallback) {
         // When starting a new phase the (updated) primal objective function
         // value isn't known
         ekk.status_.has_primal_objective_value = false;
         ekk.status_.has_dual_objective_value = false;
         // Possibly bail out immediately if iteration limit is current value
-        if ekk.bailout() {
+        if ekk.bailout(callback) {
             return;
         }
         highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "primal-phase2-start\n");
@@ -648,7 +649,7 @@ impl HEkkPrimal {
             if self.solve_phase == kSolvePhaseUnknown {
                 return;
             }
-            if ekk.bailout() {
+            if ekk.bailout(callback) {
                 return;
             }
             debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
@@ -660,7 +661,7 @@ impl HEkkPrimal {
 
             loop {
                 self.iterate(ekk);
-                if ekk.bailout() {
+                if ekk.bailout(callback) {
                     return;
                 }
                 if self.solve_phase == kSolvePhaseError {

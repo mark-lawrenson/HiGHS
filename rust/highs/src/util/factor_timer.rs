@@ -51,9 +51,7 @@ impl FactorTimer {
     /// `initialiseFactorClocks`. Signature added by simplex
     /// (HighsSimplexAnalysis::setupFactorTime); factor ports the body.
     pub fn initialise_factor_clocks(&self, factor_timer_clock: &mut HighsTimerClock) {
-        // SAFETY: timer_pointer_ points at the timer of the solver that owns
-        // factor_timer_clock
-        let timer_pointer = unsafe { &mut *factor_timer_clock.timer_pointer_ };
+        let timer_pointer = factor_timer_clock.timer.get_mut();
         let clock = &mut factor_timer_clock.clock_;
         clock.resize(FactorNumClock as usize, 0);
         let names: [(HighsInt, &str); FactorNumClock as usize] = [
@@ -107,23 +105,20 @@ impl FactorTimer {
 
     pub fn start(&self, factor_clock: HighsInt, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
         if let Some(c) = factor_timer_clock_pointer {
-            // SAFETY: timer_pointer_ points at the timer of the solver that owns c
-            unsafe { (*c.timer_pointer_).start(c.clock_[factor_clock as usize]) };
+            c.timer.borrow_mut().start(c.clock_[factor_clock as usize]);
         }
     }
 
     pub fn stop(&self, factor_clock: HighsInt, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
         if let Some(c) = factor_timer_clock_pointer {
-            // SAFETY: as in start
-            unsafe { (*c.timer_pointer_).stop(c.clock_[factor_clock as usize]) };
+            c.timer.borrow_mut().stop(c.clock_[factor_clock as usize]);
         }
     }
 
     pub fn read(&self, factor_clock: HighsInt, factor_timer_clock_pointer: Option<&HighsTimerClock>) -> f64 {
         let mut argument = 0.0;
         if let Some(c) = factor_timer_clock_pointer {
-            // SAFETY: as in start
-            argument = unsafe { (*c.timer_pointer_).read(c.clock_[factor_clock as usize]) };
+            argument = c.timer.borrow().read(c.clock_[factor_clock as usize]);
         }
         argument
     }
