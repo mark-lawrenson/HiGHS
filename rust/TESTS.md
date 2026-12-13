@@ -1,21 +1,23 @@
 # Coverage of the fork's `check/` suite
 
-At Rust `11185ffd8`, the two Linux `check` configurations together register
-**556 distinct Rust tests covering 554 of 556 Catch2 cases** at `PORT_BASE`
-`d8141faf0`. Both include two Rust-only checks:
-`test_highs_parallel::one_thread_runs_tasks_serially_newest_first` and
-`test_mip_solver::integer_knapsack_after_root_cuts`. No test is `#[ignore]`d.
-A failing test still counts as present.
+At Rust `16899a710`, the two Linux release configurations together passed
+**564 distinct `check` tests**. They cover **554 of 556 Catch2 cases** at
+`PORT_BASE` `d8141faf0`, plus two cases from later `master` and eight Rust-only
+checks. The 193 original CLI cases also passed and count separately.
 
 | Rust run | Registered | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: | ---: |
-| Default | 555 | 540 | 15 | 0 |
-| `--features hipo` | 556 | 541 | 15 | 0 |
+| Default | 563 | 563 | 0 | 0 |
+| `--features hipo` | 564 | 564 | 0 | 0 |
 
-The same 15 tests failed in both runs. The only additional registration,
-`test_presolve::hipo_ipx_pdlp_no_crossover`, passed. A different solver branch
+The only additional registration with `--features hipo` is the pinned case
+`test_presolve::hipo_ipx_pdlp_no_crossover`. A different solver branch
 within a shared test does not add a case. The 11 dedicated HiPO tests and the LP
 and MIP solver option checks use built-in HiPO in both configurations.
+
+The default workspace run passed 597 tests: 563 in `check` and 34 library
+tests, including the MIP pool teardown regression. Neither `check` run ignored
+any tests.
 
 | C++ configuration | Cases | In Rust `check` | Absent |
 | --- | ---: | ---: | ---: |
@@ -33,12 +35,21 @@ Match within each file, ignoring punctuation and case. `2913` and `3015` become
 two under `#if 0` and two pairs of alternative definitions. Preprocess before
 counting. This is a case inventory, not proof that every assertion is equivalent.
 
-## Two cases on `master` are beyond the pin
+## Ten tests in both runs are beyond the pin
 
-`master` at `e6a8d86c3` adds `TestCheckSolution.cpp` `raw-tiny-primal` (API,
+`master` at `0592079e3` adds `TestCheckSolution.cpp` `raw-tiny-primal` (API,
 ported in `9f66034f6`) and `TestHighsGFkSolve.cpp` `GFkSolve-solvable` (MIP cuts,
-ported in `2aae0a2cb`). Both landed after the Rust runs above. Neither counts
-toward the 556 cases at `d8141faf0`.
+ported in `2aae0a2cb`). Both passed in each Rust run. Neither counts toward
+the 556 cases at `d8141faf0`.
+
+The other eight are Rust-only checks:
+
+| Module | Tests |
+| --- | --- |
+| `test_highs_parallel` | `one_thread_runs_tasks_serially_newest_first` |
+| `test_mip_solver` | `integer_knapsack_after_root_cuts`, `expired_cut_has_no_coefficients_until_reused`, `centring_after_basis_switch`, `propagate_both_row_sides_and_cuts_in_batches` |
+| `test_presolve` | `dependent_equations_include_the_right_hand_side` |
+| `test_presolve_rules` | `restart_returns_cuts_to_pool_with_presolve_off`, `scale_integer_equation_before_root_lp` |
 
 ## Only two C++ cases have no Rust test
 
@@ -86,7 +97,7 @@ These are included in the 554 matched cases. Do not subtract them again.
 `check/CMakeLists.txt` also drives the C++ CLI. On Linux x86-64 with `FAST_BUILD`,
 all tests and exact iterations enabled, it defines 193 instance runs: 20 LPs and
 10 MIPs at five settings each, 10 MIPs at three solver-selection strategies and
-13 PDLP runs without presolve. All 193 passed at `11185ffd8`. These runs are
+13 PDLP runs without presolve. All 193 passed at `16899a710`. These runs are
 separate from the Rust `check` registrations.
 
 Run `tools/cli.sh` from `rust/` to exercise these same registrations against
