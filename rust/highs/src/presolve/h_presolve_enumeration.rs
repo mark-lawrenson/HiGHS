@@ -25,17 +25,12 @@ impl HPresolve<'_> {
     pub(super) fn enumerate_solutions(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let mut first = false;
         checked!(self.prepare_probing(stack, &mut first));
-        // SAFETY: preparation has rebuilt the domain; enumeration does not
-        // modify the row matrix or replace the domain until finalisation.
         let solver = self.input.solver();
-        let data = unsafe { &mut *solver.mipdata_ };
-        let state = data.implications.state(data.upper_limit, data.parallel_lock_active());
-        let domain = &mut data.domains[0];
-        let table = &mut data.cliquetable;
-        let binary_row = |row: HighsInt, dom: &HighsDomain| {
-            let r = row as usize;
+        let data = solver.mipdata();
+        let domain = data.get_domain();
+        let binary_row = |cols: &[HighsInt], dom: &HighsDomain| {
             let mut vars = Vec::with_capacity(MAX_SIZE);
-            for &col in &data.ar_index_[data.ar_start_[r] as usize..data.ar_start_[r + 1] as usize] {
+            for &col in cols {
                 if dom.is_fixed(col) {
                     continue;
                 }
@@ -53,7 +48,8 @@ impl HPresolve<'_> {
             if domain.is_redundant_row(row) {
                 continue;
             }
-            let Some(vars) = binary_row(row, domain) else {
+            let (cols, _) = data.get_row(row);
+            let Some(vars) = binary_row(cols, domain) else {
                 continue;
             };
             let (mut a, mut b) = (0, 0);
@@ -108,6 +104,9 @@ impl HPresolve<'_> {
         rows.retain(|r| r.key.3 >= 0);
         rows.truncate(MAX_ROWS);
 
+        let (table, mut data) = self.input.solver_mut().mipdata_mut().clique_extraction();
+        let state = data.implications.state(data.updates.upper_limit, data.updates.parallel);
+        let domain = data.domain;
         let mut lower = domain.col_lower_.clone();
         let mut upper = domain.col_upper_.clone();
         let mut worst = vec![(kHighsInf, -kHighsInf); lower.len()];
@@ -120,7 +119,9 @@ impl HPresolve<'_> {
             if domain.is_redundant_row(row) {
                 continue;
             }
-            let Some(vars) = binary_row(row, domain) else {
+            let r = row as usize;
+            let cols = &data.ar_index_[data.ar_start_[r] as usize..data.ar_start_[r + 1] as usize];
+            let Some(vars) = binary_row(cols, domain) else {
                 continue;
             };
             let (mut min_active, mut max_active) = (vars.len(), 0);
@@ -165,7 +166,7 @@ impl HPresolve<'_> {
                 }
                 while let Some(&(pos, len)) = branches.last() {
                     let chg = domain.get_domain_change_stack()[pos];
-                    domain.backtrack(data.upper_limit);
+                    domain.backtrack(data.updates.upper_limit);
                     domain.clear_changed_cols_from(len);
                     if chg.boundtype == kUpper {
                         domain.change_bound_col(state.with_cliques(table), kLower, chg.column, 1., Reason::branching());
@@ -188,7 +189,7 @@ impl HPresolve<'_> {
                     .iter()
                     .map(|&j| CliqueVar::new(j, (max_active == 1) as HighsInt))
                     .collect::<Vec<_>>();
-                table.add_clique(solver, &mut clique, min_active == max_active, kHighsIInf);
+                table.add_clique(&mut data.updates, state, domain, &mut clique, min_active == max_active, kHighsIInf);
                 if domain.infeasible() {
                     return Result::kPrimalInfeasible;
                 }
@@ -217,7 +218,7 @@ impl HPresolve<'_> {
                         continue;
                     }
                     let mut clique = [CliqueVar::new(col, 0), CliqueVar::new(vars[j], same as HighsInt)];
-                    table.add_clique(solver, &mut clique, true, kHighsIInf);
+                    table.add_clique(&mut data.updates, state, domain, &mut clique, true, kHighsIInf);
                     if domain.infeasible() {
                         return Result::kPrimalInfeasible;
                     }

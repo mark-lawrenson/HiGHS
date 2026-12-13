@@ -4,6 +4,8 @@
 //! allocator; the allocator only manages memory, so here a node set is a
 //! `BTreeSet` with the same order. An `OpenNode`'s `domchglinks` (iterators
 //! into those sets) are the keys of its entries, which are unique.
+#![forbid(unsafe_code)]
+
 use crate::lp_data::h_const::{kHighsIInf, kHighsInf};
 use crate::mip::highs_domain::{HighsDomain, Propagation};
 use crate::mip::highs_domain_change::HighsDomainChange;
@@ -200,20 +202,18 @@ impl HighsNodeQueue {
     }
 
     pub fn perform_bounding(&mut self, upper_limit: f64) -> f64 {
-        let q: *mut HighsNodeQueue = self;
-        let lower_tree = NodeLowerRbTree { q };
-        if lower_tree.empty() {
+        let mut max_lb_node = NodeLowerRbTree { q: self }.last();
+        if max_lb_node == -1 {
             return 0.0;
         }
 
         let mut treeweight = HighsCDouble::from(0.0);
 
-        let mut max_lb_node = lower_tree.last();
         while max_lb_node != -1 {
             if self.nodes[max_lb_node as usize].lower_bound < upper_limit {
                 break;
             }
-            let next = lower_tree.predecessor(max_lb_node);
+            let next = NodeLowerRbTree { q: self }.predecessor(max_lb_node);
             treeweight += self.prune_node(max_lb_node);
             max_lb_node = next;
         }
@@ -224,7 +224,7 @@ impl HighsNodeQueue {
                 if self.nodes[nu].lower_bound < self.optimality_limit {
                     break;
                 }
-                let next = lower_tree.predecessor(max_lb_node);
+                let next = NodeLowerRbTree { q: self }.predecessor(max_lb_node);
                 debug_assert!(self.nodes[nu].estimate != kHighsInf);
                 self.unlink_estim(max_lb_node);
                 self.unlink_lower(max_lb_node);
@@ -236,13 +236,12 @@ impl HighsNodeQueue {
         }
 
         if self.num_suboptimal != 0 {
-            let suboptimal_tree = SuboptimalNodeRbTree { q };
-            max_lb_node = suboptimal_tree.last();
+            max_lb_node = SuboptimalNodeRbTree { q: self }.last();
             while max_lb_node != -1 {
                 if self.nodes[max_lb_node as usize].lower_bound < upper_limit {
                     break;
                 }
-                let next = suboptimal_tree.predecessor(max_lb_node);
+                let next = SuboptimalNodeRbTree { q: self }.predecessor(max_lb_node);
                 self.unlink(max_lb_node);
                 max_lb_node = next;
             }
@@ -437,64 +436,51 @@ impl HighsNodeQueue {
     }
 }
 
-/// The three trees of the C++ over the queue's nodes. Each holds a pointer
-/// to the queue, as the C++ classes do, so that a tree lives while the
-/// queue changes the nodes.
+/// Each tree borrows the queue for one operation. Only node indices survive
+/// updates to the other trees.
 macro_rules! node_tree {
-    ($name:ident, $root:ident, $min:ident, $links:ident, $key:ty, |$q:ident, $n:ident| $getkey:expr) => {
-        struct $name {
-            // SAFETY: the queue outlives the tree, which is local.
-            q: *mut HighsNodeQueue,
+    ($name:ident, $root:ident, $min:ident, $links:ident, $key:ty, |$n:ident| $getkey:expr) => {
+        struct $name<'a> {
+            q: &'a mut HighsNodeQueue,
         }
-        impl $name {
-            #[allow(clippy::mut_from_ref)]
-            fn q<'a>(&self) -> &'a mut HighsNodeQueue {
-                // SAFETY: see the field.
-                unsafe { &mut *self.q }
-            }
-        }
-        impl RbTree for $name {
+        impl RbTree for $name<'_> {
             type Key = $key;
             type Link = i64;
             fn root_node(&self) -> i64 {
-                self.q().$root
+                self.q.$root
             }
             fn set_root_node(&mut self, root: i64) {
-                self.q().$root = root;
+                self.q.$root = root;
             }
             fn get_rb_tree_links(&self, node: i64) -> &RbTreeLinks<i64> {
-                &self.q().nodes[node as usize].$links
+                &self.q.nodes[node as usize].$links
             }
             fn get_rb_tree_links_mut(&mut self, node: i64) -> &mut RbTreeLinks<i64> {
-                &mut self.q().nodes[node as usize].$links
+                &mut self.q.nodes[node as usize].$links
             }
             fn get_key(&self, node: i64) -> $key {
-                let $q = self.q();
-                let $n = &$q.nodes[node as usize];
+                let $n = &self.q.nodes[node as usize];
                 $getkey
             }
             fn cached_first(&self) -> Option<i64> {
-                Some(self.q().$min)
+                Some(self.q.$min)
             }
             fn set_cached_first(&mut self, first: i64) {
-                self.q().$min = first;
+                self.q.$min = first;
             }
         }
     };
 }
 
-node_tree!(NodeLowerRbTree, lower_root, lower_min, lower_links, (f64, HighsInt, f64, i64), |q, n| {
-    let _ = q;
+node_tree!(NodeLowerRbTree, lower_root, lower_min, lower_links, (f64, HighsInt, f64, i64), |n| {
     (n.lower_bound, n.domchgstack.len() as HighsInt, n.estimate, n.self_index)
 });
-node_tree!(NodeHybridEstimRbTree, hybrid_estim_root, hybrid_estim_min, hybrid_estim_links, (f64, HighsInt, i64), |q, n| {
-    let _ = q;
+node_tree!(NodeHybridEstimRbTree, hybrid_estim_root, hybrid_estim_min, hybrid_estim_links, (f64, HighsInt, i64), |n| {
     const K_LB_WEIGHT: f64 = 0.5;
     const K_ESTIM_WEIGHT: f64 = 0.5;
     (K_LB_WEIGHT * n.lower_bound + K_ESTIM_WEIGHT * n.estimate, -(n.domchgstack.len() as HighsInt), n.self_index)
 });
-node_tree!(SuboptimalNodeRbTree, suboptimal_root, suboptimal_min, lower_links, (f64, i64), |q, n| {
-    let _ = q;
+node_tree!(SuboptimalNodeRbTree, suboptimal_root, suboptimal_min, lower_links, (f64, i64), |n| {
     (n.lower_bound, n.self_index)
 });
 

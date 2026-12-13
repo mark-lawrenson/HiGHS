@@ -1,13 +1,16 @@
 //! Port of `mip/HighsRedcostFixing.h` and `mip/HighsRedcostFixing.cpp`:
 //! reduced cost fixing using the current cutoff bound.
+#![forbid(unsafe_code)]
+
 use crate::mip::highs_conflict_pool::HighsConflictPool;
-use crate::mip::highs_domain::HighsDomain;
-use crate::mip::highs_domain::Reason;
+use crate::mip::highs_domain::{HighsDomain, Propagation, Reason};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use crate::lp_data::h_const::{kHighsIInf, kHighsInf, kHighsInvMacheps};
 use crate::util::highs_c_double::{std_frexp, HighsCDouble};
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_solver::HighsMipSolver;
+use crate::mip::highs_mip_worker::MipView;
+use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::util::highs_int::HighsInt;
 use std::cmp::Ordering;
@@ -77,19 +80,15 @@ impl HighsRedcostFixing {
         domchgs
     }
 
-    pub fn propagate_root_redcost(&mut self, mipsolver: &HighsMipSolver) {
+    pub fn propagate_root_redcost(
+        &mut self, domain: &mut HighsDomain, ctx: Propagation<'_>, integral_cols: &[HighsInt], lower_bound: f64,
+    ) {
         if self.lurking_col_lower.is_empty() {
             return;
         }
-        // SAFETY: the global domain and this object are disjoint fields of
-        // the solver data; nothing else holds a reference to the domain here.
-        let mipdata = unsafe { &mut *mipsolver.mipdata_ptr() };
-        let lower_bound = mipdata.lower_bound;
-        let upper_limit = mipdata.upper_limit;
-        let ctx = mipdata.implications.state(upper_limit, mipdata.parallel_lock_active()).with_cliques(&mipdata.cliquetable);
-        let domain = &mut mipdata.domains[0];
+        let upper_limit = ctx.state.upper_limit;
 
-        for &col in &mipdata.integral_cols {
+        for &col in integral_cols {
             let c = col as usize;
             // erase(begin(), upper_bound(lower_bound)): drop keys <= lower_bound
             self.lurking_col_lower[c].retain(|k, _| lower_bound < k.0);
@@ -121,8 +120,8 @@ impl HighsRedcostFixing {
         domain.propagate(ctx);
     }
 
-    pub fn propagate_red_cost(
-        mipsolver: &HighsMipSolver,
+    pub(super) fn propagate_red_cost(
+        mipsolver: MipView<'_>,
         localdomain: &mut HighsDomain,
         globaldom: &mut HighsDomain,
         lp: &HighsLpRelaxation,
@@ -135,11 +134,11 @@ impl HighsRedcostFixing {
         let lpobjective = lp.get_objective();
         let gap: HighsCDouble = HighsCDouble::from(upper_limit) - lpobjective;
 
-        let tolerance = max_f(10.0 * mipdata.feastol, mipdata.epsilon * gap.to_f64());
+        let tolerance = max_f(10.0 * mipdata.progress.feastol, mipdata.progress.epsilon * gap.to_f64());
 
         debug_assert!(!localdomain.infeasible());
         let mut bound_changes: Vec<HighsDomainChange> = Vec::with_capacity(mipdata.integral_cols.len());
-        for &col in &mipdata.integral_cols {
+        for &col in mipdata.integral_cols {
             let c = col as usize;
             if localdomain.col_upper_[c] == localdomain.col_lower_[c] {
                 continue;
@@ -152,7 +151,7 @@ impl HighsRedcostFixing {
             if max_increase > gap.to_f64() {
                 debug_assert!(localdomain.col_lower_[c] != -kHighsInf);
                 debug_assert!(lpredcost[c] > tolerance);
-                let newub = (gap / lpredcost[c] + localdomain.col_lower_[c] + mipdata.feastol).floor().to_f64();
+                let newub = (gap / lpredcost[c] + localdomain.col_lower_[c] + mipdata.progress.feastol).floor().to_f64();
                 if newub >= localdomain.col_upper_[c] {
                     continue;
                 }
@@ -168,7 +167,7 @@ impl HighsRedcostFixing {
             } else if max_increase < (-gap).to_f64() {
                 debug_assert!(localdomain.col_upper_[c] != kHighsInf);
                 debug_assert!(lpredcost[c] < -tolerance);
-                let newlb = (gap / lpredcost[c] + localdomain.col_upper_[c] - mipdata.feastol).ceil().to_f64();
+                let newlb = (gap / lpredcost[c] + localdomain.col_upper_[c] - mipdata.progress.feastol).ceil().to_f64();
 
                 if newlb <= localdomain.col_lower_[c] {
                     continue;
@@ -190,7 +189,7 @@ impl HighsRedcostFixing {
             let mut vals: Vec<f64> = Vec::new();
             let mut rhs: f64 = 0.0;
 
-            if bound_changes.len() <= 100 && lp.compute_dual_proof(globaldom, upper_limit, &mut inds, &mut vals, &mut rhs, false) {
+            if bound_changes.len() <= 100 && lp.compute_dual_proof(mipsolver, globaldom, upper_limit, &mut inds, &mut vals, &mut rhs) {
                 let old_num_conflicts = conflictpool.get_num_conflicts();
                 for domchg in &bound_changes {
                     if localdomain.is_active(domchg) {
@@ -236,36 +235,22 @@ impl HighsRedcostFixing {
         }
     }
 
-    pub fn add_root_redcost(&mut self, mipsolver: &HighsMipSolver, lpredcost: &[f64], lpobjective: f64) {
-        let ncol = mipsolver.num_col() as usize;
+    pub fn add_root_redcost(
+        &mut self, mipsolver: &HighsMipSolver, cuts: &HighsCutPool, lp: &mut HighsLpRelaxation, domain: &HighsDomain, integral_cols: &[HighsInt], lower_bound: f64, feastol: f64,
+    ) {
+        let ncol = domain.col_lower_.len();
         self.lurking_col_lower.resize(ncol, DoubleMultimap::new());
         self.lurking_col_upper.resize(ncol, DoubleMultimap::new());
 
-        // SAFETY: the root LP, domain, conflict pool and pseudocost are
-        // disjoint fields of the solver data, apart from this object. The
-        // domain is passed as both local and global domain, as in the C++;
-        // with getdualproof false the call touches neither.
-        let mipdata = unsafe { &mut *mipsolver.mipdata_ptr() };
-        {
-            let dom: *mut HighsDomain = mipdata.get_domain_mut();
-            let pool: *mut HighsConflictPool = mipdata.get_conflict_pool_mut();
-            let pc: *mut HighsPseudocost = mipdata.get_pseudo_cost_mut();
-            let feastol = mipdata.feastol;
-            // Provided domains won't be used (only used for dual proof)
-            unsafe {
-                mipdata.get_lp_mut().compute_basic_degenerate_duals(feastol, &mut *dom, &mut *dom, &mut *pool, &mut *pc, false);
-            }
-        }
-        let mipdata = mipsolver.mipdata();
-        let feastol = mipdata.feastol;
-        let lower_bound = mipdata.lower_bound;
-        let domain = mipdata.get_domain();
+        lp.compute_basic_degenerate_duals(mipsolver.into(), cuts, feastol, None);
+        let lpredcost = &lp.get_solution().col_dual;
+        let lpobjective = lp.get_objective();
 
         // Compute maximum number of steps per column with large domain
         // max_steps = 2 ** k, k = max(5, min(10 ,round(log(|D| / 10)))),
         // D = {col : integral_cols | (ub - lb) >= 512}
         let mut num_redcost_large_domain_cols: HighsInt = 0;
-        for &col in &mipdata.integral_cols {
+        for &col in integral_cols {
             let c = col as usize;
             if (domain.col_upper_[c] - domain.col_lower_[c]) >= 512.0 && lpredcost[c].abs() > feastol {
                 num_redcost_large_domain_cols += 1;
@@ -371,14 +356,12 @@ impl HighsRedcostFixing {
             }
         };
 
-        for &col in &mipdata.integral_cols {
+        for &col in integral_cols {
             let c = col as usize;
             let lb = domain.col_lower_[c];
             let ub = domain.col_upper_[c];
 
-            let (lower, upper) = (&mut self.lurking_col_lower[c] as *mut DoubleMultimap, &mut self.lurking_col_upper[c] as *mut DoubleMultimap);
-            // SAFETY: two distinct vectors.
-            let (lower, upper) = unsafe { (&mut *lower, &mut *upper) };
+            let (lower, upper) = (&mut self.lurking_col_lower[c], &mut self.lurking_col_upper[c]);
             if lpredcost[c] > feastol {
                 // col <= (cutoffbound - lpobj)/redcost + lb
                 //  cutoffbound = (lurkub - lb) * redcost + lpobj

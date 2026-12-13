@@ -1,7 +1,9 @@
 //! Port of `highs/mip/HighsLpAggregator.cpp`, `highs/mip/HighsLpAggregator.h`.
 #![forbid(unsafe_code)]
 
+use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
+use crate::mip::highs_mip_worker::MipView;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_sparse_vector_sum::HighsSparseVectorSum;
 use crate::util::highs_utils::term_is_zero;
@@ -20,8 +22,10 @@ impl HighsLpAggregator {
     }
 
     /// add an LP row to the aggregation using the given weight
-    pub fn add_row(&mut self, lprelaxation: &HighsLpRelaxation, row: HighsInt, weight: f64) {
-        let (inds, vals) = lprelaxation.get_row(row);
+    pub(super) fn add_row(
+        &mut self, mipsolver: MipView<'_>, local: &HighsCutPool, lprelaxation: &HighsLpRelaxation, row: HighsInt, weight: f64,
+    ) {
+        let (inds, vals) = lprelaxation.get_row(mipsolver, local, row);
         let len = inds.len();
 
         for i in 0..len {
@@ -33,12 +37,11 @@ impl HighsLpAggregator {
 
     /// returns the current aggregation of LP rows. The aggregation includes slack
     /// variables so that it is always an equation with right hand side 0.
-    pub fn get_current_aggregation(
-        &mut self, lprelaxation: &HighsLpRelaxation, inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, negate: bool,
+    pub(super) fn get_current_aggregation(
+        &mut self, mipsolver: MipView<'_>, lprelaxation: &HighsLpRelaxation, inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, negate: bool,
     ) {
-        let mipsolver = lprelaxation.get_mip_solver();
         let droptol = mipsolver.options().small_matrix_value;
-        let domain = mipsolver.mipdata().get_domain();
+        let domain = mipsolver.master_domain();
         let num_col = lprelaxation.num_cols();
         self.vectorsum.cleanup(|col: HighsInt, val: f64| {
             // only drop values for columns and not for slack variables of rows as

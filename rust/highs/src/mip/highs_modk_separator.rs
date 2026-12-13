@@ -8,7 +8,7 @@ use crate::mip::highs_g_fk_solve::{HighsGFkSolve, SolutionEntry};
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_separator::{kModKSepaString, HighsSeparator, Separator};
+use crate::mip::highs_separator::{kModKSepaString, HighsSeparator, Separator, SeparatorDomain};
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_int::HighsInt;
@@ -65,13 +65,14 @@ impl Separator for HighsModkSeparator {
         lp_relaxation: &mut HighsLpRelaxation,
         lp_aggregator: &mut HighsLpAggregator,
         trans_lp: &mut HighsTransformedLp,
+        domain: &mut SeparatorDomain<'_, '_>,
         cutpool: &mut HighsCutPool,
     ) {
         let lp_relaxation: &HighsLpRelaxation = lp_relaxation;
-        let mipsolver = lp_relaxation.get_mip_solver();
+        let mipsolver = domain.solver;
         let mipdata = mipsolver.mipdata();
-        let feastol = mipdata.feastol;
-        let epsilon = mipdata.epsilon;
+        let feastol = mipdata.progress.feastol;
+        let epsilon = mipdata.progress.epsilon;
         let lp = lp_relaxation.get_lp();
         let num_row = lp.num_row_ as usize;
         let num_col = lp.num_col_;
@@ -80,7 +81,7 @@ impl Separator for HighsModkSeparator {
 
         // mark all rows that have continuous variables with a nonzero solution
         // value in the transformed LP to be skipped
-        for &col in &mipdata.continuous_cols {
+        for &col in mipdata.continuous_cols {
             if trans_lp.bound_distance(col) == 0. {
                 continue;
             }
@@ -93,7 +94,7 @@ impl Separator for HighsModkSeparator {
             }
         }
 
-        let mut cut_gen = HighsCutGeneration::new(lp_relaxation, cutpool);
+        let mut cut_gen = HighsCutGeneration::new(domain.solver, lp_relaxation, cutpool);
 
         let mut integral_scales: Vec<(HighsInt, f64)> = Vec::new();
         let mut int_system_value: Vec<i64> = Vec::new();
@@ -131,7 +132,7 @@ impl Separator for HighsModkSeparator {
                 continue;
             }
 
-            let (rowinds, rowvals) = lp_relaxation.get_row(row as HighsInt);
+            let (rowinds, rowvals) = lp_relaxation.get_row(mipsolver, cut_gen.cutpool(), row as HighsInt);
 
             inds.clear();
             inds.extend_from_slice(rowinds);
@@ -145,7 +146,7 @@ impl Separator for HighsModkSeparator {
             }
 
             let mut integral_positive = false;
-            if !trans_lp.transform(&mut vals, &mut upper, &mut solval, &mut inds, &mut rhs, &mut integral_positive, true, false) {
+            if !trans_lp.transform(mipsolver, cut_gen.cutpool(), lp_relaxation, domain.global, &mut vals, &mut upper, &mut solval, &mut inds, &mut rhs, &mut integral_positive, true, false) {
                 continue;
             }
 
@@ -171,7 +172,7 @@ impl Separator for HighsModkSeparator {
             let intscale: f64;
             let intrhs: i64;
 
-            if !lp_relaxation.is_row_integral(row as HighsInt) {
+            if !lp_relaxation.is_row_integral(mipsolver, cut_gen.cutpool(), row as HighsInt) {
                 scale_vals.clear();
                 for i in 0..rowlen {
                     if mipsolver.is_col_continuous(inds[i]) {
@@ -235,27 +236,27 @@ impl Separator for HighsModkSeparator {
                 let weight = integral_scales[w.index as usize].1
                     * ((w.weight.wrapping_mul(k - 1) % k) as f64 / k as f64);
                 let row = integral_scales[w.index as usize].0;
-                lp_aggregator.add_row(lp_relaxation, row, weight);
+                lp_aggregator.add_row(mipsolver, cut_gen.cutpool(), lp_relaxation, row, weight);
             }
 
-            lp_aggregator.get_current_aggregation(lp_relaxation, &mut inds, &mut vals, false);
+            lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut inds, &mut vals, false);
 
             let mut rhs = 0.0;
-            cut_gen.generate_cut(trans_lp, &mut inds, &mut vals, &mut rhs, true);
+            cut_gen.generate_cut(trans_lp, domain, &mut inds, &mut vals, &mut rhs, true);
 
             if k != 2 {
                 lp_aggregator.clear();
                 for w in weights.iter() {
                     let weight = integral_scales[w.index as usize].1 * (w.weight as f64 / k as f64);
                     let row = integral_scales[w.index as usize].0;
-                    lp_aggregator.add_row(lp_relaxation, row, weight);
+                    lp_aggregator.add_row(mipsolver, cut_gen.cutpool(), lp_relaxation, row, weight);
                 }
             }
 
-            lp_aggregator.get_current_aggregation(lp_relaxation, &mut inds, &mut vals, true);
+            lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut inds, &mut vals, true);
 
             rhs = 0.0;
-            cut_gen.generate_cut(trans_lp, &mut inds, &mut vals, &mut rhs, true);
+            cut_gen.generate_cut(trans_lp, domain, &mut inds, &mut vals, &mut rhs, true);
 
             lp_aggregator.clear();
         };

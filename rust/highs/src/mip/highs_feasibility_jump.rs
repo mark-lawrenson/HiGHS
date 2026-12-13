@@ -1,7 +1,9 @@
 //! Port of `highs/mip/HighsFeasibilityJump.cpp`.
+#![forbid(unsafe_code)]
 
 use crate::io::highs_io::highs_log_user;
 use crate::lp_data::h_const::{kHighsInf, HighsLogType, HighsModelStatus, HighsVarType};
+use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::feasibilityjump::{CallbackControlFlow, FJStatus, FeasibilityJumpSolver, RowType, VarType};
 use crate::mip::highs_mip_solver_data::{kSolutionSourceFeasibilityJump, HighsMipSolverData};
 use crate::util::highs_int::HighsInt;
@@ -20,25 +22,23 @@ fn min_f(a: f64, b: f64) -> f64 {
 }
 
 impl HighsMipSolverData {
-    pub fn feasibility_jump(&mut self) -> HighsModelStatus {
-        // SAFETY: mipdata is owned by its solver, which outlives it.
-        let mipsolver = unsafe { &*self.mipsolver };
-        // This is the (presolved) model being solved
-        let model = mipsolver.model();
-        let log_options = &mipsolver.options().log_options;
+    pub fn feasibility_jump(&mut self, ms: &HighsMipSolver) -> HighsModelStatus {
+        let model = ms.model();
+        let options = ms.options();
+        let log_options = &options.log_options;
         let sense_multiplier = model.sense_ as i32 as f64;
 
         let mut found_integer_feasible_solution = false;
         let mut col_value: Vec<f64> = vec![0.0; model.num_col_ as usize];
         let mut objective_function_value: f64 = 0.0;
 
-        let use_incumbent = !self.incumbent.is_empty();
+        let use_incumbent = !self.progress.incumbent.is_empty();
 
         // Configure Feasibility Jump and pass it the problem
         let mut solver = FeasibilityJumpSolver::new(
-            mipsolver.options().random_seed,
-            /* equalityTolerance = */ self.epsilon,
-            /* violationTolerance = */ self.feastol,
+            options.random_seed,
+            /* equalityTolerance = */ self.progress.epsilon,
+            /* violationTolerance = */ self.progress.feastol,
             1.0,
         );
 
@@ -56,8 +56,8 @@ impl HighsMipSolverData {
                 fj_var_type = VarType::Continuous;
             } else {
                 fj_var_type = VarType::Integer;
-                lower = (lower - self.feastol).ceil();
-                upper = (upper + self.feastol).floor();
+                lower = (lower - self.progress.feastol).ceil();
+                upper = (upper + self.progress.feastol).floor();
             }
 
             let legal_bounds =
@@ -77,8 +77,8 @@ impl HighsMipSolverData {
             solver.add_var(fj_var_type, lower, upper, sense_multiplier * model.col_cost_[col]);
 
             let mut initial_assignment = 0.0;
-            if use_incumbent && self.incumbent[col].is_finite() {
-                initial_assignment = max_f(lower, min_f(upper, self.incumbent[col]));
+            if use_incumbent && self.progress.incumbent[col].is_finite() {
+                initial_assignment = max_f(lower, min_f(upper, self.progress.incumbent[col]));
             } else if lower.is_finite() {
                 initial_assignment = lower;
             } else if upper.is_finite() {
@@ -136,10 +136,10 @@ impl HighsMipSolverData {
 
         if found_integer_feasible_solution {
             // Initial assignments that violate integrality or column bounds can
-            // lead to infeasible results. Even if those initial assignments
-            // should not occur, use trySolution rather than addIncumbent for an
-            // explicit check.
-            self.try_solution(&col_value, kSolutionSourceFeasibilityJump);
+            // lead to infeasible results, so check the point before publishing.
+            if let Some(obj) = self.feasible_objective(ms, &col_value) {
+                self.add_incumbent(ms, &col_value, obj, kSolutionSourceFeasibilityJump, true, false);
+            }
         }
         HighsModelStatus::kNotset
     }

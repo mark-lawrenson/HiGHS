@@ -13,6 +13,8 @@ use crate::lp_data::h_const::{kHighsInf, kHighsInvMacheps, kHighsTiny};
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
+use crate::mip::highs_mip_worker::MipView;
+use crate::mip::highs_separator::SeparatorDomain;
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_c_double::{std_frexp, std_ldexp, HighsCDouble};
 use crate::util::highs_hash::HighsHashHelpers;
@@ -79,6 +81,7 @@ fn update_violation_and_norm(
 /// Helper class to compute single-row relaxations from the current LP
 /// relaxation by substituting bounds and aggregating rows
 pub struct HighsCutGeneration<'a> {
+    mipsolver: MipView<'a>,
     lp_relaxation: &'a HighsLpRelaxation,
     cutpool: &'a mut HighsCutPool,
     randgen: HighsRandom,
@@ -112,14 +115,15 @@ pub struct HighsCutGeneration<'a> {
 }
 
 impl<'a> HighsCutGeneration<'a> {
-    pub fn new(lp_relaxation: &'a HighsLpRelaxation, cutpool: &'a mut HighsCutPool) -> Self {
-        let mipsolver = lp_relaxation.get_mip_solver();
+    pub(super) fn new(mipsolver: MipView<'a>, lp_relaxation: &'a HighsLpRelaxation, cutpool: &'a mut HighsCutPool) -> Self {
         // random_seed + numLpIterations + numCuts is an int64_t, converted to
         // the unsigned seed
         let seed = (mipsolver.options().random_seed as i64
             + lp_relaxation.get_num_lp_iterations()
             + cutpool.get_num_cuts() as i64) as u32;
+        let progress = mipsolver.mipdata().progress;
         HighsCutGeneration {
+            mipsolver,
             lp_relaxation,
             cutpool,
             randgen: HighsRandom::new(seed),
@@ -130,8 +134,8 @@ impl<'a> HighsCutGeneration<'a> {
             solval: Vec::new(),
             complementation: Vec::new(),
             isintegral: Vec::new(),
-            feastol: mipsolver.mipdata().feastol,
-            epsilon: mipsolver.mipdata().epsilon,
+            feastol: progress.feastol,
+            epsilon: progress.epsilon,
             vals: Vec::new(),
             inds: Vec::new(),
             rhs: cd(0.0),
@@ -148,6 +152,10 @@ impl<'a> HighsCutGeneration<'a> {
             tmp_complementation: Vec::new(),
             tmp_solval: Vec::new(),
         }
+    }
+
+    pub(super) fn cutpool(&self) -> &HighsCutPool {
+        self.cutpool
     }
 
     pub(super) fn num_cuts(&self) -> HighsInt {
@@ -231,7 +239,7 @@ impl<'a> HighsCutGeneration<'a> {
             });
         } else {
             // the current solution
-            let nodequeue = &self.lp_relaxation.get_mip_solver().mipdata().nodequeue;
+            let nodequeue = self.mipsolver.mipdata().nodequeue;
             let complementation = &self.complementation;
 
             pdqsort_by(&mut self.cover[coversize..max_cover_size], |&i, &j| {
@@ -1105,7 +1113,7 @@ impl HighsCutGeneration<'_> {
                 continue;
             }
 
-            if self.integral_support && !self.lp_relaxation.is_col_integral(self.inds[iu]) {
+            if self.integral_support && !self.lp_relaxation.is_col_integral(self.mipsolver, self.cutpool, self.inds[iu]) {
                 self.integral_support = false;
             }
         }
@@ -1242,7 +1250,7 @@ impl HighsCutGeneration<'_> {
             // closest to zero and then will be relaxed if their value is positive
             // or their maximal contribution is below feasibility tolerance.
             self.isintegral[i] =
-                lp_relaxation.is_col_integral(self.inds[i]) && self.vals[i].abs() > 10. * feastol;
+                lp_relaxation.is_col_integral(self.mipsolver, self.cutpool, self.inds[i]) && self.vals[i].abs() > 10. * feastol;
 
             if !self.isintegral[i] {
                 // complement non-integer variable (cmir separation heuristic
@@ -1359,13 +1367,14 @@ impl HighsCutGeneration<'_> {
     pub fn generate_cut(
         &mut self,
         trans_lp: &mut HighsTransformedLp,
+        domain: &mut SeparatorDomain<'_, '_>,
         inds_: &mut Vec<HighsInt>,
         vals_: &mut Vec<f64>,
         rhs_: &mut f64,
         only_initial_cmir_scale: bool,
     ) -> bool {
         let mut ints_positive = true;
-        if !trans_lp.transform(vals_, &mut self.upper, &mut self.solval, inds_, rhs_, &mut ints_positive, false, false) {
+        if !trans_lp.transform(self.mipsolver, self.cutpool, self.lp_relaxation, domain.global, vals_, &mut self.upper, &mut self.solval, inds_, rhs_, &mut ints_positive, false, false) {
             return false;
         }
 
@@ -1373,7 +1382,7 @@ impl HighsCutGeneration<'_> {
         // into inds_/vals_
         std::mem::swap(&mut self.inds, inds_);
         std::mem::swap(&mut self.vals, vals_);
-        let result = self.generate_cut_on_row(trans_lp, rhs_, only_initial_cmir_scale, ints_positive);
+        let result = self.generate_cut_on_row(trans_lp, domain, rhs_, only_initial_cmir_scale, ints_positive);
         std::mem::swap(&mut self.inds, inds_);
         std::mem::swap(&mut self.vals, vals_);
         result
@@ -1382,13 +1391,13 @@ impl HighsCutGeneration<'_> {
     fn generate_cut_on_row(
         &mut self,
         trans_lp: &mut HighsTransformedLp,
+        domain: &mut SeparatorDomain<'_, '_>,
         rhs_: &mut f64,
         only_initial_cmir_scale: bool,
         ints_positive: bool,
     ) -> bool {
         let feastol = self.feastol;
-        let lp_relaxation = self.lp_relaxation;
-        let mipsolver = lp_relaxation.get_mip_solver();
+        let mipsolver = self.mipsolver;
 
         self.rowlen = self.inds.len() as HighsInt;
         self.rhs = cd(*rhs_);
@@ -1443,7 +1452,7 @@ impl HighsCutGeneration<'_> {
         *rhs_ = d(self.rhs);
         self.vals.resize(self.rowlen as usize, 0.0);
         self.inds.resize(self.rowlen as usize, 0);
-        if !trans_lp.untransform(&mut self.vals, &mut self.inds, rhs_, false) {
+        if !trans_lp.untransform(self.mipsolver, self.cutpool, self.lp_relaxation, domain.global, &mut self.vals, &mut self.inds, rhs_, false) {
             return false;
         }
 
@@ -1453,7 +1462,7 @@ impl HighsCutGeneration<'_> {
         mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
         // apply cut postprocessing including scaling and removal of small
         // coefficients
-        if !self.postprocess_cut(trans_lp.get_globaldom()) {
+        if !self.postprocess_cut(domain.global) {
             return false;
         }
         *rhs_ = d(self.rhs);
@@ -1462,13 +1471,13 @@ impl HighsCutGeneration<'_> {
 
         mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
 
-        self.add_cut_if_violated(trans_lp.get_globaldom(), rhs_)
+        self.add_cut_if_violated(domain, rhs_)
     }
 
     /// The end of generateCut and finalizeAndAddCut: the violation of the cut in
     /// the original space, the tightening of its coefficients and its addition
     /// to the pool.
-    fn add_cut_if_violated(&mut self, globaldom: &HighsDomain, rhs_: &mut f64) -> bool {
+    fn add_cut_if_violated(&mut self, domain: &mut SeparatorDomain<'_, '_>, rhs_: &mut f64) -> bool {
         let lp_relaxation = self.lp_relaxation;
         let rowlen = self.rowlen as usize;
 
@@ -1483,30 +1492,20 @@ impl HighsCutGeneration<'_> {
             return false;
         }
 
-        globaldom.tighten_coefficients(&mut self.inds[..rowlen], &mut self.vals[..rowlen], rhs_);
+        domain.global.tighten_coefficients(&mut self.inds[..rowlen], &mut self.vals[..rowlen], rhs_);
 
         // if the cut is violated by a small factor above the feasibility
         // tolerance, add it to the cutpool
         let integral = self.integral_support && self.integral_coefficients;
-        let cutindex = self.cutpool.add_cut(
-            lp_relaxation.get_mip_solver(),
-            &mut self.inds,
-            &mut self.vals,
-            *rhs_,
-            integral,
-            true,
-            true,
-            false,
-        );
+        let cutindex = domain.add_cut(self.cutpool, &mut self.inds, &mut self.vals, *rhs_, integral);
 
         // only return true if cut was accepted by the cutpool, i.e. not a
         // duplicate of a cut already in the pool
         cutindex != -1
     }
 
-    /// generate a conflict from the given proof constraint which cuts of the
-    /// given local domain
-    pub fn generate_conflict(
+    /// Return whether the caller should extract cliques from the sorted cut.
+    pub(super) fn generate_conflict(
         &mut self,
         localdomain: &HighsDomain,
         globaldom: &HighsDomain,
@@ -1519,12 +1518,12 @@ impl HighsCutGeneration<'_> {
         let result = self.generate_conflict_on_row(localdomain, globaldom, proofrhs);
         std::mem::swap(&mut self.inds, proofinds);
         std::mem::swap(&mut self.vals, proofvals);
-        result
+        result && self.cutpool.index_ == 0 && proofinds.len() <= 100
     }
 
     fn generate_conflict_on_row(&mut self, localdomain: &HighsDomain, globaldom: &HighsDomain, proofrhs: &mut f64) -> bool {
         let feastol = self.feastol;
-        let mipsolver = self.lp_relaxation.get_mip_solver();
+        let mipsolver = self.mipsolver;
         self.rhs = cd(*proofrhs);
         self.rowlen = self.inds.len() as HighsInt;
         let rowlen = self.rowlen as usize;
@@ -1618,8 +1617,11 @@ impl HighsCutGeneration<'_> {
 
         globaldom.tighten_coefficients(&mut self.inds, &mut self.vals, proofrhs);
 
-        let cutindex =
-            self.cutpool.add_cut(mipsolver, &mut self.inds, &mut self.vals, *proofrhs, cutintegral, true, true, true);
+        let master = (self.cutpool.index_ != 0).then(|| mipsolver.master_cuts());
+        let cutindex = self.cutpool.insert_cut(
+            mipsolver.model(), mipsolver.mipdata().debug_solution, master,
+            &mut self.inds, &mut self.vals, *proofrhs, cutintegral, true, true,
+        );
 
         // only return true if cut was accepted by the cutpool, i.e. not a
         // duplicate of a cut already in the pool
@@ -1630,22 +1632,22 @@ impl HighsCutGeneration<'_> {
     /// cutpool if it is violated enough
     pub fn finalize_and_add_cut(
         &mut self,
-        globaldom: &HighsDomain,
+        domain: &mut SeparatorDomain<'_, '_>,
         inds_: &mut Vec<HighsInt>,
         vals_: &mut Vec<f64>,
         rhs_: &mut f64,
     ) -> bool {
         std::mem::swap(&mut self.inds, inds_);
         std::mem::swap(&mut self.vals, vals_);
-        let result = self.finalize_and_add_cut_on_row(globaldom, rhs_);
+        let result = self.finalize_and_add_cut_on_row(domain, rhs_);
         std::mem::swap(&mut self.inds, inds_);
         std::mem::swap(&mut self.vals, vals_);
         result
     }
 
-    fn finalize_and_add_cut_on_row(&mut self, globaldom: &HighsDomain, rhs_: &mut f64) -> bool {
+    fn finalize_and_add_cut_on_row(&mut self, domain: &mut SeparatorDomain<'_, '_>, rhs_: &mut f64) -> bool {
         let lp_relaxation = self.lp_relaxation;
-        let mipsolver = lp_relaxation.get_mip_solver();
+        let mipsolver = self.mipsolver;
         self.complementation.clear();
         self.rowlen = self.inds.len() as HighsInt;
         self.rhs = cd(*rhs_);
@@ -1662,7 +1664,7 @@ impl HighsCutGeneration<'_> {
                 self.inds[iu] = self.inds[rl];
                 self.vals[iu] = self.vals[rl];
             } else {
-                self.integral_support &= lp_relaxation.is_col_integral(self.inds[iu]);
+                self.integral_support &= lp_relaxation.is_col_integral(self.mipsolver, self.cutpool, self.inds[iu]);
             }
             i -= 1;
         }
@@ -1673,7 +1675,7 @@ impl HighsCutGeneration<'_> {
         mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
         // apply cut postprocessing including scaling and removal of small
         // coefficients
-        if !self.postprocess_cut(globaldom) {
+        if !self.postprocess_cut(domain.global) {
             return false;
         }
         *rhs_ = d(self.rhs);
@@ -1682,7 +1684,7 @@ impl HighsCutGeneration<'_> {
 
         mipsolver.mipdata().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
 
-        self.add_cut_if_violated(globaldom, rhs_)
+        self.add_cut_if_violated(domain, rhs_)
     }
 
     fn flip_complementation(&mut self, index: HighsInt) {

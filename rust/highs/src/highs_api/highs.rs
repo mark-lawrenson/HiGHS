@@ -6304,12 +6304,13 @@ impl Highs {
                 false,
                 0,
             );
-            solver.set_profiling(&mut self.profiling_);
             // Start the MIP solver's timer so that timeout in presolve can be
             // identified
             solver.timer_.start(0);
             // Only place that HighsMipSolver::runMipPresolve is called
-            solver.run_mip_presolve(self.options_.presolve_reduction_limit);
+            solver.with_profiling(&mut self.profiling_, |solver| {
+                solver.run_mip_presolve(self.options_.presolve_reduction_limit);
+            });
             presolve_return_status = solver.get_presolve_status();
             // Assign values to data members of presolve
             self.presolve_.data_.reduced_lp_ = solver.get_presolved_model().clone();

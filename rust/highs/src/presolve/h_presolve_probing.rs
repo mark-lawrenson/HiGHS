@@ -98,7 +98,7 @@ impl HPresolve<'_> {
             let before = table.num_cliques();
             let data = self.input.solver_mut().mipdata_mut();
             data.get_domain_mut().set_dual_fix_probing_active(dual);
-            let probed = data.implications.run_probing(col, &mut changes);
+            let probed = data.run_probing(col, &mut changes);
             let domain = &mut data.domains[0];
             domain.set_dual_fix_probing_active(false);
             if !probed {

@@ -9,7 +9,7 @@ use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_separator::{kTableauSepaString, HighsSeparator, Separator};
+use crate::mip::highs_separator::{kTableauSepaString, HighsSeparator, Separator, SeparatorDomain};
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_int::HighsInt;
 use crate::util::h_vector::HVector;
@@ -76,18 +76,19 @@ impl Separator for HighsTableauSeparator {
         lp_relaxation: &mut HighsLpRelaxation,
         lp_aggregator: &mut HighsLpAggregator,
         trans_lp: &mut HighsTransformedLp,
+        domain: &mut SeparatorDomain<'_, '_>,
         cutpool: &mut HighsCutPool,
     ) {
         if !lp_relaxation.get_lp_solver().has_invert() {
             return;
         }
 
-        let mip = lp_relaxation.get_mip_solver();
+        let mip = domain.solver;
         if cutpool.get_num_available_cuts() > mip.options().mip_pool_soft_limit {
             return;
         }
         let mipdata = mip.mipdata();
-        let feastol = mipdata.feastol;
+        let feastol = mipdata.progress.feastol;
 
         let num_row = lp_relaxation.num_rows();
         let num_col = lp_relaxation.num_cols();
@@ -105,7 +106,7 @@ impl Separator for HighsTableauSeparator {
                 if bi >= num_col {
                     let row = bi - num_col;
 
-                    if !lp_relaxation.is_row_integral(row) {
+                    if !lp_relaxation.is_row_integral(mip, cutpool, row) {
                         continue;
                     }
 
@@ -132,7 +133,7 @@ impl Separator for HighsTableauSeparator {
         }
         let mut max_tries: i64 = 5000
             + self.get_num_calls() as i64 * 50
-            + (mipdata.total_lp_iterations - mipdata.heuristic_lp_iterations) / 10;
+            + (mipdata.progress.total_lp_iterations - mipdata.heuristic_lp_iterations) / 10;
         if self.num_tries >= max_tries {
             return;
         }
@@ -193,7 +194,7 @@ impl Separator for HighsTableauSeparator {
             for j in 0..row_ep_buffer.count as usize {
                 let row = row_ep_buffer.index[j];
                 let weight = row_ep_buffer.array[row as usize];
-                let max_abs_row_val = lp_relaxation.get_max_abs_row_val(row);
+                let max_abs_row_val = lp_relaxation.get_max_abs_row_val(mip, cutpool, row);
 
                 let scaled_weight = max_abs_row_val * weight.abs();
                 if scaled_weight <= feastol {
@@ -226,8 +227,8 @@ impl Separator for HighsTableauSeparator {
         pdqsort_branchless_by(&mut fractional_basisvars, |a, b| a.score > b.score);
         let mut best_score = -1.0;
 
-        let mip = lp_relaxation.get_mip_solver();
-        let mut cut_gen = HighsCutGeneration::new(lp_relaxation, cutpool);
+        let mip = domain.solver;
+        let mut cut_gen = HighsCutGeneration::new(domain.solver, lp_relaxation, cutpool);
         let num_cuts = cut_gen.num_cuts();
         let best_score_fac = [0.0025, 0.01];
 
@@ -243,10 +244,10 @@ impl Separator for HighsTableauSeparator {
 
             debug_assert!(lp_aggregator.is_empty());
             for row_weight in &fracvar.row_ep {
-                lp_aggregator.add_row(lp_relaxation, row_weight.0, row_weight.1);
+                lp_aggregator.add_row(mip, cut_gen.cutpool(), lp_relaxation, row_weight.0, row_weight.1);
             }
 
-            lp_aggregator.get_current_aggregation(lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
+            lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
 
             // size_t arithmetic: the difference wraps when negative
             if 10usize.wrapping_mul(base_row_inds.len().wrapping_sub(fracvar.row_ep.len()))
@@ -279,15 +280,15 @@ impl Separator for HighsTableauSeparator {
             );
 
             let mut rhs = 0.;
-            cut_gen.generate_cut(trans_lp, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
-            if trans_lp.get_globaldom().infeasible() {
+            cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+            if domain.global.infeasible() {
                 break;
             }
 
-            lp_aggregator.get_current_aggregation(lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
+            lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
             rhs = 0.;
-            cut_gen.generate_cut(trans_lp, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
-            if trans_lp.get_globaldom().infeasible() {
+            cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+            if domain.global.infeasible() {
                 break;
             }
 

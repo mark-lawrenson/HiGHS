@@ -1,4 +1,6 @@
 //! Port of the C++ in `presolve`: see rust/PORTING.md.
+#![forbid(unsafe_code)]
+
 pub mod h_presolve;
 pub mod h_presolve_aggregator;
 pub mod h_presolve_analysis;

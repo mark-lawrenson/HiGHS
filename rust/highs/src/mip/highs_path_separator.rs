@@ -7,7 +7,7 @@ use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_separator::{kPathAggrSepaString, HighsSeparator, Separator};
+use crate::mip::highs_separator::{kPathAggrSepaString, HighsSeparator, Separator, SeparatorDomain};
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_c_double::HighsCDouble;
@@ -147,13 +147,14 @@ impl Separator for HighsPathSeparator {
         lp_relaxation: &mut HighsLpRelaxation,
         lp_aggregator: &mut HighsLpAggregator,
         trans_lp: &mut HighsTransformedLp,
+        domain: &mut SeparatorDomain<'_, '_>,
         cutpool: &mut HighsCutPool,
     ) {
         let lp_relaxation: &HighsLpRelaxation = lp_relaxation;
-        let mip = lp_relaxation.get_mip_solver();
+        let mip = domain.solver;
         let mipdata = mip.mipdata();
-        let feastol = mipdata.feastol;
-        let epsilon = mipdata.epsilon;
+        let feastol = mipdata.progress.feastol;
+        let epsilon = mipdata.progress.epsilon;
         let lp = lp_relaxation.get_lp();
         let lp_solution = lp_relaxation.get_solution();
         let num_row = lp.num_row_ as usize;
@@ -190,7 +191,7 @@ impl Separator for HighsPathSeparator {
         let mut num_continuous: Vec<HighsInt> = vec![0; num_row];
 
         let mut max_aggr_row_size: usize = 0;
-        for &col in &mipdata.continuous_cols {
+        for &col in mipdata.continuous_cols {
             if trans_lp.bound_distance(col) == 0.0 {
                 continue;
             }
@@ -214,7 +215,7 @@ impl Separator for HighsPathSeparator {
                 continue;
             }
 
-            let (rowinds, rowvals) = lp_relaxation.get_row(i as HighsInt);
+            let (rowinds, rowvals) = lp_relaxation.get_row(mip, cutpool, i as HighsInt);
 
             // find continuous variable
             let mut col: HighsInt = -1;
@@ -253,7 +254,7 @@ impl Separator for HighsPathSeparator {
         let mut out_arc_rows: Vec<(HighsInt, f64)> = Vec::with_capacity(max_aggr_row_size);
         let mut col_out_arcs: Vec<(HighsInt, HighsInt)> = vec![(0, 0); num_col];
 
-        for &col in &mipdata.continuous_cols {
+        for &col in mipdata.continuous_cols {
             if trans_lp.bound_distance(col) == 0.0 {
                 continue;
             }
@@ -294,7 +295,7 @@ impl Separator for HighsPathSeparator {
             col_out_arcs[c].1 = out_arc_rows.len() as HighsInt;
         }
 
-        let mut cut_gen = HighsCutGeneration::new(lp_relaxation, cutpool);
+        let mut cut_gen = HighsCutGeneration::new(domain.solver, lp_relaxation, cutpool);
         let mut base_row_inds: Vec<HighsInt> = Vec::new();
         let mut base_row_vals: Vec<f64> = Vec::new();
         let mut current_path: [HighsInt; maxPathLen] = [0; maxPathLen];
@@ -320,7 +321,7 @@ impl Separator for HighsPathSeparator {
 
             for s in 0..2 {
                 debug_assert!(lp_aggregator.is_empty());
-                lp_aggregator.add_row(lp_relaxation, start_row, scales[s]);
+                lp_aggregator.add_row(mip, cut_gen.cutpool(), lp_relaxation, start_row, scales[s]);
 
                 current_path[0] = start_row;
                 let mut curr_path_len: usize = 1;
@@ -332,7 +333,7 @@ impl Separator for HighsPathSeparator {
                 aggregated_path.clear();
 
                 while curr_path_len != maxPathLen {
-                    lp_aggregator.get_current_aggregation(lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
+                    lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
                     let base_row_len = base_row_inds.len();
                     let mut added_substitution_rows = false;
 
@@ -348,7 +349,7 @@ impl Separator for HighsPathSeparator {
                         let col = base_row_inds[j];
                         if col >= lp.num_col_
                             || trans_lp.bound_distance(col) == 0.0
-                            || lp_relaxation.is_col_integral(col)
+                            || lp_relaxation.is_col_integral(mip, cut_gen.cutpool(), col)
                         {
                             continue;
                         }
@@ -356,7 +357,7 @@ impl Separator for HighsPathSeparator {
                         if col_substitutions[col as usize].0 != -1 {
                             added_substitution_rows = true;
                             lp_aggregator.add_row(
-                                lp_relaxation,
+                                mip, cut_gen.cutpool(), lp_relaxation,
                                 col_substitutions[col as usize].0,
                                 -base_row_vals[j] / col_substitutions[col as usize].1,
                             );
@@ -416,16 +417,16 @@ impl Separator for HighsPathSeparator {
 
                     // generate cut
                     let mut rhs = 0.;
-                    success = cut_gen.generate_cut(trans_lp, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+                    success = cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
 
-                    lp_aggregator.get_current_aggregation(lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
+                    lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
                     if !aggregated_path.is_empty() || best_out_arc_col != -1 || best_in_arc_col != -1 {
                         aggregated_path.push((base_row_inds.clone(), base_row_vals.clone()));
                     }
 
                     // generate reverse cut
                     rhs = 0.;
-                    success |= cut_gen.generate_cut(trans_lp, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+                    success |= cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
 
                     if success || (best_out_arc_col == -1 && best_in_arc_col == -1) {
                         break;
@@ -469,7 +470,7 @@ impl Separator for HighsPathSeparator {
                     let (row, weight) = found.unwrap();
 
                     current_path[curr_path_len] = row;
-                    lp_aggregator.add_row(lp_relaxation, row, weight);
+                    lp_aggregator.add_row(mip, cut_gen.cutpool(), lp_relaxation, row, weight);
                     curr_path_len += 1;
                 }
 
@@ -499,6 +500,7 @@ impl Separator for HighsPathSeparator {
 
                         let (ref mut pinds, ref mut pvals) = aggregated_path[k];
                         if !trans_lp.transform(
+                            mip, cut_gen.cutpool(), lp_relaxation, domain.global,
                             pvals, &mut tmp_upper, &mut tmp_solval, pinds, &mut rhs[k], &mut integral_positive,
                             false, true,
                         ) {
@@ -529,7 +531,7 @@ impl Separator for HighsPathSeparator {
                                 inds.push(index);
                                 solval.push(tmp_solval[j]);
                                 upper.push(tmp_upper[j]);
-                                is_integral.push(lp_relaxation.is_col_integral(index));
+                                is_integral.push(lp_relaxation.is_col_integral(mip, cut_gen.cutpool(), index));
                                 if *is_integral.last().unwrap() {
                                     delta = max_f(pvals[j].abs(), delta);
                                 }
@@ -618,9 +620,9 @@ impl Separator for HighsPathSeparator {
                                     cut_vals.truncate(num_inds);
                                     inds.truncate(num_inds);
 
-                                    if trans_lp.untransform(&mut cut_vals, &mut inds, &mut rhs, false) {
+                                    if trans_lp.untransform(mip, cut_gen.cutpool(), lp_relaxation, domain.global, &mut cut_vals, &mut inds, &mut rhs, false) {
                                         success |= cut_gen.finalize_and_add_cut(
-                                            trans_lp.get_globaldom(),
+                                            domain,
                                             &mut inds,
                                             &mut cut_vals,
                                             &mut rhs,

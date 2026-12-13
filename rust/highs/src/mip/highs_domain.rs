@@ -2532,6 +2532,10 @@ impl HighsDomain {
         self.model.integrality_[col as usize]
     }
 
+    pub(super) fn row_bounds(&self, row: HighsInt) -> (f64, f64) {
+        (self.model.row_lower_[row as usize], self.model.row_upper_[row as usize])
+    }
+
     pub fn is_fixed(&self, col: HighsInt) -> bool {
         self.col_lower_[col as usize] == self.col_upper_[col as usize]
     }
@@ -2575,6 +2579,10 @@ impl HighsDomain {
 
     pub fn num_model_nonzeros(&self) -> HighsInt {
         self.model.a_matrix_.num_nz()
+    }
+
+    pub(super) fn num_model_rows(&self) -> HighsInt {
+        self.model.row_lower_.len() as HighsInt
     }
 
     pub fn in_submip(&self) -> bool {
@@ -3545,10 +3553,10 @@ mod pool_tests {
         lp.set_matrix_dimensions();
         let solution = HighsSolution::default();
         let mut solver = Box::new(HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &solution, false, 0));
-        let data = HighsMipSolverData::new(&mut *solver);
+        let data = HighsMipSolverData::new(&solver);
         solver.set_mipdata(Some(data));
         let data = solver.mipdata_mut();
-        data.feastol = 1e-6;
+        data.progress.feastol = 1e-6;
         let mut copy = HighsDomain::clone_boxed(data.get_domain(), data.locked_pools());
         let pool = &mut data.conflictpools[0];
         pool.add_conflict_from_other_pool(&[HighsDomainChange::new(3., 0, HighsBoundType::kLower)]);

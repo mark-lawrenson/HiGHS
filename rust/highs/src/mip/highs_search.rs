@@ -1,25 +1,24 @@
 //! Port of `mip/HighsSearch.h` and `mip/HighsSearch.cpp`.
+#![forbid(unsafe_code)]
 use crate::lp_data::h_const::{HighsModelStatus, kHighsIInf, kHighsInf};
 use crate::mip::highs_cut_generation::HighsCutGeneration;
 use crate::mip::highs_domain::Reason;
-use crate::mip::highs_mip_solver_data::HighsMipSolverData;
+use crate::mip::highs_mip_solver::HighsMipSolver;
+use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress};
 use crate::util::highs_c_double::std_ldexp;
 use crate::util::highs_utils::fractionality;
 use crate::lp_data::h_struct::HighsBasis;
-use crate::mip::highs_conflict_pool::HighsConflictPool;
-use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
-use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Playground, Status};
+use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, Playground, Status};
 use crate::mip::highs_mip_solver_data::{kSolutionSourceBranching, kSolutionSourceEvaluateNode, kSolutionSourceHeuristic};
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
 use crate::lp_data::h_const::{kHighsOnString, kSolutionStatusFeasible};
 use crate::simplex::simplex_const::{kSimplexStrategyDual, kSimplexStrategyPrimal};
 use crate::io::highs_io::{c_format_g, highs_log_user};
 use crate::lp_data::h_const::HighsLogType;
-use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_mip_worker::HighsMipWorker;
-use crate::mip::highs_node_queue::{HighsNodeQueue, OpenNode};
+use crate::mip::highs_mip_worker::{ActiveWorker, MipView};
+use crate::mip::highs_node_queue::OpenNode;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::presolve::highs_symmetry::{StabilizerOrbitWorkspace, StabilizerOrbits};
 use crate::util::highs_c_double::HighsCDouble;
@@ -101,15 +100,30 @@ pub const kUpReliable: i32 = 1;
 pub const kDownReliable: i32 = 2;
 pub const kReliable: i32 = kDownReliable | kUpReliable;
 
+pub(super) struct SearchStatistics {
+    nodes: i64,
+    leaves: i64,
+    treeweight: HighsCDouble,
+    lpiterations: i64,
+    heurlpiterations: i64,
+    sblpiterations: i64,
+}
+
+impl SearchStatistics {
+    pub(super) fn merge(self, progress: &mut MipProgress, pruned: &mut HighsCDouble, heur_iters: &mut i64, sb_iters: &mut i64) {
+        progress.num_nodes += self.nodes;
+        progress.num_leaves += self.leaves;
+        *pruned += self.treeweight;
+        progress.total_lp_iterations += self.lpiterations;
+        *heur_iters += self.heurlpiterations;
+        *sb_iters += self.sblpiterations;
+    }
+}
+
 pub struct HighsSearch {
-    // SAFETY (raw pointers): the worker owns this search (`search_ptr_`); the
-    // solver, the relaxation and the pseudocost belong to `mipdata_` or to
-    // the worker and outlive it.
-    pub mipworker: *mut HighsMipWorker,
-    pub mipsolver: *const HighsMipSolver,
-    pub lp: *mut HighsLpRelaxation,
     pub localdom: Box<HighsDomain>,
-    pub pseudocost: *mut HighsPseudocost,
+    // RENS and RINS learn branching costs on a private copy.
+    heuristic_costs: Option<HighsPseudocost>,
     pub random: HighsRandom,
     pub nnodes: i64,
     pub nleaves: i64,
@@ -122,7 +136,6 @@ pub struct HighsSearch {
     pub vals: Vec<f64>,
     pub depthoffset: HighsInt,
     pub inbranching: bool,
-    pub inheuristic: bool,
     pub count_tree_weight: bool,
 
     pub childselrule: ChildSelectionRule,
@@ -134,22 +147,20 @@ pub struct HighsSearch {
 }
 
 impl HighsSearch {
-    pub fn new(mipworker: &mut HighsMipWorker, pseudocost: &mut HighsPseudocost) -> Self {
-        let mipsolver: *const HighsMipSolver = mipworker.get_mip_solver();
-        // SAFETY: the solver outlives the search.
-        let ms = unsafe { &*mipsolver };
-        let mut localdom = HighsDomain::clone_boxed(mipworker.get_global_domain(), ms.mipdata().locked_pools());
+    pub fn new(ms: &HighsMipSolver, global: &HighsDomain) -> Self {
+        let localdom = HighsDomain::clone_boxed(global, ms.mipdata().locked_pools());
         let childselrule = if ms.submip { ChildSelectionRule::kHybridInferenceCost } else { ChildSelectionRule::kRootSol };
+        Self::from_domain(localdom, ms.mipdata().propagation(), childselrule)
+    }
+
+    fn from_domain(mut localdom: Box<HighsDomain>, propagation: super::highs_domain::Propagation<'_>, childselrule: ChildSelectionRule) -> Self {
         // the infeasibility flag is overwritten and lost when setDomainChangeStack
         // is called. therefore, assert that localdom is not infeasible here.
         debug_assert!(!localdom.infeasible());
-        localdom.set_domain_change_stack(ms.mipdata().propagation(), &[]);
+        localdom.set_domain_change_stack(propagation, &[]);
         HighsSearch {
-            mipworker,
-            mipsolver,
-            lp: std::ptr::null_mut(),
             localdom,
-            pseudocost,
+            heuristic_costs: None,
             random: HighsRandom::default(),
             nnodes: 0,
             nleaves: 0,
@@ -162,7 +173,6 @@ impl HighsSearch {
             vals: Vec::new(),
             depthoffset: 0,
             inbranching: false,
-            inheuristic: false,
             count_tree_weight: true,
             childselrule,
             subrootsol: Vec::new(),
@@ -170,12 +180,6 @@ impl HighsSearch {
             stabilizer_orbit_workspace: StabilizerOrbitWorkspace::default(),
             reliableatnode: HighsHashTable::new(),
         }
-    }
-
-    #[inline]
-    pub fn mipsolver(&self) -> &HighsMipSolver {
-        // SAFETY: see the field.
-        unsafe { &*self.mipsolver }
     }
 
     pub fn branching_var_reliable_at_node_flags(&self, col: HighsInt) -> i32 {
@@ -197,7 +201,7 @@ impl HighsSearch {
         *self.reliableatnode.index_mut(&col) |= kDownReliable;
     }
 
-    pub fn orbits_valid_in_child_node(&self, branch_chg: &HighsDomainChange) -> bool {
+    pub fn orbits_valid_in_child_node(&self, worker: &ActiveWorker<'_>, branch_chg: &HighsDomainChange) -> bool {
         let branch_col = branch_chg.column;
         // if the variable is integral or we are in an up branch the stabilizer
         // only stays valid if the column has been stabilized
@@ -205,7 +209,7 @@ impl HighsSearch {
         match &curr_node.stabilizer_orbits {
             None => return true,
             Some(o) => {
-                if o.orbit_cols.is_empty() || o.is_stabilized(&self.mipsolver().mipdata().symmetries, branch_col) {
+                if o.orbit_cols.is_empty() || o.is_stabilized(&worker.mipdata().symmetries, branch_col) {
                     return true;
                 }
             }
@@ -214,7 +218,7 @@ impl HighsSearch {
         branch_chg.boundtype == HighsBoundType::kUpper && self.localdom.is_global_binary(branch_chg.column)
     }
 
-    pub fn open_child_node(&mut self, col: HighsInt, boundval: f64, branchpoint: f64, boundtype: HighsBoundType) {
+    pub fn open_child_node(&mut self, worker: &ActiveWorker<'_>, col: HighsInt, boundval: f64, branchpoint: f64, boundtype: HighsBoundType) {
         {
             let currnode = self.nodestack.last_mut().unwrap();
             debug_assert!(currnode.opensubtrees == 2);
@@ -226,8 +230,8 @@ impl HighsSearch {
         }
         let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
         let decision = self.nodestack.last().unwrap().branchingdecision;
-        let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
-        self.localdom.change_bound(self.ms().mipdata().propagation(), decision, Reason::branching());
+        let pass_stabilizer = self.orbits_valid_in_child_node(worker, &decision);
+        self.localdom.change_bound(worker.mipdata().propagation(), decision, Reason::branching());
         let currnode = self.nodestack.last().unwrap();
         let mut child = NodeData::new(
             currnode.lower_bound,
@@ -239,17 +243,16 @@ impl HighsSearch {
         self.nodestack.push(child);
     }
 
-    pub fn stash_node_to_processed(&mut self, lb: f64, estimate: f64, depth: HighsInt) {
+    pub fn stash_node_to_processed(&mut self, worker: &mut ActiveWorker<'_>, lb: f64, estimate: f64, depth: HighsInt) {
         let mut branch_positions: Vec<HighsInt> = Vec::new();
         let domchg_stack = self.localdom.get_reduced_domain_change_stack(&mut branch_positions);
-        self.worker()
-            .processed_nodes
+        worker.state.processed_nodes
             .push((OpenNode::new(domchg_stack, branch_positions, lb, estimate, depth), self.count_tree_weight));
     }
 
-    pub fn set_rins_neighbourhood(&mut self, basesol: &[f64], relaxsol: &[f64]) {
-        let ms = self.ms();
-        let feastol = self.get_feas_tol();
+    pub fn set_rins_neighbourhood(&mut self, worker: &ActiveWorker<'_>, basesol: &[f64], relaxsol: &[f64]) {
+        let ms = worker.solver;
+        let feastol = worker.mipdata().progress.feastol;
         let ld = &mut self.localdom;
         for i in 0..ms.num_col() {
             let iu = i as usize;
@@ -263,19 +266,19 @@ impl HighsSearch {
             if (relaxsol[iu] - intval).abs() < feastol {
                 if ld.col_lower_[iu] < intval {
                     let v = if ld.col_upper_[iu] < intval { ld.col_upper_[iu] } else { intval };
-                    ld.change_bound_col(ms.mipdata().propagation(), HighsBoundType::kLower, i, v, Reason::unspecified());
+                    ld.change_bound_col(worker.mipdata().propagation(), HighsBoundType::kLower, i, v, Reason::unspecified());
                 }
                 if ld.col_upper_[iu] > intval {
                     let v = if intval < ld.col_lower_[iu] { ld.col_lower_[iu] } else { intval };
-                    ld.change_bound_col(ms.mipdata().propagation(), HighsBoundType::kUpper, i, v, Reason::unspecified());
+                    ld.change_bound_col(worker.mipdata().propagation(), HighsBoundType::kUpper, i, v, Reason::unspecified());
                 }
             }
         }
     }
 
-    pub fn set_rens_neighbourhood(&mut self, lpsol: &[f64]) {
-        let ms = self.ms();
-        let feastol = self.get_feas_tol();
+    pub fn set_rens_neighbourhood(&mut self, worker: &ActiveWorker<'_>, lpsol: &[f64]) {
+        let ms = worker.solver;
+        let feastol = worker.mipdata().progress.feastol;
         let ld = &mut self.localdom;
         for i in 0..ms.num_col() {
             let iu = i as usize;
@@ -289,14 +292,14 @@ impl HighsSearch {
             let upval = (lpsol[iu] - feastol).ceil();
             if ld.col_lower_[iu] < downval {
                 let v = if ld.col_upper_[iu] < downval { ld.col_upper_[iu] } else { downval };
-                ld.change_bound_col(ms.mipdata().propagation(), HighsBoundType::kLower, i, v, Reason::unspecified());
+                ld.change_bound_col(worker.mipdata().propagation(), HighsBoundType::kLower, i, v, Reason::unspecified());
                 if ld.infeasible() {
                     return;
                 }
             }
             if ld.col_upper_[iu] > upval {
                 let v = if upval < ld.col_lower_[iu] { ld.col_lower_[iu] } else { upval };
-                ld.change_bound_col(ms.mipdata().propagation(), HighsBoundType::kUpper, i, v, Reason::unspecified());
+                ld.change_bound_col(worker.mipdata().propagation(), HighsBoundType::kUpper, i, v, Reason::unspecified());
                 if ld.infeasible() {
                     return;
                 }
@@ -304,18 +307,14 @@ impl HighsSearch {
         }
     }
 
-    pub fn get_cutoff_bound(&self) -> f64 {
+    pub fn get_cutoff_bound(&self, worker: &ActiveWorker<'_>) -> f64 {
         // std::min(a, b): `a` unless `b < a`
-        let a = self.get_upper_limit();
+        let a = self.get_upper_limit(worker);
         if self.upper_limit < a { self.upper_limit } else { a }
     }
 
-    pub fn set_lp_relaxation(&mut self, lp: *mut HighsLpRelaxation) {
-        self.lp = lp;
-    }
-
-    pub fn check_sol(&self, sol: &[f64], integerfeasible: &mut bool) -> f64 {
-        let ms = self.ms();
+    pub fn check_sol(&self, worker: &ActiveWorker<'_>, sol: &[f64], integerfeasible: &mut bool) -> f64 {
+        let ms = worker.solver;
         let mut objval = HighsCDouble::from(0.0);
         *integerfeasible = true;
         for i in 0..ms.num_col() {
@@ -323,7 +322,7 @@ impl HighsSearch {
             if !*integerfeasible || !ms.is_col_integer(i) {
                 continue;
             }
-            if fractionality(sol[i as usize], None) > self.get_feas_tol() {
+            if fractionality(sol[i as usize], None) > worker.mipdata().progress.feastol {
                 *integerfeasible = false;
             }
         }
@@ -340,53 +339,52 @@ impl HighsSearch {
         self.nodestack.last_mut().unwrap().opensubtrees = 0;
     }
 
-    pub fn branch_downwards(&mut self, col: HighsInt, newub: f64, branchpoint: f64) {
-        self.open_child_node(col, newub, branchpoint, HighsBoundType::kUpper);
+    pub fn branch_downwards(&mut self, worker: &ActiveWorker<'_>, col: HighsInt, newub: f64, branchpoint: f64) {
+        self.open_child_node(worker, col, newub, branchpoint, HighsBoundType::kUpper);
     }
 
-    pub fn branch_upwards(&mut self, col: HighsInt, newlb: f64, branchpoint: f64) {
-        self.open_child_node(col, newlb, branchpoint, HighsBoundType::kLower);
+    pub fn branch_upwards(&mut self, worker: &ActiveWorker<'_>, col: HighsInt, newlb: f64, branchpoint: f64) {
+        self.open_child_node(worker, col, newlb, branchpoint, HighsBoundType::kLower);
     }
 
     pub fn flip_branching_decision(&mut self, node: &mut NodeData) {
         Self::flip_branching_decision_of(node);
     }
 
-    pub fn set_min_reliable(&mut self, minreliable: HighsInt) {
-        self.pc().set_min_reliable(minreliable);
+    pub(super) fn heuristic(worker: &ActiveWorker<'_>) -> Self {
+        let localdom = HighsDomain::clone_boxed(worker.global, worker.locked_pools());
+        let mut search = Self::from_domain(localdom, worker.mipdata().propagation(), ChildSelectionRule::kHybridInferenceCost);
+        search.heuristic_costs = Some(worker.pc.clone());
+        search
     }
 
-    pub fn set_heuristic(&mut self, inheuristic: bool) {
-        self.inheuristic = inheuristic;
-        if inheuristic {
-            self.childselrule = ChildSelectionRule::kHybridInferenceCost;
-        }
-    }
-
-    pub fn add_bound_exceeding_conflict(&mut self) {
-        if self.get_upper_limit() != kHighsInf {
+    fn add_bound_exceeding_conflict(&mut self, worker: &mut ActiveWorker<'_>, cliques: &mut Option<CutCliques<'_>>, lp: &HighsLpRelaxation) {
+        if self.get_upper_limit(worker) != kHighsInf {
             let mut rhs = 0.0;
-            let ul = self.get_upper_limit();
-            if self.lpr().compute_dual_proof(self.get_domain(), ul, &mut self.inds, &mut self.vals, &mut rhs, true) {
-                if self.get_domain().infeasible() {
+            let ul = self.get_upper_limit(worker);
+            if lp.compute_dual_proof(worker.solver, worker.global, ul, &mut self.inds, &mut self.vals, &mut rhs) {
+                if let Some(serial) = cliques {
+                    serial.extract(worker.global, &self.inds, &self.vals, rhs);
+                }
+                if worker.global.infeasible() {
                     return;
                 }
-                self.conflict_from_proof(rhs);
+                self.conflict_from_proof(worker, cliques, lp, rhs);
             }
         }
     }
 
-    pub fn reset_local_domain(&mut self) {
-        self.lpr().reset_to_global_domain(self.get_domain());
-        self.localdom.assign_from(self.get_domain(), self.ms().mipdata().locked_pools());
+    pub fn reset_local_domain(&mut self, global: &HighsDomain, lp: &mut HighsLpRelaxation) {
+        lp.reset_to_global_domain(global);
+        self.localdom.assign_from(global, None);
     }
 
-    pub fn get_heuristic_lp_iterations(&self) -> i64 {
-        self.heurlpiterations + self.md().heuristic_lp_iterations
+    pub fn get_heuristic_lp_iterations(&self, worker: &ActiveWorker<'_>) -> i64 {
+        self.heurlpiterations + worker.mipdata().heuristic_lp_iterations
     }
 
-    pub fn get_total_lp_iterations(&self) -> i64 {
-        self.lpiterations + self.md().total_lp_iterations
+    pub fn get_total_lp_iterations(&self, worker: &ActiveWorker<'_>) -> i64 {
+        self.lpiterations + worker.mipdata().progress.total_lp_iterations
     }
 
     pub fn get_local_lp_iterations(&self) -> i64 {
@@ -401,8 +399,8 @@ impl HighsSearch {
         &mut self.nleaves
     }
 
-    pub fn get_strong_branching_lp_iterations(&self) -> i64 {
-        self.sblpiterations + self.md().sb_lp_iterations
+    pub fn get_strong_branching_lp_iterations(&self, worker: &ActiveWorker<'_>) -> i64 {
+        self.sblpiterations + worker.mipdata().sb_lp_iterations
     }
 
     pub fn has_node(&self) -> bool {
@@ -425,7 +423,7 @@ impl HighsSearch {
         self.nodestack.len() as HighsInt + self.depthoffset
     }
 
-    pub fn stash_open_nodes(&mut self) {
+    pub fn stash_open_nodes(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation) {
         if self.nodestack.is_empty() {
             return;
         }
@@ -440,36 +438,38 @@ impl HighsSearch {
         }
 
         if self.nodestack.last().unwrap().opensubtrees == 0 {
-            self.backtrack(false);
+            self.backtrack(worker, lp, false);
         }
 
         while !self.nodestack.is_empty() {
-            self.stash_top_node();
-            self.backtrack(false);
+            self.stash_top_node(worker);
+            self.backtrack(worker, lp, false);
         }
 
-        self.lpr().flush_domain(&mut self.localdom, false);
+        lp.flush_domain(&mut self.localdom, false);
         if let Some(basis) = basis {
-            if basis.row_status.len() as HighsInt == self.lpr().num_rows() {
-                self.lpr().set_stored_basis(Some(basis));
+            if basis.row_status.len() as HighsInt == lp.num_rows() {
+                lp.set_stored_basis(Some(basis));
             }
-            self.lpr().recover_basis();
+            lp.recover_basis();
         }
     }
 
-    pub fn stash_current_node(&mut self) {
-        self.stash_top_node();
+    pub fn stash_current_node(&mut self, worker: &mut ActiveWorker<'_>) {
+        self.stash_top_node(worker);
     }
 
-    pub fn flush_statistics(&mut self, mipsolver: &mut HighsMipSolver) {
-        let md = mipsolver.mipdata_mut();
-        md.num_nodes += self.nnodes;
-        md.num_leaves += self.nleaves;
-        md.pruned_treeweight += self.treeweight;
-        md.total_lp_iterations += self.lpiterations;
-        md.heuristic_lp_iterations += self.heurlpiterations;
-        md.sb_lp_iterations += self.sblpiterations;
+    pub(super) fn take_statistics(&mut self) -> SearchStatistics {
+        let stats = SearchStatistics {
+            nodes: self.nnodes,
+            leaves: self.nleaves,
+            treeweight: self.treeweight,
+            lpiterations: self.lpiterations,
+            heurlpiterations: self.heurlpiterations,
+            sblpiterations: self.sblpiterations,
+        };
         self.reset_statistics();
+        stats
     }
 
     pub fn reset_statistics(&mut self) {
@@ -481,9 +481,9 @@ impl HighsSearch {
         self.sblpiterations = 0;
     }
 
-    pub fn install_node(&mut self, node: OpenNode) {
-        self.localdom.set_domain_change_stack_with_branching(self.ms().mipdata().propagation(), self.ms().mipdata().detect_symmetries, &node.domchgstack, &node.branchings);
-        let md = self.md();
+    pub fn install_node(&mut self, worker: &mut ActiveWorker<'_>, node: OpenNode) {
+        self.localdom.set_domain_change_stack_with_branching(worker.mipdata().propagation(), worker.mipdata().detect_symmetries, &node.domchgstack, &node.branchings);
+        let md = worker.mipdata();
         let mut global_symmetries_valid = true;
         if md.global_orbits.is_some() {
             // if global orbits have been computed we check whether they are still
@@ -495,7 +495,7 @@ impl HighsSearch {
                 if md.symmetries.column_position[col as usize] == -1 {
                     continue;
                 }
-                if !self.get_domain().is_binary(col) || (ch.boundtype == HighsBoundType::kLower && ch.boundval == 1.0) {
+                if !worker.global.is_binary(col) || (ch.boundtype == HighsBoundType::kLower && ch.boundval == 1.0) {
                     global_symmetries_valid = false;
                     break;
                 }
@@ -507,24 +507,24 @@ impl HighsSearch {
         self.depthoffset = node.depth - 1;
     }
 
-    pub fn add_infeasible_conflict(&mut self) {
+    fn add_infeasible_conflict(&mut self, worker: &mut ActiveWorker<'_>, cliques: &mut Option<CutCliques<'_>>, lp: &mut HighsLpRelaxation) {
         let mut rhs = 0.0;
-        if *self.lpr().get_lp_solver().get_model_status() == HighsModelStatus::kObjectiveBound {
-            self.lpr().perform_aging(false);
+        if *lp.get_lp_solver().get_model_status() == HighsModelStatus::kObjectiveBound {
+            lp.perform_aging(worker.solver, None);
         }
-        if self.lpr().compute_dual_inf_proof(self.get_domain(), &mut self.inds, &mut self.vals, &mut rhs) {
-            if self.get_domain().infeasible() {
+        if lp.compute_dual_inf_proof(worker.global, &mut self.inds, &mut self.vals, &mut rhs) {
+            if worker.global.infeasible() {
                 return;
             }
-            self.conflict_from_proof(rhs);
+            self.conflict_from_proof(worker, cliques, lp, rhs);
         }
     }
 
-    pub fn select_branching_candidate(&mut self, max_sb_iters: i64, down_node_lb: &mut f64, up_node_lb: &mut f64) -> HighsInt {
-        debug_assert!(!self.lpr().get_fractional_integers().is_empty());
+    pub(super) fn select_branching_candidate(&mut self, solver: MipView<'_>, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>, max_sb_iters: i64, down_node_lb: &mut f64, up_node_lb: &mut f64) -> HighsInt {
+        debug_assert!(!lp.get_fractional_integers().is_empty());
         // the C++ holds a reference; only `resolveLp` changes the list, and
         // strong branching solves with `run`
-        let fracints: Vec<(HighsInt, f64)> = self.lpr().get_fractional_integers().clone();
+        let fracints: Vec<(HighsInt, f64)> = lp.get_fractional_integers().clone();
         let numfrac = fracints.len();
         let lb = self.get_current_lower_bound();
         let mut sb = SbScores {
@@ -538,11 +538,11 @@ impl HighsSearch {
 
         // initialize up and down scores of variables that have a reliable
         // pseudocost so that they do not get evaluated
-        let feastol = self.get_feas_tol();
+        let feastol = worker.mipdata().progress.feastol;
         for k in 0..numfrac {
             let (col, fracval) = fracints[k];
             let c = col as usize;
-            let log_options = &self.ms().options().log_options;
+            let log_options = &solver.options().log_options;
 
             let lower_residual = (fracval - self.localdom.col_lower_[c]) - feastol;
             if !(lower_residual > 0.0) {
@@ -575,7 +575,7 @@ impl HighsSearch {
                 );
             }
 
-            let pc = self.pc();
+            let pc = self.pc(worker);
             if pc.is_reliable(col) {
                 sb.upscore[k] = pc.get_pseudocost_up(col, fracval);
                 sb.downscore[k] = pc.get_pseudocost_down(col, fracval);
@@ -595,12 +595,13 @@ impl HighsSearch {
         }
 
         let mut min_score = feastol;
-        let mut playground = self.lpr().playground();
+        let mut playground = lp.playground(worker, cliques);
 
         loop {
-            let must_stop = self.get_strong_branching_lp_iterations() >= max_sb_iters || self.check_limits(0);
+            let worker = &mut *playground.worker;
+            let must_stop = self.get_strong_branching_lp_iterations(worker) >= max_sb_iters || self.check_limits(worker, 0);
 
-            let candidate = self.select_best_score(&fracints, &mut sb, &mut min_score, must_stop);
+            let candidate = self.select_best_score(worker, &fracints, &mut sb, &mut min_score, must_stop);
             let cu = candidate as usize;
 
             if (sb.upscorereliable[cu] && sb.downscorereliable[cu]) || must_stop {
@@ -609,11 +610,11 @@ impl HighsSearch {
                 return candidate;
             }
 
-            let ul = self.get_upper_limit();
-            self.lpr().set_objective_limit(ul);
+            let ul = self.get_upper_limit(worker);
+            playground.lp.set_objective_limit(solver, ul);
 
             let col = fracints[cu].0;
-            let pc = self.pc();
+            let pc = self.pc(worker);
             // std::make_pair(downscore, avgInfDown) >= std::make_pair(upscore, avgInfUp)
             let (d0, d1) = (sb.downscore[cu], pc.get_avg_inferences_down(col));
             let (u0, u1) = (sb.upscore[cu], pc.get_avg_inferences_up(col));
@@ -633,19 +634,23 @@ impl HighsSearch {
         Some(&self.nodestack[self.nodestack.len() - 2])
     }
 
-    pub fn evaluate_node(&mut self) -> NodeResult {
+    pub(super) fn evaluate_node(&mut self, solver: MipView<'_>, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>) -> NodeResult {
+        self.evaluate_node_lp(solver, worker, lp, cliques, true)
+    }
+
+    fn evaluate_node_lp(&mut self, solver: MipView<'_>, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>, use_worker: bool) -> NodeResult {
         debug_assert!(!self.nodestack.is_empty());
         let top = self.nodestack.len() - 1;
         let parent = self.parent_info();
 
-        if !self.inheuristic && self.nodestack[top].lower_bound > self.worker().get_optimality_limit() {
+        if self.heuristic_costs.is_none() && self.nodestack[top].lower_bound > worker.get_optimality_limit() {
             return NodeResult::kSubOptimal;
         }
 
-        self.localdom.propagate(self.ms().mipdata().propagation());
+        self.localdom.propagate(worker.mipdata().propagation());
 
-        if !self.inheuristic && !self.localdom.infeasible() {
-            let sym = &self.ms().mipdata().symmetries;
+        if self.heuristic_costs.is_none() && !self.localdom.infeasible() {
+            let sym = &worker.mipdata().symmetries;
             if sym.num_perms > 0
                 && self.nodestack[top].stabilizer_orbits.is_none()
                 && parent.as_ref().map_or(true, |p| !p.has_orbits || !p.orbit_cols_empty)
@@ -654,32 +659,30 @@ impl HighsSearch {
                 self.nodestack[top].stabilizer_orbits = Some(orbits);
             }
             if let Some(o) = self.nodestack[top].stabilizer_orbits.clone() {
-                o.orbital_fixing(self.ms().mipdata().propagation(), sym, &mut self.localdom);
+                o.orbital_fixing(worker.mipdata().propagation(), sym, &mut self.localdom);
             } else {
-                sym.propagate_orbitopes(self.ms().mipdata().propagation(), &mut self.localdom);
+                sym.propagate_orbitopes(worker.mipdata().propagation(), &mut self.localdom);
             }
         }
         if let Some(p) = &parent {
             let inferences = self.localdom.get_domain_change_stack().len() as i64 - (self.nodestack[top].domgchg_stack_pos as i64 + 1);
-            self.pc().add_inference_observation(
-                p.branchingdecision.column,
-                inferences as HighsInt,
-                p.branchingdecision.boundtype == HighsBoundType::kLower,
-            );
+            self.pc_mut(worker).add_inference_observation(p.branchingdecision.column,
+            inferences as HighsInt,
+            p.branchingdecision.boundtype == HighsBoundType::kLower,);
         }
 
         let mut result = NodeResult::kOpen;
 
         if self.localdom.infeasible() {
             result = NodeResult::kDomainInfeasible;
-            self.node_domain_infeasible(&parent);
+            self.node_domain_infeasible(worker, &parent);
         } else {
-            let lp = self.lpr();
             lp.flush_domain(&mut self.localdom, false);
-            lp.set_objective_limit(self.get_upper_limit());
+            lp.set_objective_limit(solver, self.get_upper_limit(worker));
 
             let oldnumiters = lp.get_num_lp_iterations();
-            let status = lp.resolve_lp(Some(&mut self.localdom));
+            let status = lp.resolve_lp(solver, worker.cutpool, Some(&mut self.localdom), use_worker.then_some((&mut *worker.state, &*worker.global)))
+                .finish_worker(worker, cliques.as_mut());
             self.lpiterations += lp.get_num_lp_iterations() - oldnumiters;
 
             let olb = self.localdom.get_objective_lower_bound();
@@ -687,13 +690,13 @@ impl HighsSearch {
 
             if self.localdom.infeasible() {
                 result = NodeResult::kDomainInfeasible;
-                self.node_domain_infeasible(&parent);
+                self.node_domain_infeasible(worker, &parent);
             } else if HighsLpRelaxation::scaled_optimal(status) {
                 lp.store_basis();
-                lp.perform_aging(false);
+                lp.perform_aging(solver, None);
 
                 {
-                    let estimate = lp.compute_best_estimate(self.pc());
+                    let estimate = lp.compute_best_estimate(solver, self.pc(worker));
                     let cn = &mut self.nodestack[top];
                     cn.node_basis = lp.get_stored_basis();
                     cn.estimate = estimate;
@@ -704,17 +707,17 @@ impl HighsSearch {
                     if p.lp_objective != -kHighsInf && p.branching_point != p.branchingdecision.boundval {
                         let delta = p.branchingdecision.boundval - p.branching_point;
                         let objdelta = smax(0.0, self.nodestack[top].lp_objective - p.lp_objective);
-                        self.pc().add_observation(p.branchingdecision.column, delta, objdelta);
+                        self.pc_mut(worker).add_observation(p.branchingdecision.column, delta, objdelta);
                     }
                 }
 
                 if HighsLpRelaxation::unscaled_primal_feasible(status) && lp.get_fractional_integers().is_empty() {
-                    let cutoffbnd = self.get_cutoff_bound();
-                    let source = if self.inheuristic { kSolutionSourceHeuristic } else { kSolutionSourceEvaluateNode };
+                    let cutoffbnd = self.get_cutoff_bound(worker);
+                    let source = if self.heuristic_costs.is_some() { kSolutionSourceHeuristic } else { kSolutionSourceEvaluateNode };
                     let sol: &[f64] = &lp.get_lp_solver().get_solution().col_value;
-                    self.add_incumbent(sol, lp.get_objective(), source, true);
-                    if self.get_upper_limit() < cutoffbnd {
-                        lp.set_objective_limit(self.get_upper_limit());
+                    worker.publish(cliques.as_mut(), sol, lp.get_objective(), source, true);
+                    if self.get_upper_limit(worker) < cutoffbnd {
+                        lp.set_objective_limit(solver, self.get_upper_limit(worker));
                     }
                 }
 
@@ -723,50 +726,51 @@ impl HighsSearch {
                         let cn = &mut self.nodestack[top];
                         cn.lower_bound = smax(cn.lp_objective, cn.lower_bound);
 
-                        if self.nodestack[top].lower_bound > self.get_cutoff_bound() {
+                        if self.nodestack[top].lower_bound > self.get_cutoff_bound(worker) {
                             result = NodeResult::kBoundExceeding;
-                            self.add_bound_exceeding_conflict();
-                        } else if self.get_upper_limit() != kHighsInf {
-                            if !self.inheuristic {
-                                let gap = self.get_upper_limit() - lp.get_objective();
-                                let threshold = gap + smax(10.0 * self.get_feas_tol(), self.get_epsilon() * gap);
-                                let globaldom = self.get_domain();
-                                let pool = self.get_conflict_pool();
-                                let pc = self.worker().get_pseudocost();
-                                lp.compute_basic_degenerate_duals(threshold, &mut self.localdom, globaldom, pool, pc, true);
+                            self.add_bound_exceeding_conflict(worker, cliques, lp);
+                        } else if self.get_upper_limit(worker) != kHighsInf {
+                            if self.heuristic_costs.is_none() {
+                                let gap = self.get_upper_limit(worker) - lp.get_objective();
+                                let threshold = gap + smax(10.0 * worker.mipdata().progress.feastol, worker.mipdata().progress.epsilon * gap);
+                                let globaldom = &mut *worker.global;
+                                let pool = &mut *worker.conflicts;
+                                let pc = &mut *worker.pc;
+                                lp.compute_basic_degenerate_duals(solver, worker.cutpool, threshold, Some(DualProofTargets {
+                                    local: &mut self.localdom, global: globaldom, conflicts: pool, pseudocost: pc,
+                                }));
                             }
-                            let globaldom = self.worker().get_global_domain();
-                            let pool = self.get_conflict_pool();
-                            let pc = self.worker().get_pseudocost();
-                            let ul = self.get_upper_limit();
-                            HighsRedcostFixing::propagate_red_cost(self.ms(), &mut self.localdom, globaldom, lp, pool, pc, ul);
-                            self.localdom.propagate(self.ms().mipdata().propagation());
+                            let ul = self.get_upper_limit(worker);
+                            HighsRedcostFixing::propagate_red_cost(solver, &mut self.localdom, worker.global, lp, worker.conflicts, worker.pc, ul);
+                            self.localdom.propagate(worker.mipdata().propagation());
                             if self.localdom.infeasible() {
                                 result = NodeResult::kDomainInfeasible;
-                                self.node_domain_infeasible(&parent);
+                                self.node_domain_infeasible(worker, &parent);
                             } else if !self.localdom.get_changed_cols().is_empty() {
-                                return self.evaluate_node();
+                                return self.evaluate_node_lp(solver, worker, lp, cliques, use_worker);
                             }
-                        } else if !self.inheuristic {
-                            let globaldom = self.get_domain();
-                            let pool = self.get_conflict_pool();
-                            let pc = self.worker().get_pseudocost();
-                            lp.compute_basic_degenerate_duals(kHighsInf, &mut self.localdom, globaldom, pool, pc, true);
-                            self.localdom.propagate(self.ms().mipdata().propagation());
+                        } else if self.heuristic_costs.is_none() {
+                            let globaldom = &mut *worker.global;
+                            let pool = &mut *worker.conflicts;
+                            let pc = &mut *worker.pc;
+                            lp.compute_basic_degenerate_duals(solver, worker.cutpool, kHighsInf, Some(DualProofTargets {
+                                local: &mut self.localdom, global: globaldom, conflicts: pool, pseudocost: pc,
+                            }));
+                            self.localdom.propagate(worker.mipdata().propagation());
                             if self.localdom.infeasible() {
                                 result = NodeResult::kDomainInfeasible;
-                                self.node_domain_infeasible(&parent);
+                                self.node_domain_infeasible(worker, &parent);
                             } else if !self.localdom.get_changed_cols().is_empty() {
-                                return self.evaluate_node();
+                                return self.evaluate_node_lp(solver, worker, lp, cliques, use_worker);
                             }
                         }
-                    } else if lp.get_objective() > self.get_cutoff_bound() {
+                    } else if lp.get_objective() > self.get_cutoff_bound(worker) {
                         // the LP is not solved to dual feasibility due to
                         // scaling/numerics therefore we compute a conflict
                         // constraint as if the LP was bound exceeding and
                         // propagate the local domain again.
-                        self.add_bound_exceeding_conflict();
-                        self.localdom.propagate(self.ms().mipdata().propagation());
+                        self.add_bound_exceeding_conflict(worker, cliques, lp);
+                        self.localdom.propagate(worker.mipdata().propagation());
                         if self.localdom.infeasible() {
                             result = NodeResult::kBoundExceeding;
                         }
@@ -778,73 +782,74 @@ impl HighsSearch {
                 } else {
                     result = NodeResult::kLpInfeasible;
                 }
-                self.add_infeasible_conflict();
-                self.parent_cutoff_observation(&parent);
+                self.add_infeasible_conflict(worker, cliques, lp);
+                self.parent_cutoff_observation(worker, &parent);
             }
         }
 
         if result != NodeResult::kOpen {
-            self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
+            worker.mipdata().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound(worker));
             self.treeweight += std_ldexp(1.0, 1 - self.get_current_depth());
             self.nodestack[top].opensubtrees = 0;
-        } else if !self.inheuristic && self.nodestack[top].lower_bound > self.worker().get_optimality_limit() {
+        } else if self.heuristic_costs.is_none() && self.nodestack[top].lower_bound > worker.get_optimality_limit() {
             result = NodeResult::kSubOptimal;
-            self.add_bound_exceeding_conflict();
+            self.add_bound_exceeding_conflict(worker, cliques, lp);
         }
 
         result
     }
 
-    pub fn branch(&mut self) -> NodeResult {
+    pub(super) fn branch(&mut self, solver: MipView<'_>, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>) -> NodeResult {
         debug_assert!(self.localdom.get_changed_cols().is_empty());
         debug_assert!(self.nodestack.last().unwrap().opensubtrees == 2);
         self.nodestack.last_mut().unwrap().branchingdecision.column = -1;
         self.inbranching = true;
 
-        let pc = self.pc();
-        let minrel = pc.get_min_reliable();
+        let minrel = self.pc(worker).get_min_reliable();
         let mut child_lb = self.get_current_lower_bound();
         let mut result = NodeResult::kOpen;
         while self.nodestack.last().unwrap().opensubtrees == 2
-            && HighsLpRelaxation::scaled_optimal(self.lpr().get_status())
-            && !self.lpr().get_fractional_integers().is_empty()
+            && HighsLpRelaxation::scaled_optimal(lp.get_status())
+            && !lp.get_fractional_integers().is_empty()
         {
             let mut sbmaxiters: i64 = 0;
             if minrel > 0 {
-                let sbiters = self.get_strong_branching_lp_iterations();
+                let sbiters = self.get_strong_branching_lp_iterations(worker);
                 sbmaxiters = 100000
-                    + ((self.get_total_lp_iterations() - self.get_heuristic_lp_iterations() - self.get_strong_branching_lp_iterations()) >> 1);
-                if self.md().num_restarts <= 2 {
+                    + ((self.get_total_lp_iterations(worker) - self.get_heuristic_lp_iterations(worker) - self.get_strong_branching_lp_iterations(worker)) >> 1);
+                if worker.mipdata().num_restarts <= 2 {
                     sbmaxiters >>= 2;
                 }
                 if sbiters > sbmaxiters {
-                    pc.set_min_reliable(0);
+                    self.pc_mut(worker).set_min_reliable(0);
                 } else if sbiters > (sbmaxiters >> 1) {
                     let reductionratio = (sbiters - (sbmaxiters >> 1)) as f64 / (sbmaxiters - (sbmaxiters >> 1)) as f64;
                     let minrelreduced = (minrel as f64 - reductionratio * (minrel - 1) as f64) as HighsInt;
-                    pc.set_min_reliable(minrel.min(minrelreduced));
+                    self.pc_mut(worker).set_min_reliable(minrel.min(minrelreduced));
                 }
             }
 
-            let degeneracy_fac = self.lpr().compute_lp_degneracy(&self.localdom);
+            let degeneracy_fac = lp.compute_lp_degneracy(&self.localdom);
+            let pc = self.pc_mut(worker);
             pc.set_degeneracy_factor(degeneracy_fac);
             if degeneracy_fac >= 10.0 {
                 pc.set_min_reliable(0);
             }
             let mut down_node_lb = self.get_current_lower_bound();
             let mut up_node_lb = self.get_current_lower_bound();
-            let branchcand = self.select_branching_candidate(sbmaxiters, &mut down_node_lb, &mut up_node_lb);
+            let branchcand = self.select_branching_candidate(solver, worker, lp, cliques, sbmaxiters, &mut down_node_lb, &mut up_node_lb);
             let top = self.nodestack.len() - 1;
             child_lb = self.nodestack[top].lower_bound;
             if branchcand != -1 {
-                let branching = self.lpr().get_fractional_integers()[branchcand as usize];
+                let branching = lp.get_fractional_integers()[branchcand as usize];
                 let col = branching.0;
                 let bp = branching.1;
                 self.nodestack[top].branchingdecision.column = col;
                 self.nodestack[top].branching_point = bp;
 
-                let eps = self.get_epsilon();
-                let feastol = self.get_feas_tol();
+                let eps = worker.mipdata().progress.epsilon;
+                let feastol = worker.mipdata().progress.feastol;
+                let pc = self.pc(worker);
                 let up = match self.childselrule {
                     ChildSelectionRule::kUp => true,
                     ChildSelectionRule::kDown => false,
@@ -864,10 +869,10 @@ impl HighsSearch {
                             down_prio *= 1.0 + (rootsol - bp);
                         } else {
                             if self.nodestack[top].lp_objective != -kHighsInf {
-                                self.subrootsol = self.lpr().get_solution().col_value.clone();
+                                self.subrootsol = lp.get_solution().col_value.clone();
                             }
-                            if !self.get_root_lp_sol().is_empty() {
-                                let mut rootsol = self.get_root_lp_sol()[col as usize];
+                            if !worker.mipdata().rootlpsol.is_empty() {
+                                let mut rootsol = worker.mipdata().rootlpsol[col as usize];
                                 if rootsol < down_val {
                                     rootsol = down_val;
                                 } else if rootsol > up_val {
@@ -879,14 +884,14 @@ impl HighsSearch {
                         }
                         up_prio + eps >= down_prio
                     }
-                    ChildSelectionRule::kObj => self.ms().col_cost(col) >= 0.0,
+                    ChildSelectionRule::kObj => solver.col_cost(col) >= 0.0,
                     ChildSelectionRule::kRandom => self.random.bit(),
                     ChildSelectionRule::kBestCost => {
                         !(pc.get_pseudocost_up_offset(col, bp, feastol) > pc.get_pseudocost_down_offset(col, bp, feastol))
                     }
                     ChildSelectionRule::kWorstCost => pc.get_pseudocost_up(col, bp) >= pc.get_pseudocost_down(col, bp),
                     ChildSelectionRule::kDisjunction => {
-                        let nq = self.get_node_queue();
+                        let nq = &worker.mipdata().nodequeue;
                         let numnodesup = nq.num_nodes_up(col);
                         let numnodesdown = nq.num_nodes_down(col);
                         if numnodesup > numnodesdown {
@@ -894,7 +899,7 @@ impl HighsSearch {
                         } else if numnodesdown > numnodesup {
                             false
                         } else {
-                            self.ms().col_cost(col) >= 0.0
+                            solver.col_cost(col) >= 0.0
                         }
                     }
                     ChildSelectionRule::kHybridInferenceCost => {
@@ -920,12 +925,13 @@ impl HighsSearch {
             }
 
             debug_assert!(!self.localdom.get_changed_cols().is_empty());
-            result = self.evaluate_node();
+            result = self.evaluate_node(solver, worker, lp, cliques);
             if result == NodeResult::kSubOptimal {
                 break;
             }
         }
         self.inbranching = false;
+        let pc = self.pc_mut(worker);
         pc.set_min_reliable(minrel);
         pc.set_degeneracy_factor(1.0);
 
@@ -941,10 +947,10 @@ impl HighsSearch {
             // solution branching failed, so choose any integer variable to
             // branch on in case we have a different solution status could happen
             // due to a fail in the LP solution process
-            pc.set_degeneracy_factor(1e6);
-            let feastol = self.get_feas_tol();
+            self.pc_mut(worker).set_degeneracy_factor(1e6);
+            let feastol = worker.mipdata().progress.feastol;
 
-            for &i in self.get_integral_cols().to_vec().iter() {
+            for &i in worker.mipdata().integral_cols.to_vec().iter() {
                 let iu = i as usize;
                 let (lo, hi) = (self.localdom.col_lower_[iu], self.localdom.col_upper_[iu]);
                 if hi - lo < 0.5 {
@@ -960,18 +966,18 @@ impl HighsSearch {
                     0.5
                 };
 
+                let pc = self.pc(worker);
                 let score = pc.get_score(i, fracval);
                 debug_assert!(score >= 0.0);
 
                 if score > bestscore {
                     bestscore = score;
-                    let lp = self.lpr();
                     let cost = if HighsLpRelaxation::unscaled_dual_feasible(lp.get_status()) {
                         lp.get_solution().col_dual[iu]
                     } else {
-                        self.ms().col_cost(i)
+                        solver.col_cost(i)
                     };
-                    let branch_upwards = if cost.abs() > feastol && self.get_cutoff_bound() < kHighsInf {
+                    let branch_upwards = if cost.abs() > feastol && self.get_cutoff_bound(worker) < kHighsInf {
                         // branch in direction of worsening cost first
                         cost > 0.0
                     } else if pc.get_avg_inferences_up(i) > pc.get_avg_inferences_down(i) + feastol {
@@ -1005,61 +1011,60 @@ impl HighsSearch {
                 }
             }
 
-            pc.set_degeneracy_factor(1.0);
+            self.pc_mut(worker).set_degeneracy_factor(1.0);
         }
 
         if self.nodestack[top].branchingdecision.column == -1 {
-            if self.lp_unbounded() {
+            if self.lp_unbounded(worker, lp) {
                 return NodeResult::kLpInfeasible;
             }
-            if self.lpr().get_status() == Status::kOptimal {
+            if lp.get_status() == Status::kOptimal {
                 // if the LP was solved to optimality and all columns are fixed,
                 // this assignment is not feasible or has a worse objective in the
                 // original space, otherwise the node would not be open
                 self.nodestack[top].opensubtrees = 0;
                 return NodeResult::kLpInfeasible;
             }
-            self.lpr().set_iteration_limit(kHighsIInf);
+            lp.set_iteration_limit(kHighsIInf);
 
             // create a fresh LP only with model rows since all integer columns
             // are fixed
-            let ms = self.ms();
-            let mut lp_copy = Box::new(HighsLpRelaxation::new(ms));
-            lp_copy.worker_profile = self.lpr().worker_profile.clone();
-            lp_copy.load_model();
+            let ms = solver;
+            let mut lp_copy = Box::new(HighsLpRelaxation::new(ms.options()));
+            // The fresh LP uses the master bounds even inside a parallel dive.
+            lp_copy.load_model(ms, match ms { MipView::Serial(_) => &*worker.global, MipView::Parallel(batch, _) => batch.domain });
             lp_copy
                 .get_lp_solver_mut()
                 .change_cols_bounds_by_range(0, ms.num_col() - 1, &self.localdom.col_lower_, &self.localdom.col_upper_);
-            // temporarily use the fresh LP for the HighsSearch class
-            let tmp_lp = std::mem::replace(&mut self.lp, &mut *lp_copy as *mut HighsLpRelaxation);
+            let lp = lp_copy.as_mut();
 
             // reevaluate the node with LP presolve enabled
-            self.lpr().get_lp_solver_mut().set_option_value("presolve", kHighsOnString);
-            result = self.evaluate_node();
-            if result == NodeResult::kOpen && self.lp_unbounded() {
+            lp.get_lp_solver_mut().set_option_value("presolve", kHighsOnString);
+            result = self.evaluate_node_lp(solver, worker, lp, cliques, false);
+            if result == NodeResult::kOpen && self.lp_unbounded(worker, lp) {
                 result = NodeResult::kLpInfeasible;
             }
 
             if result == NodeResult::kOpen {
                 // LP still not solved, reevaluate with primal simplex
-                self.lpr().get_lp_solver_mut().clear_solver();
-                self.lpr().get_lp_solver_mut().set_option_value("simplex_strategy", kSimplexStrategyPrimal);
-                result = self.evaluate_node();
-                self.lpr().get_lp_solver_mut().set_option_value("simplex_strategy", kSimplexStrategyDual);
-                if result == NodeResult::kOpen && self.lp_unbounded() {
+                lp.get_lp_solver_mut().clear_solver();
+                lp.get_lp_solver_mut().set_option_value("simplex_strategy", kSimplexStrategyPrimal);
+                result = self.evaluate_node_lp(solver, worker, lp, cliques, false);
+                lp.get_lp_solver_mut().set_option_value("simplex_strategy", kSimplexStrategyDual);
+                if result == NodeResult::kOpen && self.lp_unbounded(worker, lp) {
                     result = NodeResult::kLpInfeasible;
                 }
                 if result == NodeResult::kOpen {
                     // LP still not solved, reevaluate with IPM instead of simplex
-                    self.lpr().get_lp_solver_mut().clear_solver();
-                    self.lpr().get_lp_solver_mut().set_option_value("solver", "ipm");
-                    result = self.evaluate_node();
-                    if result == NodeResult::kOpen && self.lp_unbounded() {
+                    lp.get_lp_solver_mut().clear_solver();
+                    lp.get_lp_solver_mut().set_option_value("solver", "ipm");
+                    result = self.evaluate_node_lp(solver, worker, lp, cliques, false);
+                    if result == NodeResult::kOpen && self.lp_unbounded(worker, lp) {
                         result = NodeResult::kLpInfeasible;
                     }
                     if result == NodeResult::kOpen {
                         highs_log_user(
-                            &ms.options().log_options,
+                            &solver.options().log_options,
                             HighsLogType::kWarning,
                             "Failed to solve node with all integer columns fixed. Declaring node infeasible.\n",
                         );
@@ -1070,9 +1075,6 @@ impl HighsSearch {
                 }
             }
 
-            // restore old lp relaxation
-            self.lp = tmp_lp;
-            drop(lp_copy);
             return result;
         }
 
@@ -1080,8 +1082,8 @@ impl HighsSearch {
         // remember that we have one open subtree left
         let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
         let decision = self.nodestack[top].branchingdecision;
-        let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
-        self.localdom.change_bound(self.ms().mipdata().propagation(), decision, Reason::branching());
+        let pass_stabilizer = self.orbits_valid_in_child_node(worker, &decision);
+        self.localdom.change_bound(worker.mipdata().propagation(), decision, Reason::branching());
         let cn = &mut self.nodestack[top];
         cn.opensubtrees = 1;
         let mut child = NodeData::new(
@@ -1097,15 +1099,15 @@ impl HighsSearch {
     }
 
     /// `backtrack(recoverBasis = true)`.
-    pub fn backtrack(&mut self, recover_basis: bool) -> bool {
-        self.backtrack_impl(recover_basis, false)
+    pub fn backtrack(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, recover_basis: bool) -> bool {
+        self.backtrack_impl(worker, lp, recover_basis, false)
     }
 
-    pub fn backtrack_plunge(&mut self) -> bool {
-        self.backtrack_impl(true, true)
+    pub fn backtrack_plunge(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation) -> bool {
+        self.backtrack_impl(worker, lp, true, true)
     }
 
-    pub fn backtrack_until_depth(&mut self, target_depth: HighsInt) -> bool {
+    pub fn backtrack_until_depth(&mut self, worker: &ActiveWorker<'_>, lp: &mut HighsLpRelaxation, target_depth: HighsInt) -> bool {
         if self.nodestack.is_empty() {
             return false;
         }
@@ -1116,9 +1118,9 @@ impl HighsSearch {
         while self.nodestack.last().unwrap().opensubtrees == 0 {
             self.depthoffset += self.nodestack.last().unwrap().skip_depth_count as HighsInt;
             self.nodestack.pop();
-            self.localdom.backtrack(self.ms().mipdata().upper_limit);
+            self.localdom.backtrack(worker.mipdata().progress.upper_limit);
             if self.nodestack.is_empty() {
-                self.lpr().flush_domain(&mut self.localdom, false);
+                lp.flush_domain(&mut self.localdom, false);
                 return false;
             }
             if self.get_current_depth() >= target_depth {
@@ -1135,8 +1137,8 @@ impl HighsSearch {
 
         let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
         let decision = self.nodestack.last().unwrap().branchingdecision;
-        let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
-        self.localdom.change_bound(self.ms().mipdata().propagation(), decision, Reason::branching());
+        let pass_stabilizer = self.orbits_valid_in_child_node(worker, &decision);
+        self.localdom.change_bound(worker.mipdata().propagation(), decision, Reason::branching());
         let c = self.nodestack.last().unwrap();
         let mut child = NodeData::new(
             c.lower_bound,
@@ -1147,31 +1149,31 @@ impl HighsSearch {
         child.domgchg_stack_pos = domchg_pos;
         self.nodestack.push(child);
 
-        self.lpr().flush_domain(&mut self.localdom, false);
-        let num_row = self.lpr().get_lp().num_row_;
+        lp.flush_domain(&mut self.localdom, false);
+        let num_row = lp.get_lp().num_row_;
         if let Some(b) = self.nodestack.last().unwrap().node_basis.clone() {
             if b.row_status.len() as HighsInt == num_row {
-                self.lpr().set_stored_basis(Some(b));
+                lp.set_stored_basis(Some(b));
             }
         }
-        self.lpr().recover_basis();
+        lp.recover_basis();
 
         true
     }
 
 
-    pub fn dive(&mut self, node_lim: i64) -> NodeResult {
+    pub(super) fn dive(&mut self, solver: MipView<'_>, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>, node_lim: i64) -> NodeResult {
         self.reliableatnode.clear();
         loop {
             self.nnodes += 1;
-            let mut result = self.evaluate_node();
-            if self.check_limits(self.nnodes) {
+            let mut result = self.evaluate_node(solver, worker, lp, cliques);
+            if self.check_limits(worker, self.nnodes) {
                 return result;
             }
             if result != NodeResult::kOpen {
                 return result;
             }
-            result = self.branch();
+            result = self.branch(solver, worker, lp, cliques);
             if result != NodeResult::kBranched {
                 return result;
             }
@@ -1189,22 +1191,12 @@ impl HighsSearch {
         &mut self.localdom
     }
 
-    pub fn get_pseudo_cost(&self) -> &HighsPseudocost {
-        // SAFETY: see the field.
-        unsafe { &*self.pseudocost }
-    }
-
-    pub fn get_pseudo_cost_mut(&mut self) -> &mut HighsPseudocost {
-        // SAFETY: see the field.
-        unsafe { &mut *self.pseudocost }
-    }
-
-    pub fn solve_depth_first(&mut self, mut maxbacktracks: i64, maxnodes: i64) {
+    pub(super) fn solve_depth_first(&mut self, solver: MipView<'_>, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, cliques: &mut Option<CutCliques<'_>>, mut maxbacktracks: i64, maxnodes: i64) {
         loop {
             if maxbacktracks == 0 {
                 break;
             }
-            let result = self.dive(maxnodes);
+            let result = self.dive(solver, worker, lp, cliques, maxnodes);
             // if a limit was reached the result might be open
             if result == NodeResult::kOpen {
                 break;
@@ -1213,132 +1205,61 @@ impl HighsSearch {
                 break;
             }
             maxbacktracks -= 1;
-            if !self.backtrack(true) {
+            if !self.backtrack(worker, lp, true) {
                 break;
             }
         }
     }
 
-    pub fn get_feas_tol(&self) -> f64 {
-        self.md().feastol
-    }
-
-    pub fn get_upper_limit(&self) -> f64 {
-        let md = self.md();
-        if !md.parallel_lock_active() { md.upper_limit } else { self.worker().upper_limit }
-    }
-
-    pub fn get_epsilon(&self) -> f64 {
-        self.md().epsilon
-    }
-
-    pub fn get_root_lp_sol(&self) -> &Vec<f64> {
-        &self.md().rootlpsol
-    }
-
-    pub fn get_integral_cols(&self) -> &Vec<HighsInt> {
-        &self.md().integral_cols
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    pub fn get_domain<'a>(&self) -> &'a mut HighsDomain {
-        self.worker().get_global_domain()
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    pub fn get_conflict_pool<'a>(&self) -> &'a mut HighsConflictPool {
-        self.worker().get_conflict_pool()
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    pub fn get_cut_pool<'a>(&self) -> &'a mut HighsCutPool {
-        self.worker().get_cut_pool()
-    }
-
-    pub fn get_node_queue(&self) -> &HighsNodeQueue {
-        &self.md().nodequeue
+    pub fn get_upper_limit(&self, worker: &ActiveWorker<'_>) -> f64 {
+        if worker.solver.parallel() { worker.state.upper_limit } else { worker.mipdata().progress.upper_limit }
     }
 
     /// `checkLimits(nodeOffset = 0)`.
-    pub fn check_limits(&self, node_offset: i64) -> bool {
-        if self.md().parallel_lock_active() {
-            return self.check_local_limits();
+    pub fn check_limits(&self, worker: &ActiveWorker<'_>, node_offset: i64) -> bool {
+        if worker.solver.parallel() {
+            return self.check_local_limits(worker);
         }
-        self.md().check_limits(node_offset)
+        let solver = worker.solver.serial();
+        solver.mipdata().check_limits(solver, node_offset)
     }
 
-    pub fn check_local_limits(&self) -> bool {
-        let ms = self.ms();
-        let md = self.md();
+    pub fn check_local_limits(&self, worker: &ActiveWorker<'_>) -> bool {
+        let ms = worker.solver;
+        let md = worker.mipdata();
         let o = ms.options();
-        let w = self.worker();
-        if md.terminator_active() && md.terminator_terminated() {
+        if ms.terminator().concurrency() > 0 && ms.terminator_terminated() {
             return true;
         }
         let stop = md.worker_lp_iterations_stop.load(std::sync::atomic::Ordering::Relaxed);
         if stop <= self.lpiterations {
             return true;
         }
-        if !ms.submip && w.upper_bound < kHighsInf && o.objective_target > -kHighsInf {
+        if !ms.submip() && worker.state.upper_bound < kHighsInf && o.objective_target > -kHighsInf {
             let internal_target = (ms.orig_model().sense_ as HighsInt) as f64 * o.objective_target - ms.model().offset_;
-            if w.upper_bound < internal_target {
+            if worker.state.upper_bound < internal_target {
                 return true;
             }
         }
-        if o.mip_max_nodes != kHighsIInf && md.num_nodes + self.nnodes >= o.mip_max_nodes as i64 {
+        if o.mip_max_nodes != kHighsIInf && md.progress.num_nodes + self.nnodes >= o.mip_max_nodes as i64 {
             return true;
         }
-        if o.mip_max_leaves != kHighsIInf && md.num_leaves + self.nleaves >= o.mip_max_leaves as i64 {
+        if o.mip_max_leaves != kHighsIInf && md.progress.num_leaves + self.nleaves >= o.mip_max_leaves as i64 {
             return true;
         }
-        if o.time_limit < kHighsInf && ms.timer_.read(0) >= o.time_limit {
+        if o.time_limit < kHighsInf && ms.timer().read(0) >= o.time_limit {
             return true;
         }
         false
     }
 
-    /// `addIncumbent(sol, solobj, solution_source, print_display_line = true)`.
-    pub fn add_incumbent(&mut self, sol: &[f64], solobj: f64, solution_source: i32, print_display_line: bool) -> bool {
-        if self.md().parallel_lock_active() {
-            self.worker().add_incumbent(sol, solobj, solution_source)
-        } else {
-            self.md().add_incumbent(sol, solobj, solution_source, print_display_line, false)
-        }
+
+    fn pc<'a>(&'a self, worker: &'a ActiveWorker<'_>) -> &'a HighsPseudocost {
+        self.heuristic_costs.as_ref().unwrap_or(worker.pc)
     }
 
-    #[allow(clippy::mut_from_ref)]
-    #[inline]
-    fn worker<'a>(&self) -> &'a mut HighsMipWorker {
-        // SAFETY: the worker owns the search and outlives it.
-        unsafe { &mut *self.mipworker }
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    #[inline]
-    fn lpr<'a>(&self) -> &'a mut HighsLpRelaxation {
-        // SAFETY: set by `set_lp_relaxation`; the relaxation outlives the search.
-        unsafe { &mut *self.lp }
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    #[inline]
-    fn pc<'a>(&self) -> &'a mut HighsPseudocost {
-        // SAFETY: see the field.
-        unsafe { &mut *self.pseudocost }
-    }
-
-    #[inline]
-    fn ms<'a>(&self) -> &'a HighsMipSolver {
-        // SAFETY: see the field.
-        unsafe { &*self.mipsolver }
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    #[inline]
-    fn md<'a>(&self) -> &'a mut HighsMipSolverData {
-        // SAFETY: `mipdata_` outlives the search; the C++ writes it through
-        // the solver's pointer from const methods.
-        unsafe { &mut *self.ms().mipdata_ptr() }
+    pub(super) fn pc_mut<'a>(&'a mut self, worker: &'a mut ActiveWorker<'_>) -> &'a mut HighsPseudocost {
+        self.heuristic_costs.as_mut().unwrap_or(worker.pc)
     }
 
     /// `flipBranchingDecision(currnode)`, which reads nothing but the node.
@@ -1358,31 +1279,30 @@ impl HighsSearch {
 
     /// The part both conflict functions end with: conflict analysis of the proof
     /// in `inds`, `vals` and `rhs`, then a conflict cut from it.
-    fn conflict_from_proof(&mut self, mut rhs: f64) {
-        let globaldom = self.worker().get_global_domain();
-        let pool = self.get_conflict_pool();
-        let pc = self.pc();
-        self.localdom.conflict_analysis_proof(self.ms().mipdata().conflict_inputs(), &self.inds, &self.vals, rhs, pool, globaldom, pc);
-        let mut cut_gen = HighsCutGeneration::new(self.lpr(), self.get_cut_pool());
-        self.md().debug_solution.check_cut(&self.inds, &self.vals, rhs);
-        let globaldom = self.worker().get_global_domain();
-        cut_gen.generate_conflict(&self.localdom, globaldom, &mut self.inds, &mut self.vals, &mut rhs);
+    fn conflict_from_proof(&mut self, worker: &mut ActiveWorker<'_>, cliques: &mut Option<CutCliques<'_>>, lp: &HighsLpRelaxation, mut rhs: f64) {
+        let inputs = worker.mipdata();
+        let pc = self.heuristic_costs.as_mut().unwrap_or(worker.pc);
+        self.localdom.conflict_analysis_proof(inputs.conflict_inputs(), &self.inds, &self.vals, rhs, worker.conflicts, worker.global, pc);
+        let mut cut_gen = HighsCutGeneration::new(worker.solver, lp, worker.cutpool);
+        inputs.debug_solution.check_cut(&self.inds, &self.vals, rhs);
+        let globaldom = &mut *worker.global;
+        if cut_gen.generate_conflict(&self.localdom, globaldom, &mut self.inds, &mut self.vals, &mut rhs) {
+            let serial = cliques.as_mut().expect("global conflict outside serial search");
+            serial.extract(globaldom, &self.inds, &self.vals, rhs);
+        }
     }
 
     /// The body both `stashCurrentNode` and `stashOpenNodes` repeat for the
     /// node on top of the stack.
-    fn stash_top_node(&mut self) {
+    fn stash_top_node(&mut self, worker: &mut ActiveWorker<'_>) {
         let oldchangedcols = self.localdom.get_changed_cols().len();
-        let mut prune = self.nodestack.last().unwrap().lower_bound > self.get_cutoff_bound();
+        let mut prune = self.nodestack.last().unwrap().lower_bound > self.get_cutoff_bound(worker);
         if !prune {
-            self.localdom.propagate(self.ms().mipdata().propagation());
+            self.localdom.propagate(worker.mipdata().propagation());
             self.localdom.clear_changed_cols_from(oldchangedcols);
             prune = self.localdom.infeasible();
             if prune {
-                let globaldom = self.worker().get_global_domain();
-                let pool = self.get_conflict_pool();
-                let pc = self.pc();
-                self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
+                self.analyze_conflict(worker);
             }
         }
         if !prune {
@@ -1392,9 +1312,9 @@ impl HighsSearch {
             let lb = if top.lower_bound < olb { olb } else { top.lower_bound };
             let estimate = top.estimate;
             let depth = self.get_current_depth();
-            self.stash_node_to_processed(lb, estimate, depth);
+            self.stash_node_to_processed(worker, lb, estimate, depth);
         } else {
-            self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
+            worker.mipdata().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound(worker));
             if self.count_tree_weight {
                 self.treeweight += std_ldexp(1.0, 1 - self.get_current_depth());
             }
@@ -1405,7 +1325,7 @@ impl HighsSearch {
     /// The body of `backtrack` and of `backtrackPlunge` (`plunge`), which
     /// always recovers the basis and sends a child whose bound exceeds the
     /// optimality limit to the processed nodes instead of diving into it.
-    fn backtrack_impl(&mut self, recover_basis: bool, plunge: bool) -> bool {
+    fn backtrack_impl(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, recover_basis: bool, plunge: bool) -> bool {
         if self.nodestack.is_empty() {
             return false;
         }
@@ -1417,20 +1337,20 @@ impl HighsSearch {
                 if self.nodestack.len() == 1 {
                     if recover_basis {
                         if let Some(b) = self.nodestack.last_mut().unwrap().node_basis.take() {
-                            self.lpr().set_stored_basis(Some(b));
+                            lp.set_stored_basis(Some(b));
                         }
                     }
                     self.nodestack.pop();
-                    self.localdom.backtrack_to_global(self.ms().mipdata().upper_limit);
-                    self.lpr().flush_domain(&mut self.localdom, false);
+                    self.localdom.backtrack_to_global(worker.mipdata().progress.upper_limit);
+                    lp.flush_domain(&mut self.localdom, false);
                     if recover_basis {
-                        self.lpr().recover_basis();
+                        lp.recover_basis();
                     }
                     return false;
                 }
 
                 self.nodestack.pop();
-                self.localdom.backtrack(self.ms().mipdata().upper_limit);
+                self.localdom.backtrack(worker.mipdata().progress.upper_limit);
 
                 if self.nodestack.last().unwrap().opensubtrees != 0 {
                     self.count_tree_weight = self.nodestack.last().unwrap().skip_depth_count == 0;
@@ -1438,14 +1358,14 @@ impl HighsSearch {
                     // to conflicts
                     let old_num_domchgs = self.localdom.get_num_domain_changes();
                     let old_num_changed_cols = self.localdom.get_changed_cols().len();
-                    self.localdom.propagate(self.ms().mipdata().propagation());
+                    self.localdom.propagate(worker.mipdata().propagation());
                     if !self.localdom.infeasible() && old_num_domchgs != self.localdom.get_num_domain_changes() {
                         let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
-                        let sym = &self.ms().mipdata().symmetries;
+                        let sym = &worker.mipdata().symmetries;
                         if let Some(o) = orbits {
-                            o.orbital_fixing(self.ms().mipdata().propagation(), sym, &mut self.localdom);
+                            o.orbital_fixing(worker.mipdata().propagation(), sym, &mut self.localdom);
                         } else {
-                            sym.propagate_orbitopes(self.ms().mipdata().propagation(), &mut self.localdom);
+                            sym.propagate_orbitopes(worker.mipdata().propagation(), &mut self.localdom);
                         }
                     }
                     if self.localdom.infeasible() {
@@ -1467,38 +1387,35 @@ impl HighsSearch {
             let domchg_pos = self.localdom.get_domain_change_stack().len() as HighsInt;
             let num_changed_cols = self.localdom.get_changed_cols().len();
             let decision = self.nodestack.last().unwrap().branchingdecision;
-            let pass_stabilizer = self.orbits_valid_in_child_node(&decision);
-            self.localdom.change_bound(self.ms().mipdata().propagation(), decision, Reason::branching());
+            let pass_stabilizer = self.orbits_valid_in_child_node(worker, &decision);
+            self.localdom.change_bound(worker.mipdata().propagation(), decision, Reason::branching());
             let (lower_bound, other_child_lb, estimate) = {
                 let c = self.nodestack.last().unwrap();
                 (c.lower_bound, c.other_child_lb, c.estimate)
             };
             // std::max(a, b): `a` unless `a < b`
             let mut nodelb = if lower_bound < other_child_lb { other_child_lb } else { lower_bound };
-            let mut prune = nodelb > self.get_cutoff_bound() || self.localdom.infeasible();
+            let mut prune = nodelb > self.get_cutoff_bound(worker) || self.localdom.infeasible();
             if !prune {
-                self.localdom.propagate(self.ms().mipdata().propagation());
+                self.localdom.propagate(worker.mipdata().propagation());
                 prune = self.localdom.infeasible();
                 if prune {
-                    let globaldom = self.worker().get_global_domain();
-                    let pool = self.get_conflict_pool();
-                    let pc = self.pc();
-                    self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
+                    self.analyze_conflict(worker);
                 }
             }
             if !prune {
-                self.ms().mipdata().symmetries.propagate_orbitopes(self.ms().mipdata().propagation(), &mut self.localdom);
+                worker.mipdata().symmetries.propagate_orbitopes(worker.mipdata().propagation(), &mut self.localdom);
                 prune = self.localdom.infeasible();
             }
             let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
             if !prune && pass_stabilizer {
                 if let Some(o) = &orbits {
-                    o.orbital_fixing(self.ms().mipdata().propagation(), &self.ms().mipdata().symmetries, &mut self.localdom);
+                    o.orbital_fixing(worker.mipdata().propagation(), &worker.mipdata().symmetries, &mut self.localdom);
                     prune = self.localdom.infeasible();
                 }
             }
             if prune {
-                self.localdom.backtrack(self.ms().mipdata().upper_limit);
+                self.localdom.backtrack(worker.mipdata().progress.upper_limit);
                 self.localdom.clear_changed_cols_from(num_changed_cols);
                 if self.count_tree_weight {
                     self.treeweight += std_ldexp(1.0, -self.get_current_depth());
@@ -1511,11 +1428,11 @@ impl HighsSearch {
                 if nodelb < olb {
                     nodelb = olb;
                 }
-                let node_to_queue = nodelb > self.worker().get_optimality_limit();
+                let node_to_queue = nodelb > worker.get_optimality_limit();
                 if node_to_queue {
                     let depth = self.get_current_depth() + 1;
-                    self.stash_node_to_processed(nodelb, estimate, depth);
-                    self.localdom.backtrack(self.ms().mipdata().upper_limit);
+                    self.stash_node_to_processed(worker, nodelb, estimate, depth);
+                    self.localdom.backtrack(worker.mipdata().progress.upper_limit);
                     self.localdom.clear_changed_cols_from(num_changed_cols);
                     continue;
                 }
@@ -1523,7 +1440,7 @@ impl HighsSearch {
 
             let basis = self.nodestack.last().unwrap().node_basis.clone();
             let mut child = NodeData::new(nodelb, estimate, basis, if pass_stabilizer { orbits } else { None });
-            self.lpr().flush_domain(&mut self.localdom, false);
+            lp.flush_domain(&mut self.localdom, false);
             child.domgchg_stack_pos = domchg_pos;
             self.nodestack.push(child);
             break;
@@ -1531,8 +1448,8 @@ impl HighsSearch {
 
         if recover_basis {
             if let Some(b) = self.nodestack.last().unwrap().node_basis.clone() {
-                self.lpr().set_stored_basis(Some(b));
-                self.lpr().recover_basis();
+                lp.set_stored_basis(Some(b));
+                lp.recover_basis();
             }
         }
 
@@ -1540,10 +1457,10 @@ impl HighsSearch {
     }
 
     /// The lambda `selectBestScore` of `selectBranchingCandidate`.
-    fn select_best_score(&self, fracints: &[(HighsInt, f64)], sb: &mut SbScores, min_score: &mut f64, final_selection: bool) -> HighsInt {
-        let pc = self.pc();
-        let nq = self.get_node_queue();
-        let feastol = self.get_feas_tol();
+    fn select_best_score(&self, worker: &ActiveWorker<'_>, fracints: &[(HighsInt, f64)], sb: &mut SbScores, min_score: &mut f64, final_selection: bool) -> HighsInt {
+        let pc = self.pc(worker);
+        let nq = &worker.mipdata().nodequeue;
+        let feastol = worker.mipdata().progress.feastol;
         let mut best: HighsInt = -1;
         let mut bestscore = -1.0;
         let mut bestnodes = -1.0;
@@ -1596,11 +1513,11 @@ impl HighsSearch {
 
     /// The step `strongBranch` ends with when a branch is pruned or exceeds the
     /// optimality limit: open the other child, with the parent closed or not.
-    fn open_other_child_after_strong_branch(&mut self, col: HighsInt, upbranch: bool, downval: f64, upval: f64, fracval: f64, opensubtrees: u8) {
+    fn open_other_child_after_strong_branch(&mut self, worker: &ActiveWorker<'_>, col: HighsInt, upbranch: bool, downval: f64, upval: f64, fracval: f64, opensubtrees: u8) {
         if upbranch {
-            self.branch_downwards(col, downval, fracval);
+            self.branch_downwards(worker, col, downval, fracval);
         } else {
-            self.branch_upwards(col, upval, fracval);
+            self.branch_upwards(worker, col, upval, fracval);
         }
         let n = self.nodestack.len();
         self.nodestack[n - 2].opensubtrees = opensubtrees;
@@ -1610,7 +1527,8 @@ impl HighsSearch {
 
     /// The lambda `strongBranch` of `selectBranchingCandidate`: true if the
     /// node was branched on its result.
-    fn strong_branch(&mut self, playground: &mut Playground, fracints: &[(HighsInt, f64)], sb: &mut SbScores, candidate: HighsInt, upbranch: bool) -> bool {
+    fn strong_branch(&mut self, playground: &mut Playground<'_, '_, '_>, fracints: &[(HighsInt, f64)], sb: &mut SbScores, candidate: HighsInt, upbranch: bool) -> bool {
+        let worker = &mut *playground.worker;
         let cu = candidate as usize;
         let (col, fracval) = fracints[cu];
         let upval = fracval.ceil();
@@ -1622,51 +1540,50 @@ impl HighsSearch {
         let domchg = HighsDomainChange::new(boundval, col, boundtype);
 
         let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
-        let orbital_fixing = orbits.is_some() && self.orbits_valid_in_child_node(&domchg);
-        self.localdom.change_bound(self.ms().mipdata().propagation(), domchg, Reason::branching());
-        self.localdom.propagate(self.ms().mipdata().propagation());
+        let orbital_fixing = orbits.is_some() && self.orbits_valid_in_child_node(worker, &domchg);
+        self.localdom.change_bound(worker.mipdata().propagation(), domchg, Reason::branching());
+        self.localdom.propagate(worker.mipdata().propagation());
 
         if !self.localdom.infeasible() {
-            let sym = &self.ms().mipdata().symmetries;
+            let sym = &worker.mipdata().symmetries;
             if orbital_fixing {
-                orbits.as_ref().unwrap().orbital_fixing(self.ms().mipdata().propagation(), sym, &mut self.localdom);
+                orbits.as_ref().unwrap().orbital_fixing(worker.mipdata().propagation(), sym, &mut self.localdom);
             } else {
-                sym.propagate_orbitopes(self.ms().mipdata().propagation(), &mut self.localdom);
+                sym.propagate_orbitopes(worker.mipdata().propagation(), &mut self.localdom);
             }
         }
 
         inferences += self.localdom.get_domain_change_stack().len() as i64;
         if self.localdom.infeasible() {
-            let globaldom = self.worker().get_global_domain();
-            let pool = self.get_conflict_pool();
-            let pc = self.pc();
-            self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
-            pc.add_cutoff_observation(col, upbranch);
-            self.localdom.backtrack(self.ms().mipdata().upper_limit);
+            self.analyze_conflict(worker);
+            self.pc_mut(worker).add_cutoff_observation(col, upbranch);
+            self.localdom.backtrack(worker.mipdata().progress.upper_limit);
             self.localdom.clear_changed_cols();
-            self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
+            self.open_other_child_after_strong_branch(worker, col, upbranch, downval, upval, fracval, 0);
             return true;
         }
 
-        self.pc().add_inference_observation(col, inferences as HighsInt, upbranch);
+        self.pc_mut(worker).add_inference_observation(col, inferences as HighsInt, upbranch);
 
-        let lp = self.lpr();
-        let mut numiters = lp.get_num_lp_iterations();
+        let mut numiters = playground.lp.get_num_lp_iterations();
         let status = playground.solve_lp(&mut self.localdom);
+        let worker = &mut *playground.worker;
+        let lp = &mut *playground.lp;
+        let cliques = &mut *playground.cliques;
         numiters = lp.get_num_lp_iterations() - numiters;
         self.lpiterations += numiters;
         self.sblpiterations += numiters;
 
         if HighsLpRelaxation::scaled_optimal(status) {
-            lp.perform_aging(false);
+            lp.perform_aging(worker.solver, None);
 
             let delta = if upbranch { upval - fracval } else { downval - fracval };
             let mut integerfeasible = false;
             let sol: &[f64] = &lp.get_solution().col_value;
-            let solobj = self.check_sol(sol, &mut integerfeasible);
+            let solobj = self.check_sol(worker, sol, &mut integerfeasible);
 
             let mut objdelta = smax(solobj - lp.get_objective(), 0.0);
-            if objdelta <= self.get_epsilon() {
+            if objdelta <= worker.mipdata().progress.epsilon {
                 objdelta = 0.0;
             }
 
@@ -1679,16 +1596,16 @@ impl HighsSearch {
                 sb.downscorereliable[cu] = true;
                 self.mark_branching_var_down_reliable_at_node(col);
             }
-            self.pc().add_observation(col, delta, objdelta);
-            self.analyze_solution(fracints, sb, col, objdelta, sol);
+            self.pc_mut(worker).add_observation(col, delta, objdelta);
+            self.analyze_solution(worker, fracints, sb, col, objdelta, sol);
 
             if HighsLpRelaxation::unscaled_primal_feasible(status) && integerfeasible {
-                let cutoffbnd = self.get_cutoff_bound();
-                let source = if self.inheuristic { kSolutionSourceHeuristic } else { kSolutionSourceBranching };
+                let cutoffbnd = self.get_cutoff_bound(worker);
+                let source = if self.heuristic_costs.is_some() { kSolutionSourceHeuristic } else { kSolutionSourceBranching };
                 let lpsol: &[f64] = &lp.get_lp_solver().get_solution().col_value;
-                self.add_incumbent(lpsol, solobj, source, true);
-                if self.get_upper_limit() < cutoffbnd {
-                    lp.set_objective_limit(self.get_upper_limit());
+                worker.publish(cliques.as_mut(), lpsol, solobj, source, true);
+                if self.get_upper_limit(worker) < cutoffbnd {
+                    lp.set_objective_limit(worker.solver, self.get_upper_limit(worker));
                 }
             }
 
@@ -1698,39 +1615,39 @@ impl HighsSearch {
                 } else {
                     sb.downbound[cu] = solobj;
                 }
-                if solobj > self.worker().get_optimality_limit() {
-                    self.add_bound_exceeding_conflict();
+                if solobj > worker.get_optimality_limit() {
+                    self.add_bound_exceeding_conflict(worker, cliques, lp);
 
-                    let pruned = solobj > self.get_cutoff_bound();
+                    let pruned = solobj > self.get_cutoff_bound(worker);
                     if pruned {
-                        self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
+                        worker.mipdata().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound(worker));
                     }
 
-                    self.localdom.backtrack(self.ms().mipdata().upper_limit);
+                    self.localdom.backtrack(worker.mipdata().progress.upper_limit);
                     lp.flush_domain(&mut self.localdom, false);
 
-                    self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, if pruned { 0 } else { 1 });
+                    self.open_other_child_after_strong_branch(worker, col, upbranch, downval, upval, fracval, if pruned { 0 } else { 1 });
                     let n = self.nodestack.len();
                     self.nodestack[n - 2].other_child_lb = solobj;
                     return true;
                 }
-            } else if solobj > self.get_cutoff_bound() {
-                self.add_bound_exceeding_conflict();
-                self.localdom.propagate(self.ms().mipdata().propagation());
+            } else if solobj > self.get_cutoff_bound(worker) {
+                self.add_bound_exceeding_conflict(worker, cliques, lp);
+                self.localdom.propagate(worker.mipdata().propagation());
                 if self.localdom.infeasible() {
-                    self.localdom.backtrack(self.ms().mipdata().upper_limit);
+                    self.localdom.backtrack(worker.mipdata().progress.upper_limit);
                     lp.flush_domain(&mut self.localdom, false);
-                    self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
+                    self.open_other_child_after_strong_branch(worker, col, upbranch, downval, upval, fracval, 0);
                     return true;
                 }
             }
         } else if status == Status::kInfeasible {
-            self.md().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound());
-            self.add_infeasible_conflict();
-            self.pc().add_cutoff_observation(col, upbranch);
-            self.localdom.backtrack(self.ms().mipdata().upper_limit);
+            worker.mipdata().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound(worker));
+            self.add_infeasible_conflict(worker, cliques, lp);
+            self.pc_mut(worker).add_cutoff_observation(col, upbranch);
+            self.localdom.backtrack(worker.mipdata().progress.upper_limit);
             lp.flush_domain(&mut self.localdom, false);
-            self.open_other_child_after_strong_branch(col, upbranch, downval, upval, fracval, 0);
+            self.open_other_child_after_strong_branch(worker, col, upbranch, downval, upval, fracval, 0);
             return true;
         } else {
             // in case of an LP error we set the score of this variable to zero
@@ -1743,7 +1660,7 @@ impl HighsSearch {
             self.mark_branching_var_down_reliable_at_node(col);
         }
 
-        self.localdom.backtrack(self.ms().mipdata().upper_limit);
+        self.localdom.backtrack(worker.mipdata().progress.upper_limit);
         lp.flush_domain(&mut self.localdom, false);
         false
     }
@@ -1751,22 +1668,19 @@ impl HighsSearch {
     /// One side of the lambda `analyzeSolution`: fixes `col` to `bound` by
     /// `boundtype`, propagates, and says whether the strong branching solution
     /// stays valid under the implied changes (false also when infeasible).
-    fn probe_other_fixing(&mut self, boundtype: HighsBoundType, col: HighsInt, bound: f64, sol: &[f64]) -> bool {
-        let feastol = self.get_feas_tol();
+    fn probe_other_fixing(&mut self, worker: &mut ActiveWorker<'_>, boundtype: HighsBoundType, col: HighsInt, bound: f64, sol: &[f64]) -> bool {
+        let feastol = worker.mipdata().progress.feastol;
         let num_changed_cols = self.localdom.get_changed_cols().len();
         let domchg_stack_size = self.localdom.get_domain_change_stack().len();
 
         // `changeBound(boundtype, col, val)`: the reason defaults to branching
-        self.localdom.change_bound_col(self.ms().mipdata().propagation(), boundtype, col, bound, Reason::branching());
+        self.localdom.change_bound_col(worker.mipdata().propagation(), boundtype, col, bound, Reason::branching());
         if !self.localdom.infeasible() {
-            self.localdom.propagate(self.ms().mipdata().propagation());
+            self.localdom.propagate(worker.mipdata().propagation());
         }
         if self.localdom.infeasible() {
-            let globaldom = self.worker().get_global_domain();
-            let pool = self.get_conflict_pool();
-            let pc = self.pc();
-            self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
-            self.localdom.backtrack(self.ms().mipdata().upper_limit);
+            self.analyze_conflict(worker);
+            self.localdom.backtrack(worker.mipdata().progress.upper_limit);
             self.localdom.clear_changed_cols_from(num_changed_cols);
             return false;
         }
@@ -1787,14 +1701,14 @@ impl HighsSearch {
             }
         }
 
-        self.localdom.backtrack(self.ms().mipdata().upper_limit);
+        self.localdom.backtrack(worker.mipdata().progress.upper_limit);
         self.localdom.clear_changed_cols_from(num_changed_cols);
         solution_valid
     }
 
     /// The lambda `analyzeSolution` of `selectBranchingCandidate`.
-    fn analyze_solution(&mut self, fracints: &[(HighsInt, f64)], sb: &mut SbScores, col: HighsInt, objdelta: f64, sol: &[f64]) {
-        let feastol = self.get_feas_tol();
+    fn analyze_solution(&mut self, worker: &mut ActiveWorker<'_>, fracints: &[(HighsInt, f64)], sb: &mut SbScores, col: HighsInt, objdelta: f64, sol: &[f64]) {
+        let feastol = worker.mipdata().progress.feastol;
         for k in 0..fracints.len() {
             let (kcol, otherfracval) = fracints[k];
             if kcol == col {
@@ -1805,23 +1719,23 @@ impl HighsSearch {
             let otherupval = otherfracval.ceil();
             if sol[kc] <= otherdownval + feastol {
                 if self.localdom.col_upper_[kc] > otherdownval + feastol
-                    && !self.probe_other_fixing(HighsBoundType::kUpper, kcol, otherdownval, sol)
+                    && !self.probe_other_fixing(worker, HighsBoundType::kUpper, kcol, otherdownval, sol)
                 {
                     continue;
                 }
                 if objdelta <= feastol {
-                    self.pc().add_observation(kcol, otherdownval - otherfracval, objdelta);
+                    self.pc_mut(worker).add_observation(kcol, otherdownval - otherfracval, objdelta);
                     self.mark_branching_var_down_reliable_at_node(kcol);
                 }
                 sb.downscore[k] = smin(sb.downscore[k], objdelta);
             } else if sol[kc] >= otherupval - feastol {
                 if self.localdom.col_lower_[kc] < otherupval - feastol
-                    && !self.probe_other_fixing(HighsBoundType::kLower, kcol, otherupval, sol)
+                    && !self.probe_other_fixing(worker, HighsBoundType::kLower, kcol, otherupval, sol)
                 {
                     continue;
                 }
                 if objdelta <= feastol {
-                    self.pc().add_observation(kcol, otherupval - otherfracval, objdelta);
+                    self.pc_mut(worker).add_observation(kcol, otherupval - otherfracval, objdelta);
                     self.mark_branching_var_up_reliable_at_node(kcol);
                 }
                 sb.upscore[k] = smin(sb.upscore[k], objdelta);
@@ -1840,34 +1754,36 @@ impl HighsSearch {
     }
 
     /// The cutoff observation `evaluateNode` records for the parent's branching.
-    fn parent_cutoff_observation(&self, parent: &Option<ParentInfo>) {
+    fn parent_cutoff_observation(&mut self, worker: &mut ActiveWorker<'_>, parent: &Option<ParentInfo>) {
         if let Some(p) = parent {
             if p.lp_objective != -kHighsInf && p.branching_point != p.branchingdecision.boundval {
                 let upbranch = p.branchingdecision.boundtype == HighsBoundType::kLower;
-                self.pc().add_cutoff_observation(p.branchingdecision.column, upbranch);
+                self.pc_mut(worker).add_cutoff_observation(p.branchingdecision.column, upbranch);
             }
         }
     }
 
     /// The block `evaluateNode` repeats when the local domain is infeasible.
-    fn node_domain_infeasible(&mut self, parent: &Option<ParentInfo>) {
+    fn node_domain_infeasible(&mut self, worker: &mut ActiveWorker<'_>, parent: &Option<ParentInfo>) {
         self.localdom.clear_changed_cols();
-        self.parent_cutoff_observation(parent);
-        let globaldom = self.worker().get_global_domain();
-        let pool = self.get_conflict_pool();
-        let pc = self.pc();
-        self.localdom.conflict_analysis(self.ms().mipdata().conflict_inputs(), pool, globaldom, pc);
+        self.parent_cutoff_observation(worker, parent);
+        self.analyze_conflict(worker);
+    }
+
+    fn analyze_conflict(&mut self, worker: &mut ActiveWorker<'_>) {
+        let inputs = worker.mipdata().conflict_inputs();
+        let pc = self.heuristic_costs.as_mut().unwrap_or(worker.pc);
+        self.localdom.conflict_analysis(inputs, worker.conflicts, worker.global, pc);
     }
 
     /// The lambda `lpUnbounded` of `branch` (fix 3bdad90): with all integer
     /// columns fixed, an LP unbounded at a primal feasible point proves the MIP
-    /// unbounded. Reads the current `lp`, which `branch` may have swapped.
-    fn lp_unbounded(&mut self) -> bool {
-        let lp = self.lpr();
+    /// unbounded. Check the LP that produced the current result.
+    fn lp_unbounded(&mut self, worker: &ActiveWorker<'_>, lp: &HighsLpRelaxation) -> bool {
         if lp.get_status() != Status::kUnbounded || lp.get_lp_solver().get_info().primal_solution_status != kSolutionStatusFeasible {
             return false;
         }
-        self.md().unbounded_node_found.store(true, std::sync::atomic::Ordering::Relaxed);
+        worker.mipdata().unbounded_node_found.store(true, std::sync::atomic::Ordering::Relaxed);
         self.nodestack.last_mut().unwrap().opensubtrees = 0;
         true
     }

@@ -172,10 +172,10 @@ fn mip_solver_for(highs: &mut Highs, lp: &HighsLp, solution: &HighsSolution) -> 
     let options = highs.get_options().clone();
     let mut callback = HighsCallback::new(highs);
     let mut mipsolver = Box::new(HighsMipSolver::new(&mut callback, &options, lp, solution, false, 0));
-    let mipdata = HighsMipSolverData::new(&mut *mipsolver as *mut HighsMipSolver);
+    let mipdata = HighsMipSolverData::new(&mipsolver);
     mipsolver.set_mipdata(Some(mipdata));
-    mipsolver.mipdata_mut().feastol = 1e-6;
-    mipsolver.mipdata_mut().setup_domain_propagation();
+    mipsolver.mipdata_mut().progress.feastol = 1e-6;
+    mipsolver.setup_domain_propagation();
     mipsolver
 }
 

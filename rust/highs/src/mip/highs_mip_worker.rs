@@ -1,15 +1,19 @@
 //! Port of `mip/HighsMipWorker.h` and `mip/HighsMipWorker.cpp`.
+#![forbid(unsafe_code)]
 use crate::lp_data::h_const::{HighsModelStatus, HighsVarType};
-use crate::lp_data::h_struct::HighsSolution;
+use crate::lp_data::highs_lp::HighsLp;
+use crate::lp_data::highs_options::HighsOptions;
+use crate::util::highs_timer::HighsTimer;
+use crate::lp_data::h_struct::{HighsProfiling, HighsSolution};
+use std::cell::{RefCell, RefMut};
 use crate::lp_data::highs_lp_utils::calculate_row_values_quad_solution;
 use crate::mip::highs_mip_solver::MipViolation;
 use crate::util::highs_c_double::HighsCDouble;
-use crate::util::highs_utils::fractionality;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
-use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_solver::HighsMipSolver;
+use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress, SearchInputs};
 use crate::mip::highs_node_queue::OpenNode;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::mip::highs_search::HighsSearch;
@@ -56,17 +60,153 @@ impl Default for HeurStatistics {
     }
 }
 
-pub struct HighsMipWorker {
-    // SAFETY (raw pointers): the solver and its `mipdata_` own the worker and
-    // the objects it points at, and outlive it; `setX` repoints them, as in
-    // the C++.
-    pub mipsolver_: *const HighsMipSolver,
-    pub lp_: *mut HighsLpRelaxation,
-    pub globaldom_: *mut HighsDomain,
-    pub cutpool_: *mut HighsCutPool,
-    pub conflictpool_: *mut HighsConflictPool,
-    pub pseudocost_: *mut HighsPseudocost,
+#[derive(Clone, Copy)]
+pub(super) struct ParallelSearch<'a> {
+    pub inputs: SearchInputs<'a>,
+    pub domain: &'a HighsDomain,
+    pub cuts: &'a HighsCutPool,
+    pub conflicts: &'a HighsConflictPool,
+    pub options: &'a HighsOptions,
+    pub model: &'a HighsLp,
+    pub original: &'a HighsLp,
+    pub timer: &'a HighsTimer,
+    pub submip: bool,
+    pub submip_level: HighsInt,
+    pub worker_count: usize,
+    pub terminator: &'a super::highs_mip_solver::HighsTerminator,
+    pub termination_status: &'a std::sync::OnceLock<HighsModelStatus>,
+}
 
+/// Jobs receive only ParallelSearch. The common view is constructed inside
+/// the job so a serial solver reference never has to cross a thread boundary.
+#[derive(Clone, Copy)]
+pub(super) enum MipView<'a> {
+    Serial(&'a HighsMipSolver),
+    Parallel(&'a ParallelSearch<'a>, &'a RefCell<HighsProfiling>),
+}
+
+impl<'a> From<&'a HighsMipSolver> for MipView<'a> {
+    fn from(solver: &'a HighsMipSolver) -> Self { Self::Serial(solver) }
+}
+
+impl<'a> MipView<'a> {
+    pub fn serial(self) -> &'a HighsMipSolver {
+        let Self::Serial(solver) = self else { unreachable!("serial operation in a parallel job") };
+        solver
+    }
+    pub fn parallel(self) -> bool { matches!(self, Self::Parallel(..)) }
+    pub fn profiling(self) -> RefMut<'a, HighsProfiling> {
+        match self {
+            Self::Serial(s) => s.profiling().expect("serial MIP profile"),
+            Self::Parallel(_, profile) => profile.borrow_mut(),
+        }
+    }
+    pub fn mipdata(self) -> SearchInputs<'a> {
+        match self { Self::Serial(s) => s.mipdata().search_inputs(), Self::Parallel(p, _) => p.inputs }
+    }
+    pub fn master_domain(self) -> &'a HighsDomain {
+        match self { Self::Serial(s) => s.mipdata().get_domain(), Self::Parallel(p, _) => p.domain }
+    }
+    pub fn master_cuts(self) -> &'a HighsCutPool {
+        match self { Self::Serial(s) => s.mipdata().get_cut_pool(), Self::Parallel(p, _) => p.cuts }
+    }
+    pub fn model(self) -> &'a HighsLp {
+        match self { Self::Serial(s) => s.model(), Self::Parallel(p, _) => p.model }
+    }
+    pub fn orig_model(self) -> &'a HighsLp {
+        match self { Self::Serial(s) => s.orig_model(), Self::Parallel(p, _) => p.original }
+    }
+    pub fn options(self) -> &'a HighsOptions {
+        match self { Self::Serial(s) => s.options(), Self::Parallel(p, _) => p.options }
+    }
+    pub fn timer(self) -> &'a HighsTimer {
+        match self { Self::Serial(s) => &s.timer_, Self::Parallel(p, _) => p.timer }
+    }
+    pub fn submip(self) -> bool {
+        match self { Self::Serial(s) => s.submip, Self::Parallel(p, _) => p.submip }
+    }
+    pub fn submip_level(self) -> HighsInt {
+        match self { Self::Serial(s) => s.submip_level, Self::Parallel(p, _) => p.submip_level }
+    }
+    pub fn worker_count(self) -> usize {
+        match self { Self::Serial(s) => s.mipdata().workers.len(), Self::Parallel(p, _) => p.worker_count }
+    }
+    pub fn terminator(self) -> &'a super::highs_mip_solver::HighsTerminator {
+        match self { Self::Serial(s) => &s.terminator_, Self::Parallel(p, _) => p.terminator }
+    }
+    pub fn terminator_terminated(self) -> bool {
+        let destination = match self { Self::Serial(s) => &s.termination_status_, Self::Parallel(p, _) => p.termination_status };
+        let status = self.terminator().termination_status();
+        if status != HighsModelStatus::kNotset {
+            destination.get_or_init(|| status);
+        }
+        destination.get().is_some()
+    }
+    pub fn num_col(self) -> HighsInt { self.model().num_col_ }
+    pub fn num_row(self) -> HighsInt { self.model().num_row_ }
+    pub fn num_nonzero(self) -> HighsInt { self.model().a_matrix_.num_nz() }
+    pub fn col_costs(self) -> &'a [f64] { &self.model().col_cost_ }
+    pub fn col_cost(self, col: HighsInt) -> f64 { self.col_costs()[col as usize] }
+    pub fn row_lowers(self) -> &'a [f64] { &self.model().row_lower_ }
+    pub fn row_uppers(self) -> &'a [f64] { &self.model().row_upper_ }
+    pub fn row_lower(self, row: HighsInt) -> f64 { self.row_lowers()[row as usize] }
+    pub fn row_upper(self, row: HighsInt) -> f64 { self.row_uppers()[row as usize] }
+    pub fn variable_types(self) -> &'a [HighsVarType] { &self.model().integrality_ }
+    pub fn variable_type(self, col: HighsInt) -> HighsVarType { self.variable_types()[col as usize] }
+    pub fn is_col_integral(self, col: HighsInt) -> bool { !self.is_col_continuous(col) }
+    pub fn is_col_integer(self, col: HighsInt) -> bool { self.variable_type(col) == HighsVarType::kInteger }
+    pub fn is_col_continuous(self, col: HighsInt) -> bool { self.variable_type(col) == HighsVarType::kContinuous }
+}
+
+/// Borrow the global slots for serial work or one private set for a parallel job.
+pub struct ActiveWorker<'a> {
+    pub(super) solver: MipView<'a>,
+    pub state: &'a mut HighsMipWorker,
+    pub global: &'a mut HighsDomain,
+    pub cutpool: &'a mut HighsCutPool,
+    pub conflicts: &'a mut HighsConflictPool,
+    pub pc: &'a mut HighsPseudocost,
+}
+
+impl<'a> ActiveWorker<'a> {
+    pub(super) fn try_solution(&mut self, serial: Option<&mut CutCliques<'_>>, sol: &[f64], source: i32) -> bool {
+        let Some(obj) = self.mipdata().feasible_objective(self.solver, sol) else { return false };
+        self.publish(serial, sol, obj, source, true)
+    }
+
+    pub(super) fn publish(&mut self, serial: Option<&mut CutCliques<'_>>, sol: &[f64], obj: f64, source: i32, display: bool) -> bool {
+        if let Some(serial) = serial {
+            serial.publish(self.solver.serial(), self.global, Some(self.state), self.cutpool.get_num_cuts(), self.conflicts.get_num_conflicts(),
+                sol, obj, source, display, false)
+        } else {
+            self.state.add_incumbent(self.solver, self.mipdata().progress, sol, obj, source)
+        }
+    }
+
+    pub(super) fn mipdata(&self) -> SearchInputs<'a> {
+        self.solver.mipdata()
+    }
+
+    pub(super) fn locked_pools(&self) -> Option<(&'a HighsCutPool, &'a HighsConflictPool)> {
+        match self.solver {
+            MipView::Parallel(batch, _) => Some((batch.cuts, batch.conflicts)),
+            MipView::Serial(_) => None,
+        }
+    }
+
+    pub(super) fn get_optimality_limit(&self) -> f64 {
+        if self.solver.parallel() { self.state.optimality_limit } else { self.mipdata().progress.optimality_limit }
+    }
+
+    pub(super) fn with_search<R>(&mut self, run: impl FnOnce(&mut HighsSearch, &mut Self) -> R) -> R {
+        let mut search = self.state.search_ptr_.take().expect("search already active");
+        let result = run(&mut search, self);
+        self.state.search_ptr_ = Some(search);
+        result
+    }
+}
+
+pub struct HighsMipWorker {
     pub heuristics_allowed: bool,
     pub heur_stats: HeurStatistics,
     pub sepa_stats: SepaStatistics,
@@ -88,23 +228,9 @@ pub struct HighsMipWorker {
 }
 
 impl HighsMipWorker {
-    /// Boxed: the search points back at the worker.
-    pub fn new(
-        mipsolver: &HighsMipSolver,
-        lp: *mut HighsLpRelaxation,
-        domain: *mut HighsDomain,
-        cutpool: *mut HighsCutPool,
-        conflictpool: *mut HighsConflictPool,
-        pseudocost: *mut HighsPseudocost,
-    ) -> Box<Self> {
+    pub fn new(mipsolver: &HighsMipSolver, domain: &HighsDomain) -> Box<Self> {
         let mipdata = mipsolver.mipdata();
         let mut w = Box::new(HighsMipWorker {
-            mipsolver_: mipsolver,
-            lp_: lp,
-            globaldom_: domain,
-            cutpool_: cutpool,
-            conflictpool_: conflictpool,
-            pseudocost_: pseudocost,
             heuristics_allowed: true,
             heur_stats: HeurStatistics::default(),
             sepa_stats: SepaStatistics::default(),
@@ -113,20 +239,15 @@ impl HighsMipWorker {
             processed_nodes: Vec::new(),
             prepared_nodes: Vec::new(),
             prep_node_idx: 0,
-            upper_bound: mipdata.upper_bound,
-            upper_limit: mipdata.upper_limit,
-            optimality_limit: mipdata.optimality_limit,
+            upper_bound: mipdata.progress.upper_bound,
+            upper_limit: mipdata.progress.upper_limit,
+            optimality_limit: mipdata.progress.optimality_limit,
             early_termination: false,
             solutions_: Vec::new(),
             randgen: HighsRandom::new(mipsolver.options().random_seed as u32),
         });
-        w.reset_search();
+        w.reset_search(mipsolver, domain);
         w
-    }
-
-    pub fn get_mip_solver(&self) -> &HighsMipSolver {
-        // SAFETY: see the field.
-        unsafe { &*self.mipsolver_ }
     }
 
     pub fn search(&self) -> &HighsSearch {
@@ -137,78 +258,35 @@ impl HighsMipWorker {
         self.search_ptr_.as_deref_mut().expect("search_ptr_ is set")
     }
 
-    pub fn reset_search(&mut self) {
-        self.search_ptr_ = None;
-        // SAFETY: the pseudocost is a separate object (see the field).
-        let pseudocost = unsafe { &mut *self.pseudocost_ };
-        let mut search = Box::new(HighsSearch::new(self, pseudocost));
-        search.set_lp_relaxation(self.lp_);
+    /// Detach the search while it operates on its worker. Heuristic searches
+    /// are already separate and pass the worker directly.
+    pub(super) fn with_search<R>(&mut self, run: impl FnOnce(&mut HighsSearch, &mut Self) -> R) -> R {
+        let mut search = self.search_ptr_.take().expect("search already active");
+        let result = run(&mut search, self);
         self.search_ptr_ = Some(search);
+        result
     }
 
-    pub fn reset_sepa(&mut self) {
-        self.separation = HighsSeparation::new(self.get_mip_solver());
+    pub fn reset_search(&mut self, solver: &HighsMipSolver, domain: &HighsDomain) {
+        self.search_ptr_ = None;
+        self.search_ptr_ = Some(Box::new(HighsSearch::new(solver, domain)));
     }
 
-    pub fn get_global_domain(&self) -> &mut HighsDomain {
-        // SAFETY: see the field; the C++ returns a non-const reference from a
-        // const method.
-        unsafe { &mut *self.globaldom_ }
+    pub fn reset_sepa(&mut self, solver: &HighsMipSolver) {
+        self.separation = HighsSeparation::new(solver);
     }
 
-    pub fn set_global_domain(&mut self, globaldom: *mut HighsDomain) {
-        self.globaldom_ = globaldom;
-    }
-
-    pub fn get_pseudocost(&self) -> &mut HighsPseudocost {
-        // SAFETY: as for `get_global_domain`.
-        unsafe { &mut *self.pseudocost_ }
-    }
-
-    pub fn set_pseudocost(&mut self, pseudocost: *mut HighsPseudocost) {
-        self.pseudocost_ = pseudocost;
-    }
-
-    pub fn get_conflict_pool(&self) -> &mut HighsConflictPool {
-        // SAFETY: as for `get_global_domain`.
-        unsafe { &mut *self.conflictpool_ }
-    }
-
-    pub fn set_conflict_pool(&mut self, conflictpool: *mut HighsConflictPool) {
-        self.conflictpool_ = conflictpool;
-    }
-
-    pub fn get_cut_pool(&self) -> &mut HighsCutPool {
-        // SAFETY: as for `get_global_domain`.
-        unsafe { &mut *self.cutpool_ }
-    }
-
-    pub fn set_cut_pool(&mut self, cutpool: *mut HighsCutPool) {
-        self.cutpool_ = cutpool;
-    }
-
-    pub fn get_lp_relaxation(&self) -> &mut HighsLpRelaxation {
-        // SAFETY: as for `get_global_domain`.
-        unsafe { &mut *self.lp_ }
-    }
-
-    pub fn set_lp_relaxation(&mut self, lp: *mut HighsLpRelaxation) {
-        self.lp_ = lp;
-    }
-
-    pub fn add_incumbent(&mut self, sol: &[f64], solobj: f64, solution_source: i32) -> bool {
+    fn add_incumbent(&mut self, mipsolver: MipView<'_>, progress: &MipProgress, sol: &[f64], solobj: f64, solution_source: i32) -> bool {
         if solobj < self.upper_bound {
             // Get the transformed objective and solution if required
-            let transformed_solobj = self.transform_new_integer_feasible_solution(sol);
+            let transformed_solobj = Self::transform_new_integer_feasible_solution(mipsolver, progress, sol);
             if transformed_solobj.0 && transformed_solobj.1 < self.upper_bound {
                 self.upper_bound = transformed_solobj.1;
-                let mipsolver = unsafe { &*self.mipsolver_ }; // SAFETY: a separate object (see the field)
-                let mipdata = mipsolver.mipdata();
-                let new_upper_limit = mipdata.compute_new_upper_limit(self.upper_bound, 0.0, 0.0);
+                let new_upper_limit = progress.upper_limit_with_offset(mipsolver.model().offset_, self.upper_bound, 0.0, 0.0);
                 if new_upper_limit < self.upper_limit {
                     self.upper_limit = new_upper_limit;
                     let o = mipsolver.options();
-                    self.optimality_limit = mipdata.compute_new_upper_limit(self.upper_bound, o.mip_abs_gap, o.mip_rel_gap);
+                    self.optimality_limit = progress.upper_limit_with_offset(mipsolver.model().offset_, self.upper_bound, o.mip_abs_gap, o.mip_rel_gap);
                 }
             }
             // Can't repair solutions locally, so also buffer infeasible ones
@@ -217,17 +295,13 @@ impl HighsMipWorker {
         true
     }
 
-    pub fn transform_new_integer_feasible_solution(&self, sol: &[f64]) -> (bool, f64) {
-        let mipsolver = self.get_mip_solver();
+    fn transform_new_integer_feasible_solution(mipsolver: MipView<'_>, progress: &MipProgress, sol: &[f64]) -> (bool, f64) {
         let mut solution = HighsSolution::default();
         solution.col_value = sol.to_vec();
         solution.value_valid = true;
 
         // Perform primal postsolve to get the original column values
-        // SAFETY: the postsolve stack is a field of `mipdata_`, apart from the
-        // worker; the C++ calls it through the same non-const pointer.
-        let md = mipsolver.mipdata_ptr();
-        unsafe { (*md).post_solve_stack.undo_primal(mipsolver.options(), &mut solution, -1, true) };
+        progress.post_solve_stack.undo_primal_shared(mipsolver.options(), &mut solution);
 
         // Determine the row values, as they aren't computed in primal postsolve
         let _return_status = calculate_row_values_quad_solution(mipsolver.orig_model(), &mut solution, -1);
@@ -235,7 +309,8 @@ impl HighsMipWorker {
         // compute the objective value in the original space
         let mut violation = MipViolation::default();
         let mut quad_objective_value = HighsCDouble::from(0.0);
-        let feasible = mipsolver.solution_feasible(
+        let feasible = HighsMipSolver::solution_feasible_with_tolerance(
+            mipsolver.options().mip_feasibility_tolerance,
             mipsolver.orig_model(),
             &solution.col_value,
             Some(&solution.row_value),
@@ -247,45 +322,6 @@ impl HighsMipWorker {
         (feasible, transformed_solobj)
     }
 
-    pub fn try_solution(&mut self, solution: &[f64], solution_source: i32) -> bool {
-        let mipsolver = self.get_mip_solver();
-        let model = mipsolver.model();
-        let mipdata = mipsolver.mipdata();
-        if solution.len() as HighsInt != model.num_col_ {
-            return false;
-        }
-
-        let mut obj = HighsCDouble::from(0.0);
-        for i in 0..model.num_col_ as usize {
-            if solution[i] < model.col_lower_[i] - mipdata.feastol {
-                return false;
-            }
-            if solution[i] > model.col_upper_[i] + mipdata.feastol {
-                return false;
-            }
-            if mipsolver.variable_type(i as HighsInt) == HighsVarType::kInteger && fractionality(solution[i], None) > mipdata.feastol {
-                return false;
-            }
-            obj += HighsCDouble::from(mipsolver.col_cost(i as HighsInt)) * solution[i];
-        }
-
-        for i in 0..model.num_row_ {
-            let mut rowactivity = 0.0;
-            let start = mipdata.ar_start_[i as usize];
-            let end = mipdata.ar_start_[i as usize + 1];
-            for j in start as usize..end as usize {
-                rowactivity += solution[mipdata.ar_index_[j] as usize] * mipdata.ar_value_[j];
-            }
-            if rowactivity > mipsolver.row_upper(i) + mipdata.feastol {
-                return false;
-            }
-            if rowactivity < mipsolver.row_lower(i) - mipdata.feastol {
-                return false;
-            }
-        }
-
-        self.add_incumbent(solution, f64::from(obj), solution_source)
-    }
 
     pub fn set_allow_heuristics(&mut self, allowed: bool) {
         self.heuristics_allowed = allowed;
@@ -293,11 +329,6 @@ impl HighsMipWorker {
 
     pub fn get_allow_heuristics(&self) -> bool {
         self.heuristics_allowed
-    }
-
-    pub fn get_optimality_limit(&self) -> f64 {
-        let mipdata = self.get_mip_solver().mipdata();
-        if !mipdata.parallel_lock_active() { mipdata.optimality_limit } else { self.optimality_limit }
     }
 
     pub fn get_num_neighbourhood_queries(&mut self) -> &mut i64 {

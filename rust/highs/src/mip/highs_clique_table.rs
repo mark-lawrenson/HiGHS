@@ -1,9 +1,16 @@
 //! Port of `mip/HighsCliqueTable.h` and `mip/HighsCliqueTable.cpp`.
+#![forbid(unsafe_code)]
+
 use crate::lp_data::h_const::kHighsIInf;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_cut_pool::HighsCutPool;
+use crate::lp_data::h_const::HighsVarType;
+use crate::mip::highs_debug_sol::HighsDebugSol;
 use crate::mip::highs_domain::{HighsDomain, ImplicationState};
+use crate::mip::highs_implications::HighsImplications;
 use crate::mip::highs_mip_solver::HighsMipSolver;
+use crate::mip::highs_mip_solver_data::HighsMipSolverData;
+use crate::mip::highs_node_queue::HighsNodeQueue;
 use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
 use crate::util::highs_hash::{HighsHashTable, HighsHashable};
 use crate::util::highs_hash_tree::HighsHashTree;
@@ -17,6 +24,80 @@ use crate::mip::highs_domain_change::HighsBoundType;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::std_algo::partition;
 use crate::mip::highs_redcost_fixing::OrdF64;
+
+/// Adding an edge can prune open nodes as well as fix variables.
+pub(crate) struct CliqueUpdates<'a> {
+    pub debug_solution: &'a HighsDebugSol,
+    pub nodequeue: &'a mut HighsNodeQueue,
+    pub pruned_treeweight: &'a mut HighsCDouble,
+    pub upper_limit: f64,
+    pub parallel: bool,
+}
+
+impl CliqueUpdates<'_> {
+    fn state<'a>(&self, implications: &'a HighsImplications) -> ImplicationState<'a> {
+        implications.state(self.upper_limit, self.parallel)
+    }
+}
+
+pub(crate) struct CliqueExtraction<'a> {
+    pub updates: CliqueUpdates<'a>,
+    pub implications: &'a mut HighsImplications,
+    pub domain: &'a mut HighsDomain,
+    pub ar_start_: &'a [HighsInt],
+    pub ar_index_: &'a [HighsInt],
+    ar_value_: &'a [f64],
+    feastol: f64,
+    epsilon: f64,
+}
+
+impl HighsMipSolverData {
+    pub(crate) fn clique_extraction(&mut self) -> (&mut HighsCliqueTable, CliqueExtraction<'_>) {
+        let updates = CliqueUpdates {
+            parallel: self.parallel_lock_active(),
+            upper_limit: self.progress.upper_limit,
+            debug_solution: &self.debug_solution,
+            nodequeue: &mut self.nodequeue,
+            pruned_treeweight: &mut self.pruned_treeweight,
+        };
+        let inputs = CliqueExtraction {
+            updates,
+            implications: &mut self.implications,
+            domain: &mut self.domains[0],
+            ar_start_: &self.ar_start_,
+            ar_index_: &self.ar_index_,
+            ar_value_: &self.ar_value_,
+            feastol: self.progress.feastol,
+            epsilon: self.progress.epsilon,
+        };
+        (&mut self.cliquetable, inputs)
+    }
+
+    pub fn add_clique(&mut self, vars: &mut [CliqueVar], equality: bool, origin: HighsInt) {
+        let (table, mut inputs) = self.clique_extraction();
+        let state = inputs.updates.state(inputs.implications);
+        table.add_clique(&mut inputs.updates, state, inputs.domain, vars, equality, origin);
+    }
+
+    pub fn extract_cliques(&mut self, rows: Vec<HighsInt>, transform_rows: bool) {
+        let (table, inputs) = self.clique_extraction();
+        table.extract_cliques(inputs, rows, transform_rows);
+    }
+
+    pub fn extract_cliques_from_cut(&mut self, inds: &[HighsInt], vals: &[f64], rhs: f64) {
+        let entries = self.num_clique_entries_after_presolve;
+        let (table, mut inputs) = self.clique_extraction();
+        table.extract_cliques_from_cut(
+            &mut inputs.updates, inputs.implications, inputs.domain, inputs.feastol, entries, inds, vals, rhs,
+        );
+    }
+
+    pub fn extract_obj_cliques(&mut self) {
+        let binaries = self.progress.objective_function.get_num_binaries_in_objective();
+        let (table, mut inputs) = self.clique_extraction();
+        table.extract_obj_cliques(&mut inputs.updates, inputs.implications, inputs.domain, binaries, inputs.feastol);
+    }
+}
 
 /// `HighsCliqueTable::CliqueVar`: the C++ bit field `col : 31, val : 1`,
 /// packed into one `u32` as the compiler lays it out (col in the low 31
@@ -750,21 +831,25 @@ impl HighsCliqueTable {
     }
 
     /// `addClique(mipsolver, cliquevars, numcliquevars, equality = false, origin = kHighsIInf)`.
-    pub fn add_clique(&mut self, mipsolver: &HighsMipSolver, cliquevars: &mut [CliqueVar], equality: bool, origin: HighsInt) {
-        // SAFETY: the C++ takes the global domain of the const solver's mipdata_;
-        // the clique table is a different member of it.
-        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
-        mipsolver.mipdata().debug_solution.check_clique(cliquevars);
-        let state = mipsolver.mipdata().implication_state();
+    pub(crate) fn add_clique(
+        &mut self,
+        updates: &mut CliqueUpdates<'_>,
+        state: ImplicationState<'_>,
+        globaldom: &mut HighsDomain,
+        cliquevars: &mut [CliqueVar],
+        equality: bool,
+        origin: HighsInt,
+    ) {
+        updates.debug_solution.check_clique(cliquevars);
 
         // lambda for checking the (complemented) clique
-        let check_clique = |t: &mut HighsCliqueTable, cv: &mut [CliqueVar], gd: &mut HighsDomain, has_new_edge: &mut bool, complement: bool| {
+        let mut check_clique = |t: &mut HighsCliqueTable, cv: &mut [CliqueVar], gd: &mut HighsDomain, has_new_edge: &mut bool, complement: bool| {
             if complement {
                 for v in cv.iter_mut() {
                     *v = v.complement();
                 }
             }
-            let done = t.fix_all_vars_in_clique(mipsolver, state, gd, cv, has_new_edge);
+            let done = t.fix_all_vars_in_clique(updates, state, gd, cv, has_new_edge);
             if complement {
                 for v in cv.iter_mut() {
                     *v = v.complement();
@@ -1093,7 +1178,7 @@ impl HighsCliqueTable {
     }
 
     /// `extractCliques(mipsolver, transformRows = true)`.
-    pub fn extract_cliques(&mut self, mipsolver: &mut HighsMipSolver, stack: &HighsPostsolveStack, transform_rows: bool) {
+    fn extract_cliques(&mut self, mut md: CliqueExtraction<'_>, rows: Vec<HighsInt>, transform_rows: bool) {
         let mut inds: Vec<HighsInt> = Vec::new();
         let mut vals: Vec<f64> = Vec::new();
         let mut perm: Vec<HighsInt> = Vec::new();
@@ -1102,12 +1187,11 @@ impl HighsCliqueTable {
         let mut entries: HighsHashTable<HighsInt, f64> = HighsHashTable::new();
         let mut offset: f64;
 
-        let mipsolver: &HighsMipSolver = mipsolver;
-        // SAFETY: see extract_cliques_row.
-        let md = unsafe { &*mipsolver.mipdata_ptr() };
-        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
-
-        for i in stack.get_non_cut_rows() {
+        let globaldom = md.domain;
+        let implics = md.implications;
+        let updates = &mut md.updates;
+        for i in rows {
+            let (lower, upper) = globaldom.row_bounds(i);
             let start = md.ar_start_[i as usize];
             let end = md.ar_start_[i as usize + 1];
 
@@ -1115,7 +1199,7 @@ impl HighsCliqueTable {
             // form of a clique without transformations and add those cliques with
             // the rows being recorded. only <= and = rows are checked because
             // normaliseCliqueRows has already flipped >= rows to <= form.
-            if mipsolver.row_upper(i) < kHighsInf {
+            if upper < kHighsInf {
                 let mut issetppc = true;
                 let mut fixed_term = HighsCDouble::from(0.0);
                 let mut num_comp: HighsInt = 0;
@@ -1143,11 +1227,11 @@ impl HighsCliqueTable {
 
                 if issetppc {
                     // subtract fixed term and round right-hand side
-                    let rhs = f64::from(((-fixed_term + mipsolver.row_upper(i)) + md.feastol).floor());
+                    let rhs = f64::from(((-fixed_term + upper) + md.feastol).floor());
 
                     if rhs == 1.0 - num_comp as f64 {
                         // subtract fixed term and round left-hand side if finite
-                        let mut lhs = mipsolver.row_lower(i);
+                        let mut lhs = lower;
                         if lhs > -kHighsInf {
                             lhs = f64::from(((-fixed_term + lhs) - md.feastol).ceil());
                         }
@@ -1171,7 +1255,8 @@ impl HighsCliqueTable {
 
                         // add clique to clique table
                         if clique.len() >= 2 {
-                            self.add_clique(mipsolver, clique.as_mut_slice(), rhs == lhs, i);
+                            let state = updates.state(implics);
+                            self.add_clique(updates, state, globaldom, clique.as_mut_slice(), rhs == lhs, i);
                             if globaldom.infeasible() {
                                 return;
                             }
@@ -1245,31 +1330,34 @@ impl HighsCliqueTable {
                 }
 
                 if !freevar && nbin != 0 {
-                    t.extract_cliques_row(mipsolver, &mut inds, &mut vals, &mut complementation, rhs, nbin, &mut perm, &mut clique, md.feastol);
+                    t.extract_cliques_row(updates, implics, globaldom, &mut inds, &mut vals, &mut complementation, rhs, nbin, &mut perm, &mut clique, md.feastol);
                 }
             };
 
-            check_row(self, mipsolver.row_upper(i), 1);
-            check_row(self, mipsolver.row_lower(i), -1);
+            check_row(self, upper, 1);
+            check_row(self, lower, -1);
 
             entries.clear();
         }
     }
 
-    pub fn extract_cliques_from_cut(&mut self, mipsolver: &HighsMipSolver, inds: &[HighsInt], vals: &[f64], rhs: f64) {
+    pub(super) fn extract_cliques_from_cut(
+        &mut self,
+        updates: &mut CliqueUpdates<'_>,
+        implics: &mut HighsImplications,
+        globaldom: &mut HighsDomain,
+        feastol: f64,
+        entries_after_presolve: HighsInt,
+        inds: &[HighsInt],
+        vals: &[f64],
+        rhs: f64,
+    ) {
         if self.is_full() {
             return;
         }
         let len = inds.len();
 
-        // SAFETY: see extract_cliques_row.
-        let md = unsafe { &mut *mipsolver.mipdata_ptr() };
-        let parallel = md.parallel_lock_active();
-        let implics = &mut md.implications;
-        let state = implics.state(md.upper_limit, parallel);
-        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
-
-        let feastol = md.feastol;
+        let state = updates.state(implics);
 
         let mut minact = HighsCDouble::from(0.0);
         let mut nbin: HighsInt = 0;
@@ -1297,7 +1385,7 @@ impl HighsCliqueTable {
         }
 
         for i in 0..len {
-            if mipsolver.is_col_continuous(inds[i]) {
+            if globaldom.variable_type(inds[i]) == HighsVarType::kContinuous {
                 continue;
             }
             let c = inds[i] as usize;
@@ -1346,8 +1434,8 @@ impl HighsCliqueTable {
 
                     if vj > 0.0 {
                         let mut implcolub = f64::from((implied_activity + HighsCDouble::from(globaldom.col_lower_[cu]) * vj) / vj);
-                        if mipsolver.is_col_integral(col) {
-                            implcolub = (implcolub + md.feastol).floor();
+                        if globaldom.variable_type(col) != HighsVarType::kContinuous {
+                            implcolub = (implcolub + feastol).floor();
                         }
 
                         if implcolub < globaldom.col_upper_[cu] - feastol {
@@ -1366,12 +1454,12 @@ impl HighsCliqueTable {
                                 coef = implcolub - globaldom.col_upper_[cu];
                                 constant = globaldom.col_upper_[cu];
                             }
-                            implics.add_vub(col, bincol, coef, constant, -1);
+                            implics.add_vub(globaldom, col, bincol, coef, constant, -1);
                         }
                     } else {
                         let mut implcollb = f64::from((implied_activity + HighsCDouble::from(globaldom.col_upper_[cu]) * vj) / vj);
-                        if mipsolver.is_col_integral(col) {
-                            implcollb = (implcollb - md.feastol).ceil();
+                        if globaldom.variable_type(col) != HighsVarType::kContinuous {
+                            implcollb = (implcollb - feastol).ceil();
                         }
 
                         if implcollb > globaldom.col_lower_[cu] + feastol {
@@ -1390,7 +1478,7 @@ impl HighsCliqueTable {
                                 coef = implcollb - globaldom.col_lower_[cu];
                                 constant = globaldom.col_lower_[cu];
                             }
-                            implics.add_vlb(col, bincol, coef, constant, -1);
+                            implics.add_vlb(globaldom, col, bincol, coef, constant, -1);
                         }
                     }
                 }
@@ -1410,7 +1498,7 @@ impl HighsCliqueTable {
             return;
         }
 
-        let max_new_entries = (md.num_clique_entries_after_presolve + 100000 + 4 * globaldom.num_model_nonzeros())
+        let max_new_entries = (entries_after_presolve + 100000 + 4 * globaldom.num_model_nonzeros())
             .min(self.num_entries + 10 * nbin);
 
         let mut k = nbin as usize - 1;
@@ -1442,7 +1530,7 @@ impl HighsCliqueTable {
             }
 
             if clique.len() >= 2 {
-                self.add_clique(mipsolver, clique.as_mut_slice(), false, kHighsIInf);
+                self.add_clique(updates, updates.state(implics), globaldom, clique.as_mut_slice(), false, kHighsIInf);
                 if globaldom.infeasible() || self.num_entries >= max_new_entries {
                     return;
                 }
@@ -1456,21 +1544,19 @@ impl HighsCliqueTable {
         }
     }
 
-    pub fn extract_obj_cliques(&mut self, mipsolver: &mut HighsMipSolver) {
-        let mipsolver: &HighsMipSolver = mipsolver;
-        // SAFETY: see extract_cliques_row.
-        let md = unsafe { &*mipsolver.mipdata_ptr() };
-        let mut nbin = md.objective_function.get_num_binaries_in_objective();
+    pub(super) fn extract_obj_cliques(
+        &mut self, updates: &mut CliqueUpdates<'_>, implics: &HighsImplications, globaldom: &mut HighsDomain,
+        mut nbin: HighsInt, feastol: f64,
+    ) {
         if nbin <= 1 {
             return;
         }
-        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
         if globaldom.get_objective_lower_bound() == -kHighsInf {
             return;
         }
 
         let (vals, inds, rhs) = {
-            let (v, i, r) = globaldom.get_cutoff_constraint(md.upper_limit);
+            let (v, i, r) = globaldom.get_cutoff_constraint(updates.upper_limit);
             (v.to_vec(), i.to_vec(), r)
         };
         let len = inds.len() as HighsInt;
@@ -1494,7 +1580,6 @@ impl HighsCliqueTable {
         let mut minact = HighsCDouble::from(0.0);
         let mut ninf: HighsInt = 0;
         globaldom.compute_min_activity(0, len, &inds, &vals, &mut ninf, &mut minact);
-        let feastol = md.feastol;
         if vals[perm[0] as usize].abs() + vals[perm[1] as usize].abs() <= f64::from((-minact + rhs) + feastol) {
             return;
         }
@@ -1528,7 +1613,7 @@ impl HighsCliqueTable {
             }
 
             if clique.len() >= 2 {
-                self.add_clique(mipsolver, clique.as_mut_slice(), false, kHighsIInf);
+                self.add_clique(updates, updates.state(implics), globaldom, clique.as_mut_slice(), false, kHighsIInf);
                 if globaldom.infeasible() {
                     return;
                 }
@@ -1590,21 +1675,40 @@ impl HighsCliqueTable {
         sol: &[f64],
         cutpool: &mut HighsCutPool,
         feastol: f64,
-        // the C++ passes the table's own randgen and query counter when the
-        // parallel lock is off; that is `None` here, as two `&mut` would alias
-        randgen_and_queries: Option<(&mut HighsRandom, &mut i64)>,
     ) {
+        let mut randgen = std::mem::take(&mut self.randgen);
+        let mut queries = 0;
+        let mut cliques = self.find_clique_cuts(mipsolver.into(), sol, cutpool, feastol, &mut randgen, &mut queries);
+        self.randgen = randgen;
+        self.num_neighbourhood_queries += queries;
+        if self.cliques.len() > 2 {
+            let globaldom = mipsolver.mipdata().get_domain();
+            for clique in &mut cliques {
+                let nremoved = self.run_clique_subsumption(globaldom, clique);
+                if !clique.is_empty() && nremoved != 0 {
+                    self.do_add_clique(clique, false, -1);
+                }
+            }
+        }
+    }
+
+    pub(super) fn find_clique_cuts(
+        &self,
+        mipsolver: super::highs_mip_worker::MipView<'_>,
+        sol: &[f64],
+        cutpool: &mut HighsCutPool,
+        feastol: f64,
+        randgen: &mut HighsRandom,
+        queries: &mut i64,
+    ) -> Vec<Vec<CliqueVar>> {
         let md = mipsolver.mipdata();
         let mut data = BronKerboschData::new(sol);
         data.feastol = feastol;
-        data.max_neighbourhood_queries = 1000000 + 100i64 * mipsolver.num_nonzero() as i64 + md.total_lp_iterations * 1000;
+        data.max_neighbourhood_queries = 1000000 + 100i64 * mipsolver.num_nonzero() as i64 + md.progress.total_lp_iterations * 1000;
         if self.num_neighbourhood_queries > data.max_neighbourhood_queries {
-            return;
+            return Vec::new();
         }
         data.max_neighbourhood_queries -= self.num_neighbourhood_queries;
-        // SAFETY: the global domain is a different member of mipdata_ than the
-        // clique table.
-        let globaldom: &HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain() };
 
         for &i in md.integral_cols.iter() {
             if self.colsubstituted[i as usize] != 0 || self.col_deleted[i as usize] != 0 {
@@ -1630,13 +1734,6 @@ impl HighsCliqueTable {
         let plen = data.p.len() as HighsInt;
         self.bron_kerbosch_recurse(&mut data, plen, &[]);
 
-        let own_randgen = randgen_and_queries.is_none();
-        let (randgen, local_queries): (&mut HighsRandom, Option<&mut i64>) = match randgen_and_queries {
-            Some((r, q)) => (r, Some(q)),
-            None => (unsafe { &mut *(&mut self.randgen as *mut HighsRandom) }, None),
-        };
-
-        let mut runcliquesubsumption = false;
         let mut inds: Vec<HighsInt> = Vec::new();
         let mut vals: Vec<f64> = Vec::new();
         let mut cliques = std::mem::take(&mut data.cliques);
@@ -1675,7 +1772,6 @@ impl HighsCliqueTable {
             }
 
             let mut rhs = 1.0;
-            runcliquesubsumption = self.cliques.len() > 2;
             inds.clear();
             vals.clear();
 
@@ -1691,26 +1787,12 @@ impl HighsCliqueTable {
 
             rhs = (rhs + 0.5f64).floor();
 
-            cutpool.add_cut(mipsolver, &mut inds, &mut vals, rhs, true, false, false, false);
+            let master = (cutpool.index_ != 0).then(|| mipsolver.master_cuts());
+            cutpool.insert_cut(mipsolver.model(), md.debug_solution, master, &mut inds, &mut vals, rhs, true, false, false);
         }
 
-        match local_queries {
-            Some(q) => *q += data.num_neighbourhood_queries,
-            None => self.num_neighbourhood_queries += data.num_neighbourhood_queries,
-        }
-
-        if runcliquesubsumption && own_randgen {
-            for clique in cliques.iter_mut() {
-                let nremoved = self.run_clique_subsumption(globaldom, clique);
-
-                if clique.is_empty() {
-                    continue;
-                }
-                if nremoved != 0 {
-                    self.do_add_clique(clique, false, -1);
-                }
-            }
-        }
+        *queries += data.num_neighbourhood_queries;
+        cliques
     }
 
     /// `separateCliques(sol, globaldom, feastol)`: the C++ body is `exit(0)`.
@@ -2635,7 +2717,7 @@ impl HighsCliqueTable {
     /// The lambda `fixAllVarsInClique` of `addClique`.
     fn fix_all_vars_in_clique(
         &mut self,
-        mipsolver: &HighsMipSolver,
+        md: &mut CliqueUpdates<'_>,
         state: ImplicationState<'_>,
         globaldom: &mut HighsDomain,
         cliquevars: &[CliqueVar],
@@ -2682,8 +2764,6 @@ impl HighsCliqueTable {
                     return false;
                 }
 
-                // SAFETY: the C++ writes through the const solver's mipdata_.
-                let md = unsafe { &mut *mipsolver.mipdata_ptr() };
                 if !md.nodequeue.empty() {
                     let v1_nodes = if cliquevars[i].val() == 1 {
                         md.nodequeue.get_up_nodes(cliquevars[i].col())
@@ -2733,7 +2813,7 @@ impl HighsCliqueTable {
                             }
                             for pruned_node in pruned {
                                 let w = md.nodequeue.prune_node(pruned_node);
-                                md.pruned_treeweight += w;
+                                *md.pruned_treeweight += w;
                             }
                         }
                     }
@@ -2788,7 +2868,9 @@ impl HighsCliqueTable {
     #[allow(clippy::too_many_arguments)]
     fn extract_cliques_row(
         &mut self,
-        mipsolver: &HighsMipSolver,
+        updates: &mut CliqueUpdates<'_>,
+        implics: &mut HighsImplications,
+        globaldom: &mut HighsDomain,
         inds: &mut Vec<HighsInt>,
         vals: &mut Vec<f64>,
         complementation: &mut Vec<i8>,
@@ -2798,12 +2880,6 @@ impl HighsCliqueTable {
         clique: &mut Vec<CliqueVar>,
         feastol: f64,
     ) {
-        // SAFETY: the C++ writes through the const solver's mipdata_; the clique
-        // table is a different member of it.
-        let md = unsafe { &mut *mipsolver.mipdata_ptr() };
-        let implics = &mut md.implications;
-        let globaldom: &mut HighsDomain = unsafe { (*mipsolver.mipdata_ptr()).get_domain_mut() };
-
         perm.clear();
         perm.extend(0..inds.len() as HighsInt);
 
@@ -2829,8 +2905,8 @@ impl HighsCliqueTable {
 
                     let colub = HighsCDouble::from(globaldom.col_upper_[col as usize]) - globaldom.col_lower_[col as usize];
                     let mut implcolub = impliedub / vals[perm[j] as usize];
-                    if mipsolver.is_col_integral(col) {
-                        implcolub = HighsCDouble::from((f64::from(implcolub) + md.feastol).floor());
+                    if globaldom.variable_type(col) != HighsVarType::kContinuous {
+                        implcolub = HighsCDouble::from((f64::from(implcolub) + feastol).floor());
                     }
 
                     if implcolub < colub - feastol {
@@ -2847,10 +2923,10 @@ impl HighsCliqueTable {
 
                         if complementation[perm[j] as usize] == -1 {
                             constant -= globaldom.col_upper_[col as usize];
-                            implics.add_vlb(col, bincol, -f64::from(coef), -f64::from(constant), -1);
+                            implics.add_vlb(globaldom, col, bincol, -f64::from(coef), -f64::from(constant), -1);
                         } else {
                             constant += globaldom.col_lower_[col as usize];
-                            implics.add_vub(col, bincol, f64::from(coef), f64::from(constant), -1);
+                            implics.add_vub(globaldom, col, bincol, f64::from(coef), f64::from(constant), -1);
                         }
                     }
                 }
@@ -2890,7 +2966,7 @@ impl HighsCliqueTable {
                 }
             }
 
-            self.add_clique(mipsolver, &mut clique[..nbin as usize], false, kHighsIInf);
+            self.add_clique(updates, updates.state(implics), globaldom, &mut clique[..nbin as usize], false, kHighsIInf);
             return;
         }
 
@@ -2923,7 +2999,7 @@ impl HighsCliqueTable {
             }
 
             if clique.len() >= 2 {
-                self.add_clique(mipsolver, clique.as_mut_slice(), false, kHighsIInf);
+                self.add_clique(updates, updates.state(implics), globaldom, clique.as_mut_slice(), false, kHighsIInf);
                 if globaldom.infeasible() {
                     return;
                 }

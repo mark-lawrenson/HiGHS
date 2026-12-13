@@ -244,11 +244,19 @@ fn highs_callback_pdlp_interrupt() {
 #[test]
 fn highs_callback_mip_interrupt() {
     let mut h = no_presolve();
+    highs::parallel::highs_parallel::initialize_scheduler(1);
+    h.profiling_.initialize(true, false);
     h.set_callback(user_interrupt_callback);
     h.start_callback(kCallbackMipInterrupt);
     h.read_model(&crate::instance("egout.mps"));
     interrupted(&mut h);
     assert!(h.get_info().objective_function_value > 568.1007);
+    assert_eq!(h.profiling_.record[0].num_call[kSubSolverMip as usize], 1);
+    h.stop_callback(kCallbackMipInterrupt);
+    h.clear_solver();
+    assert_eq!(h.run(), kOk);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(h.profiling_.record[0].num_call[kSubSolverMip as usize], 2);
     Highs::reset_thread_scheduler(true);
 }
 #[test]
@@ -299,6 +307,26 @@ fn highs_callback_mip_solution() {
     assert_eq!(h.run(), kOk);
     Highs::reset_thread_scheduler(true);
 }
+#[test]
+fn mip_callback_input_is_local_to_one_event() {
+    let mut h = no_presolve();
+    h.read_model(&crate::instance("egout.mps"));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    h.set_callback(move |kind, _, _, input| {
+        recorded.lock().unwrap().push((kind, input.user_has_solution));
+        input.user_has_solution = true;
+    });
+    h.start_callback(kCallbackMipSolution);
+    h.start_callback(kCallbackMipImprovingSolution);
+    assert_eq!(h.run(), kOk);
+    let events = events.lock().unwrap();
+    assert!(events.contains(&(kCallbackMipSolution, false)));
+    assert!(events.contains(&(kCallbackMipImprovingSolution, false)));
+    assert!(events.iter().all(|&(_, has_solution)| !has_solution));
+    Highs::reset_thread_scheduler(true);
+}
+
 #[test]
 fn highs_callback_mip_cut_pool() {
     let mut h = quiet();

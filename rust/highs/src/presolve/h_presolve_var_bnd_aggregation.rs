@@ -105,8 +105,8 @@ impl HPresolve<'_> {
                 }
             });
             if lp.integrality_[c] != HighsVarType::kContinuous {
-                lb = (lb - data.feastol).ceil();
-                ub = (ub + data.feastol).floor();
+                lb = (lb - data.progress.feastol).ceil();
+                ub = (ub + data.progress.feastol).floor();
             }
             if lb >= ub || lb <= -kHighsInf && ub >= kHighsInf {
                 continue;
@@ -132,25 +132,25 @@ impl HPresolve<'_> {
                     let mut v = mut_v;
                     let mut a;
                     if lower {
-                        if imp.redundant_vlb(&v, lb) {
+                        if imp.rules.redundant_vlb(&v, lb) {
                             return;
                         }
-                        imp.tighten_vlb(&mut v, lb);
+                        imp.rules.tighten_vlb(&mut v, lb);
                         a = v.constant - HighsCDouble::from(lb);
                         if v.coef > 0. {
                             a += v.coef;
                         }
                     } else {
-                        if imp.redundant_vub(&v, ub) {
+                        if imp.rules.redundant_vub(&v, ub) {
                             return;
                         }
-                        imp.tighten_vub(&mut v, ub);
+                        imp.rules.tighten_vub(&mut v, ub);
                         a = HighsCDouble::from(ub) - v.constant;
                         if v.coef < 0. {
                             a -= v.coef;
                         }
                     }
-                    if a > range + data.feastol {
+                    if a > range + data.progress.feastol {
                         return;
                     }
                     map.insert(j, (v, a.to_f64()));

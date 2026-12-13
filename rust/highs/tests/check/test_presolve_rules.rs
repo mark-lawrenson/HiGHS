@@ -19,11 +19,8 @@ use highs::util::highs_timer::*;
 
 const dev_run: bool = false;
 
-/// The MIP solver the rule tests build by hand, as the C++ does:
-/// `HighsMipSolver mipsolver(callback, options, lp, solution[, true, 1])`,
-/// then, when `profiling` is given, `timer_.start(0)` and `setProfiling`, and
-/// then `mipdata_ = new HighsMipSolverData(mipsolver)`. The tests call
-/// `init` and `setupDomainPropagation` themselves, since some do not.
+/// Initialize the solver without running presolve. Each rule test chooses
+/// whether to set up domain propagation.
 fn new_mip_solver(
     callback: &mut HighsCallback,
     options: &HighsOptions,
@@ -31,15 +28,14 @@ fn new_mip_solver(
     solution: &HighsSolution,
     submip: bool,
     submip_level: HighsInt,
-    profiling: Option<&mut HighsProfiling>,
+    profiling: &mut HighsProfiling,
 ) -> Box<HighsMipSolver> {
     let mut mipsolver = Box::new(HighsMipSolver::new(callback, options, lp, solution, submip, submip_level));
-    if let Some(profiling) = profiling {
-        mipsolver.timer_.start(0);
-        profiling.initialize(true, true);
-        mipsolver.set_profiling(profiling);
-    }
-    let mipdata = HighsMipSolverData::new(&mut *mipsolver);
+    mipsolver.timer_.start(0);
+    profiling.initialize(true, true);
+    mipsolver.set_profiling(std::mem::take(profiling));
+    let mut mipdata = HighsMipSolverData::new(&mipsolver);
+    mipdata.init_with_tables(&mipsolver, None, None);
     mipsolver.set_mipdata(Some(mipdata));
     mipsolver
 }
@@ -181,22 +177,21 @@ fn implied_bound_aggregation(
     let solution = HighsSolution::default();
     let mut profiling = HighsProfiling::default();
 
-    let mut mipsolver = new_mip_solver(&mut callback, &options, &lp, &solution, false, 0, Some(&mut profiling));
-    mipdata(&mut mipsolver).init();
-    mipdata(&mut mipsolver).setup_domain_propagation();
+    let mut mipsolver = new_mip_solver(&mut callback, &options, &lp, &solution, false, 0, &mut profiling);
+    mipsolver.setup_domain_propagation();
 
     add_bounds(mipdata(&mut mipsolver));
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
     let status = presolve.run(&mut stack);
     assert_eq!(status, HighsModelStatus::kNotset);
     drop(presolve);
-    mipdata(&mut mipsolver).post_solve_stack = stack;
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
 
-    let postsolve_stack = &mipsolver.mipdata().post_solve_stack;
+    let postsolve_stack = &mipsolver.mipdata().progress.post_solve_stack;
     let presolved = mipsolver.model();
     let mut agg_row: HighsInt = -1;
     for i in 0..mipsolver.num_row() {
@@ -259,9 +254,9 @@ fn test_implied_bound_aggregation() {
         lp,
         |mipdata| {
             let implications = &mut mipdata.implications;
-            implications.add_vlb(0, 1, 10.0, 0.0, 1);
-            implications.add_vlb(0, 2, 20.0, 0.0, 2);
-            implications.add_vlb(0, 3, 30.0, 0.0, 3);
+            implications.add_vlb(&mipdata.domains[0], 0, 1, 10.0, 0.0, 1);
+            implications.add_vlb(&mipdata.domains[0], 0, 2, 20.0, 0.0, 2);
+            implications.add_vlb(&mipdata.domains[0], 0, 3, 30.0, 0.0, 3);
         },
         0.0,
         kHighsInf,
@@ -336,9 +331,9 @@ fn test_implied_bound_aggregation_vlb_floor() {
         lp,
         |mipdata| {
             let implications = &mut mipdata.implications;
-            implications.add_vlb(0, 1, 10.0, 0.0, 1);
-            implications.add_vlb(0, 2, 15.0, 5.0, 2);
-            implications.add_vlb(0, 3, 30.0, 0.0, 3);
+            implications.add_vlb(&mipdata.domains[0], 0, 1, 10.0, 0.0, 1);
+            implications.add_vlb(&mipdata.domains[0], 0, 2, 15.0, 5.0, 2);
+            implications.add_vlb(&mipdata.domains[0], 0, 3, 30.0, 0.0, 3);
         },
         5.0,
         kHighsInf,
@@ -366,9 +361,9 @@ fn test_implied_bound_aggregation_vub_ceiling() {
         lp,
         |mipdata| {
             let implications = &mut mipdata.implications;
-            implications.add_vub(0, 1, -10.0, 0.0, 1);
-            implications.add_vub(0, 2, -15.0, -5.0, 2);
-            implications.add_vub(0, 3, -30.0, 0.0, 3);
+            implications.add_vub(&mipdata.domains[0], 0, 1, -10.0, 0.0, 1);
+            implications.add_vub(&mipdata.domains[0], 0, 2, -15.0, -5.0, 2);
+            implications.add_vub(&mipdata.domains[0], 0, 3, -30.0, 0.0, 3);
         },
         -kHighsInf,
         -5.0,
@@ -702,17 +697,16 @@ fn run_mip_presolve(lp: &HighsLp, rule_test: Option<HighsInt>) -> (Highs, Box<Hi
     let solution = HighsSolution::default();
     let mut profiling = HighsProfiling::default();
 
-    let mut mipsolver = new_mip_solver(&mut callback, &options, lp, &solution, false, 0, Some(&mut profiling));
-    mipdata(&mut mipsolver).init();
-    mipdata(&mut mipsolver).setup_domain_propagation();
+    let mut mipsolver = new_mip_solver(&mut callback, &options, lp, &solution, false, 0, &mut profiling);
+    mipsolver.setup_domain_propagation();
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
     let status = presolve.run(&mut stack);
     drop(presolve);
-    mipdata(&mut mipsolver).post_solve_stack = stack;
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
     (highs, mipsolver, status)
 }
 
@@ -846,21 +840,20 @@ fn normalise_clique_rows(lp: &HighsLp, num_reductions: Option<usize>) -> Box<Hig
     let solution = HighsSolution::default();
     let mut profiling = HighsProfiling::default();
 
-    let mut mipsolver = new_mip_solver(&mut callback, &options, lp, &solution, false, 0, Some(&mut profiling));
-    mipdata(&mut mipsolver).init();
-    mipdata(&mut mipsolver).setup_domain_propagation();
+    let mut mipsolver = new_mip_solver(&mut callback, &options, lp, &solution, false, 0, &mut profiling);
+    mipsolver.setup_domain_propagation();
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
     let result = presolve.normalise_clique_rows(&mut stack);
     drop(presolve);
-    mipdata(&mut mipsolver).post_solve_stack = stack;
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
     mipsolver.timer_.stop(0);
     assert_eq!(result as i32, 0);
     if let Some(n) = num_reductions {
-        assert_eq!(mipdata(&mut mipsolver).post_solve_stack.num_reductions(), n);
+        assert_eq!(mipdata(&mut mipsolver).progress.post_solve_stack.num_reductions(), n);
     }
     mipsolver
 }
@@ -930,11 +923,12 @@ fn clique_solver(highs: &mut Highs, lp: &HighsLp, solution: &HighsSolution) -> B
     highs.set_option_value("output_flag", dev_run);
     highs.pass_model(lp.clone());
 
-    let mut mipsolver = new_mip_solver(&mut highs.callback_, &highs.options_, lp, solution, false, 0, None);
-    let mipdata = mipdata(&mut mipsolver);
-    mipdata.feastol = 1e-6;
-    mipdata.post_solve_stack.initialize_index_maps(lp.num_row_, lp.num_col_);
-    mipdata.setup_domain_propagation();
+    let mut mipsolver = Box::new(HighsMipSolver::new(&mut highs.callback_, &highs.options_, lp, solution, false, 0));
+    let mut mipdata = HighsMipSolverData::new(&mipsolver);
+    mipdata.progress.feastol = 1e-6;
+    mipdata.progress.post_solve_stack.initialize_index_maps(lp.num_row_, lp.num_col_);
+    mipsolver.set_mipdata(Some(mipdata));
+    mipsolver.setup_domain_propagation();
     mipsolver
 }
 
@@ -959,12 +953,9 @@ fn test_clique_no_delete_ranged_row() {
     let solution = HighsSolution::default();
     let mut mipsolver = clique_solver(&mut highs, &lp, &solution);
 
-    let mipsolver_ptr: *mut HighsMipSolver = &mut *mipsolver;
     let mipdata = mipdata(&mut mipsolver);
-    // SAFETY: extractCliques takes the solver whose clique table it fills, as
-    // the C++ does; mipsolver outlives the call.
-    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, &mipdata.post_solve_stack, true);
-    let state = mipdata.implications.state(mipdata.upper_limit, mipdata.parallel_lock_active());
+    mipdata.extract_cliques(mipdata.progress.post_solve_stack.get_non_cut_rows(), true);
+    let state = mipdata.implications.state(mipdata.progress.upper_limit, mipdata.parallel_lock_active());
     let domain = &mut mipdata.domains[0];
     mipdata.cliquetable.run_clique_merging(state, domain);
 
@@ -994,10 +985,8 @@ fn test_clique_implied_equality() {
     let solution = HighsSolution::default();
     let mut mipsolver = clique_solver(&mut highs, &lp, &solution);
 
-    let mipsolver_ptr: *mut HighsMipSolver = &mut *mipsolver;
     let mipdata = mipdata(&mut mipsolver);
-    // SAFETY: as in test_clique_no_delete_ranged_row.
-    mipdata.cliquetable.extract_cliques(unsafe { &mut *mipsolver_ptr }, &mipdata.post_solve_stack, true);
+    mipdata.extract_cliques(mipdata.progress.post_solve_stack.get_non_cut_rows(), true);
 
     let (domain, ctx) = mipdata.domain_for_propagation();
     domain.fix_col(ctx, 0, 0.0, highs::mip::highs_domain::Reason::unspecified());
@@ -1143,10 +1132,9 @@ fn presolve_test_solver(
     domain_propagation: bool,
 ) -> Box<HighsMipSolver> {
     let mut mipsolver =
-        new_mip_solver(callback, options, lp, solution, submip, if submip { 1 } else { 0 }, Some(profiling));
-    mipdata(&mut mipsolver).init();
+        new_mip_solver(callback, options, lp, solution, submip, if submip { 1 } else { 0 }, profiling);
     if domain_propagation {
-        mipdata(&mut mipsolver).setup_domain_propagation();
+        mipsolver.setup_domain_propagation();
     }
     mipsolver
 }
@@ -1177,7 +1165,7 @@ fn simple_probing_single_equation() {
         let mut solver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
         let mut presolve = HPresolve::default();
         // Stop after the first rule, before the empty binary column is optimized away.
-        let mut stack = std::mem::take(&mut mipdata(&mut solver).post_solve_stack);
+        let mut stack = std::mem::take(&mut mipdata(&mut solver).progress.post_solve_stack);
         presolve.set_input_mip(&mut solver, 1);
         let status = presolve.run(&mut stack);
         if coef != 4. {
@@ -1225,38 +1213,47 @@ fn restart_returns_cuts_to_pool_with_presolve_off() {
     let solution = HighsSolution::default();
     let mut profiling = HighsProfiling::default();
     let mut solver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, false);
-    let data = mipdata(&mut solver);
-    data.run_mip_presolve(-1);
+    solver.presolve_initialized_model(-1);
 
-    // As in perform_restart, the root LP includes the cut x + y <= 1.
+    // The restart LP carries x + y <= 1 twice and a weaker fractional cut.
+    let data = mipdata(&mut solver);
     data.num_restarts += 1;
-    data.post_solve_stack.append_cuts_to_model(1);
-    data.presolved_model = mip_lp(
+    data.progress.post_solve_stack.append_cuts_to_model(3);
+    *solver.model_mut() = mip_lp(
         lp.sense_,
         &lp.col_cost_,
         &lp.col_lower_,
         &lp.col_upper_,
         &lp.integrality_,
-        &[-kHighsInf; 2],
-        &[3., 1.],
-        &[0, 2, 4],
-        &[0, 1, 0, 1],
-        &[2., 1., 2., 1.],
+        &[-kHighsInf; 4],
+        &[3., 1., 1., 1.25],
+        &[0, 4, 8],
+        &[0, 1, 2, 3, 0, 1, 2, 3],
+        &[2., 1., 1., 0.5, 2., 1., 1., 1.],
     );
-    data.run_mip_presolve(-1);
-    data.post_solve_stack.remove_cuts_from_model(1);
-    assert_eq!(data.presolved_model.num_row_, 1);
-    assert_eq!(data.presolved_model.row_upper_, [3.]);
-    assert_eq!(data.post_solve_stack.get_orig_row_indices(), &[0]);
-    assert_eq!(data.get_cut_pool().get_num_cuts(), 1);
+    assert_eq!(solver.model().num_row_, 4);
+    assert_eq!(solver.orig_model().num_row_, 1);
+    solver.presolve_initialized_model(-1);
+    assert_eq!(solver.model().num_row_, 1);
+    assert_eq!(solver.model().row_upper_, [3.]);
+    assert_eq!(solver.orig_model().num_row_, 1);
+    assert_eq!(solver.orig_model().row_upper_, [3.]);
+    let data = mipdata(&mut solver);
+    data.progress.post_solve_stack.remove_cuts_from_model(3);
+    assert_eq!(data.progress.post_solve_stack.get_orig_row_indices(), &[0]);
+    let pool = data.get_cut_pool();
+    assert_eq!(pool.get_num_cuts(), 2);
+    // get_cut_rows visits the appended rows in reverse order.
+    assert_eq!(pool.get_cut(0), (&[0, 1][..], &[0.5, 1.][..]));
+    assert_eq!(pool.get_cut(1), (&[0, 1][..], &[1., 1.][..]));
+    assert_eq!(pool.get_rhs()[..2], [1.25, 1.]);
+    assert!(!pool.cut_is_integral(0));
+    assert!(pool.cut_is_integral(1));
     HighsTaskExecutor::shutdown(true);
 }
 
 fn add_clique(mipsolver: &mut HighsMipSolver, clique: &mut [CliqueVar]) {
-    let mipsolver_ptr: *mut HighsMipSolver = mipsolver;
-    // SAFETY: addClique reads the solver that owns the clique table, as the
-    // C++ does; mipsolver outlives the call.
-    mipdata(mipsolver).cliquetable.add_clique(unsafe { &*mipsolver_ptr }, clique, false, kHighsIInf);
+    mipdata(mipsolver).add_clique(clique, false, kHighsIInf);
 }
 
 #[test]
@@ -1297,7 +1294,7 @@ fn test_col_stuffing_clique_fixing() {
     add_clique(&mut mipsolver, &mut [CliqueVar::new(0, 1), CliqueVar::new(1, 0)]);
     mipdata(&mut mipsolver).cliques_extracted = true;
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
@@ -1346,13 +1343,13 @@ fn test_transform_column_clique_table() {
     add_clique(&mut mipsolver, &mut [CliqueVar::new(0, 0), CliqueVar::new(1, 0)]);
     mipdata(&mut mipsolver).cliques_extracted = true;
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
     presolve.presolve_test_transform_column(&mut stack, 0, 2.0, 1.0);
     drop(presolve);
-    mipdata(&mut mipsolver).post_solve_stack = stack;
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
     assert_eq!(mipsolver.model().col_lower_[1], 0.0);
 
     HighsTaskExecutor::shutdown(true);
@@ -1388,13 +1385,13 @@ fn test_transform_column_inherited_clique_table() {
     assert_eq!(mipdata(&mut mipsolver).cliquetable.num_cliques(), 1);
     assert!(!mipdata(&mut mipsolver).cliques_extracted);
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
     presolve.presolve_test_transform_column(&mut stack, 0, -1.0, 1.0);
     drop(presolve);
-    mipdata(&mut mipsolver).post_solve_stack = stack;
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
     assert_eq!(mipdata(&mut mipsolver).cliquetable.num_cliques(), 0);
 
     HighsTaskExecutor::shutdown(true);
@@ -1448,19 +1445,19 @@ fn test_probing_inherited_clique_table() {
     }
     assert_eq!(mipdata(&mut mipsolver).cliquetable.num_cliques(), 2);
     assert!(!mipdata(&mut mipsolver).cliques_extracted);
-    mipdata(&mut mipsolver).setup_domain_propagation();
+    mipsolver.setup_domain_propagation();
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
     let status = presolve.run(&mut stack);
     drop(presolve);
-    mipdata(&mut mipsolver).post_solve_stack = stack;
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
     assert_eq!(status, HighsModelStatus::kNotset);
 
     // x0 has been deleted, and no row of the reduced model contains it
-    let postsolve_stack = &mipsolver.mipdata().post_solve_stack;
+    let postsolve_stack = &mipsolver.mipdata().progress.post_solve_stack;
     let presolved = mipsolver.model();
     for j in 0..presolved.num_col_ {
         assert_ne!(postsolve_stack.get_orig_col_index(j), 0);
@@ -1508,17 +1505,17 @@ fn test_substitute_zero_scale() {
 
     let mut mipsolver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
     presolve.presolve_test_substitute(&mut stack, 0, 1, 2.0, 0.0);
     drop(presolve);
-    mipdata(&mut mipsolver).post_solve_stack = stack;
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
 
     // x0 is fixed and removed, x1 remains in row 0 only and x2 in row 1 only,
     // each with coefficient 1
-    let postsolve_stack = &mipsolver.mipdata().post_solve_stack;
+    let postsolve_stack = &mipsolver.mipdata().progress.post_solve_stack;
     let presolved = mipsolver.model();
     assert_eq!(presolved.num_col_, 2);
     assert_eq!(presolved.num_row_, 2);
@@ -1615,7 +1612,7 @@ fn test_enumeration_substitution_fixing() {
 
     let mut mipsolver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());
@@ -1624,10 +1621,10 @@ fn test_enumeration_substitution_fixing() {
     assert_eq!(presolve.run(&mut stack), HighsModelStatus::kOptimal);
     assert_eq!(presolve.get_presolve_status(), HighsPresolveStatus::kReducedToEmpty);
     drop(presolve);
-    mipdata(&mut mipsolver).post_solve_stack = stack;
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
     let mut sol = HighsSolution::default();
     sol.value_valid = true;
-    mipdata(&mut mipsolver).post_solve_stack.undo_primal(&options, &mut sol, -1, false);
+    mipdata(&mut mipsolver).progress.post_solve_stack.undo_primal(&options, &mut sol, -1, false);
     assert_eq!(sol.col_value, model_solution);
 
     HighsTaskExecutor::shutdown(true);
@@ -1676,14 +1673,13 @@ fn test_inherited_substitution_fixing() {
     let solution = HighsSolution::default();
     let mut mipsolver = Box::new(HighsMipSolver::new(&mut callback, &options, &submip, &solution, true, 1));
     mipsolver.timer_.start(0);
-    mipsolver.set_profiling(&mut profiling);
-    // SAFETY: the parent's clique table outlives the sub-MIP, as in the C++.
-    mipsolver.clqtableinit = &mut mipdata(&mut parent).cliquetable as *mut HighsCliqueTable;
-    let mipdata_new = HighsMipSolverData::new(&mut *mipsolver);
+    profiling.initialize(true, true);
+    mipsolver.set_profiling(profiling);
+    let mut mipdata_new = HighsMipSolverData::new(&mipsolver);
+    mipdata_new.init_with_tables(&mipsolver, Some(&parent.mipdata().cliquetable), None);
     mipsolver.set_mipdata(Some(mipdata_new));
-    mipdata(&mut mipsolver).init();
 
-    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).post_solve_stack);
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
     let mut presolve = HPresolve::default();
     presolve.set_input_mip(&mut mipsolver, -1);
     assert!(presolve.ok_setup_presolve_data_structures());

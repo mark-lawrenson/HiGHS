@@ -2699,21 +2699,45 @@ impl HighsPostsolveStack {
         report_col: HighsInt,
         thread_safe: bool,
     ) {
-        let mut reduction_values_copy = HighsDataStack::default();
-        let mut col_values_copy: Vec<Nonzero> = Vec::new();
-        let mut row_values_copy: Vec<Nonzero> = Vec::new();
-        if !thread_safe {
-            self.reduction_values.reset_position();
-        } else {
-            reduction_values_copy = self.reduction_values.clone();
-            reduction_values_copy.reset_position();
-            col_values_copy = self.col_values.clone();
-            row_values_copy = self.row_values.clone();
+        if thread_safe {
+            return self.undo_shared(options, solution, basis, num_reductions, report_col);
         }
-        let reduction_values_: &mut HighsDataStack =
-            if thread_safe { &mut reduction_values_copy } else { &mut self.reduction_values };
-        let col_values_: &mut Vec<Nonzero> = if thread_safe { &mut col_values_copy } else { &mut self.col_values };
-        let row_values_: &mut Vec<Nonzero> = if thread_safe { &mut row_values_copy } else { &mut self.row_values };
+        // Serial postsolve reuses the stack's cursor and vector storage.
+        let mut values = std::mem::take(&mut self.reduction_values);
+        let mut cols = std::mem::take(&mut self.col_values);
+        let mut rows = std::mem::take(&mut self.row_values);
+        self.undo_with_values(options, solution, basis, num_reductions, report_col, &mut values, &mut cols, &mut rows);
+        self.reduction_values = values;
+        self.col_values = cols;
+        self.row_values = rows;
+    }
+
+    fn undo_shared(
+        &self,
+        options: &HighsOptions,
+        solution: &mut HighsSolution,
+        basis: &mut HighsBasis,
+        num_reductions: usize,
+        report_col: HighsInt,
+    ) {
+        self.undo_with_values(
+            options, solution, basis, num_reductions, report_col,
+            &mut self.reduction_values.clone(), &mut self.col_values.clone(), &mut self.row_values.clone(),
+        );
+    }
+
+    fn undo_with_values(
+        &self,
+        options: &HighsOptions,
+        solution: &mut HighsSolution,
+        basis: &mut HighsBasis,
+        num_reductions: usize,
+        report_col: HighsInt,
+        reduction_values_: &mut HighsDataStack,
+        col_values_: &mut Vec<Nonzero>,
+        row_values_: &mut Vec<Nonzero>,
+    ) {
+        reduction_values_.reset_position();
 
         // Verify that undo can be performed
         debug_assert!(solution.value_valid);
@@ -2886,14 +2910,16 @@ impl HighsPostsolveStack {
 
     /// undo presolve steps for primal solution
     pub fn undo_primal(&mut self, options: &HighsOptions, solution: &mut HighsSolution, report_col: HighsInt, thread_safe: bool) {
-        // Call to reductionValues.resetPosition(); seems unnecessary as
-        // it's the first thing done in undo
-        if !thread_safe {
-            self.reduction_values.reset_position();
-        }
         let mut basis = HighsBasis::default();
         basis.valid = false;
         solution.dual_valid = false;
         self.undo(options, solution, &mut basis, 0, report_col, thread_safe);
+    }
+
+    pub(crate) fn undo_primal_shared(&self, options: &HighsOptions, solution: &mut HighsSolution) {
+        let mut basis = HighsBasis::default();
+        basis.valid = false;
+        solution.dual_valid = false;
+        self.undo_shared(options, solution, &mut basis, 0, -1);
     }
 }

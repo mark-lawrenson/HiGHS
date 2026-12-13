@@ -20,6 +20,7 @@ use highs::mip::highs_domain::Reason;
 use highs::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use highs::mip::highs_mip_solver::HighsMipSolver;
 use highs::mip::highs_mip_solver_data::HighsMipSolverData;
+use highs::mip::highs_node_queue::HighsNodeQueue;
 use highs::util::highs_int::HighsInt;
 
 const DEV_RUN: bool = false;
@@ -1771,6 +1772,16 @@ fn parallel_mip_determinism() {
                 .collect::<Vec<_>>()
         };
         let profile = &highs.profiling_;
+        // Pausing the parent for nested solves must not count a second solve
+        // or leave subsequent LPs charging the sub-MIP record.
+        assert_eq!(profile.submip, [0, 0]);
+        assert_eq!(profile.record[0].num_call[kSubSolverMip as usize], 1);
+        assert_eq!(profile.record[0].num_call[kSolveTime as usize], 1);
+        assert!(profile.record.iter().any(|r| r.num_call[kSubSolverSubMip as usize] > 0));
+        assert!(profile.submip_record.iter().any(|r| r.num_call[kSolveTime as usize] > 0));
+        for record in profile.record.iter().chain(&profile.submip_record) {
+            assert!(record.start_time.iter().all(|start| !start.is_sign_negative()));
+        }
         if simulate {
             assert_eq!(profile.record[1].num_call[kSubSolverDuSimplexBasis as usize], 0);
         }
@@ -1989,10 +2000,33 @@ fn with_mip_solver<T>(lp: HighsLp, test: impl FnOnce(&mut HighsMipSolver) -> T) 
     let mut callback = HighsCallback::new(&mut highs);
     let solution = HighsSolution::default();
     let mut solver = Box::new(HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &solution, false, 0));
-    let data = HighsMipSolverData::new(&mut *solver);
+    let data = HighsMipSolverData::new(&solver);
     solver.set_mipdata(Some(data));
-    solver.mipdata_mut().feastol = 1e-6;
+    solver.mipdata_mut().progress.feastol = 1e-6;
     test(&mut solver)
+}
+
+#[test]
+fn concurrent_termination_reaches_submip_after_parent_drops() {
+    with_mip_solver(HighsLp::default(), |sub| {
+        assert_eq!(sub.terminator_.concurrency(), 0);
+        let peer = with_mip_solver(HighsLp::default(), |parent| {
+            let record = parent.initialise_terminator_record(3);
+            parent.initialise_terminator(0, record.clone());
+            sub.initialise_terminator_from(parent);
+            parent.initialise_terminator(2, record);
+            parent.terminator_.clone()
+        });
+        assert_eq!(sub.terminator_.concurrency(), 3);
+        assert_eq!(sub.terminator_.my_instance(), 0);
+        assert!(!sub.terminator_terminated());
+        std::thread::spawn(move || peer.terminate()).join().unwrap();
+        assert!(sub.terminator_terminated());
+        assert_eq!(sub.termination_status(), HighsModelStatus::kHighsInterrupt);
+        sub.initialise_terminator(0, sub.initialise_terminator_record(1));
+        assert!(!sub.terminate());
+        assert!(!sub.terminator_terminated());
+    });
 }
 
 #[test]
@@ -2014,10 +2048,10 @@ fn propagate_both_row_sides_and_cuts_in_batches() {
     lp.set_matrix_dimensions();
     let mut pool = HighsCutPool::new(5, 10, 100, 0);
     with_mip_solver(lp, |solver| {
-        solver.mipdata_mut().setup_domain_propagation();
+        solver.setup_domain_propagation();
         solver.mipdata_mut().domains[0].add_cutpool(&mut pool);
-        pool.add_cut(solver, &mut [0, 3], &mut [1., 1.], 9., true, true, false, false);
-        pool.add_cut(solver, &mut [3, 4], &mut [-1., -1.], -12., true, true, false, false);
+        pool.add_cut(solver, &mut [0, 3], &mut [1., 1.], 9., true, true, false);
+        pool.add_cut(solver, &mut [3, 4], &mut [-1., -1.], -12., true, true, false);
         let (domain, ctx) = solver.mipdata_mut().domain_for_propagation();
         domain.propagate(ctx);
         assert!(!domain.infeasible());
@@ -2052,9 +2086,9 @@ fn equality_clique_fixing(val: HighsInt) {
     lp.a_matrix_.start_ = vec![0; 6];
 
     with_mip_solver(lp, |solver| {
+        solver.setup_domain_propagation();
         let data = solver.mipdata_mut();
-        data.setup_domain_propagation();
-        let state = data.implications.state(data.upper_limit, data.parallel_lock_active());
+        let state = data.implications.state(data.progress.upper_limit, data.parallel_lock_active());
         let domain = &mut data.domains[0];
         let clique = [0, 1, 2, 3, 4].map(|col| CliqueVar::new(col, val));
         data.cliquetable.do_add_clique(&clique, true, kHighsIInf);
@@ -2179,6 +2213,23 @@ fn issue_2900() {
 }
 
 #[test]
+fn bounding_preserves_both_queue_orders_and_counts_pruned_weight_once() {
+    let mut queue = HighsNodeQueue::default();
+    for (bound, estimate, depth) in [(4., 5., 4), (1., 9., 5), (7., 8., 3), (2., 3., 5), (6., 7., 4)] {
+        queue.emplace_node(vec![], vec![], bound, estimate, depth);
+    }
+    queue.set_optimality_limit(4.);
+    assert_eq!(queue.perform_bounding(7.), 0.5);
+    assert_eq!((queue.num_nodes(), queue.num_active_nodes()), (4, 2));
+    assert_eq!(queue.perform_bounding(6.), 0.);
+    assert_eq!((queue.num_nodes(), queue.num_active_nodes()), (3, 2));
+    assert_eq!(queue.pop_best_node().lower_bound, 2.);
+    assert_eq!(queue.pop_best_bound_node().lower_bound, 1.);
+    assert!(queue.empty());
+    assert_eq!(queue.get_best_lower_bound(), 4.);
+}
+
+#[test]
 fn redcost_fixing_large_bounds() {
     let get_lurking_bounds = |lower, upper, redcost| {
         let mut lp = HighsLp::default();
@@ -2193,13 +2244,17 @@ fn redcost_fixing_large_bounds() {
         lp.a_matrix_.format_ = MatrixFormat::kColwise;
         lp.a_matrix_.start_ = vec![0, 0];
         with_mip_solver(lp, |solver| {
+            solver.mipdata_mut().progress.lower_bound = 0.0;
+            solver.setup_domain_propagation();
             let data = solver.mipdata_mut();
-            data.lower_bound = 0.0;
-            data.setup_domain_propagation();
             data.integral_cols.push(0);
+            let mut root = data.lps.pop().unwrap();
             let mut fixing = std::mem::take(&mut data.redcostfixing);
-            fixing.add_root_redcost(solver, &[redcost], 0.0);
-            fixing.get_lurking_bounds(solver, solver.mipdata().get_domain())
+            root.objective = 0.0;
+            root.lpsolver.solution_.col_dual = vec![redcost];
+            let data = solver.mipdata();
+            fixing.add_root_redcost(solver, data.get_cut_pool(), &mut root, &data.domains[0], &data.integral_cols, data.progress.lower_bound, data.progress.feastol);
+            fixing.get_lurking_bounds(solver, data.get_domain())
         })
     };
 
@@ -2292,13 +2347,13 @@ fn dual_fix_probing(mut lp: HighsLp, check: impl FnOnce(&HighsMipSolverData, Hig
     lp.a_matrix_.num_col_ = lp.num_col_;
     lp.a_matrix_.num_row_ = lp.num_row_;
     with_mip_solver(lp, |solver| {
+        solver.setup_domain_propagation();
         let data = solver.mipdata_mut();
-        data.setup_domain_propagation();
         let domain = data.get_domain_mut();
         domain.recompute_locks();
         domain.set_dual_fix_probing_active(true);
         let mut num_bound_chgs = 0;
-        data.implications.run_probing(0, &mut num_bound_chgs);
+        data.run_probing(0, &mut num_bound_chgs);
         let (domain, ctx) = data.domain_for_propagation();
         domain.set_dual_fix_probing_active(false);
         domain.propagate(ctx);

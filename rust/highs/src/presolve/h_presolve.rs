@@ -80,7 +80,7 @@ impl Input<'_> {
     pub(super) fn model_mut(&mut self) -> &mut HighsLp {
         match self {
             Self::Lp(lp) => lp,
-            Self::Mip(solver) => &mut solver.mipdata_mut().presolved_model,
+            Self::Mip(solver) => solver.model_mut(),
             Self::Unset => unreachable!(),
         }
     }
@@ -184,17 +184,7 @@ impl<'a> HPresolve<'a> {
         self.num_probed = 0;
         self.probing_num_del_col = 0;
         self.num_probes = vec![0; mipsolver.num_col() as usize];
-        if !std::ptr::eq(mipsolver.model_, &mipsolver.mipdata().presolved_model) {
-            mipsolver.mipdata_mut().presolved_model = mipsolver.model().clone();
-            mipsolver.model_ = &mipsolver.mipdata().presolved_model;
-        } else {
-            let data = mipsolver.mipdata_mut();
-            data.presolved_model.col_lower_ = data.get_domain().col_lower_.clone();
-            data.presolved_model.col_upper_ = data.get_domain().col_upper_.clone();
-        }
-        let data = mipsolver.mipdata_mut();
-        data.implications
-            .resize(data.presolved_model.num_col_, data.presolved_model.num_row_);
+        mipsolver.prepare_presolve();
         self.configure(
             mipsolver.model(),
             mipsolver.options(),
@@ -207,7 +197,7 @@ impl<'a> HPresolve<'a> {
     pub fn model(&self) -> &HighsLp {
         match &self.input {
             Input::Lp(lp) => lp,
-            Input::Mip(solver) => &solver.mipdata().presolved_model,
+            Input::Mip(solver) => solver.model(),
             Input::Unset => unreachable!(),
         }
     }
@@ -684,13 +674,13 @@ impl<'a> HPresolve<'a> {
             let solver = self.input.solver_mut();
             let options = self.options;
             solver.mipdata_mut().row_matrix_set = false;
-            solver.mipdata_mut().objective_function = HighsObjectiveFunction::new(solver);
+            solver.mipdata_mut().progress.objective_function = HighsObjectiveFunction::new(solver);
             solver.mipdata_mut().domains[0] = HighsDomain::new(solver);
             let data = solver.mipdata_mut();
             data.cliquetable
                 .rebuild(n as HighsInt, stack, &data.domains[0], &cols, &rows);
             self.presolve_clique_table.rebuild(&data.cliquetable);
-            data.implications.rebuild(n as HighsInt, stack, &cols, &rows);
+            data.implications.rebuild(&data.domains[0], stack, &cols, &rows);
             *data.cutpools[0] = HighsCutPool::new(
                 n as HighsInt,
                 options.mip_pool_age_limit,
@@ -760,10 +750,10 @@ impl<'a> HPresolve<'a> {
                 ) && fractionality(nz.value(), None) <= small;
             }
             let rhs = self.model().row_upper_[r];
-            // SAFETY: restart presolve is the sole writer of the solver's cut pool.
-            let solver = self.input.solver();
-            let pool = unsafe { (*solver.mipdata_).get_cut_pool_mut() };
-            pool.add_cut(solver, &mut inds, &mut vals, rhs, integral, true, false, false);
+            let (model, data) = self.input.solver_mut().model_and_data_mut();
+            data.cutpools[0].insert_cut(
+                model, &data.debug_solution, None, &mut inds, &mut vals, rhs, integral, true, false,
+            );
             self.remove_row(r);
         }
 
@@ -842,12 +832,12 @@ impl<'a> HPresolve<'a> {
         self.analysis_.report_presolve_timer();
         if self.model().num_col_ == 0 {
             if self.input.is_mip() {
-                let data = self.input.solver_mut().mipdata_mut();
-                if data.presolved_model.offset_ > data.upper_limit {
+                let (model, data) = self.input.solver_mut().model_and_data_mut();
+                if model.offset_ > data.progress.upper_limit {
                     self.presolve_status_ = P::kInfeasible;
                     return M::kInfeasible;
                 }
-                data.lower_bound = 0.0;
+                data.progress.lower_bound = 0.0;
             } else if self.model().num_row_ != 0 && stack.num_reductions() < self.reduction_limit {
                 self.presolve_status_ = P::kNotPresolved;
                 return M::kNotset;
@@ -1484,7 +1474,7 @@ impl<'a> HPresolve<'a> {
             let col = self.a_col[positions[i]];
             let c = col as usize;
             let divisor = d as f64;
-            let epsilon = self.input.solver().mipdata().epsilon;
+            let epsilon = self.input.solver().mipdata().progress.epsilon;
             if fractionality(rhs / divisor, None) <= epsilon {
                 checked!(self.transform_column(stack, c, divisor, 0.));
             } else {

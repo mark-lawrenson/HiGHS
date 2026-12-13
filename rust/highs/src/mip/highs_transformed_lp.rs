@@ -1,9 +1,13 @@
 //! Port of `highs/mip/HighsTransformedLp.cpp`, `highs/mip/HighsTransformedLp.h`.
+#![forbid(unsafe_code)]
 
 use crate::lp_data::h_const::kHighsInf;
+use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
-use crate::mip::highs_implications::{HighsImplications, VarBound};
+use crate::mip::highs_implications::{BoundRules, HighsImplications, VarBound};
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
+use crate::mip::highs_mip_worker::MipView;
+use crate::mip::highs_separation::SeparationInput;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_integers::HighsIntegers;
@@ -30,14 +34,7 @@ pub enum BoundType {
 /// Helper class to compute single-row relaxations from the current LP
 /// relaxation by substituting bounds and aggregating rows
 pub struct HighsTransformedLp {
-    // SAFETY: the C++ holds `const HighsLpRelaxation&` and `const HighsDomain&`.
-    // HighsSeparation creates the transformed LP for one separation round, and
-    // the relaxation and the global domain (in mipdata) outlive it. The global
-    // domain can change while it lives (cleanupVarbounds tightens it), so it is
-    // read through the pointer at each use, as the C++ reads its reference.
-    lprelaxation: *const HighsLpRelaxation,
-    globaldom_: *const HighsDomain,
-
+    rules: BoundRules,
     best_vub: Vec<(HighsInt, VarBound)>,
     best_vlb: Vec<(HighsInt, VarBound)>,
     simple_lb_dist: Vec<f64>,
@@ -50,25 +47,18 @@ pub struct HighsTransformedLp {
 }
 
 impl HighsTransformedLp {
-    fn lprelaxation(&self) -> &'static HighsLpRelaxation {
-        // SAFETY: see the field.
-        unsafe { &*self.lprelaxation }
-    }
-
-    fn globaldom(&self) -> &'static HighsDomain {
-        // SAFETY: see the field.
-        unsafe { &*self.globaldom_ }
-    }
-
-    pub fn new(
+    pub(super) fn new(
+        mip: MipView<'_>,
+        local: &HighsCutPool,
         lprelaxation: &HighsLpRelaxation,
-        implications: &mut HighsImplications,
-        globaldom: &HighsDomain,
+        implications: &mut SeparationInput<'_, HighsImplications>,
+        globaldom: &mut HighsDomain,
+        mut master: Option<&mut HighsDomain>,
+        cliques: &crate::mip::highs_clique_table::HighsCliqueTable,
     ) -> HighsTransformedLp {
         debug_assert!(HighsLpRelaxation::scaled_optimal(lprelaxation.get_status()));
         let mut t = HighsTransformedLp {
-            lprelaxation,
-            globaldom_: globaldom,
+            rules: implications.rules,
             best_vub: Vec::new(),
             best_vlb: Vec::new(),
             simple_lb_dist: Vec::new(),
@@ -79,11 +69,8 @@ impl HighsTransformedLp {
             bound_types: Vec::new(),
             vectorsum: HighsSparseVectorSum::default(),
         };
-        let lprelaxation = t.lprelaxation();
-        let mipsolver = lprelaxation.get_mip_solver();
-        let mipdata = mipsolver.mipdata();
-        let feastol = mipdata.feastol;
-        let parallel_lock_active = mipdata.parallel_lock_active();
+        let mipdata = mip.mipdata();
+        let feastol = mipdata.progress.feastol;
         let lp_solution = lprelaxation.get_lp_solver().get_solution();
 
         let num_transformed_col = (lprelaxation.num_cols() + lprelaxation.num_rows()) as usize;
@@ -98,16 +85,15 @@ impl HighsTransformedLp {
         t.bound_types.resize(num_transformed_col, BoundType::kUnused);
         t.vectorsum.set_dimension(num_transformed_col as HighsInt);
 
-        // The C++ cleans up through mipsolver.mipdata_->implications, which is
-        // the object passed as `implications`.
+        // Cleanup always applies to the master, even when this round uses a
+        // private domain. Parallel rounds only read variable bounds.
         for k in 0..mipdata.continuous_cols.len() {
             let col = mipdata.continuous_cols[k];
             let c = col as usize;
-            if !parallel_lock_active {
-                implications.cleanup_varbounds(col);
+            if let SeparationInput::Serial(implications) = implications {
+                implications.cleanup_varbounds(col, master.as_deref_mut().unwrap_or(globaldom), cliques, mipdata.progress.upper_limit, false);
             }
 
-            let globaldom = t.globaldom();
             if globaldom.infeasible() {
                 return t;
             }
@@ -121,14 +107,14 @@ impl HighsTransformedLp {
             if t.simple_ub_dist[c] <= feastol {
                 t.simple_ub_dist[c] = 0.0;
             }
-            t.best_vub[c] = implications.get_best_vub(col, lp_solution, &mut bestub, globaldom);
+            t.best_vub[c] = implications.get_best_vub(mipdata.nodequeue, col, lp_solution, &mut bestub, globaldom);
 
             let mut bestlb = globaldom.col_lower_[c];
             t.simple_lb_dist[c] = lp_solution.col_value[c] - bestlb;
             if t.simple_lb_dist[c] <= feastol {
                 t.simple_lb_dist[c] = 0.0;
             }
-            t.best_vlb[c] = implications.get_best_vlb(col, lp_solution, &mut bestlb, globaldom);
+            t.best_vlb[c] = implications.get_best_vlb(mipdata.nodequeue, col, lp_solution, &mut bestlb, globaldom);
 
             t.lb_dist[c] = lp_solution.col_value[c] - bestlb;
             if t.lb_dist[c] <= feastol {
@@ -145,14 +131,13 @@ impl HighsTransformedLp {
         for k in 0..mipdata.integral_cols.len() {
             let col = mipdata.integral_cols[k];
             let c = col as usize;
-            let mut bestub = t.globaldom().col_upper_[c];
-            let mut bestlb = t.globaldom().col_lower_[c];
+            let mut bestub = globaldom.col_upper_[c];
+            let mut bestlb = globaldom.col_lower_[c];
 
-            if !parallel_lock_active {
-                implications.cleanup_varbounds(col);
+            if let SeparationInput::Serial(implications) = implications {
+                implications.cleanup_varbounds(col, master.as_deref_mut().unwrap_or(globaldom), cliques, mipdata.progress.upper_limit, false);
             }
 
-            let globaldom = t.globaldom();
             if globaldom.infeasible() {
                 return t;
             }
@@ -170,8 +155,8 @@ impl HighsTransformedLp {
                 && (HighsIntegers::nearest_integer(lp_solution.col_value[c]) as f64 - lp_solution.col_value[c]).abs()
                     < feastol
             {
-                t.best_vub[c] = implications.get_best_vub(col, lp_solution, &mut bestub, globaldom);
-                t.best_vlb[c] = implications.get_best_vlb(col, lp_solution, &mut bestlb, globaldom);
+                t.best_vub[c] = implications.get_best_vub(mipdata.nodequeue, col, lp_solution, &mut bestub, globaldom);
+                t.best_vlb[c] = implications.get_best_vlb(mipdata.nodequeue, col, lp_solution, &mut bestlb, globaldom);
 
                 t.lb_dist[c] = lp_solution.col_value[c] - bestlb;
                 if t.lb_dist[c] <= feastol {
@@ -198,13 +183,12 @@ impl HighsTransformedLp {
 
         // setup information of slackVariables
         let num_lp_row = lprelaxation.num_rows();
-        let index_offset = mipsolver.num_col();
-        let globaldom = t.globaldom();
+        let index_offset = mip.num_col();
         for row in 0..num_lp_row {
             let slack_index = (index_offset + row) as usize;
             let r = row as usize;
             let bestub = lprelaxation.slack_upper(row, globaldom);
-            let bestlb = lprelaxation.slack_lower(row, globaldom);
+            let bestlb = lprelaxation.slack_lower(mip, local, row, globaldom);
 
             if bestlb == bestub {
                 continue;
@@ -232,18 +216,18 @@ impl HighsTransformedLp {
         self.bound_dist[col as usize]
     }
 
-    pub fn get_globaldom(&self) -> &HighsDomain {
-        self.globaldom()
-    }
-
     pub fn init_multi_row_transform(&mut self) {
         for b in self.bound_types.iter_mut() {
             *b = BoundType::kUnused;
         }
     }
 
-    pub fn transform(
+    pub(super) fn transform(
         &mut self,
+        mip: MipView<'_>,
+        local: &HighsCutPool,
+        lprelaxation: &HighsLpRelaxation,
+        globaldom: &HighsDomain,
         vals: &mut Vec<f64>,
         upper: &mut Vec<f64>,
         solval: &mut Vec<f64>,
@@ -258,11 +242,8 @@ impl HighsTransformedLp {
 
         let mut tmp_rhs = HighsCDouble::from(*rhs);
 
-        let lprelaxation = self.lprelaxation();
-        let globaldom = self.globaldom();
-        let mip = lprelaxation.get_mip_solver();
         let mipdata = mip.mipdata();
-        let feastol = mipdata.feastol;
+        let feastol = mipdata.progress.feastol;
         let slack_offset = lprelaxation.num_cols();
 
         let mut num_nz = inds.len() as HighsInt;
@@ -271,7 +252,7 @@ impl HighsTransformedLp {
             if col < slack_offset {
                 globaldom.col_lower_[col as usize]
             } else {
-                lprelaxation.slack_lower(col - slack_offset, globaldom)
+                lprelaxation.slack_lower(mip, local, col - slack_offset, globaldom)
             }
         };
 
@@ -321,19 +302,8 @@ impl HighsTransformedLp {
             // generation and, therefore, we tighten the best variable upper
             // bound.
             if self.best_vub[c].0 != -1 && self.best_vub[c].1.max_value() > ub + feastol {
-                let mut redundant = false;
-                let mut infeasible = false;
                 let vub_col = self.best_vub[c].0;
-                mipdata.implications.cleanup_vub(
-                    col,
-                    vub_col,
-                    &mut self.best_vub[c].1,
-                    ub,
-                    &mut redundant,
-                    &mut infeasible,
-                    false,
-                );
-                if redundant {
+                if self.rules.cleanup_vub(col, vub_col, &mut self.best_vub[c].1, ub, None) {
                     self.best_vub[c].0 = -1;
                     self.ub_dist[c] = self.simple_ub_dist[c];
                     self.bound_dist[c] = min_f(self.lb_dist[c], self.ub_dist[c]);
@@ -348,19 +318,8 @@ impl HighsTransformedLp {
             // generation and, therefore, we tighten the best variable lower
             // bound.
             if self.best_vlb[c].0 != -1 && self.best_vlb[c].1.min_value() < lb - feastol {
-                let mut redundant = false;
-                let mut infeasible = false;
                 let vlb_col = self.best_vlb[c].0;
-                mipdata.implications.cleanup_vlb(
-                    col,
-                    vlb_col,
-                    &mut self.best_vlb[c].1,
-                    lb,
-                    &mut redundant,
-                    &mut infeasible,
-                    false,
-                );
-                if redundant {
+                if self.rules.cleanup_vlb(col, vlb_col, &mut self.best_vlb[c].1, lb, None) {
                     self.best_vlb[c].0 = -1;
                     self.lb_dist[c] = self.simple_lb_dist[c];
                     self.bound_dist[c] = min_f(self.lb_dist[c], self.ub_dist[c]);
@@ -383,7 +342,7 @@ impl HighsTransformedLp {
                 // Don't allow different bound types to be used in stacked
                 // transformations unless they're going to be relaxed out
                 // This ensures that a single call to untransform remains valid
-                if lprelaxation.is_col_integral(col)
+                if lprelaxation.is_col_integral(mip, local, col)
                     && (ub - lb <= 1.5
                         || self.bound_dist[c] != 0.0
                         || self.simple_lb_dist[c] == 0.
@@ -399,7 +358,7 @@ impl HighsTransformedLp {
                         self.bound_types[c] = BoundType::kSimpleUb;
                     }
                 }
-            } else if lprelaxation.is_col_integral(col) {
+            } else if lprelaxation.is_col_integral(mip, local, col) {
                 if ub - lb <= 1.5
                     || self.bound_dist[c] != 0.0
                     || self.simple_lb_dist[c] == 0.
@@ -524,7 +483,7 @@ impl HighsTransformedLp {
             }
 
             let max_error = 0.0;
-            let epsilon = mipdata.epsilon;
+            let epsilon = mipdata.progress.epsilon;
             self.vectorsum
                 .cleanup(|col: HighsInt, val: f64| term_is_zero(val, get_lb(col), get_ub(col), epsilon));
             if max_error > feastol {
@@ -565,7 +524,7 @@ impl HighsTransformedLp {
 
             // set bound type for previously unprocessed integer-constrained
             // variables
-            if !lprelaxation.is_col_integral(col) && self.bound_types[c] != BoundType::kUnused {
+            if !lprelaxation.is_col_integral(mip, local, col) && self.bound_types[c] != BoundType::kUnused {
                 continue;
             }
 
@@ -631,7 +590,7 @@ impl HighsTransformedLp {
 
             // check if all integer-constrained variables have positive
             // coefficients
-            if lprelaxation.is_col_integral(col) {
+            if lprelaxation.is_col_integral(mip, local, col) {
                 *integers_positive = *integers_positive && vals[j] > 0.;
             }
         }
@@ -645,11 +604,18 @@ impl HighsTransformedLp {
         true
     }
 
-    pub fn untransform(&mut self, vals: &mut Vec<f64>, inds: &mut Vec<HighsInt>, rhs: &mut f64, integral: bool) -> bool {
+    pub(super) fn untransform(
+        &mut self,
+        mip: MipView<'_>,
+        local: &HighsCutPool,
+        lprelaxation: &HighsLpRelaxation,
+        globaldom: &HighsDomain,
+        vals: &mut Vec<f64>,
+        inds: &mut Vec<HighsInt>,
+        rhs: &mut f64,
+        integral: bool,
+    ) -> bool {
         let mut tmp_rhs = HighsCDouble::from(*rhs);
-        let lprelaxation = self.lprelaxation();
-        let globaldom = self.globaldom();
-        let mip = lprelaxation.get_mip_solver();
         let slack_offset = mip.num_col();
 
         let num_nz = inds.len();
@@ -678,9 +644,9 @@ impl HighsTransformedLp {
                         self.vectorsum.add(col, vals[i]);
                     } else {
                         let row = col - slack_offset;
-                        tmp_rhs += vals[i] * lprelaxation.slack_lower(row, globaldom);
+                        tmp_rhs += vals[i] * lprelaxation.slack_lower(mip, local, row, globaldom);
 
-                        let (rowinds, rowvals) = lprelaxation.get_row(row);
+                        let (rowinds, rowvals) = lprelaxation.get_row(mip, local, row);
 
                         for j in 0..rowinds.len() {
                             self.vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
@@ -696,7 +662,7 @@ impl HighsTransformedLp {
                         tmp_rhs -= vals[i] * lprelaxation.slack_upper(row, globaldom);
                         vals[i] = -vals[i];
 
-                        let (rowinds, rowvals) = lprelaxation.get_row(row);
+                        let (rowinds, rowvals) = lprelaxation.get_row(mip, local, row);
 
                         for j in 0..rowinds.len() {
                             self.vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
@@ -723,8 +689,8 @@ impl HighsTransformedLp {
             *rhs = f64::from(tmp_rhs).round();
         } else {
             let mut abort = false;
-            let epsilon = mip.mipdata().epsilon;
-            let feastol = mip.mipdata().feastol;
+            let epsilon = mip.mipdata().progress.epsilon;
+            let feastol = mip.mipdata().progress.feastol;
             self.vectorsum.cleanup(|col: HighsInt, val: f64| {
                 debug_assert!(col < mip.num_col());
                 let c = col as usize;

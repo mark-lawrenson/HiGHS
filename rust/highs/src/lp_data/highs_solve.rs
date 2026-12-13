@@ -1018,25 +1018,25 @@ pub fn solve_mip(
         };
         let mut solver = HighsMipSolver::new(callback, options, mip, solution, false, 0);
         profiling.start(kSubSolverMip, false);
-        solver.set_profiling(profiling);
-        let mut modelstatus = solver.modelstatus_;
+        let mut modelstatus = solver.modelstatus_.get();
         solve_catch_call(&options.log_options, "MIP solver", &mut modelstatus, || {
-            solver.run();
+            solver.with_profiling(profiling, HighsMipSolver::run);
             HighsStatus::kOk
         });
+        let original = solver.original_solution.get_mut().unwrap();
         (
-            solver.modelstatus_,
-            solver.solution_objective_,
-            std::mem::take(&mut solver.solution_),
-            std::mem::take(&mut solver.saved_objective_and_solution_),
+            solver.modelstatus_.get(),
+            original.objective,
+            std::mem::take(&mut original.values),
+            std::mem::take(solver.saved_objective_and_solution_.get_mut().unwrap()),
             solver.node_count_,
             solver.dual_bound_,
             solver.gap_,
             solver.primal_dual_integral_,
             solver.total_lp_iterations_,
-            solver.row_violation_,
-            solver.bound_violation_,
-            solver.integrality_violation_,
+            original.violation.row_violation,
+            original.violation.bound_violation,
+            original.violation.integrality_violation,
         )
     };
     profiling.stop(kSubSolverMip);

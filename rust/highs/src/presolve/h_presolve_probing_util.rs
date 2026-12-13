@@ -30,26 +30,24 @@ impl HPresolve<'_> {
                 checked!(self.change_col_bound(c, self.impl_col_upper[c], false));
             }
         }
-        let solver = self.input.solver_mut();
-        // SAFETY: the solver owns the table throughout clique extraction.
-        let data = unsafe { &mut *solver.mipdata_ };
-
-        data.setup_domain_propagation();
+        let offset = self.model().offset_;
+        self.input.solver_mut().setup_domain_propagation();
+        let data = self.input.solver_mut().mipdata_mut();
         data.propagate_global();
         if data.get_domain().infeasible() {
             return Result::kPrimalInfeasible;
         }
         if *first {
             data.cliques_extracted = true;
-            data.cliquetable.extract_cliques(solver, stack, true);
+            data.extract_cliques(stack.get_non_cut_rows(), true);
             if data.get_domain().infeasible() {
                 return Result::kPrimalInfeasible;
             }
-            if data.upper_limit != kHighsInf {
-                let limit = data.upper_limit;
-                data.upper_limit -= data.presolved_model.offset_;
-                data.cliquetable.extract_obj_cliques(solver);
-                data.upper_limit = limit;
+            if data.progress.upper_limit != kHighsInf {
+                let limit = data.progress.upper_limit;
+                data.progress.upper_limit -= offset;
+                data.extract_obj_cliques();
+                data.progress.upper_limit = limit;
                 if data.get_domain().infeasible() {
                     return Result::kPrimalInfeasible;
                 }
@@ -59,7 +57,7 @@ impl HPresolve<'_> {
                 return Result::kPrimalInfeasible;
             }
         }
-        let state = data.implications.state(data.upper_limit, data.parallel_lock_active());
+        let state = data.implications.state(data.progress.upper_limit, data.parallel_lock_active());
         data.cliquetable.cleanup_fixed(state, &mut data.domains[0]);
         if data.get_domain().infeasible() {
             return Result::kPrimalInfeasible;
@@ -74,18 +72,16 @@ impl HPresolve<'_> {
         substituted: &mut HighsInt,
         lifted: &mut HighsInt,
     ) -> Result {
-        // SAFETY: the solver owns the domain and table until the next shrink.
-        let solver = self.input.solver_mut();
-        let data = unsafe { &mut *solver.mipdata_ };
-        let state = data.implications.state(data.upper_limit, data.parallel_lock_active());
+        let data = self.input.solver_mut().mipdata_mut();
+        let state = data.implications.state(data.progress.upper_limit, data.parallel_lock_active());
         data.cliquetable.cleanup_fixed(state, &mut data.domains[0]);
         if data.get_domain().infeasible() {
             return Result::kPrimalInfeasible;
         }
         if !first {
-            data.cliquetable.extract_cliques(solver, stack, false);
+            data.extract_cliques(stack.get_non_cut_rows(), false);
         }
-        let state = data.implications.state(data.upper_limit, data.parallel_lock_active());
+        let state = data.implications.state(data.progress.upper_limit, data.parallel_lock_active());
         let table = &mut data.cliquetable;
         table.run_clique_merging(state, &mut data.domains[0]);
         if data.domains[0].infeasible() {
@@ -148,7 +144,7 @@ impl HPresolve<'_> {
         // Copy substitutions before editing columns, which can update the clique table.
         let data = self.input.solver_mut().mipdata_mut();
         if with_domain {
-            let state = data.implications.state(data.upper_limit, data.parallel_lock_active());
+            let state = data.implications.state(data.progress.upper_limit, data.parallel_lock_active());
             data.cliquetable.fix_substituted_cols(state, &mut data.domains[0]);
             if data.domains[0].infeasible() {
                 return Result::kPrimalInfeasible;

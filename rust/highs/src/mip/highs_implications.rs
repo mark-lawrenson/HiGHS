@@ -1,7 +1,11 @@
 //! Port of `mip/HighsImplications.h` and `mip/HighsImplications.cpp`.
+#![forbid(unsafe_code)]
+
 use crate::lp_data::h_const::kHighsInf;
 use crate::lp_data::h_struct::HighsSolution;
 use crate::mip::highs_cut_pool::HighsCutPool;
+use crate::mip::highs_debug_sol::HighsDebugSol;
+use crate::mip::highs_node_queue::HighsNodeQueue;
 use crate::mip::highs_domain::{HighsDomain, ImplicationState, Propagation};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange, HighsSubstitution};
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
@@ -11,7 +15,8 @@ use crate::util::highs_hash_tree::HighsHashTree;
 use crate::util::highs_int::HighsInt;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsTiny};
-use crate::mip::highs_clique_table::CliqueVar;
+use crate::mip::highs_clique_table::{CliqueUpdates, CliqueVar, HighsCliqueTable};
+use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::mip::highs_domain::Reason;
 use crate::mip::highs_mip_solver_data::HighsMipSolverData;
 use crate::mip::mip_timer::kMipClockProbingImplications;
@@ -19,6 +24,35 @@ use crate::util::std_algo::partition;
 
 const K_SKIP_BAD_VBDS: bool = true;
 const K_USE_DUALS_FOR_BREAKING_TIES: bool = true;
+
+pub(super) struct Probing<'a, 'b> {
+    pub updates: &'a mut CliqueUpdates<'b>,
+    pub cliquetable: &'a mut HighsCliqueTable,
+    pub pseudocost: &'a mut HighsPseudocost,
+}
+
+impl HighsMipSolverData {
+    pub(super) fn cleanup_varbounds(&mut self, col: HighsInt) {
+        let parallel = self.parallel_lock_active();
+        self.implications.cleanup_varbounds(col, &mut self.domains[0], &self.cliquetable, self.progress.upper_limit, parallel);
+    }
+
+    pub fn run_probing(&mut self, col: HighsInt, reductions: &mut HighsInt) -> bool {
+        let mut updates = CliqueUpdates {
+            parallel: self.parallel_lock_active(),
+            upper_limit: self.progress.upper_limit,
+            debug_solution: &self.debug_solution,
+            nodequeue: &mut self.nodequeue,
+            pruned_treeweight: &mut self.pruned_treeweight,
+        };
+        let mut probe = Probing {
+            updates: &mut updates,
+            cliquetable: &mut self.cliquetable,
+            pseudocost: &mut self.pseudocosts[0],
+        };
+        self.implications.run_probing(&mut probe, &mut self.domains[0], col, reductions)
+    }
+}
 
 /// `std::min` on doubles: `(b < a) ? b : a`.
 #[inline]
@@ -124,6 +158,13 @@ impl TentativeFixing {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BoundRules {
+    feastol: f64,
+    epsilon: f64,
+    debug_solution: HighsDebugSol,
+}
+
 pub struct HighsImplications {
     pub next_cleanup_call: HighsInt,
     pub implications_down: Vec<HighsDomainChange>,
@@ -142,12 +183,11 @@ pub struct HighsImplications {
     pub dual_fix_probing_bin_flags_: Vec<TentativeFixing>,
     pub row_to_var_bounds: Vec<HighsHashTree<HighsInt, HighsInt>>,
 
-    // SAFETY: the solver that owns the `mipdata_` holding this object.
-    pub mipsolver: *const HighsMipSolver,
+    pub(crate) rules: BoundRules,
     pub substitutions: Vec<HighsSubstitution>,
     pub colsubstituted: Vec<u8>,
 
-    pub store_lifting_opportunity: Option<Box<dyn FnMut(HighsInt, HighsInt, HighsInt, f64)>>,
+    pub store_lifting_opportunity: Option<Box<dyn FnMut(HighsInt, HighsInt, HighsInt, f64) + Send + Sync>>,
 }
 
 impl HighsImplications {
@@ -167,7 +207,11 @@ impl HighsImplications {
             dual_fix_probing_bin_inds_: Vec::new(),
             dual_fix_probing_bin_flags_: Vec::new(),
             row_to_var_bounds: Vec::new(),
-            mipsolver,
+            rules: BoundRules {
+                feastol: mipsolver.options().mip_feasibility_tolerance,
+                epsilon: mipsolver.options().small_matrix_value,
+                debug_solution: HighsDebugSol::new(),
+            },
             substitutions: Vec::new(),
             colsubstituted: Vec::new(),
             store_lifting_opportunity: None,
@@ -176,13 +220,7 @@ impl HighsImplications {
         s
     }
 
-    #[inline]
-    pub fn mipsolver(&self) -> &HighsMipSolver {
-        // SAFETY: see the field.
-        unsafe { &*self.mipsolver }
-    }
-
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, domain: &HighsDomain) {
         self.colsubstituted = Vec::new();
         self.implications = Vec::new();
         self.has_probed = Vec::new();
@@ -192,13 +230,9 @@ impl HighsImplications {
         self.vlbs = Vec::new();
         self.dual_fix_probing_bin_inds_.clear();
         self.row_to_var_bounds = Vec::new();
-        let (ncol, nrow, nnz) = {
-            let m = self.mipsolver();
-            (m.num_col(), m.num_row(), m.num_nonzero())
-        };
-        self.resize(ncol, nrow);
+        self.resize(domain.col_lower_.len() as HighsInt, domain.num_model_rows());
         self.num_var_bounds = 0;
-        self.next_cleanup_call = nnz;
+        self.next_cleanup_call = domain.num_model_nonzeros();
     }
 
     pub fn resize(&mut self, ncols: HighsInt, nrows: HighsInt) {
@@ -228,27 +262,10 @@ impl HighsImplications {
         self.has_probed[ImplIdx { col, val: val as HighsInt }.index()] != 0
     }
 
-    /// The solver, detached from the borrow of `self`.
-    #[inline]
-    fn ms(&self) -> &'static HighsMipSolver {
-        // SAFETY: see the field; the solver outlives this object.
-        unsafe { &*self.mipsolver }
-    }
-
-    /// `mipsolver.mipdata_`, for writes through the const solver as in the C++.
-    #[inline]
-    fn md(&self) -> &'static mut HighsMipSolverData {
-        // SAFETY: the solver data owns this object and outlives it; callers
-        // only touch fields of it other than `implications`.
-        unsafe { &mut *self.ms().mipdata_ptr() }
-    }
-
-    fn compute_implications(&mut self, col: HighsInt, val: bool) -> bool {
-        let ms = self.ms();
-        let md = self.md();
-        let state = ImplicationState { bounds: &self.implications, upper_limit: md.upper_limit, parallel: md.parallel_lock_active() };
-        let globaldomain = &mut *md.domains[0];
-        let cliquetable = &mut md.cliquetable;
+    fn compute_implications(&mut self, md: &mut Probing<'_, '_>, globaldomain: &mut HighsDomain, col: HighsInt, val: bool) -> bool {
+        let updates = &mut *md.updates;
+        let state = ImplicationState { bounds: &self.implications, upper_limit: updates.upper_limit, parallel: updates.parallel };
+        let cliquetable = &mut *md.cliquetable;
         let ctx = state.with_cliques(cliquetable);
         globaldomain.propagate(ctx);
         if globaldomain.infeasible() || globaldomain.is_fixed(col) {
@@ -309,7 +326,7 @@ impl HighsImplications {
 
         let stackimplicend = globaldomain.get_domain_change_stack().len() as HighsInt;
         num_implications += stackimplicend;
-        md.pseudocosts[0].add_inference_observation(col, num_implications, val);
+        md.pseudocost.add_inference_observation(col, num_implications, val);
 
         let mut orig_stack_copy: Vec<HighsDomainChange> = Vec::new();
         if dual_fix_probing_active {
@@ -321,7 +338,7 @@ impl HighsImplications {
         implics.reserve(num_implications.max(0) as usize);
 
         let num_entries = cliquetable.get_num_entries();
-        let max_entries = 100000 + ms.num_nonzero();
+        let max_entries = 100000 + globaldomain.num_model_nonzeros();
 
         let unsafe_stack_start =
             if dual_fix_probing_active { globaldomain.get_dual_fix_probing_propagation().get_zero_cost_fixing_position() } else { stackimplicend };
@@ -366,6 +383,7 @@ impl HighsImplications {
 
         let mut clique = [CliqueVar::new(col, val as HighsInt), CliqueVar::default()];
 
+        let state = self.state(updates.upper_limit, updates.parallel);
         for i in binstart..safe_end {
             if implics[i].boundtype == HighsBoundType::kLower {
                 clique[1] = CliqueVar::new(implics[i].column, 0);
@@ -373,7 +391,7 @@ impl HighsImplications {
                 clique[1] = CliqueVar::new(implics[i].column, 1);
             }
 
-            cliquetable.add_clique(ms, &mut clique, false, kHighsIInf);
+            cliquetable.add_clique(updates, state, globaldomain, &mut clique, false, kHighsIInf);
             if globaldomain.infeasible() || globaldomain.is_fixed(col) {
                 *if val { &mut self.implications_up } else { &mut self.implications_down } = implics;
                 return true;
@@ -391,20 +409,20 @@ impl HighsImplications {
             if d.boundtype == HighsBoundType::kLower {
                 if val {
                     if globaldomain.col_lower_[c] != -kHighsInf {
-                        self.add_vlb(d.column, col, d.boundval - globaldomain.col_lower_[c], globaldomain.col_lower_[c], -1);
+                        self.add_vlb(globaldomain, d.column, col, d.boundval - globaldomain.col_lower_[c], globaldomain.col_lower_[c], -1);
                     }
                 } else {
                     // in case the lower bound is infinite the varbound can
                     // still be tightened as soon as a finite upper bound is
                     // known because the offset is finite
-                    self.add_vlb(d.column, col, globaldomain.col_lower_[c] - d.boundval, d.boundval, -1);
+                    self.add_vlb(globaldomain, d.column, col, globaldomain.col_lower_[c] - d.boundval, d.boundval, -1);
                 }
             } else if val {
                 if globaldomain.col_upper_[c] != kHighsInf {
-                    self.add_vub(d.column, col, d.boundval - globaldomain.col_upper_[c], globaldomain.col_upper_[c], -1);
+                    self.add_vub(globaldomain, d.column, col, d.boundval - globaldomain.col_upper_[c], globaldomain.col_upper_[c], -1);
                 }
             } else {
-                self.add_vub(d.column, col, globaldomain.col_upper_[c] - d.boundval, d.boundval, -1);
+                self.add_vub(globaldomain, d.column, col, globaldomain.col_upper_[c] - d.boundval, d.boundval, -1);
             }
         }
 
@@ -479,9 +497,9 @@ impl HighsImplications {
     }
 
     /// `addVUB(col, vubcol, vubcoef, vubconstant, origin = -1)`.
-    pub fn add_vub(&mut self, col: HighsInt, vubcol: HighsInt, vubcoef: f64, vubconstant: f64, origin: HighsInt) {
-        let ub = self.md().get_domain().col_upper_[col as usize];
-        let integral = self.ms().is_col_integral(col);
+    pub fn add_vub(&mut self, domain: &HighsDomain, col: HighsInt, vubcol: HighsInt, vubcoef: f64, vubconstant: f64, origin: HighsInt) {
+        let ub = domain.col_upper_[col as usize];
+        let integral = domain.variable_type(col) != HighsVarType::kContinuous;
         self.add_vub_bound(col, vubcol, vubcoef, vubconstant, ub, integral, origin);
     }
 
@@ -513,7 +531,7 @@ impl HighsImplications {
             }
         }
 
-        let md = self.md();
+        let md = self.rules;
         md.debug_solution.check_vub(col, vubcol, vubcoef, vubconstant);
 
         let min_bound = vub.min_value();
@@ -540,9 +558,9 @@ impl HighsImplications {
     }
 
     /// `addVLB(col, vlbcol, vlbcoef, vlbconstant, origin = -1)`.
-    pub fn add_vlb(&mut self, col: HighsInt, vlbcol: HighsInt, vlbcoef: f64, vlbconstant: f64, origin: HighsInt) {
-        let lb = self.md().get_domain().col_lower_[col as usize];
-        let integral = self.ms().is_col_integral(col);
+    pub fn add_vlb(&mut self, domain: &HighsDomain, col: HighsInt, vlbcol: HighsInt, vlbcoef: f64, vlbconstant: f64, origin: HighsInt) {
+        let lb = domain.col_lower_[col as usize];
+        let integral = domain.variable_type(col) != HighsVarType::kContinuous;
         self.add_vlb_bound(col, vlbcol, vlbcoef, vlbconstant, lb, integral, origin);
     }
 
@@ -574,7 +592,7 @@ impl HighsImplications {
             }
         }
 
-        let md = self.md();
+        let md = self.rules;
         md.debug_solution.check_vlb(col, vlbcol, vlbcoef, vlbconstant);
 
         let max_bound = vlb.max_value();
@@ -672,9 +690,8 @@ impl HighsImplications {
         &self.row_to_var_bounds[row as usize]
     }
 
-    pub fn get_best_vub(&self, col: HighsInt, lp_solution: &HighsSolution, best_ub: &mut f64, globaldom: &HighsDomain) -> (HighsInt, VarBound) {
-        let md = self.md();
-        let feastol = md.feastol;
+    pub fn get_best_vub(&self, nodequeue: &HighsNodeQueue, col: HighsInt, lp_solution: &HighsSolution, best_ub: &mut f64, globaldom: &HighsDomain) -> (HighsInt, VarBound) {
+        let feastol = self.rules.feastol;
         let mut best_vub: (HighsInt, VarBound) = (-1, VarBound { coef: 0.0, constant: kHighsInf, origin: -1 });
         let mut minbest_ub = *best_ub;
         let mut best_ub_dist = kHighsInf;
@@ -712,7 +729,7 @@ impl HighsImplications {
             ub_dist *= scale;
             if ub_dist <= best_ub_dist + feastol {
                 let minvubval = vub.min_value();
-                let vubnodes = if vub.coef > 0.0 { md.nodequeue.num_nodes_down(vub_col) } else { md.nodequeue.num_nodes_up(vub_col) };
+                let vubnodes = if vub.coef > 0.0 { nodequeue.num_nodes_down(vub_col) } else { nodequeue.num_nodes_up(vub_col) };
 
                 // isVubBetter
                 let better = 'b: {
@@ -752,9 +769,8 @@ impl HighsImplications {
         best_vub
     }
 
-    pub fn get_best_vlb(&self, col: HighsInt, lp_solution: &HighsSolution, best_lb: &mut f64, globaldom: &HighsDomain) -> (HighsInt, VarBound) {
-        let md = self.md();
-        let feastol = md.feastol;
+    pub fn get_best_vlb(&self, nodequeue: &HighsNodeQueue, col: HighsInt, lp_solution: &HighsSolution, best_lb: &mut f64, globaldom: &HighsDomain) -> (HighsInt, VarBound) {
+        let feastol = self.rules.feastol;
         let mut best_vlb: (HighsInt, VarBound) = (-1, VarBound { coef: 0.0, constant: -kHighsInf, origin: -1 });
         let mut maxbestlb = *best_lb;
         let mut best_lb_dist = kHighsInf;
@@ -791,7 +807,7 @@ impl HighsImplications {
             lb_dist *= scale;
             if lb_dist <= best_lb_dist + feastol {
                 let maxvlbval = vlb.max_value();
-                let vlbnodes = if vlb.coef > 0.0 { md.nodequeue.num_nodes_up(vlb_col) } else { md.nodequeue.num_nodes_down(vlb_col) };
+                let vlbnodes = if vlb.coef > 0.0 { nodequeue.num_nodes_up(vlb_col) } else { nodequeue.num_nodes_down(vlb_col) };
 
                 // isVlbBetter
                 let better = 'b: {
@@ -831,12 +847,7 @@ impl HighsImplications {
         best_vlb
     }
 
-    pub fn run_probing(&mut self, col: HighsInt, num_reductions: &mut HighsInt) -> bool {
-        let md = self.md();
-        let gd: *mut HighsDomain = md.get_domain_mut();
-        // SAFETY: the global domain is a field of the solver data apart from
-        // this object.
-        let globaldomain = unsafe { &mut *gd };
+    fn run_probing(&mut self, md: &mut Probing<'_, '_>, globaldomain: &mut HighsDomain, col: HighsInt, num_reductions: &mut HighsInt) -> bool {
         if globaldomain.is_binary(col) && !self.probed_before(col, true) && !self.probed_before(col, false) && md.cliquetable.get_substitution(col).is_none() {
             let dual_fix_probing_active = globaldomain.get_dual_fix_probing_active();
             if dual_fix_probing_active {
@@ -844,7 +855,7 @@ impl HighsImplications {
                 globaldomain.get_dual_fix_probing_propagation().set_zero_cost_fixing_position(kHighsIInf);
             }
 
-            let mut infeasible = self.compute_implications(col, true);
+            let mut infeasible = self.compute_implications(md, globaldomain, col, true);
             if globaldomain.infeasible() {
                 return true;
             }
@@ -855,7 +866,7 @@ impl HighsImplications {
                 return true;
             }
 
-            infeasible = self.compute_implications(col, false);
+            infeasible = self.compute_implications(md, globaldomain, col, false);
             if globaldomain.infeasible() {
                 return true;
             }
@@ -867,9 +878,9 @@ impl HighsImplications {
             }
 
             if dual_fix_probing_active && !self.dual_fix_probing_bin_inds_.is_empty() {
-                let ms = self.ms();
-                let state = self.state(md.upper_limit, md.parallel_lock_active());
-                let cliquetable = &mut md.cliquetable;
+                let updates = &mut *md.updates;
+                let state = self.state(updates.upper_limit, updates.parallel);
+                let cliquetable = &mut *md.cliquetable;
                 let mut clique = [CliqueVar::default(); 2];
                 for &k in self.dual_fix_probing_bin_inds_.iter() {
                     let ku = k as usize;
@@ -892,17 +903,17 @@ impl HighsImplications {
                     } else if f.down_probe == Direction::FixUpper && f.up_probe == Direction::FixLower && !cliquetable.is_full() {
                         clique[0] = CliqueVar::new(col, 1);
                         clique[1] = CliqueVar::new(k, 1);
-                        cliquetable.add_clique(ms, &mut clique, false, kHighsIInf);
+                        cliquetable.add_clique(updates, state, globaldomain, &mut clique, false, kHighsIInf);
                         clique[0] = CliqueVar::new(col, 0);
                         clique[1] = CliqueVar::new(k, 0);
-                        cliquetable.add_clique(ms, &mut clique, false, kHighsIInf);
+                        cliquetable.add_clique(updates, state, globaldomain, &mut clique, false, kHighsIInf);
                     } else if f.down_probe == Direction::FixLower && f.up_probe == Direction::FixUpper && !cliquetable.is_full() {
                         clique[0] = CliqueVar::new(col, 1);
                         clique[1] = CliqueVar::new(k, 0);
-                        cliquetable.add_clique(ms, &mut clique, false, kHighsIInf);
+                        cliquetable.add_clique(updates, state, globaldomain, &mut clique, false, kHighsIInf);
                         clique[0] = CliqueVar::new(col, 0);
                         clique[1] = CliqueVar::new(k, 1);
-                        cliquetable.add_clique(ms, &mut clique, false, kHighsIInf);
+                        cliquetable.add_clique(updates, state, globaldomain, &mut clique, false, kHighsIInf);
                     }
                     if globaldomain.infeasible() {
                         return true;
@@ -961,15 +972,15 @@ impl HighsImplications {
                         continue;
                     }
 
-                    if lb_down == ub_down && lb_up == ub_up && (lb_down - lb_up).abs() > md.feastol {
+                    if lb_down == ub_down && lb_up == ub_up && (lb_down - lb_up).abs() > globaldomain.feastol() {
                         let substitution = HighsSubstitution { substcol: implcol, staycol: col, offset: lb_down, scale: lb_up - lb_down };
                         self.substitutions.push(substitution);
                         self.colsubstituted[ic] = 1;
                         *num_reductions += 1;
-                    } else if !md.parallel_lock_active() {
+                    } else if !md.updates.parallel {
                         let lb = min_f(lb_down, lb_up);
                         let ub = max_f(ub_down, ub_up);
-                        let ctx = self.state(md.upper_limit, false).with_cliques(&md.cliquetable);
+                        let ctx = self.state(md.updates.upper_limit, false).with_cliques(md.cliquetable);
 
                         if lb > globaldomain.col_lower_[ic] {
                             globaldomain.change_bound_col(ctx, HighsBoundType::kLower, implcol, lb, Reason::unspecified());
@@ -1023,12 +1034,12 @@ impl HighsImplications {
         }
     }
 
-    pub fn rebuild(&mut self, ncols: HighsInt, stack: &crate::presolve::highs_postsolve_stack::HighsPostsolveStack, orig2reducedcol: &[HighsInt], orig2reducedrow: &[HighsInt]) {
+    pub fn rebuild(&mut self, globaldomain: &HighsDomain, stack: &crate::presolve::highs_postsolve_stack::HighsPostsolveStack, orig2reducedcol: &[HighsInt], orig2reducedrow: &[HighsInt]) {
         let oldvlbs = std::mem::take(&mut self.vlbs);
         let oldvubs = std::mem::take(&mut self.vubs);
         let oldimplications = std::mem::take(&mut self.implications);
 
-        let n = ncols as usize;
+        let n = globaldomain.col_lower_.len();
         self.colsubstituted = Vec::new();
         self.implications = Vec::new();
         self.has_probed = Vec::new();
@@ -1048,15 +1059,12 @@ impl HighsImplications {
         self.dual_fix_probing_bin_flags_.clear();
         self.dual_fix_probing_bin_flags_.resize(n, TentativeFixing::default());
         self.row_to_var_bounds = Vec::new();
-        let ms = self.ms();
-        self.row_to_var_bounds.resize_with(ms.num_row() as usize, Default::default);
+        self.row_to_var_bounds.resize_with(globaldomain.num_model_rows() as usize, Default::default);
         self.num_implications = 0;
         self.num_var_bounds = 0;
         let oldncols = oldvubs.len();
 
-        self.next_cleanup_call = ms.num_nonzero();
-
-        let md = self.md();
+        self.next_cleanup_call = globaldomain.num_model_nonzeros();
         for i in 0..oldncols {
             if i >= orig2reducedcol.len() {
                 println!("HighsImplications::rebuild i = {} orig2reducedcol.size = {}", i, orig2reducedcol.len());
@@ -1074,11 +1082,11 @@ impl HighsImplications {
                     return;
                 }
 
-                if !md.get_domain().is_binary(new_vub_col) || !stack.is_col_linearly_transformable(new_vub_col) {
+                if !globaldomain.is_binary(new_vub_col) || !stack.is_col_linearly_transformable(new_vub_col) {
                     return;
                 }
 
-                self.add_vub(newi, new_vub_col, vub.coef, vub.constant, if vub.origin >= 0 { orig2reducedrow[vub.origin as usize] } else { -1 });
+                self.add_vub(globaldomain, newi, new_vub_col, vub.coef, vub.constant, if vub.origin >= 0 { orig2reducedrow[vub.origin as usize] } else { -1 });
             });
 
             oldvlbs[i].for_each(|&vlb_col, vlb| {
@@ -1087,14 +1095,14 @@ impl HighsImplications {
                     return;
                 }
 
-                if !md.get_domain().is_binary(new_vlb_col) || !stack.is_col_linearly_transformable(new_vlb_col) {
+                if !globaldomain.is_binary(new_vlb_col) || !stack.is_col_linearly_transformable(new_vlb_col) {
                     return;
                 }
 
-                self.add_vlb(newi, new_vlb_col, vlb.coef, vlb.constant, if vlb.origin >= 0 { orig2reducedrow[vlb.origin as usize] } else { -1 });
+                self.add_vlb(globaldomain, newi, new_vlb_col, vlb.coef, vlb.constant, if vlb.origin >= 0 { orig2reducedrow[vlb.origin as usize] } else { -1 });
             });
 
-            if md.get_domain().is_binary(newi) {
+            if globaldomain.is_binary(newi) {
                 for val in 0..2 {
                     oldimplications[ImplIdx { col: i as HighsInt, val }.index()].for_each(|&impl_col, implic| {
                         let new_impl_col = orig2reducedcol[impl_col as usize];
@@ -1108,28 +1116,26 @@ impl HighsImplications {
         }
     }
 
-    pub fn build_from(&mut self, init: &HighsImplications) {
-        // todo check if this should be done
-        let numcol = self.ms().num_col();
-        let md = self.md();
+    pub fn build_from(&mut self, globaldomain: &HighsDomain, init: &HighsImplications) {
+        let numcol = globaldomain.col_lower_.len() as HighsInt;
 
         for i in 0..numcol {
             let iu = i as usize;
             init.vubs[iu].for_each(|&vub_col, vub| {
-                if !md.get_domain().is_binary(vub_col) {
+                if !globaldomain.is_binary(vub_col) {
                     return;
                 }
-                self.add_vub(i, vub_col, vub.coef, vub.constant, vub.origin);
+                self.add_vub(globaldomain, i, vub_col, vub.coef, vub.constant, vub.origin);
             });
 
             init.vlbs[iu].for_each(|&vlb_col, vlb| {
-                if !md.get_domain().is_binary(vlb_col) {
+                if !globaldomain.is_binary(vlb_col) {
                     return;
                 }
-                self.add_vlb(i, vlb_col, vlb.coef, vlb.constant, vlb.origin);
+                self.add_vlb(globaldomain, i, vlb_col, vlb.coef, vlb.constant, vlb.origin);
             });
 
-            if md.get_domain().is_binary(i) {
+            if globaldomain.is_binary(i) {
                 for val in 0..2 {
                     init.implications[ImplIdx { col: i, val }.index()].for_each(|&impl_col, implic| {
                         self.add_implication(ImplIdx { col: i, val }, impl_col, *implic);
@@ -1139,25 +1145,19 @@ impl HighsImplications {
         }
     }
 
-    pub fn separate_implied_bounds(
+    pub(super) fn probe_fractional_columns(
         &mut self,
+        ms: &HighsMipSolver,
         lp_relaxation: &HighsLpRelaxation,
-        sol: &[f64],
-        cutpool: &mut HighsCutPool,
-        feastol: f64,
         globaldom: &mut HighsDomain,
-        thread_safe: bool,
-    ) {
-        let ms = self.ms();
-        let md = self.md();
-        let mut inds: [HighsInt; 2] = [0; 2];
-        let mut vals: [f64; 2] = [0.0; 2];
-        let mut rhs: f64 = 0.0;
-
+        mut md: Probing<'_, '_>,
+        mut master: Option<&mut HighsDomain>,
+        initial_entries: HighsInt,
+    ) -> bool {
         let mut numboundchgs: HighsInt = 0;
 
         // first do probing on all candidates that have not been probed yet
-        if !md.cliquetable.is_full() && !thread_safe {
+        if !md.cliquetable.is_full() {
             let old_num_queries = md.cliquetable.num_neighbourhood_queries;
             let old_num_entries = md.cliquetable.get_num_entries();
 
@@ -1167,15 +1167,15 @@ impl HighsImplications {
                     continue;
                 }
 
-                if let Some(profiling) = ms.profiling() {
+                if let Some(mut profiling) = ms.profiling() {
                     profiling.start(kMipClockProbingImplications, false);
                 }
-                let probing_result = self.run_probing(col, &mut numboundchgs);
-                if let Some(profiling) = ms.profiling() {
+                let probing_result = self.run_probing(&mut md, master.as_deref_mut().unwrap_or(globaldom), col, &mut numboundchgs);
+                if let Some(mut profiling) = ms.profiling() {
                     profiling.stop(kMipClockProbingImplications);
                 }
                 if probing_result && globaldom.infeasible() {
-                    return;
+                    return false;
                 }
 
                 if md.cliquetable.is_full() {
@@ -1188,22 +1188,33 @@ impl HighsImplications {
             self.next_cleanup_call -= num_new_entries.max(0);
 
             if self.next_cleanup_call < 0 {
-                if !md.parallel_lock_active() {
-                    md.cliquetable.run_clique_merging(self.state(md.upper_limit, false), globaldom);
-                }
-
-                self.next_cleanup_call = md.num_clique_entries_after_first_presolve.min(md.cliquetable.get_num_entries());
+                md.cliquetable.run_clique_merging(self.state(md.updates.upper_limit, false), globaldom);
+                self.next_cleanup_call = initial_entries.min(md.cliquetable.get_num_entries());
             }
 
-            if !md.parallel_lock_active() {
-                md.cliquetable.num_neighbourhood_queries = old_num_queries;
-            }
+            md.cliquetable.num_neighbourhood_queries = old_num_queries;
         }
+        true
+    }
+
+    pub(super) fn separate_implied_bounds(
+        &self,
+        ms: super::highs_mip_worker::MipView<'_>,
+        lp_relaxation: &HighsLpRelaxation,
+        cutpool: &mut HighsCutPool,
+        feastol: f64,
+        globaldom: &HighsDomain,
+    ) {
+        let sol = &lp_relaxation.get_solution().col_value;
+        let mut inds: [HighsInt; 2] = [0; 2];
+        let mut vals: [f64; 2] = [0.0; 2];
+        let mut rhs: f64 = 0.0;
 
         let mut try_add_cut = |impl_col: HighsInt, inds: &mut [HighsInt; 2], vals: &mut [f64; 2], rhs: f64| {
             let viol = sol[inds[0] as usize] * vals[0] + sol[inds[1] as usize] * vals[1] - rhs;
             if viol > feastol {
-                cutpool.add_cut(ms, &mut inds[..], &mut vals[..], rhs, !ms.is_col_continuous(impl_col), false, false, false);
+                let master = (cutpool.index_ != 0).then(|| ms.master_cuts());
+                cutpool.insert_cut(ms.model(), ms.mipdata().debug_solution, master, inds, vals, rhs, !ms.is_col_continuous(impl_col), false, false);
             }
         };
 
@@ -1266,11 +1277,10 @@ impl HighsImplications {
         }
     }
 
-    pub fn cleanup_varbounds(&mut self, col: HighsInt) {
+    pub(super) fn cleanup_varbounds(&mut self, col: HighsInt, domain: &mut HighsDomain, cliques: &HighsCliqueTable, upper_limit: f64, parallel: bool) {
         let c = col as usize;
-        let md = self.md();
-        let ub = md.get_domain().col_upper_[c];
-        let lb = md.get_domain().col_lower_[c];
+        let ub = domain.col_upper_[c];
+        let lb = domain.col_lower_[c];
 
         if ub == lb {
             let mut num_vubs: i64 = 0;
@@ -1285,14 +1295,9 @@ impl HighsImplications {
 
         let mut del_vbds: Vec<HighsInt> = Vec::new();
 
-        let vubs: *mut HighsHashTree<HighsInt, VarBound> = &mut self.vubs[c];
-        // SAFETY: cleanupVub reads only the solver and writes the global
-        // domain, never the variable bound trees.
-        unsafe { &mut *vubs }.for_each_mut(|&vub_col, vub| {
-            let mut redundant = false;
-            let mut infeasible = false;
-            self.cleanup_vub(col, vub_col, vub, ub, &mut redundant, &mut infeasible, true);
-            if redundant {
+        let ctx = ImplicationState { bounds: &self.implications, upper_limit, parallel }.with_cliques(cliques);
+        self.vubs[c].for_each_mut(|&vub_col, vub| {
+            if self.rules.cleanup_vub(col, vub_col, vub, ub, Some((domain, ctx))) {
                 del_vbds.push(vub_col);
             }
         });
@@ -1303,13 +1308,8 @@ impl HighsImplications {
         self.num_var_bounds -= del_vbds.len() as i64;
         del_vbds.clear();
 
-        let vlbs: *mut HighsHashTree<HighsInt, VarBound> = &mut self.vlbs[c];
-        // SAFETY: as above.
-        unsafe { &mut *vlbs }.for_each_mut(|&vlb_col, vlb| {
-            let mut redundant = false;
-            let mut infeasible = false;
-            self.cleanup_vlb(col, vlb_col, vlb, lb, &mut redundant, &mut infeasible, true);
-            if redundant {
+        self.vlbs[c].for_each_mut(|&vlb_col, vlb| {
+            if self.rules.cleanup_vlb(col, vlb_col, vlb, lb, Some((domain, ctx))) {
                 del_vbds.push(vlb_col);
             }
         });
@@ -1320,16 +1320,22 @@ impl HighsImplications {
         self.num_var_bounds -= del_vbds.len() as i64;
     }
 
+    pub fn state(&self, upper_limit: f64, parallel: bool) -> ImplicationState<'_> {
+        ImplicationState { bounds: &self.implications, upper_limit, parallel }
+    }
+}
+
+impl BoundRules {
     pub fn redundant_vlb(&self, vlb: &VarBound, lb: f64) -> bool {
-        vlb.max_value() <= lb + self.md().feastol
+        vlb.max_value() <= lb + self.feastol
     }
 
     pub fn redundant_vub(&self, vub: &VarBound, ub: f64) -> bool {
-        vub.min_value() >= ub - self.md().feastol
+        vub.min_value() >= ub - self.feastol
     }
 
     pub fn tighten_vlb(&self, vlb: &mut VarBound, lb: f64) -> bool {
-        if self.redundant_vlb(vlb, lb) || vlb.min_value() >= lb - self.md().epsilon {
+        if self.redundant_vlb(vlb, lb) || vlb.min_value() >= lb - self.epsilon {
             return false;
         }
         let newcoef = (lb - HighsCDouble::from(vlb.max_value())).to_f64();
@@ -1343,7 +1349,7 @@ impl HighsImplications {
     }
 
     pub fn tighten_vub(&self, vub: &mut VarBound, ub: f64) -> bool {
-        if self.redundant_vub(vub, ub) || vub.max_value() <= ub + self.md().epsilon {
+        if self.redundant_vub(vub, ub) || vub.max_value() <= ub + self.epsilon {
             return false;
         }
         let newcoef = (ub - HighsCDouble::from(vub.min_value())).to_f64();
@@ -1356,84 +1362,50 @@ impl HighsImplications {
         true
     }
 
-    /// `cleanupVlb(col, vlbCol, vlb, lb, redundant, infeasible, allowBoundChanges = true)`.
+    /// Return true if the bound is redundant. A transformed LP only tightens
+    /// its local copy; cleaning the tree can also propagate a global fixing.
     pub fn cleanup_vlb(
         &self,
         col: HighsInt,
         vlb_col: HighsInt,
         vlb: &mut VarBound,
         lb: f64,
-        redundant: &mut bool,
-        infeasible: &mut bool,
-        allow_bound_changes: bool,
-    ) {
-        // initialize
-        *redundant = false;
-        *infeasible = false;
-
-        // return if there is no variable bound
+        propagation: Option<(&mut HighsDomain, Propagation<'_>)>,
+    ) -> bool {
         if vlb_col == -1 {
-            return;
+            return false;
         }
-
-        let md = self.md();
-        // check variable lower bound
-        md.debug_solution.check_vlb(col, vlb_col, vlb.coef, vlb.constant);
-
+        self.debug_solution.check_vlb(col, vlb_col, vlb.coef, vlb.constant);
         if self.redundant_vlb(vlb, lb) {
-            // variable bound is redundant
-            *redundant = true;
+            return true;
         } else if self.tighten_vlb(vlb, lb) {
-            // coefficient can be tightened
-            // check tightened variable lower bound
-            md.debug_solution.check_vlb(col, vlb_col, vlb.coef, vlb.constant);
-        } else if allow_bound_changes && vlb.min_value() > lb + md.epsilon {
-            let ctx = self.state(md.upper_limit, md.parallel_lock_active()).with_cliques(&md.cliquetable);
-            md.domains[0].change_bound_col(ctx, HighsBoundType::kLower, col, vlb.min_value(), Reason::unspecified());
-            *infeasible = md.get_domain().infeasible();
+            self.debug_solution.check_vlb(col, vlb_col, vlb.coef, vlb.constant);
+        } else if let Some((domain, ctx)) = propagation && vlb.min_value() > lb + self.epsilon {
+            domain.change_bound_col(ctx, HighsBoundType::kLower, col, vlb.min_value(), Reason::unspecified());
         }
+        false
     }
 
-    /// `cleanupVub(col, vubCol, vub, ub, redundant, infeasible, allowBoundChanges = true)`.
     pub fn cleanup_vub(
         &self,
         col: HighsInt,
         vub_col: HighsInt,
         vub: &mut VarBound,
         ub: f64,
-        redundant: &mut bool,
-        infeasible: &mut bool,
-        allow_bound_changes: bool,
-    ) {
-        // initialize
-        *redundant = false;
-        *infeasible = false;
-
-        // return if there is no variable bound
+        propagation: Option<(&mut HighsDomain, Propagation<'_>)>,
+    ) -> bool {
         if vub_col == -1 {
-            return;
+            return false;
         }
-
-        let md = self.md();
-        // check variable upper bound
-        md.debug_solution.check_vub(col, vub_col, vub.coef, vub.constant);
-
+        self.debug_solution.check_vub(col, vub_col, vub.coef, vub.constant);
         if self.redundant_vub(vub, ub) {
-            // variable bound is redundant
-            *redundant = true;
+            return true;
         } else if self.tighten_vub(vub, ub) {
-            // coefficient can be tightened
-            // check tightened variable upper bound
-            md.debug_solution.check_vub(col, vub_col, vub.coef, vub.constant);
-        } else if allow_bound_changes && vub.max_value() < ub - md.epsilon {
-            let ctx = self.state(md.upper_limit, md.parallel_lock_active()).with_cliques(&md.cliquetable);
-            md.domains[0].change_bound_col(ctx, HighsBoundType::kUpper, col, vub.max_value(), Reason::unspecified());
-            *infeasible = md.get_domain().infeasible();
+            self.debug_solution.check_vub(col, vub_col, vub.coef, vub.constant);
+        } else if let Some((domain, ctx)) = propagation && vub.max_value() < ub - self.epsilon {
+            domain.change_bound_col(ctx, HighsBoundType::kUpper, col, vub.max_value(), Reason::unspecified());
         }
-    }
-
-    pub fn state(&self, upper_limit: f64, parallel: bool) -> ImplicationState<'_> {
-        ImplicationState { bounds: &self.implications, upper_limit, parallel }
+        false
     }
 }
 

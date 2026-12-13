@@ -86,7 +86,7 @@ impl Default for HighsCallbackOutput {
 #[derive(Clone, Debug, Default)]
 pub struct HighsCallbackInput {
     // Validate and repair solutions against the original model, not the presolved one.
-    model: Option<Box<(HighsLp, HighsOptions)>>,
+    model: Option<Arc<(HighsLp, HighsOptions)>>,
     pub user_interrupt: bool,
     pub user_has_solution: bool,
     pub user_solution: Vec<f64>,
@@ -125,8 +125,28 @@ impl HighsCallback {
     }
 
     pub(crate) fn set_model(&mut self, lp: &HighsLp, options: &HighsOptions) {
-        self.data_in.model = Some(Box::new((lp.clone(), options.clone())));
+        self.data_in.model = Some(Arc::new((lp.clone(), options.clone())));
         self.clear_highs_callback_input();
+    }
+
+    /// Share the registration and validation model, never another event's buffers.
+    pub(crate) fn registration(&self) -> Self {
+        Self {
+            user_callback: self.user_callback.clone(),
+            active: self.active.clone(),
+            data_in: HighsCallbackInput { model: self.data_in.model.clone(), ..Default::default() },
+            data_out: HighsCallbackOutput::default(),
+        }
+    }
+
+    pub(crate) fn event(&self, kind: i32) -> Option<Self> {
+        if !self.callback_active(kind) {
+            return None;
+        }
+        let mut event = self.registration();
+        event.clear_highs_callback_output();
+        event.clear_highs_callback_input();
+        Some(event)
     }
 
     pub fn clear_highs_callback_output(&mut self) {

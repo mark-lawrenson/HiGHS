@@ -1,14 +1,14 @@
 //! Port of `highs/mip/HighsMachineSchedSeparator.cpp`, `highs/mip/HighsMachineSchedSeparator.h`.
+#![forbid(unsafe_code)]
 
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::{kHighsIInf, kHighsInf};
 use crate::mip::highs_clique_table::CliqueVar;
 use crate::mip::highs_cut_pool::HighsCutPool;
-use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_separator::{kMachineSchedSepaString, HighsSeparator, Separator};
+use crate::mip::highs_separator::{kMachineSchedSepaString, HighsSeparator, Separator, SeparatorDomain};
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_hash::HighsHashTable;
@@ -51,12 +51,9 @@ impl HighsMachineSchedSeparator {
         vals: &mut Vec<Vec<f64>>,
         inds: &mut Vec<Vec<HighsInt>>,
         rhss: &mut Vec<f64>,
-        globaldom: *const HighsDomain,
-        mipsolver: &HighsMipSolver,
+        domain: &mut SeparatorDomain<'_, '_>,
     ) -> bool {
-        // SAFETY: the global domain lives in mipdata and outlives the call; the
-        // clique table changes it while this reads it, as in the C++.
-        let globaldom = || unsafe { &*globaldom };
+        let mipsolver = domain.solver;
         let mipdata = mipsolver.mipdata();
         let mut largest_degree: HighsInt = 0;
         let mut largest_degree_col: HighsInt = -1;
@@ -142,11 +139,11 @@ impl HighsMachineSchedSeparator {
             let mut bin_coef = 0.;
             for i in start..end {
                 let col = mipdata.ar_index_[i];
-                if globaldom().col_lower_[col as usize] == -kHighsInf {
+                if domain.global.col_lower_[col as usize] == -kHighsInf {
                     machine_sched_row = false;
                     break;
                 }
-                if globaldom().is_binary(col) {
+                if domain.global.is_binary(col) {
                     if bin_col != -1 {
                         machine_sched_row = false;
                         break;
@@ -187,10 +184,8 @@ impl HighsMachineSchedSeparator {
         drop(try_add_arc);
 
         // Extract binary variables that imply the same job ordering
-        if !mipdata.parallel_lock_active() {
-            let mut clique: Vec<CliqueVar> = vec![CliqueVar::default(); 2];
-            // SAFETY: the C++ adds cliques through the const solver.
-            let cliquetable = unsafe { &mut (*mipsolver.mipdata_ptr()).cliquetable };
+        if let Some(serial) = &mut domain.serial {
+            let state = serial.implications.state(serial.updates.upper_limit, false);
             for entry in arc_to_bin.iter() {
                 let arc = *entry.key();
                 let mut base_bin_col: HighsInt = -1;
@@ -217,13 +212,14 @@ impl HighsMachineSchedSeparator {
                     // together imply x1 == x2 (or x1 == ~x2)
                     let stay_clique_var = CliqueVar::new(base_bin_col, base_arc_implication_when_one as HighsInt);
                     let subst_clique_var = CliqueVar::new(bin_col, arc_implication_when_one as HighsInt);
-                    clique[0] = stay_clique_var;
-                    clique[1] = subst_clique_var.complement();
-                    cliquetable.add_clique(mipsolver, &mut clique, false, kHighsIInf);
-                    clique[0] = stay_clique_var.complement();
-                    clique[1] = subst_clique_var;
-                    cliquetable.add_clique(mipsolver, &mut clique, false, kHighsIInf);
-                    if globaldom().infeasible() {
+                    let master = serial.master.as_deref_mut().unwrap_or(domain.global);
+                    for mut clique in [
+                        [stay_clique_var, subst_clique_var.complement()],
+                        [stay_clique_var.complement(), subst_clique_var],
+                    ] {
+                        serial.table.add_clique(serial.updates, state, master, &mut clique, false, kHighsIInf);
+                    }
+                    if domain.global.infeasible() {
                         return false;
                     }
                 }
@@ -248,7 +244,7 @@ impl HighsMachineSchedSeparator {
 
         let mut neighbours: Vec<HighsInt> = Vec::with_capacity(largest_degree as usize + 1);
         neighbours.push(largest_degree_col);
-        let mut release_date = globaldom().col_lower_[largest_degree_col as usize];
+        let mut release_date = domain.global.col_lower_[largest_degree_col as usize];
         let mut processing_times: Vec<f64> = vec![kHighsInf; largest_degree as usize + 1];
         // Iterate over potential neighbours and greedily add valid ones
         for &col in &potential_neighbours {
@@ -277,7 +273,7 @@ impl HighsMachineSchedSeparator {
                 min_processing_time = min_f(min_processing_time, from_arc.0);
                 processing_times[i] = min_f(processing_times[i], to_arc.0);
             }
-            release_date = min_f(globaldom().col_lower_[col as usize], release_date);
+            release_date = min_f(domain.global.col_lower_[col as usize], release_date);
             processing_times[neighbours.len()] = min_processing_time;
             neighbours.push(col);
         }
@@ -354,22 +350,21 @@ impl Separator for HighsMachineSchedSeparator {
     fn separate_lp_solution(
         &mut self,
         lp_relaxation: &mut HighsLpRelaxation,
-        lp_aggregator: &mut HighsLpAggregator,
-        trans_lp: &mut HighsTransformedLp,
+        _lp_aggregator: &mut HighsLpAggregator,
+        _trans_lp: &mut HighsTransformedLp,
+        domain: &mut SeparatorDomain<'_, '_>,
         cutpool: &mut HighsCutPool,
     ) {
         // Only try to separate once
         if self.already_tried {
             return;
         }
-        // SAFETY: the solver outlives its LP relaxation.
-        let mip: &HighsMipSolver = unsafe { &*(lp_relaxation.get_mip_solver() as *const HighsMipSolver) };
+        let mip = domain.solver;
         let mut vals: Vec<Vec<f64>> = Vec::new();
         let mut inds: Vec<Vec<HighsInt>> = Vec::new();
         let mut rhss: Vec<f64> = Vec::new();
-        let globaldom: *const HighsDomain = trans_lp.get_globaldom();
         self.has_single_machine_schedule =
-            self.find_single_machine_schedule_clique(&mut vals, &mut inds, &mut rhss, globaldom, mip);
+            self.find_single_machine_schedule_clique(&mut vals, &mut inds, &mut rhss, domain);
         if !self.has_single_machine_schedule {
             self.already_tried = true;
             return;
@@ -377,14 +372,14 @@ impl Separator for HighsMachineSchedSeparator {
 
         // Load the cuts
         let lp_solution = &lp_relaxation.get_solution().col_value;
-        let feastol = mip.mipdata().feastol;
+        let feastol = mip.mipdata().progress.feastol;
         for i in 0..inds.len() {
             let mut viol = -rhss[i];
             for j in 0..inds[i].len() {
                 viol += lp_solution[inds[i][j] as usize] * vals[i][j];
             }
             if viol >= 10. * feastol {
-                cutpool.add_cut(mip, &mut inds[i], &mut vals[i], rhss[i], false, true, true, false);
+                domain.add_cut(cutpool, &mut inds[i], &mut vals[i], rhss[i], false);
             }
         }
         self.already_tried = true;
