@@ -3,8 +3,6 @@
 //! The C++ keeps the factor, the vectors and the LP in globals shared by the
 //! helpers rowOut, iterate, testSolve and testSolveDense; here they are the
 //! fields of `Globals`, fresh in each test, as each test is its own process.
-//! HFactor keeps a pointer to `basic_set`, so it is assigned in place
-//! (copy_from_slice), as the C++ assignment of a vector of the same size is.
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::*;
 use highs::lp_data::highs_lp::HighsLp;
@@ -35,12 +33,52 @@ struct Globals {
 fn factor_setup(g: &mut Globals) {
     g.factor.setup(
         &g.lp.a_matrix_,
-        &mut g.basic_set,
+        g.basic_set.len() as HighsInt,
         kDefaultPivotThreshold,
         kDefaultPivotTolerance,
         kHighsDebugLevelMin,
         None,
     );
+}
+
+#[test]
+fn factor_borrows_current_inputs_and_shares_solves() {
+    let mut factor = HFactor::default();
+    {
+        let mut matrix = HighsSparseMatrix::default();
+        matrix.num_col_ = 3;
+        matrix.num_row_ = 2;
+        matrix.start_ = vec![0, 1, 2, 4];
+        matrix.index_ = vec![0, 1, 0, 1];
+        matrix.value_ = vec![1.0, 1.0, 1.0, 1.0];
+        factor.setup(&matrix, 2, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
+        let mut basis = [0, 1];
+        assert_eq!(factor.build(&matrix, &mut basis, None), 0);
+
+        matrix.value_ = vec![1.0, 4.0, 2.0, 1.0];
+        let mut new_basis = [1, 2];
+        assert_eq!(factor.build(&matrix, &mut new_basis, None), 0);
+        assert_eq!(new_basis, [2, 1]);
+        assert_eq!(basis, [0, 1]);
+    }
+    // B = [[2, 0], [1, 4]]. Both solves use the same factors after the inputs drop.
+    std::thread::scope(|scope| {
+        let forward = scope.spawn(|| {
+            let mut rhs = HVector::default();
+            rhs.setup(2);
+            rhs.count = -1;
+            rhs.array.copy_from_slice(&[6.0, 11.0]);
+            factor.ftran_call(&mut rhs, 1.0, None);
+            rhs.array
+        });
+        let mut rhs = HVector::default();
+        rhs.setup(2);
+        rhs.count = -1;
+        rhs.array.copy_from_slice(&[8.0, 8.0]);
+        factor.btran_call(&mut rhs, 1.0, None);
+        assert_eq!(rhs.array, [3.0, 2.0]);
+        assert_eq!(forward.join().unwrap(), [3.0, 2.0]);
+    });
 }
 
 #[test]
@@ -68,7 +106,7 @@ fn factor_dense_tran() {
         };
     }
     factor_setup(&mut g);
-    g.factor.build(None);
+    g.factor.build(&g.lp.a_matrix_, &mut g.basic_set, None);
     g.solution.resize(g.num_row as usize, 0.0);
     let mut random = HighsRandom::new(0);
     for i_row in 0..g.num_row as usize {
@@ -196,13 +234,13 @@ fn factor_get_set_invert() {
     g.col_aq.setup(g.num_row);
     g.row_ep.setup(g.num_row);
     factor_setup(&mut g);
-    g.factor.build(None);
+    g.factor.build(&g.lp.a_matrix_, &mut g.basic_set, None);
     let mut from_basis_change: HighsInt = 0;
     let mut to_basis_change: HighsInt = if avgas { 3 } else { 65 };
     g.basis_change = from_basis_change;
     while g.basis_change < to_basis_change {
         if g.basis_change == 50 {
-            g.factor.build(None);
+            g.factor.build(&g.lp.a_matrix_, &mut g.basic_set, None);
         }
         let bc = g.basis_change as usize;
         assert!(iterate(&mut g, variable_out[bc], variable_in[bc]));
@@ -290,8 +328,7 @@ fn iterate(g: &mut Globals, variable_out: HighsInt, variable_in: HighsInt) -> bo
 
     g.basic_set[row_out as usize] = variable_in;
     let mut rebuild_reason: HighsInt = 0;
-    let lc_row_out = row_out;
-    g.factor.update(&g.col_aq, &g.row_ep, &[lc_row_out], &mut rebuild_reason);
+    g.factor.update(&g.col_aq, &g.row_ep, row_out, &mut rebuild_reason, &g.lp.a_matrix_, &g.basic_set);
     if rebuild_reason != 0 {
         return false;
     }
@@ -542,7 +579,7 @@ fn study_factor() {
     rhs.setup(dim);
     let mut basis: Vec<HighsInt> = vec![0, 1, 2];
     let mut factor = HFactor::default();
-    factor.setup(&matrix, &mut basis, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
+    factor.setup(&matrix, dim, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
 
     struct State {
         update_count: HighsInt,
@@ -606,7 +643,7 @@ fn study_factor() {
     macro_rules! invert {
         () => {{
             print_basis("\nBefore INVERT", &basis);
-            let rank_deficiency = factor.build(None);
+            let rank_deficiency = factor.build(&matrix, &mut basis, None);
             st.update_count = 0;
             st.update_solve_synthetic_tick = 0.0;
             st.invert_synthetic_tick = factor.build_synthetic_tick;
@@ -669,7 +706,7 @@ fn study_factor() {
             }
             st.update_count += 1;
             let pass_leaving_row = leaving_row;
-            factor.update(&hat_a_q, &pi_p, &[pass_leaving_row], &mut st.hint);
+            factor.update(&hat_a_q, &pi_p, pass_leaving_row, &mut st.hint, &matrix, &basis);
             debug_assert!(st.hint == illegal_hint);
             basis[leaving_row as usize] = entering_column;
             analyse_factor!()

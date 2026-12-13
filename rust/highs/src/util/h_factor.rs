@@ -1,11 +1,10 @@
 //! Port of `highs/util/HFactor.cpp`, `highs/util/HFactor.h`.
 //!
 //! Basis matrix factorization PBQ=LU, update and solves (FTRAN and BTRAN).
-//! The C++ keeps pointers to the constraint matrix and to the basic index;
-//! so does this port (raw pointers: see the SAFETY notes on the fields).
+//! Builds borrow the current matrix and basis. Solves share the resulting factors.
 use std::time::Instant;
 
-use crate::io::highs_io::{highs_log_dev, HighsLogOptions};
+use crate::io::highs_io::{highs_log_dev, HighsLogOptions, HighsLogStream};
 use crate::lp_data::h_const::HighsLogType;
 use crate::lp_data::h_const::*;
 use crate::lp_data::h_struct::RefactorInfo;
@@ -87,6 +86,28 @@ impl InvertibleRepresentation {
 }
 
 
+/// Column storage borrowed from either a simplex matrix or a transposed QP matrix.
+#[derive(Clone, Copy)]
+pub struct FactorMatrix<'a> {
+    pub(crate) num_col: HighsInt,
+    pub(crate) num_row: HighsInt,
+    pub(crate) start: &'a [HighsInt],
+    pub(crate) index: &'a [HighsInt],
+    pub(crate) value: &'a [f64],
+}
+
+impl<'a> From<&'a HighsSparseMatrix> for FactorMatrix<'a> {
+    fn from(matrix: &'a HighsSparseMatrix) -> Self {
+        Self {
+            num_col: matrix.num_col_,
+            num_row: matrix.num_row_,
+            start: &matrix.start_,
+            index: &matrix.index_,
+            value: &matrix.value_,
+        }
+    }
+}
+
 /// Basis matrix factorization, update and solves for HiGHS
 #[derive(Debug)]
 pub struct HFactor {
@@ -121,25 +142,16 @@ pub struct HFactor {
     pub num_basic: HighsInt,
     pub inv_num_row: f64,
 
-    pub a_matrix_valid: bool,
-    // SAFETY: a_start, a_index and a_value point into the constraint matrix
-    // given to setup or setup_matrix, which its owner (HEkk, or the caller)
-    // keeps alive and unmoved until the next setup_matrix or until
-    // invalid_a_matrix_action clears a_matrix_valid.
-    pub a_start: *const HighsInt,
-    pub a_index: *const HighsInt,
-    pub a_value: *const f64,
-    // SAFETY: basic_index points at the basic index of the owner (HEkk's
-    // basis_.basicIndex_, or the caller's vector), which stays alive and is
-    // not reallocated while this HFactor uses it; HFactor writes to it in
-    // build, as the C++ does.
-    pub basic_index: *mut HighsInt,
     pub pivot_threshold: f64,
     pub pivot_tolerance: f64,
     pub highs_debug_level: HighsInt,
     pub time_limit_: f64,
 
-    pub log_options: HighsLogOptions,
+    // Solves share the factor, never the caller's callback data.
+    log_stream: Option<HighsLogStream>,
+    output_flag: bool,
+    log_to_console: bool,
+    log_dev_level: HighsInt,
 
     pub use_original_h_factor_logic: bool,
     pub debug_report_: bool,
@@ -233,11 +245,6 @@ pub struct HFactor {
     pub rhs_: HVector,
 }
 
-// SAFETY: the raw pointers are only dereferenced by the thread that owns
-// the HFactor, as in the C++.
-unsafe impl Send for HFactor {}
-unsafe impl Sync for HFactor {}
-
 impl Default for HFactor {
     fn default() -> Self {
         HFactor {
@@ -259,16 +266,14 @@ impl Default for HFactor {
             num_col: 0,
             num_basic: 0,
             inv_num_row: 0.0,
-            a_matrix_valid: false,
-            a_start: std::ptr::null(),
-            a_index: std::ptr::null(),
-            a_value: std::ptr::null(),
-            basic_index: std::ptr::null_mut(),
             pivot_threshold: 0.0,
             pivot_tolerance: 0.0,
             highs_debug_level: 0,
             time_limit_: 0.0,
-            log_options: HighsLogOptions::default(),
+            log_stream: None,
+            output_flag: false,
+            log_to_console: false,
+            log_dev_level: 0,
             use_original_h_factor_logic: false,
             debug_report_: false,
             basis_matrix_limit_size: 0,
@@ -569,107 +574,41 @@ fn solve_hyper(
 }
 
 impl HFactor {
-    // ---- Access to the constraint matrix and basic index the C++ holds
-    // ---- by pointer
-    #[inline]
-    pub(crate) fn a_start_at(&self, i: HighsInt) -> HighsInt {
-        // SAFETY: see the field
-        unsafe { *self.a_start.add(i as usize) }
-    }
-    #[inline]
-    pub(crate) fn a_index_at(&self, k: HighsInt) -> HighsInt {
-        // SAFETY: see the field
-        unsafe { *self.a_index.add(k as usize) }
-    }
-    #[inline]
-    pub(crate) fn a_value_at(&self, k: HighsInt) -> f64 {
-        // SAFETY: see the field
-        unsafe { *self.a_value.add(k as usize) }
-    }
-    #[inline]
-    pub(crate) fn basic_index_at(&self, i: HighsInt) -> HighsInt {
-        // SAFETY: see the field
-        unsafe { *self.basic_index.add(i as usize) }
-    }
-    #[inline]
-    pub(crate) fn set_basic_index_at(&mut self, i: HighsInt, value: HighsInt) {
-        // SAFETY: see the field
-        unsafe { *self.basic_index.add(i as usize) = value }
-    }
-
-    /// Gets basic_index since it is private
-    pub fn get_base_index(&self) -> *const HighsInt {
-        self.basic_index
-    }
-    /// Gets a_start since it is private
-    pub fn get_a_start(&self) -> *const HighsInt {
-        self.a_start
-    }
-    /// Gets a_index since it is private
-    pub fn get_a_index(&self) -> *const HighsInt {
-        self.a_index
-    }
-    /// Gets a_value since it is private
-    pub fn get_a_value(&self) -> *const f64 {
-        self.a_value
-    }
-
     pub fn set_debug_report(&mut self, debug_report: bool) {
         self.debug_report_ = debug_report;
     }
 
-    /// highsLogDev(log_options, HighsLogType::kWarning, ...)
-    pub(crate) fn log_dev_warning(&self, args: std::fmt::Arguments) {
-        highs_log_dev(&self.log_options, HighsLogType::kWarning, &args.to_string());
+    fn log_options(&self) -> HighsLogOptions {
+        HighsLogOptions {
+            log_stream: self.log_stream.clone(),
+            output_flag: self.output_flag,
+            log_to_console: self.log_to_console,
+            log_dev_level: self.log_dev_level,
+            ..HighsLogOptions::default()
+        }
     }
 
-    /// Copy problem size and pointers of constraint matrix, and set up
-    /// space for INVERT
-    pub fn setup(
+    /// highsLogDev(log_options, HighsLogType::kWarning, ...)
+    pub(crate) fn log_dev_warning(&self, args: std::fmt::Arguments) {
+        highs_log_dev(&self.log_options(), HighsLogType::kWarning, &args.to_string());
+    }
+
+    /// Reserve space for INVERT without retaining the model's buffers.
+    pub fn setup<'a>(
         &mut self,
-        a_matrix: &HighsSparseMatrix,
-        basic_index: &mut Vec<HighsInt>,
+        a_matrix: impl Into<FactorMatrix<'a>>,
+        num_basic: HighsInt,
         pivot_threshold: f64,
         pivot_tolerance: f64,
         highs_debug_level: HighsInt,
         log_options: Option<&HighsLogOptions>,
     ) {
-        let basic_index_size = basic_index.len() as HighsInt;
-        // Nothing to do if basic index has no entries, and mustn't try to
-        // pass the pointer to entry 0 of a vector of size 0.
-        if basic_index_size <= 0 {
+        if num_basic == 0 {
             return;
         }
         self.setup_general(
             a_matrix,
-            basic_index_size,
-            basic_index.as_mut_ptr(),
-            pivot_threshold,
-            pivot_tolerance,
-            highs_debug_level,
-            log_options,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn setup_general(
-        &mut self,
-        a_matrix: &HighsSparseMatrix,
-        num_basic: HighsInt,
-        basic_index: *mut HighsInt,
-        pivot_threshold: f64,
-        pivot_tolerance: f64,
-        highs_debug_level: HighsInt,
-        log_options: Option<&HighsLogOptions>,
-    ) {
-        self.setup_general_raw(
-            a_matrix.num_col_,
-            a_matrix.num_row_,
             num_basic,
-            a_matrix.start_.as_ptr(),
-            a_matrix.index_.as_ptr(),
-            a_matrix.value_.as_ptr(),
-            basic_index,
             pivot_threshold,
             pivot_tolerance,
             highs_debug_level,
@@ -679,51 +618,11 @@ impl HFactor {
         );
     }
 
-    /// The C++ overload of setup that takes the matrix as pointers
     #[allow(clippy::too_many_arguments)]
-    pub fn setup_raw(
+    pub fn setup_general<'a>(
         &mut self,
-        num_col_: HighsInt,
-        num_row_: HighsInt,
-        a_start_: *const HighsInt,
-        a_index_: *const HighsInt,
-        a_value_: *const f64,
-        basic_index_: *mut HighsInt,
-        pivot_threshold_: f64,
-        pivot_tolerance_: f64,
-        highs_debug_level_: HighsInt,
-        log_options_: Option<&HighsLogOptions>,
-        use_original_h_factor_logic_: bool,
-        update_method_: HighsInt,
-    ) {
-        self.setup_general_raw(
-            num_col_,
-            num_row_,
-            num_row_,
-            a_start_,
-            a_index_,
-            a_value_,
-            basic_index_,
-            pivot_threshold_,
-            pivot_tolerance_,
-            highs_debug_level_,
-            log_options_,
-            use_original_h_factor_logic_,
-            update_method_,
-        );
-    }
-
-    /// The C++ overload of setupGeneral that takes the matrix as pointers
-    #[allow(clippy::too_many_arguments)]
-    pub fn setup_general_raw(
-        &mut self,
-        num_col_: HighsInt,
-        num_row_: HighsInt,
+        matrix: impl Into<FactorMatrix<'a>>,
         num_basic_: HighsInt,
-        a_start_: *const HighsInt,
-        a_index_: *const HighsInt,
-        a_value_: *const f64,
-        basic_index_: *mut HighsInt,
         pivot_threshold_: f64,
         pivot_tolerance_: f64,
         highs_debug_level_: HighsInt,
@@ -731,37 +630,19 @@ impl HFactor {
         use_original_h_factor_logic_: bool,
         update_method_: HighsInt,
     ) {
-        // Copy Problem size and (pointer to) coefficient matrix
-        self.num_row = num_row_;
-        self.num_col = num_col_;
+        let matrix = matrix.into();
+        self.num_row = matrix.num_row;
+        self.num_col = matrix.num_col;
         self.num_basic = num_basic_;
         self.inv_num_row = 1.0 / self.num_row as f64;
-        self.a_matrix_valid = true;
-        self.a_start = a_start_;
-        self.a_index = a_index_;
-        self.a_value = a_value_;
-        self.basic_index = basic_index_;
         self.pivot_threshold = kMinPivotThreshold.max(pivot_threshold_.min(kMaxPivotThreshold));
         self.pivot_tolerance = kMinPivotTolerance.max(pivot_tolerance_.min(kMaxPivotTolerance));
         self.highs_debug_level = highs_debug_level_;
         self.time_limit_ = kHighsInf;
-        // The C++ copies the three flags into its own LogData and points a
-        // local HighsLogOptions at them; this copy holds them by value
-        self.log_options = HighsLogOptions::default();
-        match log_options_ {
-            None => {
-                self.log_options.output_flag = false;
-                self.log_options.log_to_console = true;
-                self.log_options.log_dev_level = 0;
-                self.log_options.log_stream = None;
-            }
-            Some(lo) => {
-                self.log_options.output_flag = lo.output_flag;
-                self.log_options.log_to_console = lo.log_to_console;
-                self.log_options.log_dev_level = lo.log_dev_level;
-                self.log_options.log_stream = lo.log_stream.clone();
-            }
-        }
+        self.output_flag = log_options_.is_some_and(|lo| lo.output_flag);
+        self.log_to_console = log_options_.is_none_or(|lo| lo.log_to_console);
+        self.log_dev_level = log_options_.map_or(0, |lo| lo.log_dev_level);
+        self.log_stream = log_options_.and_then(|lo| lo.log_stream.clone());
 
         self.use_original_h_factor_logic = use_original_h_factor_logic_;
         self.update_method = update_method_;
@@ -780,7 +661,7 @@ impl HFactor {
         self.iwork.clear();
         self.iwork.resize((num_row + 1) as usize, 0);
         for i in 0..num_col {
-            let count = self.a_start_at(i + 1) - self.a_start_at(i);
+            let count = matrix.start[i as usize + 1] - matrix.start[i as usize];
             self.iwork[count as usize] += 1;
         }
         let b_max_dim = num_row.max(num_basic);
@@ -882,18 +763,6 @@ impl HFactor {
         // Set up the local HVector for use when RHS is std::vector<double>.
         self.rhs_.setup(num_row);
         self.rhs_.count = -1;
-    }
-
-    /// The C++ overload of setupMatrix that takes the matrix as pointers
-    pub fn setup_matrix_raw(&mut self, a_start_: *const HighsInt, a_index_: *const HighsInt, a_value_: *const f64) {
-        self.a_start = a_start_;
-        self.a_index = a_index_;
-        self.a_value = a_value_;
-        self.a_matrix_valid = true;
-    }
-
-    pub fn setup_matrix(&mut self, a_matrix: &HighsSparseMatrix) {
-        self.setup_matrix_raw(a_matrix.start_.as_ptr(), a_matrix.index_.as_ptr(), a_matrix.value_.as_ptr());
     }
 
     // ---- Local in-line functions of HFactor.h
@@ -1031,20 +900,27 @@ fn std_min(a: f64, b: f64) -> f64 {
 impl HFactor {
     /// Form PBQ=LU for basis matrix B or report degree of rank deficiency.
     /// Returns 0 if successful, otherwise rank_deficiency>0
-    pub fn build(&mut self, factor_timer_clock_pointer: Option<&HighsTimerClock>) -> HighsInt {
+    pub fn build<'a>(
+        &mut self,
+        matrix: impl Into<FactorMatrix<'a>>,
+        basic_index: &mut [HighsInt],
+        factor_timer_clock_pointer: Option<&HighsTimerClock>,
+    ) -> HighsInt {
         // Set up a timer to prevent build running longer than time_limit_,
         // which is kHighsInf by default, and only set to a finite value in
         // HPresolve::removeDependentEquations
         self.build_timer_ = Some(Instant::now());
 
         let report_lu = false;
-        // Ensure that the A matrix is valid for factorization
-        debug_assert!(self.a_matrix_valid);
+        let matrix = matrix.into();
+        debug_assert_eq!(matrix.num_row, self.num_row);
+        debug_assert_eq!(matrix.num_col, self.num_col);
+        debug_assert!(basic_index.len() >= self.num_basic as usize);
         let factor_timer = FactorTimer;
         // Possibly use the refactorization information!
         if self.refactor_info_.use_ {
             factor_timer.start(FactorReinvert, factor_timer_clock_pointer);
-            self.rank_deficiency = self.rebuild(factor_timer_clock_pointer);
+            self.rank_deficiency = self.rebuild(matrix, basic_index);
             factor_timer.stop(FactorReinvert, factor_timer_clock_pointer);
             if self.rank_deficiency == 0 {
                 return 0;
@@ -1058,14 +934,14 @@ impl HFactor {
         self.build_synthetic_tick = 0.0;
         factor_timer.start(FactorInvertSimple, factor_timer_clock_pointer);
         // Build the L, U factor
-        self.build_simple();
+        self.build_simple(matrix, basic_index);
         if report_lu {
             println!("\nAfter units and singletons");
             self.report_lu(kReportLuBoth, false);
         }
         factor_timer.stop(FactorInvertSimple, factor_timer_clock_pointer);
         factor_timer.start(FactorInvertKernel, factor_timer_clock_pointer);
-        let build_kernel_return = self.build_kernel();
+        let build_kernel_return = self.build_kernel(basic_index);
         factor_timer.stop(FactorInvertKernel, factor_timer_clock_pointer);
         //
         // build_kernel_return of kBuildKernelReturnTimeout (<0) indicates
@@ -1090,8 +966,8 @@ impl HFactor {
             // Singular matrix B: reorder the basic variables so that the
             // singular columns are in the position corresponding to the
             // logical which replaces them
-            self.build_handle_rank_deficiency();
-            self.build_mark_sing_c();
+            self.build_handle_rank_deficiency(basic_index);
+            self.build_mark_sing_c(basic_index);
             factor_timer.stop(FactorInvertDeficient, factor_timer_clock_pointer);
         }
         if incomplete_basis {
@@ -1109,7 +985,7 @@ impl HFactor {
             self.report_lu(kReportLuBoth, false);
         }
         factor_timer.start(FactorInvertFinish, factor_timer_clock_pointer);
-        self.build_finish();
+        self.build_finish(basic_index);
         factor_timer.stop(FactorInvertFinish, factor_timer_clock_pointer);
         //
         // Indicate that the refactorization information is known unless the
@@ -1132,7 +1008,7 @@ impl HFactor {
         self.kernel_dim -= self.rank_deficiency;
         debug_log_rank_deficiency(
             self.highs_debug_level,
-            &self.log_options,
+            &self.log_options(),
             self.rank_deficiency,
             self.basis_matrix_num_el,
             self.invert_num_el,
@@ -1203,21 +1079,29 @@ impl HFactor {
     }
 
     /// Update according to B'=B+(a_q-Be_p)e_p^T.
-    pub fn update(&mut self, aq: &HVector, ep: &HVector, i_row: &[HighsInt], hint: &mut HighsInt) {
+    pub fn update<'a>(
+        &mut self,
+        aq: &HVector,
+        ep: &HVector,
+        i_row: HighsInt,
+        hint: &mut HighsInt,
+        matrix: impl Into<FactorMatrix<'a>>,
+        basic_index: &[HighsInt],
+    ) {
         // Updating implies a change of basis. Since the refactorizaion info
         // no longer corresponds to the current basis, it must be invalidated
         self.refactor_info_.clear();
         if self.update_method == kUpdateMethodFt {
-            self.update_ft(aq, ep, i_row[0]);
+            self.update_ft(aq, ep, i_row);
         }
         if self.update_method == kUpdateMethodPf {
-            self.update_pf(aq, i_row[0], hint);
+            self.update_pf(aq, i_row, hint);
         }
         if self.update_method == kUpdateMethodMpf {
-            self.update_mpf(aq, ep, i_row[0], hint);
+            self.update_mpf(aq, ep, i_row, hint);
         }
         if self.update_method == kUpdateMethodApf {
-            self.update_apf(aq, ep, i_row[0]);
+            self.update_apf(aq, ep, i_row, matrix.into(), basic_index[i_row as usize]);
         }
     }
 
@@ -1256,7 +1140,7 @@ impl HFactor {
         self.u_value.clear();
     }
 
-    pub(crate) fn build_simple(&mut self) {
+    fn build_simple(&mut self, matrix: FactorMatrix<'_>, basic_index: &[HighsInt]) {
         // 0. Clear L and U factor
         self.lu_clear();
 
@@ -1283,7 +1167,7 @@ impl HFactor {
         self.iwork.clear();
         self.iwork.resize(iwork_dim + 1, 0);
         for i_col in 0..num_basic {
-            let i_mat = self.basic_index_at(i_col);
+            let i_mat = basic_index[i_col as usize];
             let mut i_row: HighsInt = -1;
             let mut pivot_type: i8 = kPivotIllegal;
             // Look for unit columns as pivots. If there is already a pivot
@@ -1310,8 +1194,8 @@ impl HFactor {
                 }
             } else {
                 // 1.2 Structural column
-                let start = self.a_start_at(i_mat);
-                let count = self.a_start_at(i_mat + 1) - start;
+                let start = matrix.start[i_mat as usize];
+                let count = matrix.start[i_mat as usize + 1] - start;
                 // If this column and all subsequent columns are zero (so
                 // count is 0) then a_index[start] and a_value[start] are
                 // unassigned, so determine a unit column in two stages
@@ -1320,22 +1204,22 @@ impl HFactor {
                     // Column has only one nonzero, but have to make sure that
                     // the value is 1 and that there's not already a pivot
                     // corresponding to this unit column
-                    ok_unit_col = self.a_value_at(start) == 1.0
-                        && self.mr_count_before[self.a_index_at(start) as usize] >= 0;
+                    ok_unit_col = matrix.value[start as usize] == 1.0
+                        && self.mr_count_before[matrix.index[start as usize] as usize] >= 0;
                 }
                 if ok_unit_col {
                     // Don't exploit this special case in case the matrix is
                     // re-factorized after scaling has been applied, making
                     // this column non-unit.
                     pivot_type = kPivotColSingleton; //;kPivotUnit;//
-                    i_row = self.a_index_at(start);
+                    i_row = matrix.index[start as usize];
                 } else {
                     for k in start..start + count {
-                        let a_i = self.a_index_at(k);
+                        let a_i = matrix.index[k as usize];
                         self.mr_count_before[a_i as usize] += 1;
                         debug_assert!((bcount_x as usize) < self.b_index.len());
                         self.b_index[bcount_x as usize] = a_i;
-                        self.b_value[bcount_x as usize] = self.a_value_at(k);
+                        self.b_value[bcount_x as usize] = matrix.value[k as usize];
                         bcount_x += 1;
                     }
                     self.iwork[self.nwork as usize] = i_col;
@@ -1431,9 +1315,9 @@ impl HFactor {
                     self.u_pivot_index.push(i_row);
                     self.u_pivot_value.push(self.b_value[pivot_k as usize]);
                     self.u_start.push(self.u_index.len() as HighsInt);
-                    debug_assert!(self.b_var[i_col as usize] == self.basic_index_at(i_col));
+                    debug_assert!(self.b_var[i_col as usize] == basic_index[i_col as usize]);
 
-                    let var = self.basic_index_at(i_col);
+                    let var = basic_index[i_col as usize];
                     self.refactor_info_.pivot_row.push(i_row);
                     self.refactor_info_.pivot_var.push(var);
                     self.refactor_info_.pivot_type.push(kPivotRowSingleton);
@@ -1456,8 +1340,8 @@ impl HFactor {
                     self.u_pivot_index.push(i_row);
                     self.u_pivot_value.push(self.b_value[pivot_k as usize]);
                     self.u_start.push(self.u_index.len() as HighsInt);
-                    debug_assert!(self.b_var[i_col as usize] == self.basic_index_at(i_col));
-                    let var = self.basic_index_at(i_col);
+                    debug_assert!(self.b_var[i_col as usize] == basic_index[i_col as usize]);
+                    let var = basic_index[i_col as usize];
                     self.refactor_info_.pivot_row.push(i_row);
                     self.refactor_info_.pivot_var.push(var);
                     self.refactor_info_.pivot_type.push(kPivotColSingleton);
@@ -1551,7 +1435,7 @@ impl HFactor {
         self.build_timer_.map_or(0.0, |t| t.elapsed().as_secs_f64())
     }
 
-    pub(crate) fn build_kernel(&mut self) -> HighsInt {
+    fn build_kernel(&mut self, basic_index: &[HighsInt]) -> HighsInt {
         // Deal with the kernel part by 'n-work' pivoting
 
         let mut fake_search: f64 = 0.0;
@@ -1835,9 +1719,9 @@ impl HFactor {
                 continue;
             }
             self.permute[j_col_pivot as usize] = i_row_pivot;
-            debug_assert!(self.mc_var[j_col_pivot as usize] == self.basic_index_at(j_col_pivot));
+            debug_assert!(self.mc_var[j_col_pivot as usize] == basic_index[j_col_pivot as usize]);
 
-            let var = self.basic_index_at(j_col_pivot);
+            let var = basic_index[j_col_pivot as usize];
             self.refactor_info_.pivot_row.push(i_row_pivot);
             self.refactor_info_.pivot_var.push(var);
             self.refactor_info_.pivot_type.push(kPivotMarkowitz);
@@ -2034,15 +1918,16 @@ impl HFactor {
 }
 
 impl HFactor {
-    pub(crate) fn build_handle_rank_deficiency(&mut self) {
+    fn build_handle_rank_deficiency(&mut self, basic_index: &[HighsInt]) {
+        let log_options = self.log_options();
         debug_report_rank_deficiency(
             0,
             self.highs_debug_level,
-            &self.log_options,
+            &log_options,
             self.num_row,
             &self.permute,
             &self.iwork,
-            self.basic_index,
+            basic_index,
             self.rank_deficiency,
             &self.row_with_no_pivot,
             &self.col_with_no_pivot,
@@ -2074,7 +1959,7 @@ impl HFactor {
         for i in 0..num_basic {
             let perm_i = self.permute[i as usize];
             if perm_i >= 0 {
-                self.iwork[perm_i as usize] = self.basic_index_at(i);
+                self.iwork[perm_i as usize] = basic_index[i as usize];
             } else {
                 self.col_with_no_pivot[lc_rank_deficiency as usize] = i;
                 lc_rank_deficiency += 1;
@@ -2116,11 +2001,11 @@ impl HFactor {
         debug_report_rank_deficiency(
             1,
             self.highs_debug_level,
-            &self.log_options,
+            &log_options,
             num_row,
             &self.permute,
             &self.iwork,
-            self.basic_index,
+            basic_index,
             rank_deficiency,
             &self.row_with_no_pivot,
             &self.col_with_no_pivot,
@@ -2144,18 +2029,18 @@ impl HFactor {
         debug_report_rank_deficiency(
             2,
             self.highs_debug_level,
-            &self.log_options,
+            &log_options,
             num_row,
             &self.permute,
             &self.iwork,
-            self.basic_index,
+            basic_index,
             rank_deficiency,
             &self.row_with_no_pivot,
             &self.col_with_no_pivot,
         );
         debug_report_rank_deficient_asm(
             self.highs_debug_level,
-            &self.log_options,
+            &log_options,
             num_row,
             &self.mc_start,
             &self.mc_count_a,
@@ -2168,11 +2053,12 @@ impl HFactor {
         );
     }
 
-    pub(crate) fn build_mark_sing_c(&mut self) {
+    fn build_mark_sing_c(&mut self, basic_index: &mut [HighsInt]) {
         // Singular matrix B: reorder the basic variables so that the
         // singular columns are in the position corresponding to the
         // logical which replaces them
-        debug_report_mark_sing_c(0, self.highs_debug_level, &self.log_options, self.num_row, &self.iwork, self.basic_index);
+        let log_options = self.log_options();
+        debug_report_mark_sing_c(0, self.highs_debug_level, &log_options, self.num_row, &self.iwork, basic_index);
 
         let num_row = self.num_row;
         let num_basic = self.num_basic;
@@ -2194,19 +2080,19 @@ impl HFactor {
                 debug_assert!(k < basic_index_rank_deficiency);
                 // Record the variable in basic_index that had no pivot, and
                 // replace it with the logical
-                self.var_with_no_pivot[k as usize] = self.basic_index_at(asm_col);
+                self.var_with_no_pivot[k as usize] = basic_index[asm_col as usize];
                 let logical = self.num_col + asm_row;
-                self.set_basic_index_at(asm_col, logical);
+                basic_index[asm_col as usize] = logical;
             } else if num_basic < num_row {
                 debug_assert!(asm_col == num_basic + k - basic_index_rank_deficiency);
                 // Record an illegal variable when there's no index to displace
                 self.var_with_no_pivot[k as usize] = -1;
             }
         }
-        debug_report_mark_sing_c(1, self.highs_debug_level, &self.log_options, self.num_row, &self.iwork, self.basic_index);
+        debug_report_mark_sing_c(1, self.highs_debug_level, &log_options, self.num_row, &self.iwork, basic_index);
     }
 
-    pub(crate) fn build_finish(&mut self) {
+    pub(crate) fn build_finish(&mut self, basic_index: &mut [HighsInt]) {
         // Must only be called in the case where there are at least as many
         // basic variables as rows
         debug_assert!(self.num_basic >= self.num_row);
@@ -2318,20 +2204,17 @@ impl HFactor {
             // permute the basic variables
             let num_basic = self.num_basic;
             self.iwork.clear();
-            for i in 0..num_basic {
-                let v = self.basic_index_at(i);
-                self.iwork.push(v);
-            }
+            self.iwork.extend_from_slice(&basic_index[..num_basic as usize]);
             for i in 0..num_basic as usize {
                 let p = self.permute[i];
                 let v = self.iwork[i];
-                self.set_basic_index_at(p, v);
+                basic_index[p as usize] = v;
             }
             // If there are more basic variables than rows, basic_index
             // should have been permuted so that its last num_basic-num_row
             // entries are logicals
             for i in self.num_row..num_basic {
-                debug_assert!(self.basic_index_at(i) >= self.num_col);
+                debug_assert!(basic_index[i as usize] >= self.num_col);
             }
             // Add cost of buildFinish to build_synthetic_tick
             self.build_synthetic_tick += (self.num_row * 80) as f64 + ((l_count_x + u_count_x) * 60) as f64;
@@ -3364,21 +3247,21 @@ impl HFactor {
         }
     }
 
-    pub(crate) fn update_apf(&mut self, aq: &HVector, ep: &HVector, i_row: HighsInt) {
+    fn update_apf(&mut self, aq: &HVector, ep: &HVector, i_row: HighsInt, matrix: FactorMatrix<'_>, variable_out: HighsInt) {
         // Store elements
         for i in 0..aq.pack_count as usize {
             self.pf_index.push(aq.pack_index[i]);
             self.pf_value.push(aq.pack_value[i]);
         }
 
-        let variable_out = self.basic_index_at(i_row);
         if variable_out >= self.num_col {
             self.pf_index.push(variable_out - self.num_col);
             self.pf_value.push(-1.0);
         } else {
-            for k in self.a_start_at(variable_out)..self.a_start_at(variable_out + 1) {
-                let index = self.a_index_at(k);
-                let value = self.a_value_at(k);
+            let col = variable_out as usize;
+            for k in matrix.start[col] as usize..matrix.start[col + 1] as usize {
+                let index = matrix.index[k];
+                let value = matrix.value[k];
                 self.pf_index.push(index);
                 self.pf_value.push(-value);
             }

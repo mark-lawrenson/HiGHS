@@ -37,49 +37,18 @@ impl ColState {
     }
 }
 
+#[derive(Default)]
 pub struct HPresolveCliqueTable {
-    // SAFETY: the clique table belongs to the MIP solver's data, which
-    // outlives the presolve that uses it.
-    pub table: *mut HighsCliqueTable,
     pub col_states: Vec<ColState>,
     pub fixing_queue: Vec<CliqueVar>,
     pub incident_cliques: Vec<HighsInt>,
     pub shortened_clique: Vec<CliqueVar>,
 }
 
-impl Default for HPresolveCliqueTable {
-    fn default() -> Self {
-        HPresolveCliqueTable {
-            table: std::ptr::null_mut(),
-            col_states: Vec::new(),
-            fixing_queue: Vec::new(),
-            incident_cliques: Vec::new(),
-            shortened_clique: Vec::new(),
-        }
-    }
-}
-
 impl HPresolveCliqueTable {
-    fn table(&self) -> &HighsCliqueTable {
-        // SAFETY: see the field.
-        unsafe { &*self.table }
-    }
-
-    pub fn set_clique_table(&mut self, table: *mut HighsCliqueTable) {
-        self.table = table;
-    }
-
-    pub fn rebuild(&mut self, table: *mut HighsCliqueTable) {
-        self.set_clique_table(table);
-        let n = self.table().col_deleted.len();
+    pub fn rebuild(&mut self, table: &HighsCliqueTable) {
         self.col_states.clear();
-        self.col_states.resize(n, ColState::kActive);
-    }
-
-    /// The clique table has to be kept up to date as soon as it contains
-    /// cliques (issue #3707).
-    pub fn is_active(&self) -> bool {
-        !self.table.is_null() && self.table().num_cliques() != 0
+        self.col_states.resize(table.col_deleted.len(), ColState::kActive);
     }
 
     fn collect_incident(t: &HighsCliqueTable, index: usize, ids: &mut Vec<HighsInt>) {
@@ -104,16 +73,14 @@ impl HPresolveCliqueTable {
         }
     }
 
-    pub fn fix_col(&mut self, col: HighsInt, val: bool, implied_fixings: &mut Vec<CliqueVar>) -> bool {
-        if !self.is_active() {
+    pub fn fix_col(&mut self, t: &mut HighsCliqueTable, col: HighsInt, val: bool, implied_fixings: &mut Vec<CliqueVar>) -> bool {
+        if t.num_cliques() == 0 {
             return true;
         }
         let state = self.col_states[col as usize];
         if !state.is_active() {
             return state.is_eliminated() || state.is_fixed_to(val);
         }
-        // SAFETY: the MIP data owns the table, accessed exclusively during presolve.
-        let t = unsafe { &mut *self.table };
         let first = CliqueVar::new(col, val as HighsInt);
         self.fixing_queue.clear();
         self.fixing_queue.push(first);
@@ -187,8 +154,8 @@ impl HPresolveCliqueTable {
         true
     }
 
-    pub fn eliminate_col(&mut self, col: HighsInt) {
-        if !self.is_active() {
+    pub fn eliminate_col(&mut self, t: &mut HighsCliqueTable, col: HighsInt) {
+        if t.num_cliques() == 0 {
             return;
         }
         let c = col as usize;
@@ -196,8 +163,6 @@ impl HPresolveCliqueTable {
             return;
         }
         self.col_states[c] = ColState::kEliminated;
-        // SAFETY: the MIP data owns the table throughout presolve.
-        let t = unsafe { &mut *self.table };
         if t.col_deleted[c] != 0 {
             return;
         }
@@ -227,11 +192,12 @@ impl HPresolveCliqueTable {
 
     pub fn substitute_col(
         &mut self,
+        t: &mut HighsCliqueTable,
         subst_col: HighsInt,
         replacement: CliqueVar,
         implied_fixings: &mut Vec<CliqueVar>,
     ) -> bool {
-        if !self.is_active() {
+        if t.num_cliques() == 0 {
             return true;
         }
         if subst_col == replacement.col() {
@@ -242,16 +208,14 @@ impl HPresolveCliqueTable {
         }
         let state = self.col_states[replacement.col() as usize];
         if state.is_eliminated() {
-            self.eliminate_col(subst_col);
+            self.eliminate_col(t, subst_col);
             return true;
         }
         if state.is_fixed() {
             let val = state.is_fixed_to(replacement.val() != 0);
             implied_fixings.push(CliqueVar::new(subst_col, val as HighsInt));
-            return self.fix_col(subst_col, val, implied_fixings);
+            return self.fix_col(t, subst_col, val, implied_fixings);
         }
-        // SAFETY: the caller owns the table; collect overlaps before editing its hash trees.
-        let t = unsafe { &mut *self.table };
         let mut overlaps = Vec::new();
         for val in [0, 1] {
             let v = CliqueVar::new(subst_col, val);
@@ -330,15 +294,14 @@ impl HPresolveCliqueTable {
                 return false;
             }
             implied_fixings.push(v);
-            if !self.fix_col(v.col(), v.val() != 0, implied_fixings) {
+            if !self.fix_col(t, v.col(), v.val() != 0, implied_fixings) {
                 return false;
             }
         }
         true
     }
 
-    pub fn is_col_in_clique(&self, col: HighsInt) -> bool {
-        let t = self.table();
+    pub fn is_col_in_clique(&self, t: &HighsCliqueTable, col: HighsInt) -> bool {
         t.col_deleted[col as usize] == 0 && (t.num_cliques_col(col, false) != 0 || t.num_cliques_col(col, true) != 0)
     }
 }

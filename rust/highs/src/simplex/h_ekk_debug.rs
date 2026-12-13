@@ -200,9 +200,8 @@ impl HEkk {
         HighsDebugStatus::kOk
     }
 
-    pub fn debug_nla_check_invert(&self, message: &str, alt_debug_level: HighsInt) -> HighsDebugStatus {
-        debug_assert!(self.status_.has_nla);
-        self.simplex_nla_.debug_check_invert(message, alt_debug_level)
+    pub fn debug_nla_check_invert(&self, lp: &HighsLp, message: &str, alt_debug_level: HighsInt) -> HighsDebugStatus {
+        self.nla_for(lp).debug_check_invert(self.options(), message, alt_debug_level)
     }
 
     pub fn debug_report_reinvert_on_numerical_trouble(
@@ -268,17 +267,6 @@ impl HEkk {
         }
     }
 
-    pub fn debug_nla_scaling_ok(&self, lp: &HighsLp) -> bool {
-        debug_assert!(self.status_.has_nla);
-        let ok = if lp.scale_.has_scaling {
-            std::ptr::eq(self.simplex_nla_.scale_, &lp.scale_)
-        } else {
-            self.simplex_nla_.scale_.is_null()
-        };
-        debug_assert!(ok);
-        ok
-    }
-
     pub fn debug_no_shifts_or_perturbations(&self) -> bool {
         let info = &self.info_;
         match self.model_status_ {
@@ -317,7 +305,7 @@ impl HEkk {
             }
         }
         if self.status_.has_invert {
-            let call_status = self.debug_nla_check_invert("HEkk::debugRetainedDataOk", -1);
+            let call_status = self.debug_nla_check_invert(lp, "HEkk::debugRetainedDataOk", -1);
             let invert_ok = debug_debug_to_highs_status(call_status) != HighsStatus::kError;
             if !invert_ok {
                 crate::io::highs_io::highs_log_dev(

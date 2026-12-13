@@ -454,7 +454,7 @@ fn iis_callback() {
     h.set_option_value("log_to_console", false);
     h.set_option_value("iis_strategy", kIisStrategyFromLp + kIisStrategyIrreducible);
     assert_eq!(
-        h.set_callback(Box::new(|_, _, _, _, _| {}), std::ptr::null_mut()),
+        h.set_callback(|_, _, _, _| {}),
         kOk
     );
     assert_eq!(h.start_callback(kCallbackLogging), kOk);

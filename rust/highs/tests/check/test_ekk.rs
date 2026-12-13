@@ -3,7 +3,6 @@ use crate::special_lps::SpecialLps;
 use highs::highs_api::highs::Highs;
 use highs::io::highs_io::*;
 use highs::lp_data::h_const::*;
-use highs::lp_data::highs_callback::{HighsCallbackInput, HighsCallbackOutput};
 use highs::lp_data::highs_lp::HighsLp;
 use highs::lp_data::highs_status::HighsStatus;
 use highs::simplex::simplex_const::*;
@@ -122,17 +121,11 @@ fn ekk_excessive_primal_value() {
     assert!(highs.set_option_value("presolve", "off") == HighsStatus::kOk);
     let log_in = log.clone();
     assert!(
-        highs.set_callback(Box::new(
-            move |callback_type: i32,
-                  message: &str,
-                  _: &HighsCallbackOutput,
-                  _: &mut HighsCallbackInput,
-                  _: *mut std::ffi::c_void| {
-                if callback_type == kCallbackLogging {
-                    log_in.lock().unwrap().push_str(message);
-                }
+        highs.set_callback(move |callback_type, message, _, _| {
+            if callback_type == kCallbackLogging {
+                log_in.lock().unwrap().push_str(message);
             }
-        ), std::ptr::null_mut()) == HighsStatus::kOk
+        }) == HighsStatus::kOk
     );
     assert!(highs.start_callback(kCallbackLogging) == HighsStatus::kOk);
 

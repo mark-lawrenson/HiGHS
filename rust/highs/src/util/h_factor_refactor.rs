@@ -1,8 +1,7 @@
 //! Port of `highs/util/HFactorRefactor.cpp`.
 use crate::lp_data::h_const::*;
 use crate::lp_data::h_struct::RefactorInfo;
-use crate::lp_data::highs_analysis::HighsTimerClock;
-use crate::util::h_factor::HFactor;
+use crate::util::h_factor::{FactorMatrix, HFactor};
 use crate::util::h_factor_const::kReportLuBoth;
 use crate::util::h_vector::HVector;
 use crate::util::highs_int::HighsInt;
@@ -20,7 +19,7 @@ impl RefactorInfo {
 
 impl HFactor {
     /// Rebuild using refactor information
-    pub(crate) fn rebuild(&mut self, _factor_timer_clock_pointer: Option<&HighsTimerClock>) -> HighsInt {
+    pub(crate) fn rebuild(&mut self, matrix: FactorMatrix<'_>, basic_index: &mut [HighsInt]) -> HighsInt {
         let report_lu = false;
         // Check that the refactorization information should be used
         debug_assert!(self.refactor_info_.use_);
@@ -54,10 +53,10 @@ impl HFactor {
                 } else if pivot_type == kPivotUnit {
                     // 1.2 (Structural) unit column
                     debug_assert!(i_var < self.num_col);
-                    let start = self.a_start_at(i_var);
-                    let count = self.a_start_at(i_var + 1) - start;
-                    debug_assert!(self.a_index_at(start) == i_row);
-                    debug_assert!(count == 1 && self.a_value_at(start) == 1.0);
+                    let start = matrix.start[i_var as usize];
+                    let count = matrix.start[i_var as usize + 1] - start;
+                    debug_assert!(matrix.index[start as usize] == i_row);
+                    debug_assert!(count == 1 && matrix.value[start as usize] == 1.0);
                     let _ = count;
                     self.basis_matrix_num_el += 1;
                 }
@@ -69,12 +68,12 @@ impl HFactor {
             } else if pivot_type == kPivotRowSingleton || pivot_type == kPivotColSingleton {
                 // Row or column singleton
                 debug_assert!(i_var < self.num_col);
-                let start = self.a_start_at(i_var);
-                let end = self.a_start_at(i_var + 1);
+                let start = matrix.start[i_var as usize];
+                let end = matrix.start[i_var as usize + 1];
                 // Find where the pivot is
                 let mut pivot_k: HighsInt = -1;
                 for k in start..end {
-                    if self.a_index_at(k) == i_row {
+                    if matrix.index[k as usize] == i_row {
                         pivot_k = k;
                         break;
                     }
@@ -82,7 +81,7 @@ impl HFactor {
                 debug_assert!(pivot_k >= 0);
                 // Check that the pivot isn't too small. Shouldn't happen
                 // since this is refactorization
-                let abs_pivot = self.a_value_at(pivot_k).abs();
+                let abs_pivot = matrix.value[pivot_k as usize].abs();
                 debug_assert!(abs_pivot >= self.pivot_tolerance);
                 if abs_pivot < self.pivot_tolerance {
                     rank_deficiency = self.nwork + 1;
@@ -90,38 +89,38 @@ impl HFactor {
                 }
                 if pivot_type == kPivotRowSingleton {
                     // 2.2 Deal with row singleton
-                    let pivot_multiplier = 1.0 / self.a_value_at(pivot_k);
+                    let pivot_multiplier = 1.0 / matrix.value[pivot_k as usize];
                     for section in 0..2 {
                         let p0 = if section == 0 { start } else { pivot_k + 1 };
                         let p1 = if section == 0 { pivot_k } else { end };
                         for k in p0..p1 {
-                            let local_i_row = self.a_index_at(k);
+                            let local_i_row = matrix.index[k as usize];
                             if has_pivot[local_i_row as usize] == 0 {
                                 self.l_index.push(local_i_row);
-                                self.l_value.push(self.a_value_at(k) * pivot_multiplier);
+                                self.l_value.push(matrix.value[k as usize] * pivot_multiplier);
                             } else {
                                 self.u_index.push(local_i_row);
-                                self.u_value.push(self.a_value_at(k));
+                                self.u_value.push(matrix.value[k as usize]);
                             }
                         }
                     }
                     self.l_start.push(self.l_index.len() as HighsInt);
                     self.u_pivot_index.push(i_row);
-                    self.u_pivot_value.push(self.a_value_at(pivot_k));
+                    self.u_pivot_value.push(matrix.value[pivot_k as usize]);
                     self.u_start.push(self.u_index.len() as HighsInt);
                 } else {
                     // 2.3 Deal with column singleton
                     for k in start..pivot_k {
-                        self.u_index.push(self.a_index_at(k));
-                        self.u_value.push(self.a_value_at(k));
+                        self.u_index.push(matrix.index[k as usize]);
+                        self.u_value.push(matrix.value[k as usize]);
                     }
                     for k in pivot_k + 1..end {
-                        self.u_index.push(self.a_index_at(k));
-                        self.u_value.push(self.a_value_at(k));
+                        self.u_index.push(matrix.index[k as usize]);
+                        self.u_value.push(matrix.value[k as usize]);
                     }
                     self.l_start.push(self.l_index.len() as HighsInt);
                     self.u_pivot_index.push(i_row);
-                    self.u_pivot_value.push(self.a_value_at(pivot_k));
+                    self.u_pivot_value.push(matrix.value[pivot_k as usize]);
                     self.u_start.push(self.u_index.len() as HighsInt);
                 }
             } else {
@@ -129,7 +128,7 @@ impl HFactor {
                 stage = i_k;
                 break;
             }
-            self.set_basic_index_at(i_row, i_var);
+            basic_index[i_row as usize] = i_var;
             has_pivot[i_row as usize] = 1;
         }
         if report_lu {
@@ -182,17 +181,17 @@ impl HFactor {
                 // entries in rows without pivots, and the remaining entries
                 // start forming the U column
                 column.clear();
-                let mut start = self.a_start_at(i_var);
-                let mut end = self.a_start_at(i_var + 1);
+                let mut start = matrix.start[i_var as usize];
+                let mut end = matrix.start[i_var as usize + 1];
                 for i_el in start..end {
-                    let local_i_row = self.a_index_at(i_el);
+                    let local_i_row = matrix.index[i_el as usize];
                     if not_in_bump[local_i_row as usize] != 0 {
                         self.u_index.push(local_i_row);
-                        self.u_value.push(self.a_value_at(i_el));
+                        self.u_value.push(matrix.value[i_el as usize]);
                     } else {
                         column.index[column.count as usize] = local_i_row;
                         column.count += 1;
-                        column.array[local_i_row as usize] = self.a_value_at(i_el);
+                        column.array[local_i_row as usize] = matrix.value[i_el as usize];
                     }
                 }
                 // Perform FtranL, but don't time it!
@@ -243,7 +242,7 @@ impl HFactor {
                 self.u_pivot_index.push(i_row);
                 self.u_pivot_value.push(column.array[i_row as usize]);
                 self.u_start.push(self.u_index.len() as HighsInt);
-                self.set_basic_index_at(i_row, i_var);
+                basic_index[i_row as usize] = i_var;
                 has_pivot[i_row as usize] = 1;
                 if report_lu {
                     println!("\nAfter Markowitz {}", i_k - stage);
@@ -255,7 +254,7 @@ impl HFactor {
             println!("\nRefactored INVERT");
             self.report_lu(kReportLuBoth, false);
         }
-        self.build_finish();
+        self.build_finish(basic_index);
         0
     }
 }

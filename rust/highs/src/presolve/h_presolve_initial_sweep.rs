@@ -2,12 +2,12 @@
 use super::h_presolve::Result;
 use super::h_presolve_utils::{compute_singleton_row_bounds, SingletonRowResult::*};
 use super::highs_postsolve_stack::HighsPostsolveStack;
-use crate::lp_data::{h_const::*, highs_lp::HighsLp, highs_options::HighsOptions};
+use crate::lp_data::{h_const::*, highs_lp::HighsLp};
 use crate::util::{highs_c_double::HighsCDouble, highs_int::HighsInt};
 
 pub struct HPresolveInitialSweep<'a> {
     pub lp_: &'a mut HighsLp,
-    pub options_: &'a HighsOptions,
+    pub dual_feastol_: f64,
     pub allow_rule_: &'a [bool],
     pub primal_feastol_: f64,
     pub num_deleted_rows_: HighsInt,
@@ -41,7 +41,7 @@ impl HPresolveInitialSweep<'_> {
             }
             if allow(kPresolveRuleEmptyCol) && start == end {
                 if (cost > 0.0 && lower == -kHighsInf) || (cost < 0.0 && upper == kHighsInf) {
-                    if cost.abs() > self.options_.dual_feasibility_tolerance {
+                    if cost.abs() > self.dual_feastol_ {
                         return Result::kDualInfeasible;
                     }
                     cost = 0.0;

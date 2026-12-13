@@ -28,8 +28,7 @@ impl HPresolve {
     fn round_integer_row(&mut self, r: usize, positions: &[usize]) -> Result {
         let lp = self.model();
         let (lower, upper) = (lp.row_lower_[r], lp.row_upper_[r]);
-        // SAFETY: options are held by the solver until presolve returns.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         let tol = self.primal_feastol;
         let mut vals = positions.iter().map(|&p| self.a_value[p]).collect::<Vec<_>>();
         let scale = HighsIntegers::integral_scale(
@@ -259,8 +258,7 @@ impl HPresolve {
         let mut cover = Vec::new();
         let mut coefs = Vec::new();
         let tol = self.primal_feastol;
-        // SAFETY: the caller retains immutable options throughout presolve.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         for r in 0..self.rowsize.len() {
             let lp = self.model();
             let (lower, upper_side) = (lp.row_lower_[r], lp.row_upper_[r]);

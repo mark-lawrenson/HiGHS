@@ -40,8 +40,7 @@ impl HPresolve {
         checked!(self.remove_doubleton_equations(stack));
         let equations: Vec<_> = self.equations.iter().map(|&(_, r)| r).collect();
         let min_value = self.primal_feastol.sqrt();
-        // SAFETY: the caller keeps options alive throughout presolve.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         let mut targets = Vec::new();
         let mut scales = BTreeMap::<Scale, HighsInt>::new();
         for eq in equations {

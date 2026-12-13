@@ -40,20 +40,19 @@ impl HPresolve {
             matrix.start_[rows.len()] = matrix.value_.len() as HighsInt;
         }
 
-        let mut columns = (0..matrix.num_col_).collect();
+        let mut columns: Vec<_> = (0..matrix.num_col_).collect();
         let mut factor = HFactor::default();
         factor.setup(
             &matrix,
-            &mut columns,
+            matrix.num_col_,
             kDefaultPivotThreshold,
             kDefaultPivotTolerance,
             kHighsDebugLevelMin,
             None,
         );
-        // SAFETY: set_input retains the caller's options throughout presolve.
-        let time_limit = unsafe { (*self.options).time_limit };
+        let time_limit = self.options.time_limit;
         factor.set_time_limit((0.01 * time_limit).clamp(1., 100.));
-        let deficiency = factor.build(None);
+        let deficiency = factor.build(&matrix, &mut columns, None);
         if deficiency != kBuildKernelReturnTimeout {
             for &col in &factor.var_with_no_pivot[..deficiency as usize] {
                 if col >= 0 {

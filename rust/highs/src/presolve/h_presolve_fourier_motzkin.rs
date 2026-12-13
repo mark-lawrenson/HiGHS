@@ -317,8 +317,7 @@ impl HPresolve {
     }
 
     pub(super) fn fourier_motzkin(&mut self, stack: &mut HighsPostsolveStack) -> Result {
-        // SAFETY: options remain live throughout presolve.
-        let options = unsafe { &*self.options };
+        let options = self.options;
         let reform = options.presolve_fm_obj_reformulation;
         let on = self.start_rule(kPresolveRuleFourierMotzkin);
         let mut obj = Vec::new();

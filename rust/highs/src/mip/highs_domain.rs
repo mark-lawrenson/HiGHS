@@ -4,18 +4,16 @@
 //! [`Reason`], `HighsDomain::ConflictSet` is [`ConflictSet`],
 //! `HighsDomain::CutpoolPropagation` is [`CutpoolPropagation`], and so on.
 //!
-//! Back-pointers: a `HighsDomain` points at its `HighsMipSolver`, and its
-//! propagation objects point back at the domain and at their pools, as in the
-//! C++. A domain must not move once a pool is added to it: the pools hold
-//! pointers to its propagation objects. Domains therefore live in a `Box`
+//! A domain owns its cut and conflict subscriptions. Objective propagation
+//! and dual-fix probing still point back at the domain, so it lives in a `Box`
 //! (`mipdata_.domains`, `HighsSearch::localdom`). The C++ copy constructor is
 //! [`HighsDomain::clone_boxed`], which fixes the back-pointers of the copy in
 //! its final place, and `operator=` is [`HighsDomain::assign_from`].
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsInvMacheps, kHighsTiny};
 use crate::lp_data::highs_lp::HighsLp;
-use crate::mip::highs_conflict_pool::HighsConflictPool;
-use crate::mip::highs_cut_pool::HighsCutPool;
+use crate::mip::highs_conflict_pool::{ConflictEvent, ConflictRows, HighsConflictPool};
+use crate::mip::highs_cut_pool::{CutEvent, CutRows, HighsCutPool};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::highs_mip_solver_data::HighsMipSolverData;
@@ -26,6 +24,53 @@ use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_rb_tree::{RbTree, RbTreeLinks};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+// A pool delivers events in registration order. Only a domain owns its inbox;
+// neither dropping it nor copying it requires access to the pool itself.
+type Inbox<T> = Mutex<Vec<T>>;
+
+pub(super) struct Registrations<T>(Mutex<Vec<Weak<Inbox<T>>>>);
+
+impl<T: Clone> Registrations<T> {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Vec::new())))
+    }
+
+    fn subscribe(self: &Arc<Self>, register: bool) -> Subscription<T> {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        if register {
+            self.0.lock().unwrap().push(Arc::downgrade(&inbox));
+        }
+        Subscription { registrations: self.clone(), inbox, register }
+    }
+
+    pub(super) fn notify(&self, event: T) {
+        for inbox in self.0.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            inbox.lock().unwrap().push(event.clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+struct Subscription<T> {
+    registrations: Arc<Registrations<T>>,
+    inbox: Arc<Inbox<T>>,
+    register: bool,
+}
+
+impl<T> Drop for Subscription<T> {
+    fn drop(&mut self) {
+        if self.register {
+            let own = Arc::downgrade(&self.inbox);
+            self.registrations.0.lock().unwrap().retain(|entry| !entry.ptr_eq(&own));
+        }
+    }
+}
 
 /// `HighsDomain::Reason`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,11 +169,13 @@ pub struct ConflictSet {
 
 /// `HighsDomain::CutpoolPropagation`.
 pub struct CutpoolPropagation {
-    pub cutpoolindex: HighsInt,
-    // SAFETY: the domain owns this object (boxed); the cut pool outlives every
-    // domain that propagates it (both are owned by `HighsMipSolverData`).
-    pub domain: *mut HighsDomain,
-    pub cutpool: *mut HighsCutPool,
+    rows: Arc<RwLock<CutRows>>,
+    events: Subscription<CutEvent>,
+    activity: Mutex<CutActivity>,
+}
+
+#[derive(Clone, Default)]
+struct CutActivity {
     pub activitycuts_: Vec<HighsCDouble>,
     pub activitycutsinf_: Vec<HighsInt>,
     pub propagatecutflags_: Vec<u8>,
@@ -152,10 +199,13 @@ impl Default for WatchedLiteral {
 
 /// `HighsDomain::ConflictPoolPropagation`.
 pub struct ConflictPoolPropagation {
-    pub conflictpoolindex: HighsInt,
-    // SAFETY: as for `CutpoolPropagation`.
-    pub domain: *mut HighsDomain,
-    pub conflictpool_: *mut HighsConflictPool,
+    rows: Arc<RwLock<ConflictRows>>,
+    events: Subscription<ConflictEvent>,
+    watches: Mutex<ConflictWatches>,
+}
+
+#[derive(Clone)]
+struct ConflictWatches {
     pub col_lower_watched_: Vec<HighsInt>,
     pub col_upper_watched_: Vec<HighsInt>,
     pub conflict_flag_: Vec<u8>,
@@ -1243,10 +1293,8 @@ pub struct HighsDomain {
     // domain of the solve.
     pub mipsolver: *mut HighsMipSolver,
 
-    /// `std::deque<CutpoolPropagation>`: boxed so that the pools' pointers to
-    /// the elements stay valid.
-    pub cutpoolpropagation: Vec<Box<CutpoolPropagation>>,
-    pub conflict_pool_propagation: Vec<Box<ConflictPoolPropagation>>,
+    pub cutpoolpropagation: Vec<CutpoolPropagation>,
+    pub conflict_pool_propagation: Vec<ConflictPoolPropagation>,
     pub dual_fix_probing_propagation: DualFixProbingPropagation,
 
     pub infeasible_: bool,
@@ -1632,17 +1680,46 @@ impl HighsDomain {
     }
 
     pub fn add_cutpool(&mut self, cutpool: &mut HighsCutPool) {
-        let cutpoolindex = self.cutpoolpropagation.len() as HighsInt;
-        let p: *mut HighsDomain = self;
-        let prop = CutpoolPropagation::new(cutpoolindex, p, cutpool);
-        self.cutpoolpropagation.push(prop);
+        self.cutpoolpropagation.push(CutpoolPropagation {
+            rows: cutpool.rows.clone(),
+            events: cutpool.propagation_domains.subscribe(true),
+            activity: Mutex::default(),
+        });
     }
 
-    pub fn add_conflict_pool(&mut self, conflictPool: &mut HighsConflictPool) {
-        let conflict_pool_index = self.conflict_pool_propagation.len() as HighsInt;
-        let p: *mut HighsDomain = self;
-        let prop = ConflictPoolPropagation::new(conflict_pool_index, p, conflictPool);
-        self.conflict_pool_propagation.push(prop);
+    pub fn add_conflict_pool(&mut self, pool: &mut HighsConflictPool) {
+        self.conflict_pool_propagation.push(ConflictPoolPropagation::new(self.col_lower_.len(), pool));
+    }
+
+    // Use the bounds and stack positions at notification time,
+    // before either can change. An index can be deleted and reused in one batch.
+    fn flush_pool_events(&self) {
+        for prop in &self.cutpoolpropagation {
+            let mut events = prop.events.inbox.lock().unwrap();
+            if !events.is_empty() {
+                let mut activity = prop.activity.lock().unwrap();
+                for event in events.drain(..) {
+                    match event {
+                        CutEvent::Added { cut, propagate, indices, values, rhs } => {
+                            activity.cut_added(self, cut, propagate, &indices, &values, rhs);
+                        }
+                        CutEvent::Deleted { cut, propagation_only } => activity.cut_deleted(self, cut, propagation_only),
+                    }
+                }
+            }
+        }
+        for prop in &self.conflict_pool_propagation {
+            let mut events = prop.events.inbox.lock().unwrap();
+            if !events.is_empty() {
+                let mut watches = prop.watches.lock().unwrap();
+                for event in events.drain(..) {
+                    match event {
+                        ConflictEvent::Added(index, entries) => watches.conflict_added(self, index, &entries),
+                        ConflictEvent::Deleted(index) => watches.conflict_deleted(index),
+                    }
+                }
+            }
+        }
     }
 
     /// `clearChangedCols()`.
@@ -1709,10 +1786,13 @@ impl HighsDomain {
             t => {
                 let ncut = self.cutpoolpropagation.len() as HighsInt;
                 debug_assert!(t >= 0 && t < ncut + self.conflict_pool_propagation.len() as HighsInt);
+                self.flush_pool_events();
                 if t < ncut {
-                    self.cutpoolpropagation[t as usize].mark_propagate_cut(reason.index);
+                    let prop = &mut self.cutpoolpropagation[t as usize];
+                    let rhs = prop.rows.read().unwrap().rhs[reason.index as usize];
+                    prop.activity.get_mut().unwrap().mark_propagate_cut(reason.index, rhs);
                 } else {
-                    self.conflict_pool_propagation[(t - ncut) as usize].mark_propagate_conflict(reason.index);
+                    self.conflict_pool_propagation[(t - ncut) as usize].watches.get_mut().unwrap().mark_propagate_conflict(reason.index);
                 }
             }
         }
@@ -1758,6 +1838,7 @@ impl HighsDomain {
 
     /// `markInfeasible(Reason reason = Reason::unspecified())`.
     pub fn mark_infeasible(&mut self, reason: Reason) {
+        self.flush_pool_events();
         self.infeasible_ = true;
         self.infeasible_pos = self.domchgstack_.len() as HighsInt;
         self.infeasible_reason = reason;
@@ -1768,6 +1849,7 @@ impl HighsDomain {
     }
 
     pub fn change_bound(&mut self, mut boundchg: HighsDomainChange, reason: Reason) {
+        self.flush_pool_events();
         debug_assert!(boundchg.column >= 0);
         debug_assert!((boundchg.column as usize) < self.col_upper_.len());
         let c = boundchg.column as usize;
@@ -1896,6 +1978,7 @@ impl HighsDomain {
     }
 
     pub fn backtrack_to_global(&mut self) {
+        self.flush_pool_events();
         let mut k = self.domchgstack_.len() as HighsInt - 1;
         let old_infeasible = self.infeasible_;
         let old_reason = self.infeasible_reason;
@@ -1952,6 +2035,7 @@ impl HighsDomain {
     }
 
     pub fn backtrack(&mut self) -> HighsDomainChange {
+        self.flush_pool_events();
         let mut k = self.domchgstack_.len() as HighsInt - 1;
         let old_infeasible = self.infeasible_;
         let old_reason = self.infeasible_reason;
@@ -2142,6 +2226,7 @@ impl HighsDomain {
 
     /// `setDomainChangeStack(domchgstack)`.
     pub fn set_domain_change_stack(&mut self, domchgstack: &[HighsDomainChange]) {
+        self.flush_pool_events();
         self.infeasible_ = false;
         self.md().debug_solution.reset_domain(self);
 
@@ -2164,6 +2249,7 @@ impl HighsDomain {
 
     /// `setDomainChangeStack(domchgstack, branchingPositions)`.
     pub fn set_domain_change_stack_with_branching(&mut self, domchgstack: &[HighsDomainChange], branchingPositions: &[HighsInt]) {
+        self.flush_pool_events();
         self.infeasible_ = false;
         self.md().debug_solution.reset_domain(self);
         let no_symmetry = !self.md().detect_symmetries;
@@ -2463,8 +2549,14 @@ impl HighsDomain {
     }
 
     pub fn get_min_cut_activity(&self, cutpool: &HighsCutPool, cut: HighsInt) -> f64 {
-        for cutpoolprop in &self.cutpoolpropagation {
-            if std::ptr::eq(cutpoolprop.cutpool as *const HighsCutPool, cutpool) {
+        self.min_cut_activity(&cutpool.rows, cut)
+    }
+
+    fn min_cut_activity(&self, rows: &Arc<RwLock<CutRows>>, cut: HighsInt) -> f64 {
+        self.flush_pool_events();
+        for prop in &self.cutpoolpropagation {
+            if Arc::ptr_eq(&prop.rows, rows) {
+                let cutpoolprop = prop.activity.lock().unwrap();
                 let c = cut as usize;
                 return if c < cutpoolprop.propagatecutflags_.len()
                     && (cutpoolprop.propagatecutflags_[c] & 2) == 0
@@ -2642,6 +2734,7 @@ impl HighsDomain {
     }
 
     pub fn do_change_bound(&mut self, boundchg: &HighsDomainChange) -> f64 {
+        self.flush_pool_events();
         let c = boundchg.column as usize;
         let oldbound;
         if boundchg.boundtype == HighsBoundType::kLower {
@@ -2806,37 +2899,17 @@ impl HighsDomain {
             // If cutpoolpropagation[i] returns infeasible, we still need to update
             // the domain threshold values using cutpoolpropagation[j], j > i, and
             // reverse the activity changes made by cutpoolpropagation[j] j < i.
-            let mut infeascutpool: HighsInt = -1;
-            let ncutpoolprop = d.cutpoolpropagation.len() as HighsInt;
-            for k in 0..ncutpoolprop {
-                let p: *mut CutpoolPropagation = &mut *d.cutpoolpropagation[k as usize];
-                let infeasdomain = d.infeasible_;
-                // SAFETY: the box is owned by the domain and stays in place.
-                let p = unsafe { &mut *p };
-                if !infeasdomain {
-                    if lower {
-                        p.update_activity_lb_change(col, oldbound, newbound, true, true, infeasdomain);
-                    } else {
-                        p.update_activity_ub_change(col, oldbound, newbound, true, true, infeasdomain);
-                    }
-                    if d.infeasible_ {
-                        infeascutpool = k;
-                    }
-                } else if lower {
-                    p.update_activity_lb_change(col, oldbound, newbound, true, false, infeasdomain);
-                } else {
-                    p.update_activity_ub_change(col, oldbound, newbound, true, false, infeasdomain);
+            let mut infeascutpool = 0;
+            for k in 0..d.cutpoolpropagation.len() {
+                let row = d.cutpoolpropagation[k].update_activity(d, col, oldbound, newbound, lower, false);
+                if let Some(row) = row {
+                    d.md().debug_solution.node_pruned(d, kHighsInf);
+                    d.mark_infeasible(Reason::cut(k as HighsInt, row));
+                    infeascutpool = k;
                 }
             }
             for k in 0..infeascutpool {
-                let p: *mut CutpoolPropagation = &mut *d.cutpoolpropagation[k as usize];
-                let infeasdomain = d.infeasible_;
-                let p = unsafe { &mut *p };
-                if lower {
-                    p.update_activity_lb_change(col, oldbound, newbound, false, true, infeasdomain);
-                } else {
-                    p.update_activity_ub_change(col, oldbound, newbound, false, true, infeasdomain);
-                }
+                d.cutpoolpropagation[k].update_activity(d, col, oldbound, newbound, lower, true);
             }
         }
 
@@ -2860,9 +2933,9 @@ impl HighsDomain {
                 }
             }
         } else {
-            for k in 0..d.conflict_pool_propagation.len() {
-                let p: *mut ConflictPoolPropagation = &mut *d.conflict_pool_propagation[k];
-                let p = unsafe { &mut *p };
+            debug_assert!(!d.infeasible_);
+            for prop in &mut d.conflict_pool_propagation {
+                let p = prop.watches.get_mut().unwrap();
                 if lower {
                     p.update_activity_lb_change(col, oldbound, newbound);
                 } else {
@@ -2889,6 +2962,7 @@ impl HighsDomain {
     }
 
     fn have_propagation_rows(&self) -> bool {
+        self.flush_pool_events();
         if !self.propagateinds_.is_empty() {
             return true;
         }
@@ -2896,12 +2970,12 @@ impl HighsDomain {
             return true;
         }
         for cutpoolprop in &self.cutpoolpropagation {
-            if !cutpoolprop.propagatecutinds_.is_empty() {
+            if !cutpoolprop.activity.lock().unwrap().propagatecutinds_.is_empty() {
                 return true;
             }
         }
         for conflictprop in &self.conflict_pool_propagation {
-            if !conflictprop.propagate_conflict_inds_.is_empty() {
+            if !conflictprop.watches.lock().unwrap().propagate_conflict_inds_.is_empty() {
                 return true;
             }
         }
@@ -2936,13 +3010,15 @@ impl HighsDomain {
 
             let num_conflict_pools = d.conflict_pool_propagation.len();
             for conflict_pool in 0..num_conflict_pools {
-                let cp: *mut ConflictPoolPropagation = &mut *d.conflict_pool_propagation[conflict_pool];
-                // SAFETY: the box is owned by the domain and stays in place.
-                let conflictprop = unsafe { &mut *cp };
-                while !conflictprop.propagate_conflict_inds_.is_empty() {
-                    std::mem::swap(&mut propagateinds, &mut conflictprop.propagate_conflict_inds_);
+                loop {
+                    d.flush_pool_events();
+                    let watches = d.conflict_pool_propagation[conflict_pool].watches.get_mut().unwrap();
+                    if watches.propagate_conflict_inds_.is_empty() {
+                        break;
+                    }
+                    std::mem::swap(&mut propagateinds, &mut watches.propagate_conflict_inds_);
                     for &conflict in &propagateinds {
-                        conflictprop.propagate_conflict(conflict);
+                        d.propagate_conflict(conflict_pool, conflict);
                     }
                     propagateinds.clear();
                 }
@@ -3012,9 +3088,9 @@ impl HighsDomain {
 
             let numpools = d.cutpoolpropagation.len();
             for cutpool in 0..numpools {
-                let pp: *mut CutpoolPropagation = &mut *d.cutpoolpropagation[cutpool];
-                // SAFETY: the box is owned by the domain and stays in place.
-                let cutpoolprop = unsafe { &mut *pp };
+                d.flush_pool_events();
+                let prop = &d.cutpoolpropagation[cutpool];
+                let mut cutpoolprop = prop.activity.lock().unwrap();
                 if cutpoolprop.propagatecutinds_.is_empty() {
                     continue;
                 }
@@ -3025,32 +3101,35 @@ impl HighsDomain {
                 }
 
                 if !d.infeasible_ {
-                    let pool = cutpoolprop.cp();
+                    let pool = prop.rows.read().unwrap();
                     for &i in &propagateinds {
                         let iu = i as usize;
                         // first check if cut is marked as deleted
                         if cutpoolprop.propagatecutflags_[iu] & 2 != 0 {
                             continue;
                         }
-                        let (rindex, rvalue) = pool.get_cut(i);
+                        let (rindex, rvalue) = pool.matrix.cut_slice(i);
                         cutpoolprop.activitycuts_[iu].renormalize();
                         let act = cutpoolprop.activitycuts_[iu];
                         d.propagate_row_upper(
                             rindex,
                             rvalue,
-                            pool.get_rhs()[iu],
+                            pool.rhs[iu],
                             &act,
                             cutpoolprop.activitycutsinf_[iu],
                             Reason::cut(cutpool as HighsInt, i),
                             &mut changedbounds,
                         );
-                        cutpoolprop.recompute_capacity_threshold(i);
+                        cutpoolprop.recompute_capacity_threshold(d, i, rindex, rvalue);
                     }
 
+                    drop(pool);
+                    drop(cutpoolprop);
                     let mut last_cut = -1;
                     for (change, reason) in changedbounds.drain(..) {
                         if reason.index != last_cut {
-                            pool.reset_age(reason.index, d.md().parallel_lock_active());
+                            let pool = d.cutpoolpropagation[cutpool].rows.read().unwrap();
+                            pool.resets.lock().unwrap().push((reason.index, d.mipdata().parallel_lock_active()));
                             last_cut = reason.index;
                         }
                         d.change_bound(change, reason);
@@ -3077,14 +3156,28 @@ impl HighsDomain {
         true
     }
 
-    /// The part both copies share: the propagation objects of `other`, copied
-    /// and pointed at `p` (this domain).
+    /// Consume pending events on the source: a global domain keeps activity
+    /// for unlinked cuts even when its copy is local. While workers run, their
+    /// copies of global pool state must not subscribe to new events.
     fn copy_propagations_from(&mut self, other: &HighsDomain, p: *mut HighsDomain) {
+        other.flush_pool_events();
         for cp in &other.cutpoolpropagation {
-            self.cutpoolpropagation.push(CutpoolPropagation::clone_for(cp, p));
+            let md = self.mipdata();
+            let register = !md.parallel_lock_active() || !Arc::ptr_eq(&cp.rows, &md.get_cut_pool().rows);
+            self.cutpoolpropagation.push(CutpoolPropagation {
+                rows: cp.rows.clone(),
+                events: cp.events.registrations.subscribe(register),
+                activity: Mutex::new(cp.activity.lock().unwrap().clone()),
+            });
         }
         for cp in &other.conflict_pool_propagation {
-            self.conflict_pool_propagation.push(ConflictPoolPropagation::clone_for(cp, p));
+            let md = self.mipdata();
+            let register = !md.parallel_lock_active() || !Arc::ptr_eq(&cp.rows, &md.get_conflict_pool().rows);
+            self.conflict_pool_propagation.push(ConflictPoolPropagation {
+                rows: cp.rows.clone(),
+                events: cp.events.registrations.subscribe(register),
+                watches: Mutex::new(cp.watches.lock().unwrap().clone()),
+            });
         }
         if !self.obj_prop_.domain.is_null() {
             self.obj_prop_.domain = p;
@@ -3095,71 +3188,29 @@ impl HighsDomain {
 }
 
 impl CutpoolPropagation {
-    /// `CutpoolPropagation(cutpoolindex, domain, cutpool)`: boxed and
-    /// registered with the cut pool.
-    pub fn new(cutpoolindex: HighsInt, domain: *mut HighsDomain, cutpool: &mut HighsCutPool) -> Box<Self> {
-        let mut p = Box::new(CutpoolPropagation {
-            cutpoolindex,
-            domain,
-            cutpool,
-            activitycuts_: Vec::new(),
-            activitycutsinf_: Vec::new(),
-            propagatecutflags_: Vec::new(),
-            propagatecutinds_: Vec::new(),
-            capacity_threshold_: Vec::new(),
-        });
-        let ptr: *mut CutpoolPropagation = &mut *p;
-        cutpool.add_propagation_domain(ptr);
-        p
+    fn update_activity(&self, dom: &HighsDomain, col: HighsInt, oldbound: f64, newbound: f64, lower: bool, undo: bool) -> Option<HighsInt> {
+        let rows = self.rows.read().unwrap();
+        self.activity.lock().unwrap().update_activity(dom, &rows, col, oldbound, newbound, lower, undo)
     }
-    /// The copy constructor: boxed, pointing at `domain`, registered unless the
-    /// parallel lock is active and the pool is the global one.
-    pub fn clone_for(other: &CutpoolPropagation, domain: *mut HighsDomain) -> Box<Self> {
-        let mut p = Box::new(CutpoolPropagation {
-            cutpoolindex: other.cutpoolindex,
-            domain,
-            cutpool: other.cutpool,
-            activitycuts_: other.activitycuts_.clone(),
-            activitycutsinf_: other.activitycutsinf_.clone(),
-            propagatecutflags_: other.propagatecutflags_.clone(),
-            propagatecutinds_: other.propagatecutinds_.clone(),
-            capacity_threshold_: other.capacity_threshold_.clone(),
-        });
-        let mipdata = p.dom().md();
-        let global: *const HighsCutPool = mipdata.get_cut_pool();
-        if !mipdata.parallel_lock_active() || p.cutpool as *const HighsCutPool != global {
-            let ptr: *mut CutpoolPropagation = &mut *p;
-            p.cp().add_propagation_domain(ptr);
-        }
-        p
-    }
-    pub fn recompute_capacity_threshold(&mut self, cut: HighsInt) {
-        let m = self.cp().get_matrix();
-        let start = m.get_row_start(cut);
-        let end = m.get_row_end(cut);
-        let arindex = m.get_ar_index();
-        let arvalue = m.get_ar_value();
-        let dom = self.dom();
+}
+
+impl CutActivity {
+    fn recompute_capacity_threshold(&mut self, dom: &HighsDomain, cut: HighsInt, arindex: &[HighsInt], arvalue: &[f64]) {
         let c = cut as usize;
         self.capacity_threshold_[c] = -dom.feastol();
-        for i in start..end {
-            let col = arindex[i as usize];
+        for (&col, &val) in arindex.iter().zip(arvalue) {
             let cu = col as usize;
             if dom.col_upper_[cu] == dom.col_lower_[cu] {
                 continue;
             }
-            let threshold = arvalue[i as usize].abs() * bound_range(dom.col_upper_[cu], dom.col_lower_[cu], dom.feastol(), dom.variable_type(col));
+            let threshold = val.abs() * bound_range(dom.col_upper_[cu], dom.col_lower_[cu], dom.feastol(), dom.variable_type(col));
             self.capacity_threshold_[c] = dmax3(self.capacity_threshold_[c], threshold, dom.feastol());
         }
     }
-    pub fn cut_added(&mut self, cut: HighsInt, propagate: bool) {
-        let dom = self.dom();
-        if !propagate && !std::ptr::eq(self.domain as *const HighsDomain, dom.md().get_domain()) {
+    fn cut_added(&mut self, dom: &HighsDomain, cut: HighsInt, propagate: bool, indices: &[HighsInt], values: &[f64], rhs: f64) {
+        if !propagate && !std::ptr::eq(dom, dom.mipdata().get_domain()) {
             return;
         }
-        let m = self.cp().get_matrix();
-        let start = m.get_row_start(cut);
-        let end = m.get_row_end(cut);
 
         if self.activitycuts_.len() as HighsInt <= cut {
             let n = cut as usize + 1;
@@ -3172,18 +3223,17 @@ impl CutpoolPropagation {
         let c = cut as usize;
         self.propagatecutflags_[c] &= !2u8;
         let (mut ninf, mut act) = (0, HighsCDouble::default());
-        dom.compute_min_activity(start, end, m.get_ar_index(), m.get_ar_value(), &mut ninf, &mut act);
+        dom.compute_min_activity(0, indices.len() as HighsInt, indices, values, &mut ninf, &mut act);
         self.activitycutsinf_[c] = ninf;
         self.activitycuts_[c] = act;
 
         if propagate {
-            self.recompute_capacity_threshold(cut);
-            self.mark_propagate_cut(cut);
+            self.recompute_capacity_threshold(dom, cut, indices, values);
+            self.mark_propagate_cut(cut, rhs);
         }
     }
-    pub fn cut_deleted(&mut self, cut: HighsInt, deletedOnlyForPropagation: bool) {
-        let dom = self.dom();
-        if deletedOnlyForPropagation && std::ptr::eq(self.domain as *const HighsDomain, dom.md().get_domain()) {
+    fn cut_deleted(&mut self, dom: &HighsDomain, cut: HighsInt, propagation_only: bool) {
+        if propagation_only && std::ptr::eq(dom, dom.mipdata().get_domain()) {
             debug_assert!(dom.branch_pos_.is_empty());
             return;
         }
@@ -3191,52 +3241,21 @@ impl CutpoolPropagation {
             self.propagatecutflags_[cut as usize] |= 2;
         }
     }
-    pub fn mark_propagate_cut(&mut self, cut: HighsInt) {
+    fn mark_propagate_cut(&mut self, cut: HighsInt, rhs: f64) {
         let c = cut as usize;
         if self.propagatecutflags_[c] == 0
-            && (self.activitycutsinf_[c] == 1 || self.cp().get_rhs()[c] - self.activitycuts_[c] <= self.capacity_threshold_[c])
+            && (self.activitycutsinf_[c] == 1 || rhs - self.activitycuts_[c] <= self.capacity_threshold_[c])
         {
             self.propagatecutinds_.push(cut);
             self.propagatecutflags_[c] |= 1;
         }
     }
-    pub fn update_activity_lb_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64, threshold: bool, activity: bool, infeasdomain: bool) {
-        self.update_activity(col, oldbound, newbound, threshold, activity, infeasdomain, true)
-    }
-    pub fn update_activity_ub_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64, threshold: bool, activity: bool, infeasdomain: bool) {
-        self.update_activity(col, oldbound, newbound, threshold, activity, infeasdomain, false)
-    }
-
-    #[inline]
-    fn dom<'a>(&self) -> &'a HighsDomain {
-        // SAFETY: see the field; the domain is a separate object.
-        unsafe { &*self.domain }
-    }
-
-    #[inline]
-    fn cp<'a>(&self) -> &'a mut HighsCutPool {
-        // SAFETY: see the field; the pool is a separate object.
-        unsafe { &mut *self.cutpool }
-    }
-
-    /// The part of `updateActivity*Change` that marks the domain infeasible.
-    fn set_infeasible(&self, row: HighsInt) {
-        // SAFETY: see the field `domain`.
-        let d = unsafe { &mut *self.domain };
-        d.md().debug_solution.node_pruned(d, kHighsInf);
-        d.infeasible_ = true;
-        d.infeasible_pos = d.domchgstack_.len() as HighsInt;
-        d.infeasible_reason = Reason::cut(self.cutpoolindex, row);
-    }
 
     /// `updateActivityLbChange` (`lower`) and `updateActivityUbChange`. A lower
     /// bound moves the activity of the positive entries and the threshold of
     /// the negative ones; an upper bound the other way round.
-    fn update_activity(&mut self, col: HighsInt, mut oldbound: f64, mut newbound: f64, threshold: bool, activity: bool, infeasdomain: bool, lower: bool) {
-        if !infeasdomain {
-            debug_assert!(!self.dom().infeasible_);
-        }
-        let m = self.cp().get_matrix();
+    fn update_activity(&mut self, dom: &HighsDomain, pool: &CutRows, col: HighsInt, mut oldbound: f64, mut newbound: f64, lower: bool, undo: bool) -> Option<HighsInt> {
+        let m = &pool.matrix;
         let c = col as usize;
         // (head, next) of the entries whose threshold moves and of those whose
         // activity moves
@@ -3247,8 +3266,7 @@ impl CutpoolPropagation {
         };
         let inf = if lower { -kHighsInf } else { kHighsInf };
 
-        if threshold && (if lower { newbound < oldbound } else { newbound > oldbound }) {
-            let dom = self.dom();
+        if !undo && (if lower { newbound < oldbound } else { newbound > oldbound }) {
             let mut iter = thr_head;
             while iter != -1 {
                 let iu = iter as usize;
@@ -3263,11 +3281,12 @@ impl CutpoolPropagation {
             }
         }
 
-        if !activity {
-            return;
+        if dom.infeasible_ && !undo {
+            return None;
         }
 
-        if !infeasdomain {
+        let mut failed = None;
+        if !undo {
             let mut iter = act_head;
             while iter != -1 {
                 let iu = iter as usize;
@@ -3279,7 +3298,6 @@ impl CutpoolPropagation {
                 self.activitycuts_[r] += deltamin;
 
                 if deltamin <= 0.0 {
-                    let dom = self.dom();
                     if lower {
                         dom.update_threshold_lb_change(col, newbound, val, &mut self.capacity_threshold_[r]);
                     } else {
@@ -3289,18 +3307,17 @@ impl CutpoolPropagation {
                     continue;
                 }
 
-                if self.activitycutsinf_[r] == 0 && self.activitycuts_[r] - self.cp().get_rhs()[r] > self.dom().feastol() {
-                    self.set_infeasible(row);
+                if self.activitycutsinf_[r] == 0 && self.activitycuts_[r] - pool.rhs[r] > dom.feastol() {
+                    failed = Some(row);
                     break;
                 }
 
-                self.mark_propagate_cut(row);
+                self.mark_propagate_cut(row, pool.rhs[r]);
                 iter = act_next[iu];
             }
         }
 
-        if self.dom().infeasible_ {
-            debug_assert!(self.dom().infeasible_reason.index >= 0);
+        if undo || failed.is_some() {
             std::mem::swap(&mut oldbound, &mut newbound);
             let mut iter = act_head;
             while iter != -1 {
@@ -3309,88 +3326,39 @@ impl CutpoolPropagation {
                 let r = row as usize;
                 let val = m.ar_value_[iu];
                 self.activitycuts_[r] += compute_delta(val, oldbound, newbound, inf, &mut self.activitycutsinf_[r]);
-                let reason = self.dom().infeasible_reason;
-                if reason.index == row && reason.type_ == self.cutpoolindex {
+                if failed == Some(row) {
                     break;
                 }
                 iter = act_next[iu];
             }
         }
-    }
-}
-
-impl Drop for CutpoolPropagation {
-    /// `~CutpoolPropagation`: unregister from the cut pool.
-    fn drop(&mut self) {
-        if !self.cutpool.is_null() {
-            // SAFETY: the cut pool outlives the propagation objects of its
-            // domains (see the field).
-            unsafe { (*self.cutpool).remove_propagation_domain(self as *mut CutpoolPropagation) };
-        }
+        failed
     }
 }
 
 impl ConflictPoolPropagation {
-    #[inline]
-    fn dom(&self) -> &HighsDomain {
-        // SAFETY: see the field.
-        unsafe { &*self.domain }
-    }
-    #[inline]
-    fn dom_mut<'a>(&self) -> &'a mut HighsDomain {
-        // SAFETY: see the field; the domain owns this object, as in the C++
-        // where it is reached through the `domain` pointer.
-        unsafe { &mut *self.domain }
-    }
-    #[inline]
-    fn pool<'a>(&self) -> &'a mut HighsConflictPool {
-        // SAFETY: see the field; the pool is a separate object, so its borrow
-        // is not tied to this one.
-        unsafe { &mut *self.conflictpool_ }
-    }
-
-    /// `ConflictPoolPropagation(conflictpoolindex, domain, conflictpool)`:
-    /// boxed and registered with the pool.
-    pub fn new(conflictpoolindex: HighsInt, domain: *mut HighsDomain, conflictpool: &mut HighsConflictPool) -> Box<Self> {
-        // SAFETY: the domain that is adding this object.
-        let ncol = unsafe { (*domain).mipsolver().num_col() } as usize;
-        let mut p = Box::new(ConflictPoolPropagation {
-            conflictpoolindex,
-            domain,
-            conflictpool_: conflictpool,
-            col_lower_watched_: vec![-1; ncol],
-            col_upper_watched_: vec![-1; ncol],
-            conflict_flag_: Vec::new(),
-            propagate_conflict_inds_: Vec::new(),
-            watched_literals_: Vec::new(),
-        });
-        let ptr: *mut ConflictPoolPropagation = &mut *p;
-        conflictpool.add_propagation_domain(ptr);
-        p
-    }
-
-    /// The copy constructor: boxed, pointing at `domain`, registered unless
-    /// the parallel lock is active and the pool is the global one.
-    pub fn clone_for(other: &ConflictPoolPropagation, domain: *mut HighsDomain) -> Box<Self> {
-        let mut p = Box::new(ConflictPoolPropagation {
-            conflictpoolindex: other.conflictpoolindex,
-            domain,
-            conflictpool_: other.conflictpool_,
-            col_lower_watched_: other.col_lower_watched_.clone(),
-            col_upper_watched_: other.col_upper_watched_.clone(),
-            conflict_flag_: other.conflict_flag_.clone(),
-            propagate_conflict_inds_: other.propagate_conflict_inds_.clone(),
-            watched_literals_: other.watched_literals_.clone(),
-        });
-        let mipdata = p.dom().mipdata();
-        let global: *const HighsConflictPool = mipdata.get_conflict_pool();
-        if !mipdata.parallel_lock_active() || p.conflictpool_ as *const HighsConflictPool != global {
-            let ptr: *mut ConflictPoolPropagation = &mut *p;
-            p.pool().add_propagation_domain(ptr);
+    fn new(ncol: usize, pool: &HighsConflictPool) -> Self {
+        Self {
+            rows: pool.rows.clone(),
+            events: pool.propagation_domains.subscribe(true),
+            watches: Mutex::new(ConflictWatches {
+                col_lower_watched_: vec![-1; ncol],
+                col_upper_watched_: vec![-1; ncol],
+                conflict_flag_: Vec::new(),
+                propagate_conflict_inds_: Vec::new(),
+                watched_literals_: Vec::new(),
+            }),
         }
-        p
     }
+}
 
+enum ConflictAction {
+    None,
+    Infeasible,
+    Change(HighsDomainChange),
+}
+
+impl ConflictWatches {
     fn watched_head(&mut self, link_pos: HighsInt) -> &mut HighsInt {
         let d = self.watched_literals_[link_pos as usize].domchg;
         if d.boundtype == HighsBoundType::kLower {
@@ -3441,8 +3409,7 @@ impl ConflictPoolPropagation {
         self.unlink_watched_literal(2 * conflict + 1);
     }
 
-    fn entry_pos(&self, e: &HighsDomainChange) -> HighsInt {
-        let d = self.dom();
+    fn entry_pos(d: &HighsDomain, e: &HighsDomainChange) -> HighsInt {
         if e.boundtype == HighsBoundType::kLower {
             d.col_lower_pos_[e.column as usize]
         } else {
@@ -3450,10 +3417,8 @@ impl ConflictPoolPropagation {
         }
     }
 
-    pub fn conflict_added(&mut self, conflict: HighsInt) {
-        let pool = self.pool();
-        let (start, end) = pool.get_conflict_ranges()[conflict as usize];
-        let conflict_entries: &Vec<HighsDomainChange> = pool.get_conflict_entry_vector();
+    fn conflict_added(&mut self, dom: &HighsDomain, conflict: HighsInt, conflict_entries: &[HighsDomainChange]) {
+        let (start, end) = (0, conflict_entries.len() as HighsInt);
 
         if self.conflict_flag_.len() as HighsInt <= conflict {
             self.watched_literals_.resize(2 * conflict as usize + 2, WatchedLiteral::default());
@@ -3463,7 +3428,7 @@ impl ConflictPoolPropagation {
         let mut num_watched: HighsInt = 0;
         for i in start..end {
             let e = conflict_entries[i as usize];
-            if self.dom().is_active(&e) {
+            if dom.is_active(&e) {
                 continue;
             }
             let watch_pos = 2 * conflict + num_watched;
@@ -3479,7 +3444,7 @@ impl ConflictPoolPropagation {
                 let mut latest_active: [(HighsInt, HighsInt); 2] = [(0, 0); 2];
                 let mut num_active: HighsInt = 0;
                 for i in start..end {
-                    let pos = self.entry_pos(&conflict_entries[i as usize]);
+                    let pos = Self::entry_pos(dom, &conflict_entries[i as usize]);
                     match num_active {
                         0 => {
                             latest_active[0] = (pos, i);
@@ -3515,10 +3480,10 @@ impl ConflictPoolPropagation {
                     let e = &conflict_entries[i as usize];
                     // the inactive literal is already watched, so only consider
                     // the active ones
-                    if !self.dom().is_active(e) {
+                    if !dom.is_active(e) {
                         continue;
                     }
-                    let pos = self.entry_pos(e);
+                    let pos = Self::entry_pos(dom, e);
                     if pos > latest_pos {
                         latest_active = i;
                         latest_pos = pos;
@@ -3547,7 +3512,6 @@ impl ConflictPoolPropagation {
     }
 
     pub fn update_activity_lb_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        debug_assert!(!self.dom().infeasible_);
         let mut i = self.col_lower_watched_[col as usize];
         while i != -1 {
             let conflict = i >> 1;
@@ -3564,7 +3528,6 @@ impl ConflictPoolPropagation {
     }
 
     pub fn update_activity_ub_change(&mut self, col: HighsInt, oldbound: f64, newbound: f64) {
-        debug_assert!(!self.dom().infeasible_);
         let mut i = self.col_upper_watched_[col as usize];
         while i != -1 {
             let conflict = i >> 1;
@@ -3579,32 +3542,27 @@ impl ConflictPoolPropagation {
         }
     }
 
-    pub fn propagate_conflict(&mut self, conflict: HighsInt) {
+    fn propagate_conflict(&mut self, dom: &HighsDomain, pool: &ConflictRows, conflict: HighsInt) -> ConflictAction {
         let c = conflict as usize;
         // remove propagate flag, but keep watched and deleted information
         self.conflict_flag_[c] &= 3 | 8;
         // if two inactive literals are watched or conflict has been deleted skip
-        if self.conflict_flag_[c] >= 2 {
-            return;
-        }
-        if self.dom().infeasible_ {
-            return;
+        if self.conflict_flag_[c] >= 2 || dom.infeasible_ {
+            return ConflictAction::None;
         }
 
-        let pool = self.pool();
-        let entries: &Vec<HighsDomainChange> = pool.get_conflict_entry_vector();
-        let start = pool.get_conflict_ranges()[c].0;
+        let entries = &pool.conflict_entries_;
+        let (start, end) = pool.conflict_ranges_[c];
         if start == -1 {
             self.unlink_watched_literal(2 * conflict);
             self.unlink_watched_literal(2 * conflict + 1);
-            return;
+            return ConflictAction::None;
         }
-        let end = pool.get_conflict_ranges()[c].1;
 
         let mut inactive: [HighsInt; 2] = [0; 2];
         let mut num_inactive: u8 = 0;
         for i in start..end {
-            if self.dom().is_active(&entries[i as usize]) {
+            if dom.is_active(&entries[i as usize]) {
                 continue;
             }
             inactive[num_inactive as usize] = i;
@@ -3617,24 +3575,10 @@ impl ConflictPoolPropagation {
         self.conflict_flag_[c] = num_inactive;
 
         match num_inactive {
-            0 => {
-                let dom = self.dom_mut();
-                debug_assert!(!dom.infeasible_);
-                dom.mipdata().debug_solution.node_pruned(dom, kHighsInf);
-                dom.infeasible_ = true;
-                dom.infeasible_reason = Reason::cut(dom.cutpoolpropagation.len() as HighsInt + self.conflictpoolindex, conflict);
-                dom.infeasible_pos = dom.domchgstack_.len() as HighsInt;
-                pool.reset_age(conflict);
-            }
+            0 => ConflictAction::Infeasible,
             1 => {
-                let dom = self.dom_mut();
                 let domchg = dom.flip(&entries[inactive[0] as usize]);
-                if !dom.is_active(&domchg) {
-                    let reason = Reason::cut(dom.cutpoolpropagation.len() as HighsInt + self.conflictpoolindex, conflict);
-                    let flipped = dom.flip(&entries[inactive[0] as usize]);
-                    dom.change_bound(flipped, reason);
-                    pool.reset_age(conflict);
-                }
+                if dom.is_active(&domchg) { ConflictAction::None } else { ConflictAction::Change(domchg) }
             }
             _ => {
                 let w0 = 2 * conflict;
@@ -3649,17 +3593,81 @@ impl ConflictPoolPropagation {
                     self.watched_literals_[w1 as usize].domchg = entries[inactive[1] as usize];
                     self.link_watched_literal(w1);
                 }
+                ConflictAction::None
             }
         }
     }
 }
 
-impl Drop for ConflictPoolPropagation {
-    fn drop(&mut self) {
-        if !self.conflictpool_.is_null() {
-            // SAFETY: as for `CutpoolPropagation`.
-            unsafe { (*self.conflictpool_).remove_propagation_domain(self as *mut ConflictPoolPropagation) };
+impl HighsDomain {
+    fn propagate_conflict(&mut self, index: usize, conflict: HighsInt) {
+        self.flush_pool_events();
+        let prop = &self.conflict_pool_propagation[index];
+        let reason = Reason::cut((self.cutpoolpropagation.len() + index) as HighsInt, conflict);
+        // A bound change can immediately revisit these watches. Release both
+        // borrows before applying the action.
+        let action = {
+            let rows = prop.rows.read().unwrap();
+            let mut watches = prop.watches.lock().unwrap();
+            watches.propagate_conflict(self, &rows, conflict)
+        };
+        match action {
+            ConflictAction::None => return,
+            ConflictAction::Infeasible => {
+                self.mipdata().debug_solution.node_pruned(self, kHighsInf);
+                self.mark_infeasible(reason);
+            }
+            ConflictAction::Change(change) => self.change_bound(change, reason),
         }
+        ConflictRows::request_age_reset(&self.conflict_pool_propagation[index].rows, conflict);
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::highs_api::highs::Highs;
+    use crate::lp_data::h_struct::HighsSolution;
+    use crate::lp_data::highs_callback::HighsCallback;
+
+    #[test]
+    fn reassignment_and_reused_conflict_keep_independent_watches() {
+        let mut highs = Highs::new();
+        let mut callback = HighsCallback::new(&mut highs);
+        let mut lp = HighsLp::default();
+        lp.num_col_ = 2;
+        lp.col_cost_ = vec![0.; 2];
+        lp.col_lower_ = vec![0.; 2];
+        lp.col_upper_ = vec![4.; 2];
+        lp.integrality_ = vec![HighsVarType::kInteger; 2];
+        lp.a_matrix_.start_ = vec![0; 3];
+        lp.set_matrix_dimensions();
+        let solution = HighsSolution::default();
+        let mut solver = Box::new(HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &solution, false, 0));
+        let data = HighsMipSolverData::new(&mut *solver);
+        solver.set_mipdata(Some(data));
+        let data = solver.mipdata_mut();
+        data.feastol = 1e-6;
+        let mut copy = HighsDomain::clone_boxed(data.get_domain());
+        let pool = &mut data.conflictpools[0];
+        pool.add_conflict_from_other_pool(&[HighsDomainChange::new(3., 0, HighsBoundType::kLower)]);
+        pool.remove_conflict(0);
+        pool.add_conflict_from_other_pool(&[HighsDomainChange::new(2., 1, HighsBoundType::kLower)]);
+        assert_eq!(pool.get_modification_count(0), 3);
+
+        copy.propagate();
+        assert_eq!(copy.col_upper_, [4., 1.]);
+        assert_eq!(data.get_domain().col_upper_, [4., 4.]);
+        copy.assign_from(data.get_domain());
+        assert_eq!(data.conflictpools[0].propagation_domains.len(), 2);
+        assert_eq!(data.cutpools[0].propagation_domains.len(), 2);
+        copy.propagate();
+        assert_eq!(copy.col_upper_, [4., 1.]);
+        drop(copy);
+        assert_eq!(data.conflictpools[0].propagation_domains.len(), 1);
+        assert_eq!(data.cutpools[0].propagation_domains.len(), 1);
+        data.get_domain_mut().propagate();
+        assert_eq!(data.get_domain().col_upper_, [4., 1.]);
     }
 }
 
@@ -4192,21 +4200,19 @@ impl ConflictSet {
                 let ncut = ld.cutpoolpropagation.len() as HighsInt;
                 if t < ncut {
                     let cut_index = reason.index;
-                    let pool = ld.cutpoolpropagation[t as usize].cp();
-                    let (inds, vals) = pool.get_cut(cut_index);
-                    let min_act = gd.get_min_cut_activity(pool, cut_index);
-                    self.explain_infeasibility_leq(inds, vals, pool.get_rhs()[cut_index as usize], min_act)
+                    let rows = &ld.cutpoolpropagation[t as usize].rows;
+                    let min_act = gd.min_cut_activity(rows, cut_index);
+                    let pool = rows.read().unwrap();
+                    let (inds, vals) = pool.matrix.cut_slice(cut_index);
+                    self.explain_infeasibility_leq(inds, vals, pool.rhs[cut_index as usize], min_act)
                 } else {
+                    ld.flush_pool_events();
                     let cpp = &ld.conflict_pool_propagation[(t - ncut) as usize];
-                    let conflict_index = reason.index as usize;
-                    if cpp.conflict_flag_[conflict_index] & 8 != 0 {
+                    if cpp.watches.lock().unwrap().conflict_flag_[reason.index as usize] & 8 != 0 {
                         return false;
                     }
-                    // SAFETY: see the field `conflictpool_`.
-                    let pool = unsafe { &*cpp.conflictpool_ };
-                    let (start, end) = pool.get_conflict_ranges()[conflict_index];
-                    let conflict = &pool.get_conflict_entry_vector()[start as usize..end as usize];
-                    self.explain_infeasibility_conflict(conflict)
+                    let rows = cpp.rows.read().unwrap();
+                    self.explain_infeasibility_conflict(rows.entries(reason.index))
                 }
             }
         }
@@ -4382,21 +4388,19 @@ impl ConflictSet {
                 let ncut = ld.cutpoolpropagation.len() as HighsInt;
                 if t < ncut {
                     let cut_index = reason.index;
-                    let pool = ld.cutpoolpropagation[t as usize].cp();
-                    let (inds, vals) = pool.get_cut(cut_index);
-                    let min_act = gd.get_min_cut_activity(pool, cut_index);
-                    self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, pool.get_rhs()[cut_index as usize], min_act)
+                    let rows = &ld.cutpoolpropagation[t as usize].rows;
+                    let min_act = gd.min_cut_activity(rows, cut_index);
+                    let pool = rows.read().unwrap();
+                    let (inds, vals) = pool.matrix.cut_slice(cut_index);
+                    self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, pool.rhs[cut_index as usize], min_act)
                 } else {
+                    ld.flush_pool_events();
                     let cpp = &ld.conflict_pool_propagation[(t - ncut) as usize];
-                    let conflict_index = reason.index as usize;
-                    if cpp.conflict_flag_[conflict_index] & 8 != 0 {
+                    if cpp.watches.lock().unwrap().conflict_flag_[reason.index as usize] & 8 != 0 {
                         return false;
                     }
-                    // SAFETY: see the field `conflictpool_`.
-                    let pool = unsafe { &*cpp.conflictpool_ };
-                    let (start, end) = pool.get_conflict_ranges()[conflict_index];
-                    let conflict = &pool.get_conflict_entry_vector()[start as usize..end as usize];
-                    self.explain_bound_change_conflict(&domchg, conflict)
+                    let rows = cpp.rows.read().unwrap();
+                    self.explain_bound_change_conflict(&domchg, rows.entries(reason.index))
                 }
             }
         }

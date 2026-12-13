@@ -38,8 +38,7 @@ impl HPresolve {
                 break;
             }
         }
-        // SAFETY: the options supplied to set_input outlive the presolve loop.
-        let tol = unsafe { (*self.options).dual_feasibility_tolerance };
+        let tol = self.options.dual_feasibility_tolerance;
         if down == 0 || up == 0 {
             if down == 0 {
                 if cost > tol || lb > -kHighsInf {

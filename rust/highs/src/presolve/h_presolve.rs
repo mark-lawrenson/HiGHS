@@ -6,7 +6,7 @@ use super::h_presolve_utils::{compute_singleton_row_bounds, SingletonRowResult};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::{may_require_basis_postsolve, may_require_dual_postsolve, use_pdlp, HighsOptions};
-use crate::mip::highs_clique_table::CliqueVar;
+use crate::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::presolve::highs_postsolve_stack::{HighsPostsolveStack, RowType};
 use crate::util::highs_c_double::HighsCDouble;
@@ -39,12 +39,30 @@ macro_rules! checked {
 }
 pub(super) use checked;
 
+/// Settings read by reductions after setup. Keep the scalar values, not the
+/// solver's option registry and callback state.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PresolveOptions {
+    pub small_matrix_value: f64,
+    pub dual_feasibility_tolerance: f64,
+    pub mip_feasibility_tolerance: f64,
+    pub time_limit: f64,
+    pub random_seed: HighsInt,
+    pub presolve_pivot_threshold: f64,
+    pub presolve_substitution_maxfillin: HighsInt,
+    pub presolve_fm_obj_reformulation: bool,
+    presolve_off: bool,
+    presolve_rule_test: HighsInt,
+    mip_pool_age_limit: HighsInt,
+    mip_pool_soft_limit: HighsInt,
+}
+
 #[derive(Default)]
 pub struct HPresolve {
     // SAFETY: the caller owns these objects and keeps them in place from set_input through run.
     pub(super) model: *mut HighsLp,
-    pub(super) options: *const HighsOptions,
-    timer: *mut HighsTimer,
+    pub(super) options: PresolveOptions,
+    timer: Option<HighsTimer>,
     pub(super) mipsolver: *mut HighsMipSolver,
     pub presolve_clique_table: HPresolveCliqueTable,
     pub analysis_: HPresolveAnalysis,
@@ -99,13 +117,28 @@ impl HPresolve {
         model: &mut HighsLp,
         options: &HighsOptions,
         presolve_reduction_limit: HighsInt,
-        timer: Option<&mut HighsTimer>,
+        timer: Option<&HighsTimer>,
     ) {
         self.model = model;
-        self.options = options;
-        self.timer = timer.map_or(std::ptr::null_mut(), |t| t);
+        self.options = PresolveOptions {
+            small_matrix_value: options.small_matrix_value,
+            dual_feasibility_tolerance: options.dual_feasibility_tolerance,
+            mip_feasibility_tolerance: options.mip_feasibility_tolerance,
+            time_limit: options.time_limit,
+            random_seed: options.random_seed,
+            presolve_pivot_threshold: options.presolve_pivot_threshold,
+            presolve_substitution_maxfillin: options.presolve_substitution_maxfillin,
+            presolve_fm_obj_reformulation: options.presolve_fm_obj_reformulation,
+            presolve_off: options.presolve == kHighsOffString,
+            presolve_rule_test: options.presolve_rule_test,
+            mip_pool_age_limit: options.mip_pool_age_limit,
+            mip_pool_soft_limit: options.mip_pool_soft_limit,
+        };
+        // Clock zero runs uninterrupted during presolve. Its copy reads the
+        // same monotonic clock from the same start time.
+        self.timer = timer.filter(|_| options.time_limit < kHighsInf).cloned();
         self.choose_rules(options);
-        self.analysis_.setup(self.model, self.options, self.timer);
+        self.analysis_.setup(model, options);
         self.analysis_.presolve_timer_start(0);
         if self.mipsolver.is_null() {
             self.primal_feastol = options.primal_feasibility_tolerance;
@@ -123,7 +156,7 @@ impl HPresolve {
         self.mipsolver = mipsolver;
         // SAFETY: solver owns mipdata and borrows the original model and options throughout presolve.
         let data = unsafe { &mut *mipsolver.mipdata_ };
-        self.presolve_clique_table.rebuild(&mut data.cliquetable);
+        self.presolve_clique_table.rebuild(&data.cliquetable);
         self.probing_contingent = 1000;
         self.num_probed = 0;
         self.probing_num_del_col = 0;
@@ -139,9 +172,9 @@ impl HPresolve {
             .resize(data.presolved_model.num_col_, data.presolved_model.num_row_);
         self.set_input(
             &mut data.presolved_model,
-            unsafe { &*mipsolver.options_mip_ },
+            mipsolver.options(),
             presolve_reduction_limit,
-            Some(&mut mipsolver.timer_),
+            Some(&mipsolver.timer_),
         );
     }
     pub fn model(&self) -> &HighsLp {
@@ -407,8 +440,7 @@ impl HPresolve {
             let p = root as usize;
             let old = self.a_value[p];
             let sum = old + val;
-            // SAFETY: options outlive the presolve.
-            if sum.abs() <= unsafe { (*self.options).small_matrix_value } {
+            if sum.abs() <= self.options.small_matrix_value {
                 self.unlink(p);
             } else {
                 self.a_value[p] = sum;
@@ -620,14 +652,15 @@ impl HPresolve {
                 highs_objective_function::HighsObjectiveFunction,
             };
             // SAFETY: solver owns the data; replace the domain before rebuilding its pools.
-            let (solver, options) = unsafe { (&*self.mipsolver, &*self.options) };
+            let solver = unsafe { &*self.mipsolver };
+            let options = self.options;
             let data = unsafe { &mut *solver.mipdata_ };
             data.row_matrix_set = false;
             data.objective_function = HighsObjectiveFunction::new(solver);
             data.domains[0] = HighsDomain::new(self.mipsolver);
             data.cliquetable
                 .rebuild(n as HighsInt, stack, &data.domains[0], &cols, &rows);
-            self.presolve_clique_table.rebuild(&mut data.cliquetable);
+            self.presolve_clique_table.rebuild(&data.cliquetable);
             data.implications.rebuild(n as HighsInt, &cols, &rows);
             *data.cutpools[0] = HighsCutPool::new(
                 n as HighsInt,
@@ -747,8 +780,9 @@ impl HPresolve {
         let result = self.presolve(stack);
         self.analysis_
             .stop_presolve_rule_log(-1, self.num_deleted_rows, self.num_deleted_cols);
+        let size = (self.model().num_row_, self.model().num_col_);
         self.analysis_
-            .analyse_presolve_rule_log(true, self.num_deleted_rows, self.num_deleted_cols);
+            .analyse_presolve_rule_log(true, self.num_deleted_rows, self.num_deleted_cols, size);
         match result {
             Result::kOk | Result::kStopped => (),
             Result::kPrimalInfeasible => {
@@ -865,7 +899,7 @@ impl HPresolve {
         // SAFETY: caller owns the model. Its bound arrays stay allocated while their entries change.
         let lp = unsafe { &mut *self.model };
         if lp.integrality_[c] == HighsVarType::kInteger && lp.col_lower_[c] == 0.0 && lp.col_upper_[c] == 1.0 {
-            self.presolve_clique_table.eliminate_col(col);
+            self.eliminate_clique_col(col);
         }
         stack.linear_transform(col, scale, constant);
         if constant != 0.0 {
@@ -976,8 +1010,9 @@ impl HPresolve {
     }
 
     pub(super) fn scale_stored_row(&mut self, r: usize, positions: Vec<usize>, scale: f64, integral: bool) {
-        // SAFETY: LP and options outlive the matrix being scaled.
-        let (lp, small) = unsafe { (&mut *self.model, (*self.options).small_matrix_value) };
+        let small = self.options.small_matrix_value;
+        // SAFETY: the LP outlives the matrix being scaled.
+        let lp = unsafe { &mut *self.model };
         lp.row_upper_[r] *= scale;
         lp.row_lower_[r] *= scale;
         for &p in &positions {
@@ -999,9 +1034,7 @@ impl HPresolve {
     }
 
     pub(super) fn check_time_limit(&self) -> Result {
-        // SAFETY: options and timer belong to the caller of run.
-        let limit = unsafe { (*self.options).time_limit };
-        if limit < kHighsInf && !self.timer.is_null() && unsafe { (*self.timer).read(0) } >= limit {
+        if self.timer.as_ref().is_some_and(|timer| timer.read(0) >= self.options.time_limit) {
             Result::kStopped
         } else {
             Result::kOk
@@ -1037,8 +1070,9 @@ impl HPresolve {
     }
 
     fn presolve(&mut self, stack: &mut HighsPostsolveStack) -> Result {
-        // SAFETY: set_input records the LP and options owned by the caller.
-        let (lp, options) = unsafe { (&mut *self.model, &*self.options) };
+        let options = self.options;
+        // SAFETY: set_input records the LP owned by the caller.
+        let lp = unsafe { &mut *self.model };
         if lp.sense_ == ObjSense::kMaximize {
             for cost in &mut lp.col_cost_ {
                 *cost = -*cost;
@@ -1060,7 +1094,7 @@ impl HPresolve {
                 return Result::kPrimalInfeasible;
             }
         }
-        if options.presolve != kHighsOffString
+        if !options.presolve_off
             && self.mipsolver.is_null()
             && options.presolve_rule_test == 0
             && self.allow_rule_[kPresolveRuleInitialSweep as usize]
@@ -1068,7 +1102,7 @@ impl HPresolve {
             let on = self.start_rule(kPresolveRuleInitialSweep);
             let mut sweep = HPresolveInitialSweep {
                 lp_: lp,
-                options_: options,
+                dual_feastol_: options.dual_feasibility_tolerance,
                 allow_rule_: &self.allow_rule_,
                 primal_feastol_: self.primal_feastol,
                 num_deleted_cols_: 0,
@@ -1084,7 +1118,7 @@ impl HPresolve {
         if !self.ok_setup_presolve_data_structures() {
             return Result::kOutOfMemory;
         }
-        if options.presolve == kHighsOffString {
+        if options.presolve_off {
             return self.scale_mip(stack);
         }
         if options.presolve_rule_test != 0 {
@@ -1353,7 +1387,7 @@ impl HPresolve {
                 continue;
             }
             // Avoid cascading clique fixings while traversing the stored row.
-            self.presolve_clique_table.eliminate_col(col);
+            self.eliminate_clique_col(col);
             let c = col as usize;
             let fixed = self.model().col_lower_[c];
             if fixed == self.model().col_upper_[c] {
@@ -1378,8 +1412,7 @@ impl HPresolve {
         use crate::util::highs_utils::fractionality;
 
         let mut positions = self.get_row_positions(r);
-        // SAFETY: the MIP solver and its options outlive row presolve.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         let lo = self.implied_row_bounds.get_sum_lower(r as HighsInt, 0.);
         let hi = self.implied_row_bounds.get_sum_upper(r as HighsInt, 0.);
         let rhs = self.model().row_upper_[r];
@@ -1899,8 +1932,7 @@ impl HPresolve {
         }
         let (r, a) = lock?;
         let dual = (HighsCDouble::from(cost) / a).to_f64();
-        // SAFETY: the caller retains options during presolve.
-        let tol = unsafe { (*self.options).dual_feasibility_tolerance };
+        let tol = self.options.dual_feasibility_tolerance;
         (dual.abs() > tol && dual.abs() * kHighsTiny <= tol).then_some((r, dual > 0.))
     }
 
@@ -2021,11 +2053,11 @@ impl HPresolve {
         }
         let on = self.start_rule(kPresolveRuleEmptyCol);
         if (cost > 0.0 && lo == -kHighsInf) || (cost < 0.0 && hi == kHighsInf) {
-            // SAFETY: set_input records the external options and LP.
-            if cost.abs() > unsafe { (*self.options).dual_feasibility_tolerance } {
+            if cost.abs() > self.options.dual_feasibility_tolerance {
                 return Result::kDualInfeasible;
             }
             cost = 0.0;
+            // SAFETY: set_input's LP is live and the empty column is still present.
             unsafe {
                 (&mut *self.model).col_cost_[c] = 0.0;
             }
@@ -2050,11 +2082,27 @@ impl HPresolve {
         self.changed_col_flag[c] = true;
         self.col_deleted[c] = true;
         self.num_deleted_cols += 1;
-        self.presolve_clique_table.eliminate_col(c as HighsInt);
+        self.eliminate_clique_col(c as HighsInt);
         // SAFETY: the LP belongs to the caller.
         let lp = unsafe { &mut *self.model };
         if lp.fme_obj_col_ == c as HighsInt {
             lp.fme_obj_col_ = -1;
+        }
+    }
+
+    fn clique_tables(&mut self) -> Option<(&mut HPresolveCliqueTable, &mut HighsCliqueTable)> {
+        if self.mipsolver.is_null() {
+            return None;
+        }
+        // SAFETY: MIP presolve owns clique updates. Borrow just this field,
+        // not the model or domain, and release it before applying fixings.
+        let table = unsafe { &mut (*(*self.mipsolver).mipdata_).cliquetable };
+        Some((&mut self.presolve_clique_table, table))
+    }
+
+    pub(super) fn eliminate_clique_col(&mut self, col: HighsInt) {
+        if let Some((state, table)) = self.clique_tables() {
+            state.eliminate_col(table, col);
         }
     }
 
@@ -2076,17 +2124,14 @@ impl HPresolve {
     }
 
     fn update_clique_table_fixed_col(&mut self, c: usize, value: f64) -> Result {
-        if !self.presolve_clique_table.is_active()
-            || self.model().integrality_[c] == HighsVarType::kContinuous
-            || (value != 0.0 && value != 1.0)
-        {
+        if self.model().integrality_[c] == HighsVarType::kContinuous || (value != 0.0 && value != 1.0) {
             return Result::kOk;
         }
+        let Some((state, table)) = self.clique_tables() else {
+            return Result::kOk;
+        };
         let mut fixings = Vec::new();
-        if !self
-            .presolve_clique_table
-            .fix_col(c as HighsInt, value != 0.0, &mut fixings)
-        {
+        if !state.fix_col(table, c as HighsInt, value != 0.0, &mut fixings) {
             return Result::kPrimalInfeasible;
         }
         self.apply_clique_fixings(fixings)
@@ -2149,8 +2194,7 @@ impl HPresolve {
         let (i, j) = (self.a_col[p] as usize, self.a_col[q] as usize);
         let (a, b) = (self.a_value[p].abs(), self.a_value[q].abs());
         let (ni, nj) = (self.colsize[i], self.colsize[j]);
-        // SAFETY: options remain in place throughout run.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         let lp = self.model();
         let int_i = lp.integrality_[i] == HighsVarType::kInteger;
         let int_j = lp.integrality_[j] == HighsVarType::kInteger;
@@ -2251,20 +2295,17 @@ impl HPresolve {
             }
             return self.remove_fixed_col(subst, offset);
         }
-        if self.presolve_clique_table.is_active()
-            && [subst, stay].iter().all(|&c| {
+        if [subst, stay].iter().all(|&c| {
                 self.model().integrality_[c] != HighsVarType::kContinuous
                     && self.model().col_lower_[c] == 0.0
                     && self.model().col_upper_[c] == 1.0
             })
             && ((offset == 0.0 && scale == 1.0) || (offset == 1.0 && scale == -1.0))
+            && let Some((state, table)) = self.clique_tables()
         {
             let replacement = CliqueVar::new(stay as HighsInt, (scale == 1.0) as HighsInt);
             let mut fixings = Vec::new();
-            if !self
-                .presolve_clique_table
-                .substitute_col(subst as HighsInt, replacement, &mut fixings)
-            {
+            if !state.substitute_col(table, subst as HighsInt, replacement, &mut fixings) {
                 return Result::kPrimalInfeasible;
             }
             checked!(self.apply_clique_fixings(fixings));
@@ -2300,11 +2341,31 @@ impl HPresolve {
         if cost != 0.0 {
             lp.offset_ += cost * offset;
             lp.col_cost_[stay] += scale * cost;
-            if lp.col_cost_[stay].abs() <= unsafe { (*self.options).small_matrix_value } {
+            if lp.col_cost_[stay].abs() <= self.options.small_matrix_value {
                 lp.col_cost_[stay] = 0.0;
             }
             lp.col_cost_[subst] = 0.0;
         }
         Result::kOk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presolve_counts_time_already_spent() {
+        let mut presolve = HPresolve::default();
+        let mut lp = HighsLp::default();
+        let mut timer = HighsTimer::default();
+        timer.clock_time[0] = 7.;
+        let mut options = HighsOptions::default();
+        options.time_limit = 7.;
+        presolve.set_input(&mut lp, &options, -1, Some(&timer));
+        assert_eq!(presolve.check_time_limit(), Result::kStopped);
+        options.time_limit = 8.;
+        presolve.set_input(&mut lp, &options, -1, Some(&timer));
+        assert_eq!(presolve.check_time_limit(), Result::kOk);
     }
 }

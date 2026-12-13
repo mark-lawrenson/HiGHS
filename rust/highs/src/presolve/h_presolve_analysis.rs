@@ -5,7 +5,7 @@
 //! them. The presolve time analysis (`highs_analysis_level` with
 //! kHighsAnalysisLevelPresolveTime) only prints, and its clocks are not set up.
 
-use crate::io::highs_io::{highs_log_dev, highs_log_user};
+use crate::io::highs_io::{highs_log_dev, highs_log_user, HighsLogOptions};
 use crate::lp_data::h_const::*;
 use crate::lp_data::h_struct::{HighsPresolveLog, HighsPresolveRuleLog};
 use crate::lp_data::highs_analysis::HighsTimerClock;
@@ -13,7 +13,6 @@ use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_model_utils::util_presolve_rule_type_to_string;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::util::highs_int::HighsInt;
-use crate::util::highs_timer::HighsTimer;
 
 impl HighsPresolveLog {
     pub fn clear(&mut self) {
@@ -26,12 +25,10 @@ impl HighsPresolveLog {
     }
 }
 
+#[derive(Default)]
 pub struct HPresolveAnalysis {
-    // SAFETY: the timer, model and options are HPresolve's inputs, owned by
-    // its caller for the whole presolve.
-    pub timer_: *mut HighsTimer,
-    pub model: *const HighsLp,
-    pub options: *const HighsOptions,
+    model_name: String,
+    log_options: HighsLogOptions,
 
     // store original problem sizes for reference
     pub original_num_col_: HighsInt,
@@ -50,60 +47,25 @@ pub struct HPresolveAnalysis {
     pub analyse_presolve_time_: bool,
 }
 
-impl Default for HPresolveAnalysis {
-    fn default() -> Self {
-        HPresolveAnalysis {
-            timer_: std::ptr::null_mut(),
-            model: std::ptr::null(),
-            options: std::ptr::null(),
-            original_num_col_: 0,
-            original_num_row_: 0,
-            allow_logging_: false,
-            logging_on_: false,
-            called_analyse_presolve_rule_log_: false,
-            log_rule_type_: 0,
-            num_deleted_rows0_: 0,
-            num_deleted_cols0_: 0,
-            presolve_log_: HighsPresolveLog::default(),
-            presolve_clocks_: None,
-            analyse_presolve_time_: false,
-        }
-    }
-}
-
 impl HPresolveAnalysis {
-    fn model(&self) -> &HighsLp {
-        // SAFETY: see the field.
-        unsafe { &*self.model }
-    }
-    fn options(&self) -> &HighsOptions {
-        // SAFETY: see the field.
-        unsafe { &*self.options }
-    }
-
-    pub fn setup(&mut self, model: *const HighsLp, options: *const HighsOptions, timer: *mut HighsTimer) {
-        self.model = model;
-        self.options = options;
-        self.timer_ = timer;
-        let (is_mip, num_col, num_row) = {
-            let m = self.model();
-            (m.is_mip(), m.num_col_, m.num_row_)
-        };
-        // SAFETY: see the field; the options are not part of `self`.
-        let opts: &HighsOptions = unsafe { &*self.options };
-        let lp_presolve = !is_mip || opts.solve_relaxation;
+    pub fn setup(&mut self, model: &HighsLp, opts: &HighsOptions) {
+        let lp_presolve = !model.is_mip() || opts.solve_relaxation;
         self.analyse_presolve_time_ =
             (kHighsAnalysisLevelPresolveTime & opts.highs_analysis_level) != 0 && lp_presolve;
 
         // Allow logging if option is set and LP presolve is being used
         self.allow_logging_ = opts.presolve_rule_logging && lp_presolve;
+        if self.allow_logging_ {
+            self.model_name.clone_from(&model.model_name_);
+            self.log_options.clone_from(&opts.log_options);
+        }
         self.logging_on_ = self.allow_logging_;
         self.called_analyse_presolve_rule_log_ = false;
         self.log_rule_type_ = kPresolveRuleIllegal;
         self.reset_num_deleted();
         self.presolve_log_.clear();
-        self.original_num_col_ = num_col;
-        self.original_num_row_ = num_row;
+        self.original_num_col_ = model.num_col_;
+        self.original_num_row_ = model.num_row_;
     }
 
     pub fn reset_num_deleted(&mut self) {
@@ -124,7 +86,7 @@ impl HPresolveAnalysis {
         if self.num_deleted_rows0_ != num_deleted_rows || self.num_deleted_cols0_ != num_deleted_cols {
             println!(
                 "ERROR: Model {}: {} = num_deleted_rows0_ != *numDeletedRows = {} ||{} = num_deleted_cols0_ != *numDeletedCols = {}",
-                self.model().model_name_,
+                self.model_name,
                 self.num_deleted_rows0_,
                 num_deleted_rows,
                 self.num_deleted_cols0_,
@@ -162,7 +124,13 @@ impl HPresolveAnalysis {
         self.num_deleted_cols0_ = num_deleted_cols;
     }
 
-    pub fn analyse_presolve_rule_log(&mut self, report: bool, num_deleted_rows: HighsInt, num_deleted_cols: HighsInt) -> bool {
+    pub fn analyse_presolve_rule_log(
+        &mut self,
+        report: bool,
+        num_deleted_rows: HighsInt,
+        num_deleted_cols: HighsInt,
+        current_size: (HighsInt, HighsInt),
+    ) -> bool {
         if !self.allow_logging_ {
             return true;
         }
@@ -172,7 +140,7 @@ impl HPresolveAnalysis {
         if report {
             self.called_analyse_presolve_rule_log_ = true;
         }
-        let log_options = &self.options().log_options;
+        let log_options = &self.log_options;
         let mut sum_removed_row: HighsInt = 0;
         let mut sum_removed_col: HighsInt = 0;
         for rule_type in kPresolveRuleMin..kPresolveRuleCount {
@@ -236,7 +204,7 @@ impl HPresolveAnalysis {
             );
             highs_log_user(log_options, HighsLogType::kInfo, &format!("{}\n", rule));
         }
-        if self.original_num_row_ == self.model().num_row_ && self.original_num_col_ == self.model().num_col_ {
+        if (self.original_num_row_, self.original_num_col_) == current_size {
             if sum_removed_row != num_deleted_rows {
                 highs_log_dev(
                     log_options,

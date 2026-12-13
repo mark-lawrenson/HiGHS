@@ -300,7 +300,7 @@ fn vector_analysis_matches_cpp_dev_log() {
         output_flag: true,
         log_dev_level: 1,
         user_callback_active: true,
-        user_callback: Some(Arc::new(move |_, s, _| sink.lock().unwrap().push_str(s))),
+        user_callback: Some(Arc::new(move |_, s| sink.lock().unwrap().push_str(s))),
         ..Default::default()
     };
     let log = Some(&options);

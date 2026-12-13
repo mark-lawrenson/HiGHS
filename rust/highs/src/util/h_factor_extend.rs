@@ -23,7 +23,7 @@ impl HFactor {
 
     /// Updates instance with respect to new rows in the constraint matrix
     /// (assuming slacks are basic)
-    pub fn add_rows(&mut self, ar_matrix: &HighsSparseMatrix) {
+    pub fn add_rows(&mut self, ar_matrix: &HighsSparseMatrix, basic_index: &[HighsInt]) {
         self.invalid_a_matrix_action();
         debug_assert!(kExtendInvertWhenAddingRows);
         let num_row = self.num_row;
@@ -36,13 +36,13 @@ impl HFactor {
         // Need to know where (if) a column is basic
         let mut in_basis: Vec<HighsInt> = vec![-1; self.num_col as usize];
         for i_row in 0..num_row {
-            let i_var = self.basic_index_at(i_row);
+            let i_var = basic_index[i_row as usize];
             if i_var < self.num_col {
                 in_basis[i_var as usize] = i_row;
             }
         }
         for i_row in num_row..new_num_row {
-            debug_assert!(self.basic_index_at(i_row) >= self.num_col);
+            debug_assert!(basic_index[i_row as usize] >= self.num_col);
         }
 
         // Create a row-wise sparse matrix containing the new rows of the L

@@ -21,10 +21,7 @@ fn read_lp(h: &mut Highs, content: impl AsRef<[u8]>, expected: HighsStatus) -> S
     let out = log.clone();
     h.set_option_value("output_flag", true);
     h.set_option_value("log_to_console", false);
-    h.set_callback(
-        Box::new(move |_, msg, _, _, _| out.lock().unwrap().push_str(msg)),
-        std::ptr::null_mut(),
-    );
+    h.set_callback(move |_, msg, _, _| out.lock().unwrap().push_str(msg));
     h.start_callback(kCallbackLogging);
     let s = h.read_model(&file);
     h.stop_callback(kCallbackLogging);

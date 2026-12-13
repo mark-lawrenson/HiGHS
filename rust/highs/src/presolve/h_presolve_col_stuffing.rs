@@ -100,7 +100,7 @@ impl HPresolve {
             };
             if let Some(lower) = lower {
                 // Clique propagation would invalidate the remaining candidates and activity bounds.
-                self.presolve_clique_table.eliminate_col(j as HighsInt);
+                self.eliminate_clique_col(j as HighsInt);
                 let result = self.fix_col_to_bound(stack, j, lower);
                 if result != Result::kOk {
                     return result;

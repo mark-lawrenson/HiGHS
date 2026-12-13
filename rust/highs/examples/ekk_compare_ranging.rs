@@ -35,7 +35,6 @@ fn main() {
     let lp = so.lp();
     *lp = std::mem::take(&mut ekk.lp_);
     lp.is_moved_ = false;
-    ekk.set_nla_pointers_for_lp_and_scale(lp);
     assert!(so.model_status_ == HighsModelStatus::kOptimal);
     let mut r = HighsRanging::default();
     get_ranging_data(&mut r, &mut so);

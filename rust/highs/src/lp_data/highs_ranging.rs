@@ -174,7 +174,7 @@ pub fn get_ranging_data(ranging: &mut HighsRanging, solver_object: &mut HighsLpS
         column.clear();
         use_lp.a_matrix_.collect_aj(&mut column, j as HighsInt, 1.0);
         let expected_density = ekk_instance.info_.col_aq_density;
-        ekk_instance.ftran(&mut column, expected_density);
+        ekk_instance.nla_for(use_lp).ftran(&mut column, expected_density, None);
         let mut n_work = 0usize;
         for k in 0..column.count as usize {
             let i_row = column.index[k] as usize;

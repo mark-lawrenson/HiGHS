@@ -24,7 +24,6 @@ fn write_vector(
 
 impl HFactor {
     pub fn invalid_a_matrix_action(&mut self) {
-        self.a_matrix_valid = false;
         self.refactor_info_.clear();
     }
 

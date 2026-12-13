@@ -2279,7 +2279,7 @@ impl HEkkPrimal {
                 ekk.info_.col_basic_feasibility_change_density,
             );
         }
-        ekk.simplex_nla_.btran(
+        ekk.nla().btran(
             &mut self.col_basic_feasibility_change,
             ekk.info_.col_basic_feasibility_change_density,
             analysis.pointer_serial_factor_clocks(),
@@ -2492,7 +2492,7 @@ impl HEkkPrimal {
         local_col_aq.clear();
         ekk.lp_.a_matrix_.collect_aj(local_col_aq, i_var, 1.0);
         local_col_aq.pack_flag = false;
-        ekk.simplex_nla_.ftran(local_col_aq, ekk.info_.col_aq_density, ekk.analysis_.pointer_serial_factor_clocks());
+        ekk.nla().ftran(local_col_aq, ekk.info_.col_aq_density, ekk.analysis_.pointer_serial_factor_clocks());
         let local_col_aq_density = (1.0 * local_col_aq.count as f64) / ekk.lp_.num_row_ as f64;
         let mut density = ekk.info_.col_aq_density;
         ekk.update_operation_result_density(local_col_aq_density, &mut density);
@@ -2579,9 +2579,9 @@ impl HEkkPrimal {
         if ekk.simplex_in_scaled_space_ {
             ekk.dual_edge_weight_[ro] = self.row_ep.norm2();
         } else {
-            ekk.dual_edge_weight_[ro] = ekk.simplex_nla_.row_ep2_norm_in_scaled_space(self.row_out, &self.row_ep);
+            ekk.dual_edge_weight_[ro] = ekk.nla().row_ep2_norm_in_scaled_space(self.row_out, &self.row_ep);
         }
-        let pivot_in_scaled_space = ekk.simplex_nla_.pivot_in_scaled_space(&self.col_aq, self.variable_in, self.row_out);
+        let pivot_in_scaled_space = ekk.nla().pivot_in_scaled_space(&self.col_aq, self.variable_in, self.row_out);
         if ekk.simplex_in_scaled_space_ {
             debug_assert!(pivot_in_scaled_space == self.alpha_col);
         }
@@ -2607,9 +2607,9 @@ impl HEkkPrimal {
             analysis.operation_record_before(kSimplexNlaFtranDse, col_steepest_edge, ekk.info_.row_DSE_density);
         }
         // Apply R{-1}
-        ekk.simplex_nla_.unapply_basis_matrix_row_scale(col_steepest_edge);
+        ekk.nla().unapply_basis_matrix_row_scale(col_steepest_edge);
         // Perform FTRAN DSE
-        ekk.simplex_nla_.ftran_in_scaled_space(
+        ekk.nla().ftran_in_scaled_space(
             col_steepest_edge,
             ekk.info_.row_DSE_density,
             analysis.pointer_serial_factor_clocks(),
@@ -2632,7 +2632,7 @@ impl HEkkPrimal {
             analysis.operation_record_before(kSimplexNlaBtranPse, col_steepest_edge, ekk.info_.col_steepest_edge_density);
         }
         // Perform BTRAN PSE
-        ekk.simplex_nla_.btran(
+        ekk.nla().btran(
             col_steepest_edge,
             ekk.info_.col_steepest_edge_density,
             analysis.pointer_serial_factor_clocks(),

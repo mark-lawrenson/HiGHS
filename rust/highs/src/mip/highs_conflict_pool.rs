@@ -1,12 +1,24 @@
 //! Port of `mip/HighsConflictPool.h` and `mip/HighsConflictPool.cpp`.
 use crate::lp_data::h_const::HighsVarType;
-use crate::mip::highs_domain::{ConflictPoolPropagation, Frontier, HighsDomain};
+use crate::mip::highs_domain::{Frontier, HighsDomain, Registrations};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use crate::util::highs_int::HighsInt;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
 
 pub struct HighsConflictPool {
+    pub(super) propagation_domains: Arc<Registrations<ConflictEvent>>,
+    pub(super) rows: Arc<RwLock<ConflictRows>>,
+}
+
+#[derive(Clone)]
+pub(super) enum ConflictEvent {
+    Added(HighsInt, Arc<[HighsDomainChange]>),
+    Deleted(HighsInt),
+}
+
+pub(super) struct ConflictRows {
     pub agelim_: HighsInt,
     pub softlimit_: HighsInt,
     pub age_lock_: bool,
@@ -25,15 +37,89 @@ pub struct HighsConflictPool {
 
     /// vector of deleted conflicts so that their indices can be reused
     pub deleted_conflicts_: Vec<HighsInt>,
-
-    // SAFETY: each points at a boxed propagation object of a domain, which
-    // unregisters itself here when dropped.
-    pub propagation_domains: Vec<*mut ConflictPoolPropagation>,
 }
 
 impl HighsConflictPool {
     pub fn new(agelim: HighsInt, softlimit: HighsInt) -> Self {
         HighsConflictPool {
+            propagation_domains: Registrations::new(),
+            rows: Arc::new(RwLock::new(ConflictRows::new(agelim, softlimit))),
+        }
+    }
+
+    pub fn add_conflict_cut(&mut self, domain: &HighsDomain, frontier: &Frontier) {
+        self.add_frontier(domain, frontier, None);
+    }
+
+    pub fn add_reconvergence_cut(&mut self, domain: &HighsDomain, frontier: &Frontier, change: &HighsDomainChange) {
+        self.add_frontier(domain, frontier, Some(domain.flip(change)));
+    }
+
+    fn add_frontier(&mut self, domain: &HighsDomain, frontier: &Frontier, first: Option<HighsDomainChange>) {
+        let mut rows = self.rows.write().unwrap();
+        let len = frontier.len() as HighsInt + HighsInt::from(first.is_some());
+        let (index, start) = rows.allocate_conflict(len);
+        if let Some(change) = first {
+            rows.conflict_entries_[start as usize] = change;
+        }
+        rows.store_frontier(domain, frontier, start + HighsInt::from(first.is_some()), start + len);
+        self.propagation_domains.notify(ConflictEvent::Added(index, rows.entries(index).into()));
+    }
+
+    pub fn perform_aging(&mut self, thread_safe: bool) {
+        self.rows.write().unwrap().perform_aging(thread_safe, &self.propagation_domains);
+    }
+
+    pub fn add_conflict_from_other_pool(&mut self, entries: &[HighsDomainChange]) {
+        let mut rows = self.rows.write().unwrap();
+        let (index, start) = rows.allocate_conflict(entries.len() as HighsInt);
+        let s = start as usize;
+        rows.conflict_entries_[s..s + entries.len()].copy_from_slice(entries);
+        self.propagation_domains.notify(ConflictEvent::Added(index, entries.into()));
+    }
+
+    pub fn sync_conflict_pool(&mut self, syncpool: &mut HighsConflictPool) {
+        self.rows.write().unwrap().sync_conflict_pool(syncpool, &self.propagation_domains);
+    }
+
+    pub fn get_num_conflicts(&self) -> HighsInt {
+        self.rows.read().unwrap().get_num_conflicts()
+    }
+
+    pub fn get_conflict_ranges(&self) -> Vec<(HighsInt, HighsInt)> {
+        self.rows.read().unwrap().conflict_ranges_.clone()
+    }
+
+    pub fn get_conflict_entry_vector(&self) -> Vec<HighsDomainChange> {
+        self.rows.read().unwrap().conflict_entries_.clone()
+    }
+
+    pub fn remove_conflict(&mut self, conflict: HighsInt) {
+        self.rows.write().unwrap().remove_conflict(conflict, &self.propagation_domains);
+    }
+
+    pub fn reset_age(&mut self, conflict: HighsInt) {
+        ConflictRows::request_age_reset(&self.rows, conflict);
+    }
+
+    pub fn set_age_limit(&mut self, agelim: HighsInt) {
+        let mut rows = self.rows.write().unwrap();
+        rows.agelim_ = agelim;
+        rows.age_distribution_.resize(agelim as usize + 1, 0);
+    }
+
+    pub fn get_modification_count(&self, cut: HighsInt) -> u32 {
+        self.rows.read().unwrap().modification_[cut as usize]
+    }
+
+    pub fn set_age_lock(&mut self, age_lock: bool) {
+        self.rows.write().unwrap().age_lock_ = age_lock;
+    }
+}
+
+impl ConflictRows {
+    fn new(agelim: HighsInt, softlimit: HighsInt) -> Self {
+        Self {
             agelim_: agelim,
             softlimit_: softlimit,
             age_lock_: false,
@@ -45,7 +131,6 @@ impl HighsConflictPool {
             conflict_ranges_: Vec::new(),
             free_spaces_: BTreeSet::new(),
             deleted_conflicts_: Vec::new(),
-            propagation_domains: Vec::new(),
         }
     }
 
@@ -99,12 +184,9 @@ impl HighsConflictPool {
         (conflict_index, start)
     }
 
-    fn notify_conflict_added(&mut self, conflict_index: HighsInt) {
-        for k in 0..self.propagation_domains.len() {
-            let p = self.propagation_domains[k];
-            // SAFETY: see the field.
-            unsafe { (*p).conflict_added(conflict_index) };
-        }
+    pub(super) fn entries(&self, index: HighsInt) -> &[HighsDomainChange] {
+        let (start, end) = self.conflict_ranges_[index as usize];
+        &self.conflict_entries_[start as usize..end as usize]
     }
 
     /// Copies the entries of a frontier from `start`, widening the bounds of
@@ -128,30 +210,8 @@ impl HighsConflictPool {
         }
     }
 
-    pub fn add_conflict_cut(&mut self, domain: &HighsDomain, reason_side_frontier: &Frontier) {
-        let conflict_len = reason_side_frontier.len() as HighsInt;
-        let (conflict_index, start) = self.allocate_conflict(conflict_len);
-        let end = start + conflict_len;
-        self.store_frontier(domain, reason_side_frontier, start, end);
-        self.notify_conflict_added(conflict_index);
-    }
-
-    pub fn add_reconvergence_cut(&mut self, domain: &HighsDomain, reconvergence_frontier: &Frontier, reconvergence_domchg: &HighsDomainChange) {
-        let conflict_len = reconvergence_frontier.len() as HighsInt + 1;
-        let (conflict_index, start) = self.allocate_conflict(conflict_len);
-        let end = start + conflict_len;
-        debug_assert!(start < end);
-        self.conflict_entries_[start as usize] = domain.flip(reconvergence_domchg);
-        self.store_frontier(domain, reconvergence_frontier, start + 1, end);
-        self.notify_conflict_added(conflict_index);
-    }
-
-    pub fn remove_conflict(&mut self, conflict: HighsInt) {
-        for k in 0..self.propagation_domains.len() {
-            let p = self.propagation_domains[k];
-            // SAFETY: see the field.
-            unsafe { (*p).conflict_deleted(conflict) };
-        }
+    fn remove_conflict(&mut self, conflict: HighsInt, domains: &Registrations<ConflictEvent>) {
+        domains.notify(ConflictEvent::Deleted(conflict));
 
         let c = conflict as usize;
         if self.ages_[c] >= 0 {
@@ -172,7 +232,7 @@ impl HighsConflictPool {
     }
 
     /// `performAging(thread_safe = false)`.
-    pub fn perform_aging(&mut self, thread_safe: bool) {
+    fn perform_aging(&mut self, thread_safe: bool, domains: &Registrations<ConflictEvent>) {
         if self.age_lock_ {
             return;
         }
@@ -199,22 +259,14 @@ impl HighsConflictPool {
 
             if self.ages_[iu] as HighsInt > agelim {
                 self.ages_[iu] = -1;
-                self.remove_conflict(i);
+                self.remove_conflict(i, domains);
             } else {
                 self.age_distribution_[self.ages_[iu] as usize] += 1;
             }
         }
     }
 
-    pub fn add_conflict_from_other_pool(&mut self, conflict_entries: &[HighsDomainChange]) {
-        let conflict_len = conflict_entries.len() as HighsInt;
-        let (conflict_index, start) = self.allocate_conflict(conflict_len);
-        let s = start as usize;
-        self.conflict_entries_[s..s + conflict_entries.len()].copy_from_slice(conflict_entries);
-        self.notify_conflict_added(conflict_index);
-    }
-
-    pub fn sync_conflict_pool(&mut self, syncpool: &mut HighsConflictPool) {
+    fn sync_conflict_pool(&mut self, syncpool: &mut HighsConflictPool, domains: &Registrations<ConflictEvent>) {
         let conflict_max_index = self.conflict_ranges_.len() as HighsInt;
         for i in 0..conflict_max_index {
             let iu = i as usize;
@@ -224,7 +276,7 @@ impl HighsConflictPool {
             let (start, end) = self.conflict_ranges_[iu];
             debug_assert!(start >= 0 && end >= 0);
             syncpool.add_conflict_from_other_pool(&self.conflict_entries_[start as usize..end as usize]);
-            self.remove_conflict(i);
+            self.remove_conflict(i, domains);
         }
         self.deleted_conflicts_.clear();
         self.free_spaces_.clear();
@@ -235,56 +287,29 @@ impl HighsConflictPool {
         self.age_reset_while_locked_.clear();
     }
 
-    pub fn reset_age(&mut self, conflict: HighsInt) {
+    pub(super) fn request_age_reset(rows: &RwLock<Self>, conflict: HighsInt) {
+        let pool = rows.read().unwrap();
+        let c = conflict as usize;
+        if pool.age_lock_ {
+            if pool.ages_[c] > 0 {
+                pool.age_reset_while_locked_[c].store(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        drop(pool);
+        rows.write().unwrap().reset_age(conflict);
+    }
+
+    fn reset_age(&mut self, conflict: HighsInt) {
         let c = conflict as usize;
         if self.ages_[c] > 0 {
-            if self.age_lock_ {
-                self.age_reset_while_locked_[c].store(1, Ordering::Relaxed);
-                return;
-            }
             self.age_distribution_[self.ages_[c] as usize] -= 1;
             self.age_distribution_[0] += 1;
             self.ages_[c] = 0;
         }
     }
 
-    pub fn set_age_limit(&mut self, agelim: HighsInt) {
-        self.agelim_ = agelim;
-        self.age_distribution_.resize(agelim as usize + 1, 0);
-    }
-
-    pub fn get_modification_count(&self, cut: HighsInt) -> u32 {
-        self.modification_[cut as usize]
-    }
-
-    pub fn add_propagation_domain(&mut self, domain: *mut ConflictPoolPropagation) {
-        self.propagation_domains.push(domain);
-    }
-
-    pub fn remove_propagation_domain(&mut self, domain: *mut ConflictPoolPropagation) {
-        let mut k = self.propagation_domains.len() as HighsInt - 1;
-        while k >= 0 {
-            if self.propagation_domains[k as usize] == domain {
-                self.propagation_domains.remove(k as usize);
-                return;
-            }
-            k -= 1;
-        }
-    }
-
-    pub fn get_conflict_entry_vector(&self) -> &Vec<HighsDomainChange> {
-        &self.conflict_entries_
-    }
-
-    pub fn get_conflict_ranges(&self) -> &Vec<(HighsInt, HighsInt)> {
-        &self.conflict_ranges_
-    }
-
     pub fn get_num_conflicts(&self) -> HighsInt {
         (self.conflict_ranges_.len() - self.deleted_conflicts_.len()) as HighsInt
-    }
-
-    pub fn set_age_lock(&mut self, age_lock: bool) {
-        self.age_lock_ = age_lock;
     }
 }

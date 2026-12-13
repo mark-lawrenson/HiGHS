@@ -5,8 +5,7 @@ use crate::util::highs_utils::fractionality;
 
 impl HPresolve {
     pub(super) fn row_coefficients_integral(&self, row: usize, scale: f64) -> bool {
-        // SAFETY: set_input retains the caller's immutable options for this solve.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         self.get_row_positions(row)
             .iter()
             .all(|&p| fractionality(self.a_value[p] * scale, None) <= small)
@@ -40,8 +39,7 @@ impl HPresolve {
         if !dual {
             return Ok(false);
         }
-        // SAFETY: this check runs only on integer columns of the active MIP.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         let mut cursor = self.column_cursor(c);
         while let Some(nz) = self.next_column_entry(&mut cursor) {
             let r = nz.index() as usize;
@@ -98,8 +96,7 @@ impl HPresolve {
                 }
             }
         }
-        // SAFETY: options are fixed for the duration of presolve.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         if !dual
             || (lp.col_lower_[c] != -kHighsInf && fractionality(lp.col_lower_[c], None) > small)
             || (lp.col_upper_[c] != kHighsInf && fractionality(lp.col_upper_[c], None) > small)

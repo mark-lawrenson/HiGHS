@@ -252,13 +252,14 @@ pub fn accommodate_alien_basis(solver_object: &mut crate::lp_data::highs_lp_solv
     factor.setup_general(
         &lp.a_matrix_,
         num_basic_variables,
-        basic_index.as_mut_ptr(),
         kDefaultPivotThreshold,
         kDefaultPivotTolerance,
         kHighsDebugLevelMin,
         Some(&options.log_options),
+        true,
+        crate::util::h_factor_const::kUpdateMethodFt,
     );
-    let rank_deficiency = factor.build(None);
+    let rank_deficiency = factor.build(&lp.a_matrix_, &mut basic_index, None);
     debug_assert!(rank_deficiency >= 0);
     for s in basis.col_status[..num_col as usize].iter_mut() {
         if *s == HighsBasisStatus::kBasic {

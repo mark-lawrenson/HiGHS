@@ -9,8 +9,20 @@ use super::{
 };
 use crate::{
     lp_data::h_const::kHighsDebugLevelMin,
-    util::{h_factor::HFactor, h_factor_const::*, h_vector::HVector},
+    util::{h_factor::{FactorMatrix, HFactor}, h_factor_const::*, h_vector::HVector},
 };
+
+impl<'a> From<&'a MatrixBase> for FactorMatrix<'a> {
+    fn from(matrix: &'a MatrixBase) -> Self {
+        Self {
+            num_col: matrix.num_col,
+            num_row: matrix.num_row,
+            start: &matrix.start,
+            index: &matrix.index,
+            value: &matrix.value,
+        }
+    }
+}
 
 pub struct Basis {
     pub active: Vec<i32>,
@@ -61,21 +73,16 @@ impl Basis {
             status[i as usize] = kInactiveInBasis;
         }
         let atran = inst.a.t().clone();
-        let mut base: Vec<i32> = start
+        let base: Vec<i32> = start
             .inactive
             .iter()
             .chain(&start.active)
             .copied()
             .collect();
         let mut factor = HFactor::default();
-        // SAFETY: Basis owns the matrix and index buffers and never resizes them while HFactor refers to them.
-        factor.setup_raw(
-            m,
+        factor.setup_general(
+            &atran,
             n,
-            atran.start.as_ptr(),
-            atran.index.as_ptr(),
-            atran.value.as_ptr(),
-            base.as_mut_ptr(),
             kDefaultPivotThreshold,
             kDefaultPivotTolerance,
             kHighsDebugLevelMin,
@@ -106,7 +113,7 @@ impl Basis {
         b
     }
     pub fn rebuild(&mut self) {
-        self.factor.build(None);
+        self.factor.build(&self.atran, &mut self.base, None);
         self.pos.fill(-1);
         for (i, &id) in self.base.iter().enumerate() {
             self.pos[id as usize] = i as i32;
@@ -176,7 +183,7 @@ impl Basis {
             self.factor.btran_call(&mut ep, 1., None);
             self.update_weights(&hvec2vec(&aq), &hvec2vec(&ep), row as usize);
             let mut hint = 99999;
-            self.factor.update(&aq, &ep, &[row], &mut hint);
+            self.factor.update(&aq, &ep, row, &mut hint, &self.atran, &self.base);
             self.updates += 1;
             if self.updates >= 1000 || hint != 99999 {
                 self.reinvert = true;

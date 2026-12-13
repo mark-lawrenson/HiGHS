@@ -5,7 +5,7 @@
 //! pointers into them (a domain's propagation objects into the pools, a
 //! worker into all of them), so an element must not move when one is added.
 use crate::lp_data::h_const::{kHighsInf, HighsModelStatus, HighsPresolveStatus};
-use crate::lp_data::h_struct::HighsBasis;
+use crate::lp_data::h_struct::{HighsBasis, HighsProfiling, HighsProfilingRecord};
 use crate::lp_data::highs_callback::ExternalMipSolutionQueryOrigin;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::h_struct::HighsSolution;
@@ -93,6 +93,13 @@ pub const kSolutionSourceTrivialU: i32 = 17; // u
 pub const kSolutionSourceTrivialZ: i32 = 18; // z
 pub const kSolutionSourceCleanup: i32 = 19;
 pub const kSolutionSourceCount: i32 = 20;
+
+struct AnalyticCenter {
+    status: HighsModelStatus,
+    point: Vec<f64>,
+    thread: usize,
+    profile: HighsProfilingRecord,
+}
 
 pub struct HighsMipSolverData {
     // SAFETY: the solver owns this data (`mipdata_`) and does not move while
@@ -484,20 +491,21 @@ impl HighsMipSolverData {
         HighsModelStatus::kNotset
     }
 
-    pub fn start_analytic_center_computation(&mut self, task_group: &TaskGroup) {
-        let this = SendPtr(self as *mut HighsMipSolverData);
+    fn start_analytic_center_computation(&self, task_group: &TaskGroup) -> mpsc::Receiver<AnalyticCenter> {
+        let ms = self.mipsolver();
+        let mut lpmodel = ms.model().clone();
+        let mut timer = ms.timer_.clone();
+        let (sub_solver, mip, multi_threaded, submip) = ms.profiling()
+            .map(|p| (p.sub_solver_, p.mip_, p.multi_threaded, p.submip.clone()))
+            .unwrap_or_default();
+        let (send, result) = mpsc::channel();
         task_group.spawn(move || {
-            let this = this;
-            // SAFETY: the task group's sync ends this task before the data is
-            // used again (finishAnalyticCenterComputation).
-            let md = unsafe { &mut *this.0 };
-            let ms = unsafe { &*md.mipsolver };
-            // first check if the analytic centre computation should be
-            // cancelled, e.g. due to early return in the root node evaluation
-            //
-            // Highs instantiation
+            let thread = if multi_threaded { crate::parallel::highs_parallel::thread_num() as usize } else { 0 };
+            let mut profiling = HighsProfiling { multi_threaded: false, ..HighsProfiling::default() };
+            profiling.initialize(&mut timer, sub_solver, mip);
+            profiling.set_sub_mip(submip.get(thread).copied().unwrap_or(0) != 0);
             let mut ipm = Highs::new();
-            ipm.set_profiling(ms.profiling_);
+            ipm.set_profiling(&mut profiling);
             ipm.set_option_value("output_flag", false);
             // Don't use presolve - because this can lead to postsolve putting
             // integer variables onto bounds. This is not just a "less good"
@@ -511,33 +519,31 @@ impl HighsMipSolverData {
             ipm.set_option_value("ipm_iteration_limit", 200 as HighsInt);
             ipm.set_option_value("run_crossover", kHighsOffString);
             ipm.set_option_value("run_centring", true);
-            let mut lpmodel = ms.model().clone();
             lpmodel.col_cost_ = vec![0.0; lpmodel.num_col_ as usize];
             lpmodel.integrality_.clear();
             ipm.pass_model(lpmodel);
             let profiling_clock = if use_hipo { kSubSolverHipoAc } else { kSubSolverIpxAc };
-            if let Some(p) = ms.profiling() {
-                p.start(profiling_clock, false);
-            }
+            profiling.start(profiling_clock, false);
             ipm.optimize_lp();
-            if let Some(p) = ms.profiling() {
-                p.stop(profiling_clock);
-            }
-            if ipm.get_solution().col_value.len() as HighsInt != ms.num_col() {
-                return;
-            }
-            md.analytic_center_status = *ipm.get_model_status();
+            profiling.stop(profiling_clock);
             // The model status only indicates that the LP is solved, which is
             // true for any feasible point since the costs are zero. Fixing
             // variables in finishAnalyticCenterComputation requires the point to
             // be centred, so only accept an optimal status if centring succeeded
-            if ipm.get_info().centring_status != kCentringStatusSuccess {
-                md.analytic_center_status = HighsModelStatus::kUnknown;
-            }
-            md.analytic_center = ipm.get_solution().col_value.clone();
+            let status = if ipm.get_info().centring_status == kCentringStatusSuccess {
+                *ipm.get_model_status()
+            } else {
+                HighsModelStatus::kUnknown
+            };
+            let point = ipm.get_solution().col_value.clone();
+            drop(ipm);
+            let profile = std::mem::take(profiling.get_highs_profiling_record(crate::lp_data::h_const::kChooseRecord));
+            let _ = send.send(AnalyticCenter { status, point, thread, profile });
         });
+        result
     }
-    pub fn finish_analytic_center_computation(&mut self, task_group: &TaskGroup) {
+
+    fn finish_analytic_center_computation(&mut self, task_group: &TaskGroup, result: mpsc::Receiver<AnalyticCenter>) {
         // SAFETY: see the field `mipsolver`.
         let ms = unsafe { &*self.mipsolver };
         let profiling_mip = ms.profiling().map_or(false, |p| p.mip_);
@@ -549,6 +555,22 @@ impl HighsMipSolverData {
             );
         }
         task_group.sync();
+        let centre = result.recv().expect("analytic centre task completed");
+        if let Some(p) = ms.profiling() {
+            let record = if p.submip[centre.thread] != 0 {
+                &mut p.submip_record[centre.thread]
+            } else {
+                &mut p.record[centre.thread]
+            };
+            for (clock, calls) in centre.profile.num_call.into_iter().enumerate() {
+                record.num_call[clock] += calls;
+                record.run_time[clock] += centre.profile.run_time[clock];
+            }
+        }
+        if centre.point.len() == ms.num_col() as usize {
+            self.analytic_center_status = centre.status;
+            self.analytic_center = centre.point;
+        }
         if profiling_mip {
             highs_log_user(
                 &ms.options().log_options,
@@ -2136,7 +2158,8 @@ impl HighsMipSolverData {
         let tg = TaskGroup::new();
         loop {
             let symmetry = self.start_symmetry_detection(&tg);
-            if compute_centre && !self.analytic_center_computed { self.start_analytic_center_computation(&tg); }
+            let mut centre = (compute_centre && !self.analytic_center_computed)
+                .then(|| self.start_analytic_center_computation(&tg));
             self.get_lp_mut().set_iteration_limit(kHighsIInf);
             self.get_lp_mut().load_model();
             self.get_domain_mut().clear_changed_cols();
@@ -2224,9 +2247,9 @@ impl HighsMipSolverData {
                 rounds += 1;
                 let mut ncuts = 0;
                 if self.root_separation_round(worker, &mut sepa, &mut ncuts, &mut status) { return; }
-                if rounds >= 5 && !ms.submip && !self.analytic_center_computed && compute_centre {
+                if rounds >= 5 && !ms.submip && let Some(result) = centre.take() {
                     if self.check_limits(0) { return; }
-                    self.finish_analytic_center_computation(&tg);
+                    self.finish_analytic_center_computation(&tg, result);
                     self.heuristics.central_rounding(worker);
                     self.heuristics.flush_statistics(ms, worker);
                     if self.check_limits(0) { return; }
@@ -2283,9 +2306,9 @@ impl HighsMipSolverData {
                 self.heuristics.shifting(worker, &self.rootlpsol);
                 self.heuristics.flush_statistics(ms, worker);
             }
-            if !self.analytic_center_computed && compute_centre {
+            if let Some(result) = centre {
                 if self.check_limits(0) { return; }
-                self.finish_analytic_center_computation(&tg);
+                self.finish_analytic_center_computation(&tg, result);
                 self.heuristics.central_rounding(worker);
                 self.heuristics.flush_statistics(ms, worker);
                 if self.check_limits(0) || self.reevaluate_root(worker, &mut sepa, &mut rounds, &mut status) { return; }
@@ -2337,7 +2360,6 @@ impl HighsMipSolverData {
             self.print_display_line(kSolutionSourceNone);
             if self.lower_bound <= self.upper_limit {
                 if !ms.submip && restart_allowed {
-                    if !self.analytic_center_computed && compute_centre { self.finish_analytic_center_computation(&tg); }
                     let rate = self.percentage_inactive_integers();
                     if rate >= 2.5 || (rate > 0.0 && self.num_restarts == 0) {
                         tg.cancel();
@@ -2928,10 +2950,6 @@ impl HighsMipSolverData {
     }
 }
 
-/// The analytic centre task captures solver data until `sync`.
-struct SendPtr<T>(*mut T);
-unsafe impl<T> Send for SendPtr<T> {}
-
 /// `std::min` on doubles: `(b < a) ? b : a`.
 #[inline]
 fn dmin(a: f64, b: f64) -> f64 {
@@ -2979,6 +2997,53 @@ fn poss_inf_rel_diff(v0: f64, v1: f64, den: f64) -> f64 {
     } else {
         (v1 - v0).abs() / dmax(1.0, den.abs())
     }
+}
+
+#[test]
+fn abandoned_root_does_not_publish_its_centre() {
+    use crate::lp_data::highs_callback::HighsCallback;
+    use crate::parallel::highs_task_executor::HighsTaskExecutor;
+
+    HighsTaskExecutor::initialize(2);
+    let mut highs = Highs::new();
+    let mut callback = HighsCallback::new(&mut highs);
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 2;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![1., 2.];
+    lp.col_lower_ = vec![0.; 2];
+    lp.col_upper_ = vec![1.; 2];
+    lp.integrality_ = vec![HighsVarType::kInteger; 2];
+    lp.row_lower_ = vec![1.];
+    lp.row_upper_ = vec![1.];
+    lp.a_matrix_.start_ = vec![0, 1, 2];
+    lp.a_matrix_.index_ = vec![0, 0];
+    lp.a_matrix_.value_ = vec![1., 1.];
+    lp.set_matrix_dimensions();
+    let solution = HighsSolution::default();
+    let mut profiling = HighsProfiling::default();
+    let mut solver = Box::new(HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &solution, false, 0));
+    solver.timer_.start(0);
+    profiling.initialize(&mut solver.timer_, true, false);
+    solver.set_profiling(&mut profiling);
+    let mut data = HighsMipSolverData::new(&mut *solver);
+    {
+        let tasks = TaskGroup::new();
+        let _pending = data.start_analytic_center_computation(&tasks);
+        tasks.task_wait();
+        // A restart abandons even a task that finished before cancellation.
+    }
+    assert!(data.analytic_center.is_empty());
+    assert_eq!(data.analytic_center_status, HighsModelStatus::kNotset);
+    {
+        let tasks = TaskGroup::new();
+        let result = data.start_analytic_center_computation(&tasks);
+        data.finish_analytic_center_computation(&tasks, result);
+    }
+    assert_eq!(data.analytic_center.len(), 2);
+    assert!((data.analytic_center.iter().sum::<f64>() - 1.).abs() < 1e-6);
+    assert_eq!(profiling.record.iter().map(|r| r.num_call[kSubSolverIpxAc as usize]).sum::<i32>(), 1);
+    HighsTaskExecutor::shutdown(true);
 }
 
 #[cfg(test)]

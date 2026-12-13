@@ -5,7 +5,9 @@ use crate::lp_data::h_const::{
     kHighsDebugLevelCheap, kHighsDebugLevelCostly, kHighsDebugLevelExpensive, HighsDebugStatus, HighsLogType,
 };
 use crate::lp_data::highs_lp::HighsLp;
-use crate::simplex::h_simplex_nla::{g11_4, HSimplexNla};
+use crate::lp_data::highs_options::HighsOptions;
+use crate::simplex::h_simplex_nla::{g11_4, NlaSolve};
+use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 use crate::util::h_vector::HVector;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_random::HighsRandom;
@@ -19,56 +21,20 @@ fn k_solve_excessive_error() -> f64 {
     kSolveLargeError.sqrt()
 }
 
-impl HSimplexNla {
-    pub fn debug_check_data(&self, message: &str) -> HighsDebugStatus {
-        // SAFETY: see the struct
-        let options = unsafe { &*self.options_ };
+impl NlaSolve<'_> {
+    pub fn debug_check_data(&self, options: &HighsOptions, matrix: &HighsSparseMatrix, message: &str) -> HighsDebugStatus {
         if options.highs_debug_level < kHighsDebugLevelCheap {
             return HighsDebugStatus::kOk;
         }
-        let lp = unsafe { &*self.lp_ };
-        let scale_status = if self.scale_.is_null() { "NULL" } else { "non-NULL" };
+        let lp = self.lp;
+        let scale_status = if lp.scale_.has_scaling && !lp.is_scaled_ { "non-NULL" } else { "NULL" };
         let mut check_lp: HighsLp = lp.clone();
-        let factor_a_start = self.factor_.get_a_start();
-        let factor_a_index = self.factor_.get_a_index();
-        let factor_a_value = self.factor_.get_a_value();
-
-        if self.scale_.is_null() {
-            let error0_found = factor_a_start != lp.a_matrix_.start_.as_ptr();
-            let error1_found = factor_a_index != lp.a_matrix_.index_.as_ptr();
-            let error2_found = factor_a_value != lp.a_matrix_.value_.as_ptr();
-            let error_found = error0_found || error1_found || error2_found;
-            if error_found {
-                highs_log_user(
-                    &options.log_options,
-                    HighsLogType::kError,
-                    &format!(
-                        "CheckNlaData: ({message}) scale_ is {scale_status} lp_ - factor_ matrix pointer errors\n"
-                    ),
-                );
-                if error0_found {
-                    println!(
-                        "a_matrix_.start_ pointer error: {:?} vs {:?}",
-                        factor_a_start,
-                        lp.a_matrix_.start_.as_ptr()
-                    );
-                }
-                if error1_found {
-                    println!("a_matrix_.index pointer error");
-                }
-                if error2_found {
-                    println!("a_matrix_.value pointer error");
-                }
-                debug_assert!(!error_found);
-                return HighsDebugStatus::kLogicalError;
-            }
-        } else {
+        if lp.scale_.has_scaling && !lp.is_scaled_ {
             check_lp.apply_scale();
         }
-        // SAFETY: the factor's matrix has num_col_ + 1 starts and numNz entries
-        let at_start = |i: HighsInt| unsafe { *factor_a_start.add(i as usize) };
-        let at_index = |i: HighsInt| unsafe { *factor_a_index.add(i as usize) };
-        let at_value = |i: HighsInt| unsafe { *factor_a_value.add(i as usize) };
+        let at_start = |i: HighsInt| matrix.start_[i as usize];
+        let at_index = |i: HighsInt| matrix.index_[i as usize];
+        let at_value = |i: HighsInt| matrix.value_[i as usize];
         let mut error_col: HighsInt = -1;
         for i_col in 0..check_lp.num_col_ + 1 {
             if check_lp.a_matrix_.start_[i_col as usize] != at_start(i_col) {
@@ -139,10 +105,8 @@ impl HSimplexNla {
     }
 
     /// alt_debug_level: -1 for the options' level
-    pub fn debug_check_invert(&self, message: &str, alt_debug_level: HighsInt) -> HighsDebugStatus {
-        // SAFETY: see the struct
-        let options = unsafe { &*self.options_ };
-        let lp = unsafe { &*self.lp_ };
+    pub fn debug_check_invert(&self, options: &HighsOptions, message: &str, alt_debug_level: HighsInt) -> HighsDebugStatus {
+        let lp = self.lp;
         let use_debug_level = if alt_debug_level >= 0 { alt_debug_level } else { options.highs_debug_level };
         if use_debug_level < kHighsDebugLevelCostly {
             return HighsDebugStatus::kNotChecked;
@@ -207,7 +171,7 @@ impl HSimplexNla {
             }
             residual = rhs.clone();
             self.ftran(&mut rhs, expected_density, None);
-            return_status = self.debug_report_invert_solution_error(false, &column, &rhs, &mut residual, force);
+            return_status = self.debug_report_invert_solution_error(options, false, &column, &rhs, &mut residual, force);
         }
 
         {
@@ -228,7 +192,7 @@ impl HSimplexNla {
             }
             residual = rhs.clone();
             self.btran(&mut rhs, expected_density, None);
-            return_status = self.debug_report_invert_solution_error(true, &column, &rhs, &mut residual, force);
+            return_status = self.debug_report_invert_solution_error(options, true, &column, &rhs, &mut residual, force);
         }
 
         if use_debug_level < kHighsDebugLevelExpensive {
@@ -260,12 +224,12 @@ impl HSimplexNla {
                 }
                 let report_col = report && i_row == check_col;
                 if report_col {
-                    self.report_array("Check col before FTRAN", &column, true);
+                    self.nla.report_array("Check col before FTRAN", &column, true);
                 }
                 let mut residual = column.clone();
                 self.ftran(&mut column, expected_density, None);
                 if report_col {
-                    self.report_array("Check col after  FTRAN", &column, true);
+                    self.nla.report_array("Check col after  FTRAN", &column, true);
                 }
                 let mut inverse_col_error_norm = 0.0f64;
                 for lc_i_row in 0..num_row {
@@ -290,7 +254,7 @@ impl HSimplexNla {
                 residual_error_norm = residual_col_error_norm.max(residual_error_norm);
             }
             return_status =
-                self.debug_report_invert_solution_error_norms("inverse", false, inverse_error_norm, residual_error_norm, force);
+                self.debug_report_invert_solution_error_norms(options, "inverse", false, inverse_error_norm, residual_error_norm, force);
         }
 
         {
@@ -322,12 +286,12 @@ impl HSimplexNla {
                 }
                 let report_row = report && i_row == check_row;
                 if report_row {
-                    self.report_array("Check col before BTRAN", &column, true);
+                    self.nla.report_array("Check col before BTRAN", &column, true);
                 }
                 let mut residual = column.clone();
                 self.btran(&mut column, expected_density, None);
                 if report_row {
-                    self.report_array("Check col after  BTRAN", &column, true);
+                    self.nla.report_array("Check col after  BTRAN", &column, true);
                 }
                 let mut inverse_col_error_norm = 0.0f64;
                 for lc_i_row in 0..num_row {
@@ -352,14 +316,13 @@ impl HSimplexNla {
                 residual_error_norm = residual_col_error_norm.max(residual_error_norm);
             }
             return_status =
-                self.debug_report_invert_solution_error_norms("inverse", true, inverse_error_norm, residual_error_norm, force);
+                self.debug_report_invert_solution_error_norms(options, "inverse", true, inverse_error_norm, residual_error_norm, force);
         }
         return_status
     }
 
     pub fn debug_invert_residual_error(&self, transposed: bool, solution: &HVector, residual: &mut HVector) -> f64 {
-        // SAFETY: see the struct
-        let lp = unsafe { &*self.lp_ };
+        let lp = self.lp;
         let num_row = lp.num_row_;
         let num_col = lp.num_col_;
         let a_matrix_start = &lp.a_matrix_.start_;
@@ -405,14 +368,14 @@ impl HSimplexNla {
 
     pub fn debug_report_invert_solution_error(
         &self,
+        options: &HighsOptions,
         transposed: bool,
         true_solution: &HVector,
         solution: &HVector,
         residual: &mut HVector,
         force: bool,
     ) -> HighsDebugStatus {
-        // SAFETY: see the struct
-        let num_row = unsafe { (*self.lp_).num_row_ };
+        let num_row = self.lp.num_row_;
         let mut solve_error_norm = 0.0f64;
         for i_row in 0..num_row as usize {
             let solve_error = (solution.array[i_row] - true_solution.array[i_row]).abs();
@@ -420,6 +383,7 @@ impl HSimplexNla {
         }
         let residual_error_norm = self.debug_invert_residual_error(transposed, solution, residual);
         self.debug_report_invert_solution_error_norms(
+            options,
             "random solution",
             transposed,
             solve_error_norm,
@@ -431,14 +395,13 @@ impl HSimplexNla {
     /// The C++ overload of debugReportInvertSolutionError from norms
     pub fn debug_report_invert_solution_error_norms(
         &self,
+        options: &HighsOptions,
         source: &str,
         transposed: bool,
         solve_error_norm: f64,
         residual_error_norm: f64,
         force: bool,
     ) -> HighsDebugStatus {
-        // SAFETY: see the struct
-        let options = unsafe { &*self.options_ };
         let mut value_adjective;
         let mut report_level;
         let mut return_status = HighsDebugStatus::kOk;

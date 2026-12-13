@@ -41,8 +41,9 @@ impl HPresolve {
         let old = self.num_probed;
         let mut first = false;
         checked!(self.prepare_probing(stack, &mut first));
-        // SAFETY: solver data and options remain live and probing does not shrink again.
-        let (solver, options) = unsafe { (&*self.mipsolver, &*self.options) };
+        let options = self.options;
+        // SAFETY: solver data remains live and probing does not shrink again.
+        let solver = unsafe { &*self.mipsolver };
         let data = unsafe { &mut *solver.mipdata_ };
         let domain = &mut data.domains[0];
         let table = &data.cliquetable;

@@ -30,8 +30,7 @@ impl HPresolve {
         }
         let (cost, lb, ub) = (lp.col_cost_[c], lp.col_lower_[c], lp.col_upper_[c]);
         let integral = lp.integrality_[c] == HighsVarType::kInteger;
-        // SAFETY: options remain valid throughout presolve.
-        let tol = unsafe { (*self.options).dual_feasibility_tolerance };
+        let tol = self.options.dual_feasibility_tolerance;
         for weak in [false, true] {
             if weak && !self.allow_rule_[kPresolveRuleWeaklyDominatedCol as usize] {
                 break;

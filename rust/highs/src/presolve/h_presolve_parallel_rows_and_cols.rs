@@ -11,8 +11,7 @@ use std::collections::BTreeMap;
 impl HPresolve {
     pub(super) fn detect_parallel_rows_and_cols(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let on = self.start_rule(kPresolveRuleParallelRowsAndCols);
-        // SAFETY: set_input holds immutable options throughout presolve.
-        let options = unsafe { &*self.options };
+        let options = self.options;
         let small = options.small_matrix_value;
         let mut maxima = vec![(0.0_f64, 0); self.colsize.len()];
         let mut hashes: Vec<_> = self.colsize.iter().map(|&n| n as u64).collect();
@@ -180,7 +179,7 @@ impl HPresolve {
                     }
                 }
                 self.mark_changed_col(c);
-                self.presolve_clique_table.eliminate_col(c as HighsInt);
+                self.eliminate_clique_col(c as HighsInt);
                 let (a, b) = if scale > 0. { (dl, du) } else { (du, dl) };
                 // changeColBounds expands the old interval before moving past it.
                 let mut bounds = [(lo + scale * a, true), (hi + scale * b, false)];

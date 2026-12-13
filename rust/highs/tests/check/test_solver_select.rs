@@ -1,11 +1,10 @@
 //! Port of `check/TestSolverSelect.cpp`.
 
-use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
 
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::{kCallbackLogging, kHighsChooseString, kHighsInf, kHighsOffString};
 use highs::lp_data::h_struct::*;
-use highs::lp_data::highs_callback::{HighsCallbackFunctionType, HighsCallbackInput, HighsCallbackOutput};
 use highs::lp_data::highs_lp::HighsLp;
 use highs::lp_data::h_const::HighsModelStatus;
 use highs::lp_data::highs_status::HighsStatus;
@@ -218,26 +217,19 @@ fn solver_select_hipo_memory_uses_ipx() {
         num_error: HighsInt,
         used_ipx: bool,
     }
-    let mut log = Log { num_error: 0, used_ipx: false };
-    let log_callback: HighsCallbackFunctionType = Box::new(
-        |callback_type: i32,
-         message: &str,
-         data_out: &HighsCallbackOutput,
-         data_in: &mut HighsCallbackInput,
-         user_callback_data: *mut c_void| {
-            // SAFETY: user_callback_data is &mut log, which outlives the run
-            let log = unsafe { &mut *(user_callback_data as *mut Log) };
-            if data_out.log_type == HighsLogType::kError {
-                log.num_error += 1;
-            }
-            if message.contains("Selected HiPO ran out of memory, so use IPX") {
-                log.used_ipx = true;
-            }
-        },
-    );
+    let log = Arc::new(Mutex::new(Log { num_error: 0, used_ipx: false }));
+    let sink = log.clone();
     let mut highs = Highs::new();
     highs.set_option_value("log_to_console", dev_run);
-    highs.set_callback(log_callback, &mut log as *mut Log as *mut c_void);
+    highs.set_callback(move |_, message, data_out, _| {
+        let mut log = sink.lock().unwrap();
+        if data_out.log_type == HighsLogType::kError {
+            log.num_error += 1;
+        }
+        if message.contains("Selected HiPO ran out of memory, so use IPX") {
+            log.used_ipx = true;
+        }
+    });
     highs.start_callback(kCallbackLogging);
     assert!(highs.read_model(&instance("adlittle.mps")) == HighsStatus::kOk);
     highs.set_option_value("solver_select_strategy", 6);
@@ -246,6 +238,7 @@ fn solver_select_hipo_memory_uses_ipx() {
     set_available_memory_bytes_for_testing(-1.0);
     assert!(run_status == HighsStatus::kOk);
     assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    let log = log.lock().unwrap();
     assert!(log.used_ipx);
     assert!(log.num_error == 0);
 

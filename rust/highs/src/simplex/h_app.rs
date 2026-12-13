@@ -53,10 +53,8 @@ pub fn return_from_solve_lp_simplex(
     }
     debug_assert!(ekk_instance.status_.has_invert);
     debug_assert!(ekk_instance.status_.has_nla);
-    ekk_instance.set_nla_pointers_for_lp_and_scale(incumbent_lp);
-    debug_assert!(ekk_instance.debug_nla_scaling_ok(incumbent_lp));
     let alt_debug_level: HighsInt = -1;
-    if ekk_instance.debug_nla_check_invert("HApp: returnFromSolveLpSimplex", alt_debug_level)
+    if ekk_instance.debug_nla_check_invert(incumbent_lp, "HApp: returnFromSolveLpSimplex", alt_debug_level)
         == HighsDebugStatus::kError
     {
         highs_log_user(
@@ -231,7 +229,6 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
             debug_assert!(basis.valid);
             highs_info.basis_validity = kBasisValidityValid;
             incumbent_lp.move_back_lp_and_unapply_scaling(&mut ekk_instance.lp_);
-            ekk_instance.set_nla_pointers_for_lp_and_scale(incumbent_lp);
             unscale_solution(solution, &incumbent_lp.scale_);
             get_unscaled_infeasibilities(
                 options,
@@ -301,9 +298,6 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
         if scaled_model_status == HighsModelStatus::kInfeasible
             && ekk_instance.dual_ray_record_.index != kNoRayIndex
         {
-            let ekk_lp: *const _ = &ekk_instance.lp_;
-            // SAFETY: the NLA keeps a pointer to the LP, as in the C++.
-            ekk_instance.set_nla_pointers_for_lp_and_scale(unsafe { &*ekk_lp });
             if ekk_instance.proof_of_primal_infeasibility() {
                 solve_unscaled_lp = false;
             }
@@ -382,7 +376,6 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
     }
     *incumbent_lp = ekk_instance.lp_.take_moved();
     incumbent_lp.is_moved_ = false;
-    ekk_instance.set_nla_pointers_for_lp_and_scale(incumbent_lp);
     if return_status == HighsStatus::kError {
         solver_object.model_status_ = scaled_model_status;
         return_status = highs_status_from_highs_model_status(solver_object.model_status_);

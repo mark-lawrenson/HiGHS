@@ -9,7 +9,6 @@
 //! and `HighsOptions` writes them whenever one of those options changes, so a
 //! `&HighsLogOptions` read from the options always sees the current values.
 
-use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -41,49 +40,21 @@ pub const kHighsLogDevLevelDetailed: HighsInt = 2;
 pub const kHighsLogDevLevelVerbose: HighsInt = 3;
 pub const kHighsLogDevLevelMax: HighsInt = kHighsLogDevLevelVerbose;
 
-/// A user log callback of the C API: `void (*)(HighsLogType, const char*, void*)`.
-pub type HighsUserLogCallback = fn(HighsLogType, &str, *mut c_void);
-
-/// The logging callback that `Highs::setCallback` installs: called as the C++ calls
-/// `log_options.user_callback(kCallbackLogging, message, &data_out, nullptr, data)`,
-/// with the log type of `data_out` passed directly.
-pub type HighsLogUserCallback = Arc<dyn Fn(HighsLogType, &str, *mut c_void) + Send + Sync>;
+/// Clones of the options share the callback and its captured state.
+pub type HighsUserLogCallback = Arc<dyn Fn(HighsLogType, &str) + Send + Sync>;
 
 /// A log file shared by every copy of the options that logs to it (the C++ `FILE*`).
 pub type HighsLogStream = Arc<Mutex<File>>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct HighsLogOptions {
     pub log_stream: Option<HighsLogStream>,
     pub output_flag: bool,
     pub log_to_console: bool,
     pub log_dev_level: HighsInt,
     pub user_log_callback: Option<HighsUserLogCallback>,
-    pub user_log_callback_data: *mut c_void,
-    pub user_callback: Option<HighsLogUserCallback>,
-    pub user_callback_data: *mut c_void,
+    pub user_callback: Option<HighsUserLogCallback>,
     pub user_callback_active: bool,
-}
-
-// SAFETY: the raw pointers are the user's callback data, which the user owns and
-// passes back to the user's own callback, as in the C++.
-unsafe impl Send for HighsLogOptions {}
-unsafe impl Sync for HighsLogOptions {}
-
-impl Default for HighsLogOptions {
-    fn default() -> Self {
-        HighsLogOptions {
-            log_stream: None,
-            output_flag: false,
-            log_to_console: false,
-            log_dev_level: 0,
-            user_log_callback: None,
-            user_log_callback_data: std::ptr::null_mut(),
-            user_callback: None,
-            user_callback_data: std::ptr::null_mut(),
-            user_callback_active: false,
-        }
-    }
 }
 
 impl std::fmt::Debug for HighsLogOptions {
@@ -100,15 +71,7 @@ impl std::fmt::Debug for HighsLogOptions {
 
 impl HighsLogOptions {
     pub fn clear(&mut self) {
-        self.log_stream = None;
-        self.output_flag = false;
-        self.log_to_console = false;
-        self.log_dev_level = 0;
-        self.user_log_callback = None;
-        self.user_log_callback_data = std::ptr::null_mut();
-        self.user_callback = None;
-        self.user_callback_data = std::ptr::null_mut();
-        self.user_callback_active = false;
+        *self = Self::default();
     }
 }
 
@@ -206,12 +169,12 @@ pub fn highs_log_user(log_options: &HighsLogOptions, type_: HighsLogType, messag
     if log_to_callback {
         let mut msg = format!("{tag}{message}");
         truncate_to_buffer(&mut msg);
-        if let Some(cb) = log_options.user_log_callback {
-            cb(type_, &msg, log_options.user_log_callback_data);
+        if let Some(cb) = &log_options.user_log_callback {
+            cb(type_, &msg);
         }
         if log_options.user_callback_active {
             if let Some(cb) = &log_options.user_callback {
-                cb(type_, &msg, log_options.user_callback_data);
+                cb(type_, &msg);
             }
         }
     }
@@ -244,11 +207,11 @@ pub fn highs_log_dev(log_options: &HighsLogOptions, type_: HighsLogType, message
     if log_to_callback {
         let mut msg = message.to_string();
         truncate_to_buffer(&mut msg);
-        if let Some(cb) = log_options.user_log_callback {
-            cb(type_, &msg, log_options.user_log_callback_data);
+        if let Some(cb) = &log_options.user_log_callback {
+            cb(type_, &msg);
         } else if log_options.user_callback_active {
             if let Some(cb) = &log_options.user_callback {
-                cb(type_, &msg, log_options.user_callback_data);
+                cb(type_, &msg);
             }
         }
     }

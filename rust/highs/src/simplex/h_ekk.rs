@@ -8,7 +8,7 @@ use crate::lp_data::h_struct::{HighsSimplexStats, HotStart};
 use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
-use crate::simplex::h_simplex_nla::HSimplexNla;
+use crate::simplex::h_simplex_nla::{HSimplexNla, NlaSolve};
 use crate::simplex::highs_simplex_analysis::HighsSimplexAnalysis;
 use crate::simplex::simplex_const::*;
 use crate::simplex::simplex_struct::*;
@@ -607,11 +607,8 @@ impl HEkk {
     }
 
 
-    pub fn set_nla_pointers_for_trans(&mut self, lp: *const HighsLp) {
-        debug_assert!(self.status_.has_nla);
-        debug_assert!(self.status_.has_basis);
-        self.simplex_nla_.set_lp_and_scale_pointers(lp);
-        self.simplex_nla_.set_basic_index_pointers(self.basis_.basicIndex_.as_mut_ptr());
+    pub(super) fn nla(&self) -> NlaSolve<'_> {
+        self.simplex_nla_.solve(&self.lp_, &self.basis_.basicIndex_)
     }
 
     pub fn set_nla_refactor_info(&mut self) {
@@ -641,14 +638,8 @@ impl HEkk {
 
     /// Either the constraint matrix or a scaled copy (a member of HEkk),
     /// the latter if the LP has scaling factors but is unscaled.
-    pub fn get_scaled_a_matrix_pointer(&mut self) -> *mut HighsSparseMatrix {
-        let mut local_scaled_a_matrix: *mut HighsSparseMatrix = &mut self.lp_.a_matrix_;
-        if self.lp_.scale_.has_scaling && !self.lp_.is_scaled_ {
-            self.scaled_a_matrix_ = self.lp_.a_matrix_.clone();
-            self.scaled_a_matrix_.apply_scale(&self.lp_.scale_);
-            local_scaled_a_matrix = &mut self.scaled_a_matrix_;
-        }
-        local_scaled_a_matrix
+    fn factor_matrix<'a>(lp: &'a HighsLp, scaled: &'a HighsSparseMatrix) -> &'a HighsSparseMatrix {
+        if lp.scale_.has_scaling && !lp.is_scaled_ { scaled } else { &lp.a_matrix_ }
     }
 
     pub fn dualize(&mut self) -> HighsStatus {
@@ -1157,18 +1148,14 @@ impl HEkk {
         HighsStatus::kOk
     }
 
-    pub fn add_cols(&mut self, lp: &HighsLp, _scaled_a_matrix: &HighsSparseMatrix) {
-        if self.status_.has_nla {
-            self.simplex_nla_.add_cols(lp);
-        }
+    pub fn add_cols(&mut self) {
         self.update_status(LpAction::kNewCols);
     }
 
     pub fn add_rows(&mut self, lp: &HighsLp, scaled_ar_matrix: &HighsSparseMatrix) {
         if kExtendInvertWhenAddingRows && self.status_.has_nla {
-            self.simplex_nla_.add_rows(lp, self.basis_.basicIndex_.as_mut_ptr(), scaled_ar_matrix);
-            self.set_nla_pointers_for_trans(lp);
-            self.debug_nla_check_invert("HEkk::addRows - on entry", kHighsDebugLevelExpensive + 1);
+            self.simplex_nla_.factor_.add_rows(scaled_ar_matrix, &self.basis_.basicIndex_);
+            self.debug_nla_check_invert(lp, "HEkk::addRows - on entry", kHighsDebugLevelExpensive + 1);
         }
         self.lp_.num_row_ = lp.num_row_;
         self.update_status(LpAction::kNewRows);
@@ -1268,35 +1255,19 @@ impl HEkk {
         if !self.status_.has_basis {
             self.set_basis();
         }
-        let local_scaled_a_matrix = self.get_scaled_a_matrix_pointer();
-        let lp: *const HighsLp = &self.lp_;
-        let analysis: *mut HighsSimplexAnalysis = &mut self.analysis_;
+        if self.lp_.scale_.has_scaling && !self.lp_.is_scaled_ {
+            self.scaled_a_matrix_ = self.lp_.a_matrix_.clone();
+            self.scaled_a_matrix_.apply_scale(&self.lp_.scale_);
+        }
         if self.status_.has_nla {
             debug_assert!(self.lp_factor_row_compatible());
-            // SAFETY: local_scaled_a_matrix points at lp_.a_matrix_ or
-            // scaled_a_matrix_, members of self that outlive this call.
-            self.simplex_nla_.set_pointers(
-                lp,
-                Some(unsafe { &*local_scaled_a_matrix }),
-                self.basis_.basicIndex_.as_mut_ptr(),
-                self.options_,
-                self.timer_,
-                analysis,
-            );
         } else {
             debug_assert!(self.info_.factor_pivot_threshold >= self.options().factor_pivot_threshold);
-            let basic_index = self.basis_.basicIndex_.as_mut_ptr();
-            let threshold = self.info_.factor_pivot_threshold;
-            // SAFETY: as above.
-            self.simplex_nla_.setup(
-                lp,
-                basic_index,
-                self.options_,
-                self.timer_,
-                analysis,
-                unsafe { &*local_scaled_a_matrix },
-                threshold,
-            );
+            let mut nla = std::mem::take(&mut self.simplex_nla_);
+            let matrix = Self::factor_matrix(&self.lp_, &self.scaled_a_matrix_);
+            nla.setup(self.options(), matrix, self.info_.factor_pivot_threshold);
+            self.simplex_nla_ = nla;
+            debug_assert!(self.nla().debug_check_data(self.options(), matrix, "After HSimplexNla::setup") == HighsDebugStatus::kOk);
             self.status_.has_nla = true;
         }
 
@@ -1586,9 +1557,7 @@ impl HEkk {
         if !self.info_.valid_backtracking_basis_ {
             return false;
         }
-        // Unlike assignment to a same-sized C++ vector, cloning replaces the index storage.
         self.basis_ = self.info_.backtracking_basis_.clone();
-        self.simplex_nla_.set_basic_index_pointers(self.basis_.basicIndex_.as_mut_ptr());
         self.info_.costs_shifted = self.info_.backtracking_basis_costs_shifted_ != 0;
         self.info_.costs_perturbed = self.info_.backtracking_basis_costs_perturbed_ != 0;
         self.info_.bounds_shifted = self.info_.backtracking_basis_bounds_shifted_ != 0;
@@ -1704,7 +1673,8 @@ impl HEkk {
             panic!("highsAssert failed");
         }
         self.analysis_.simplex_timer_start(InvertClock);
-        let rank_deficiency = self.simplex_nla_.invert();
+        let matrix = Self::factor_matrix(&self.lp_, &self.scaled_a_matrix_);
+        let rank_deficiency = self.simplex_nla_.invert(matrix, &mut self.basis_.basicIndex_, &self.analysis_);
         self.analysis_.simplex_timer_stop(InvertClock);
         self.hot_start_.refactor_info = self.simplex_nla_.factor_.refactor_info_.clone();
         self.hot_start_.nonbasicMove = self.basis_.nonbasicMove_.clone();
@@ -1714,7 +1684,7 @@ impl HEkk {
             self.analysis_.update_invert_form_data(&self.simplex_nla_.factor_);
         }
         let alt_debug_level = if rank_deficiency != 0 { kHighsDebugLevelCostly } else { -1 };
-        self.debug_nla_check_invert("HEkk::computeFactor - original", alt_debug_level);
+        self.debug_nla_check_invert(&self.lp_, "HEkk::computeFactor - original", alt_debug_level);
 
         if rank_deficiency != 0 {
             self.status_.has_invert = false;
@@ -1760,7 +1730,7 @@ impl HEkk {
         row_ep.index[0] = i_row;
         row_ep.array[i_row as usize] = 1.0;
         row_ep.pack_flag = false;
-        self.simplex_nla_.btran_in_scaled_space(row_ep, self.info_.row_ep_density, self.analysis_.pointer_serial_factor_clocks());
+        self.nla().btran_in_scaled_space(row_ep, self.info_.row_ep_density, self.analysis_.pointer_serial_factor_clocks());
         let local_row_ep_density = (1.0 * row_ep.count as f64) / self.lp_.num_row_ as f64;
         let mut d = self.info_.row_ep_density;
         self.update_operation_result_density(local_row_ep_density, &mut d);
@@ -1784,8 +1754,8 @@ impl HEkk {
         let variable_index = &column.index;
         let column_array = &column.array;
 
-        let col_aq_scale = self.simplex_nla_.variable_scale_factor(variable_in);
-        let col_ap_scale = self.simplex_nla_.basic_col_scale_factor(row_out);
+        let col_aq_scale = self.nla().variable_scale_factor(variable_in);
+        let col_ap_scale = self.nla().basic_col_scale_factor(row_out);
         let inv_col_ap_scale = 1.0 / col_ap_scale;
 
         if (self.dual_edge_weight_.len() as HighsInt) < num_row {
@@ -1808,7 +1778,7 @@ impl HEkk {
             }
             let mut dual_steepest_edge_array_value = dual_steepest_edge_array[i_row];
             if convert_to_scaled_space {
-                let basic_col_scale = self.simplex_nla_.basic_col_scale_factor(i_row as HighsInt);
+                let basic_col_scale = self.nla().basic_col_scale_factor(i_row as HighsInt);
                 aa_i_row /= basic_col_scale;
                 aa_i_row *= col_aq_scale;
                 dual_steepest_edge_array_value *= inv_col_ap_scale;
@@ -2235,7 +2205,7 @@ impl HEkk {
         if self.analysis_.analyse_simplex_summary_data {
             self.analysis_.operation_record_before(kSimplexNlaFtran, col_aq, self.info_.col_aq_density);
         }
-        self.simplex_nla_.ftran(col_aq, self.info_.col_aq_density, self.analysis_.pointer_serial_factor_clocks());
+        self.nla().ftran(col_aq, self.info_.col_aq_density, self.analysis_.pointer_serial_factor_clocks());
         if self.analysis_.analyse_simplex_summary_data {
             self.analysis_.operation_record_after(kSimplexNlaFtran, col_aq);
         }
@@ -2256,7 +2226,7 @@ impl HEkk {
         if self.analysis_.analyse_simplex_summary_data {
             self.analysis_.operation_record_before(kSimplexNlaBtranEp, row_ep, self.info_.row_ep_density);
         }
-        self.simplex_nla_.btran(row_ep, self.info_.row_ep_density, self.analysis_.pointer_serial_factor_clocks());
+        self.nla().btran(row_ep, self.info_.row_ep_density, self.analysis_.pointer_serial_factor_clocks());
         if self.analysis_.analyse_simplex_summary_data {
             self.analysis_.operation_record_after(kSimplexNlaBtranEp, row_ep);
         }
@@ -2272,7 +2242,7 @@ impl HEkk {
         if self.analysis_.analyse_simplex_summary_data {
             self.analysis_.operation_record_before(kSimplexNlaBtranFull, buffer, self.info_.dual_col_density);
         }
-        self.simplex_nla_.btran(buffer, self.info_.dual_col_density, self.analysis_.pointer_serial_factor_clocks());
+        self.nla().btran(buffer, self.info_.dual_col_density, self.analysis_.pointer_serial_factor_clocks());
         if self.analysis_.analyse_simplex_summary_data {
             self.analysis_.operation_record_after(kSimplexNlaBtranFull, buffer);
         }
@@ -2377,7 +2347,7 @@ impl HEkk {
             }
         }
         if primal_col.count != 0 {
-            self.simplex_nla_.ftran(&mut primal_col, self.info_.primal_col_density, self.analysis_.pointer_serial_factor_clocks());
+            self.nla().ftran(&mut primal_col, self.info_.primal_col_density, self.analysis_.pointer_serial_factor_clocks());
             let local_primal_col_density = primal_col.count as f64 / num_row as f64;
             let mut d = self.info_.primal_col_density;
             self.update_operation_result_density(local_primal_col_density, &mut d);
@@ -2493,7 +2463,7 @@ impl HEkk {
     }
 
     pub fn transform_for_update(&mut self, column: &mut HVector, row_ep: &mut HVector, variable_in: HighsInt, row_out: &mut HighsInt) {
-        self.simplex_nla_.transform_for_update(column, row_ep, variable_in, *row_out);
+        self.nla().transform_for_update(column, row_ep, variable_in, *row_out);
     }
 
     pub fn flip_bound(&mut self, i_col: HighsInt) {
@@ -2505,7 +2475,8 @@ impl HEkk {
 
     pub fn update_factor(&mut self, pivots: &[(&HVector, &HVector, HighsInt)], hint: &mut HighsInt) {
         self.analysis_.simplex_timer_start(UpdateFactorClock);
-        self.simplex_nla_.update(pivots, hint);
+        let matrix = Self::factor_matrix(&self.lp_, &self.scaled_a_matrix_);
+        self.simplex_nla_.update(pivots, hint, matrix, &self.basis_.basicIndex_);
         self.status_.has_invert = true;
         if self.info_.update_count >= self.info_.update_limit {
             *hint = kRebuildReasonUpdateLimitReached;
@@ -2517,7 +2488,7 @@ impl HEkk {
         }
         self.analysis_.simplex_timer_stop(UpdateFactorClock);
         let alt_debug_level = self.options().highs_debug_level - 1;
-        let debug_status = self.debug_nla_check_invert("HEkk::updateFactor", alt_debug_level);
+        let debug_status = self.debug_nla_check_invert(&self.lp_, "HEkk::updateFactor", alt_debug_level);
         if debug_status == HighsDebugStatus::kError {
             *hint = kRebuildReasonPossiblySingularBasis;
         }
@@ -2650,7 +2621,8 @@ impl HEkk {
 
         self.initialise_for_solve();
 
-        let simplex_nla_status = self.simplex_nla_.debug_check_data("Before HEkk::solve()");
+        let matrix = Self::factor_matrix(&self.lp_, &self.scaled_a_matrix_);
+        let simplex_nla_status = self.nla().debug_check_data(self.options(), matrix, "Before HEkk::solve()");
         let simplex_nla_ok = simplex_nla_status == HighsDebugStatus::kOk;
         if !simplex_nla_ok {
             highs_log_user(&self.options().log_options, HighsLogType::kError, "Error in simplex NLA data\n");
@@ -3143,8 +3115,8 @@ impl HEkk {
             btran_rhs.count += 1;
         }
         let expected_density = solution_num_nz as f64 * self.info_.col_aq_density;
-        self.ftran(&mut ftran_rhs, expected_density);
-        self.btran(&mut btran_rhs, expected_density);
+        self.nla().ftran(&mut ftran_rhs, expected_density, None);
+        self.nla().btran(&mut btran_rhs, expected_density, None);
         let mut ftran_solution_error = 0.0;
         for i_x in 0..solution_value.len() {
             ftran_solution_error = f64_max(
@@ -3430,7 +3402,7 @@ impl HEkk {
             let i = residual.index[i_el] as usize;
             residual.array[i] *= residual_scale;
         }
-        self.btran(&mut residual, expected_density);
+        self.nla().btran(&mut residual, expected_density, None);
         row_ep.count = 0;
         for i_row in 0..num_row as usize {
             if residual.array[i_row] != 0.0 {
@@ -3495,19 +3467,9 @@ mod nla_facing {
     use crate::lp_data::highs_status::HighsStatus;
 
     impl HEkk {
-        pub fn set_nla_pointers_for_lp_and_scale(&mut self, lp: &HighsLp) {
+        pub(crate) fn nla_for<'a>(&'a self, lp: &'a HighsLp) -> NlaSolve<'a> {
             debug_assert!(self.status_.has_nla);
-            self.simplex_nla_.set_lp_and_scale_pointers(lp);
-        }
-
-        pub fn btran(&mut self, rhs: &mut HVector, expected_density: f64) {
-            debug_assert!(self.status_.has_nla);
-            self.simplex_nla_.btran(rhs, expected_density, None);
-        }
-
-        pub fn ftran(&mut self, rhs: &mut HVector, expected_density: f64) {
-            debug_assert!(self.status_.has_nla);
-            self.simplex_nla_.ftran(rhs, expected_density, None);
+            self.simplex_nla_.solve(lp, &self.basis_.basicIndex_)
         }
 
         pub fn get_highs_basis(&self, use_lp: &HighsLp) -> HighsBasis {
@@ -3591,7 +3553,7 @@ mod nla_facing {
                     row_ep.array[r_n as usize] = 1.0;
                     row_ep.count += 1;
                     row_ep.pack_flag = false;
-                    self.simplex_nla_.ftran(&mut row_ep, 0.1, None);
+                    self.nla_for(lp).ftran(&mut row_ep, 0.1, None);
                     debug_assert!(row_ep.count <= solver_num_row);
                     let mut c_norm = 0.0;
                     for i_x in 0..row_ep.count as usize {
@@ -3622,7 +3584,7 @@ mod nla_facing {
             }
             for _ps_n in 1..=5 {
                 row_ep.pack_flag = false;
-                self.simplex_nla_.ftran(&mut row_ep, expected_density, None);
+                self.nla_for(lp).ftran(&mut row_ep, expected_density, None);
                 // zeta = sign(y);
                 for r_n in 0..n {
                     bs_cond_y[r_n] = row_ep.array[r_n];
@@ -3645,7 +3607,7 @@ mod nla_facing {
                     }
                 }
                 row_ep.pack_flag = false;
-                self.simplex_nla_.btran(&mut row_ep, expected_density, None);
+                self.nla_for(lp).btran(&mut row_ep, expected_density, None);
                 let mut norm_z = 0.0;
                 let mut ztx = 0.0;
                 norm_b_inv = 0.0;
@@ -3729,7 +3691,6 @@ mod nla_facing {
             }
             self.simplex_nla_.get_invert();
             self.basis_ = self.simplex_nla_.simplex_iterate_.basis_.clone();
-            self.simplex_nla_.set_basic_index_pointers(self.basis_.basicIndex_.as_mut_ptr());
             if !self.simplex_nla_.simplex_iterate_.dual_edge_weight_.is_empty() {
                 self.dual_edge_weight_ = self.simplex_nla_.simplex_iterate_.dual_edge_weight_.clone();
             } else {

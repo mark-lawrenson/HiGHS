@@ -4,6 +4,7 @@ use highs::io::highs_io::*;
 use highs::lp_data::h_const::{HighsLogType::*, kCallbackLogging};
 use std::fs::{File, remove_file};
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn run_callback() {
@@ -16,33 +17,32 @@ fn run_callback() {
 
 #[test]
 fn log_callback() {
-    let mut printed = String::new();
+    let printed = Arc::new(Mutex::new(String::new()));
+    let sink = printed.clone();
     let log = HighsLogOptions {
         output_flag: true,
         log_to_console: false,
         log_dev_level: kHighsLogDevLevelInfo,
-        user_log_callback: Some(|_, message, data| {
-            // SAFETY: printed lives through each synchronous call below.
-            unsafe { *data.cast::<String>() = message.to_owned() };
-        }),
-        user_log_callback_data: std::ptr::from_mut(&mut printed).cast(),
+        user_log_callback: Some(Arc::new(move |_, message| {
+            *sink.lock().unwrap() = message.to_owned();
+        })),
         ..Default::default()
     };
     highs_log_dev(&log, kInfo, "Hi HiGHS!");
-    assert_eq!(printed, "Hi HiGHS!");
-    printed.clear();
+    assert_eq!(*printed.lock().unwrap(), "Hi HiGHS!");
+    printed.lock().unwrap().clear();
     highs_log_dev(&log, kVerbose, "Hi HiGHS!");
-    assert!(printed.is_empty());
+    assert!(printed.lock().unwrap().is_empty());
     let long = "H".repeat(kIoBufferSize as usize - 2);
     highs_log_dev(&log, kInfo, &long);
-    assert!(printed.starts_with("HHHH"));
-    assert!(printed.len() <= kIoBufferSize as usize);
+    assert!(printed.lock().unwrap().starts_with("HHHH"));
+    assert!(printed.lock().unwrap().len() <= kIoBufferSize as usize);
     highs_log_user(&log, kInfo, "Hello HiGHS!\n");
-    assert!(printed.len() > 9);
-    assert_eq!(printed, "Hello HiGHS!\n");
+    assert!(printed.lock().unwrap().len() > 9);
+    assert_eq!(*printed.lock().unwrap(), "Hello HiGHS!\n");
     highs_log_user(&log, kWarning, &long);
-    assert!(printed.contains("HHHH"));
-    assert!(printed.len() <= kIoBufferSize as usize);
+    assert!(printed.lock().unwrap().contains("HHHH"));
+    assert!(printed.lock().unwrap().len() <= kIoBufferSize as usize);
 }
 
 #[test]
@@ -62,10 +62,7 @@ fn console_file_callback_log() {
         }
         if callback {
             let mut output = File::create(user).unwrap();
-            h.set_callback(
-                Box::new(move |_, message, _, _, _| output.write_all(message.as_bytes()).unwrap()),
-                std::ptr::null_mut(),
-            );
+            h.set_callback(move |_, message, _, _| output.write_all(message.as_bytes()).unwrap());
             h.start_callback(kCallbackLogging);
         }
         h.run();

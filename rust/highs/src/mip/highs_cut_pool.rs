@@ -3,12 +3,27 @@ use crate::ext::pdqsort::pdqsort::{pdqsort_branchless_by, pdqsort_by};
 use crate::lp_data::h_const::kHighsInf;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash::HighsHashHelpers;
-use crate::mip::highs_domain::{CutpoolPropagation, HighsDomain};
+use crate::mip::highs_domain::{HighsDomain, Registrations};
 use crate::mip::highs_dynamic_row_matrix::HighsDynamicRowMatrix;
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::util::highs_int::HighsInt;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicI16, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+// The LP borrows slices directly from the pool. Domains share a separate
+// column index, updated in the same order, without borrowing the LP's rows.
+pub(super) struct CutRows {
+    pub matrix: HighsDynamicRowMatrix,
+    pub rhs: Vec<f64>,
+    pub resets: Mutex<Vec<(HighsInt, bool)>>,
+}
+
+#[derive(Clone)]
+pub(super) enum CutEvent {
+    Added { cut: HighsInt, propagate: bool, indices: Arc<[HighsInt]>, values: Arc<[f64]>, rhs: f64 },
+    Deleted { cut: HighsInt, propagation_only: bool },
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct HighsCutSet {
@@ -67,9 +82,8 @@ pub struct HighsCutPool {
     /// (`equal_range`) and erased by (key, cut), so its iteration order never
     /// reaches the result; each key keeps its cuts in insertion order.
     pub hash_to_cut_map: HashMap<u64, Vec<HighsInt>>,
-    // SAFETY: each points at a boxed propagation object of a domain, which
-    // unregisters itself here when dropped.
-    pub propagation_domains: Vec<*mut CutpoolPropagation>,
+    pub(super) propagation_domains: Arc<Registrations<CutEvent>>,
+    pub(super) rows: Arc<RwLock<CutRows>>,
     pub prop_rows: BTreeSet<(HighsInt, HighsInt)>,
 
     pub best_observed_score: f64,
@@ -100,7 +114,12 @@ impl HighsCutPool {
             maxabscoef_: Vec::new(),
             rowintegral: Vec::new(),
             hash_to_cut_map: HashMap::new(),
-            propagation_domains: Vec::new(),
+            propagation_domains: Registrations::new(),
+            rows: Arc::new(RwLock::new(CutRows {
+                matrix: HighsDynamicRowMatrix::new(ncols),
+                rhs: Vec::new(),
+                resets: Mutex::default(),
+            })),
             prop_rows: BTreeSet::new(),
             best_observed_score: 0.0,
             min_score_factor: 0.9,
@@ -151,7 +170,16 @@ impl HighsCutPool {
         false
     }
 
-    /// `resetAge(cut, thread_safe = false)`.
+    // Propagation only borrows the pool. Apply serial requests before the
+    // next operation on ages, including selection of rows to unlink. Parallel
+    // requests still reach the original atomic flags for worker sync.
+    fn apply_age_resets(&mut self) {
+        let resets = std::mem::take(&mut *self.rows.read().unwrap().resets.lock().unwrap());
+        for (cut, thread_safe) in resets {
+            self.reset_age(cut, thread_safe);
+        }
+    }
+
     pub fn reset_age(&mut self, cut: HighsInt, thread_safe: bool) {
         let c = cut as usize;
         if self.ages_[c] > 0 {
@@ -185,6 +213,7 @@ impl HighsCutPool {
     }
 
     pub fn perform_aging(&mut self) {
+        self.apply_age_resets();
         let cut_index_end = self.matrix_.get_num_rows();
 
         let mut agelim = self.agelim_;
@@ -262,6 +291,7 @@ impl HighsCutPool {
         if thread_safe || n > 1 {
             return;
         }
+        self.apply_age_resets();
         if self.matrix_.columns_linked(cut) {
             self.prop_rows.remove(&(self.ages_[c] as HighsInt, cut));
             self.prop_rows.insert((1, cut));
@@ -271,22 +301,8 @@ impl HighsCutPool {
         self.age_distribution[1] += 1;
     }
 
-    pub fn add_propagation_domain(&mut self, domain: *mut CutpoolPropagation) {
-        self.propagation_domains.push(domain);
-    }
-
-    pub fn remove_propagation_domain(&mut self, domain: *mut CutpoolPropagation) {
-        let mut k = self.propagation_domains.len() as HighsInt - 1;
-        while k >= 0 {
-            if self.propagation_domains[k as usize] == domain {
-                self.propagation_domains.remove(k as usize);
-                return;
-            }
-            k -= 1;
-        }
-    }
-
     pub fn set_age_limit(&mut self, agelim: HighsInt) {
+        self.apply_age_resets();
         self.agelim_ = agelim;
         self.age_distribution.resize(self.agelim_.max(1) as usize + 1, 0);
     }
@@ -307,6 +323,9 @@ impl HighsCutPool {
         cutpools: &[Box<HighsCutPool>],
         thread_safe: bool,
     ) {
+        if !thread_safe {
+            self.apply_age_resets();
+        }
         let nrows = self.matrix_.get_num_rows();
 
         let mut efficacious_cuts: Vec<(f64, HighsInt)> = Vec::new();
@@ -529,6 +548,7 @@ impl HighsCutPool {
     }
 
     pub fn separate_lp_cuts_after_restart(&mut self, cutset: &mut HighsCutSet) {
+        self.apply_age_resets();
         // should only be called after a restart with a fresh row matrix right now
         debug_assert!(self.matrix_.get_num_del_rows() == 0);
         let numcuts = self.matrix_.get_num_rows() as usize;
@@ -604,6 +624,7 @@ impl HighsCutPool {
         extractCliques: bool,
         isConflict: bool,
     ) -> HighsInt {
+        self.apply_age_resets();
         let mipdata = mipsolver.mipdata();
         mipdata.debug_solution.check_cut(Rindex, Rvalue, rhs);
 
@@ -629,13 +650,10 @@ impl HighsCutPool {
         let h = compute_cut_hash(Rindex, Rvalue, maxabscoef);
         let normalization = 1.0 / norm.sqrt();
 
-        let global: *const HighsCutPool = mipdata.get_cut_pool();
-        let is_global = std::ptr::eq(self as *const HighsCutPool, global);
-        if !is_global {
-            // SAFETY: the global pool is another object, read only here.
-            if unsafe { &*global }.is_duplicate(h, normalization, Rindex, Rvalue, rhs) {
-                return -1;
-            }
+        let global = mipdata.get_cut_pool();
+        let is_global = Arc::ptr_eq(&self.propagation_domains, &global.propagation_domains);
+        if !is_global && global.is_duplicate(h, normalization, Rindex, Rvalue, rhs) {
+            return -1;
         }
         if self.is_duplicate(h, normalization, Rindex, Rvalue, rhs) {
             return -1;
@@ -727,10 +745,20 @@ impl HighsCutPool {
         self.rownormalization_[ru] = normalization;
         self.maxabscoef_[ru] = maxabscoef;
 
-        for &pd in &self.propagation_domains {
-            // SAFETY: a registered domain unregisters itself before it is freed.
-            unsafe { (*pd).cut_added(rowindex, propagate) };
+        {
+            let mut rows = self.rows.write().unwrap();
+            let index = rows.matrix.add_row(Rindex, Rvalue, rlen as HighsInt, propagate);
+            assert_eq!(index, rowindex);
+            rows.rhs.resize(self.rhs_.len(), 0.0);
+            rows.rhs[ru] = rhs;
         }
+        self.propagation_domains.notify(CutEvent::Added {
+            cut: rowindex,
+            propagate,
+            indices: Arc::from(&*Rindex),
+            values: Arc::from(&*Rvalue),
+            rhs,
+        });
 
         if extractCliques && is_global && rlen <= 100 {
             // if this is the global cutpool extract cliques from the cut
@@ -748,18 +776,27 @@ impl HighsCutPool {
 
     /// `getCut(cut, cutlen, cutinds, cutvals)`: the indices and values.
     pub fn get_cut(&self, cut: HighsInt) -> (&[HighsInt], &[f64]) {
-        let start = self.matrix_.get_row_start(cut);
-        let end = self.matrix_.get_row_end(cut);
+        self.matrix_.cut_slice(cut)
+    }
+}
+
+impl HighsDynamicRowMatrix {
+    pub(super) fn cut_slice(&self, cut: HighsInt) -> (&[HighsInt], &[f64]) {
+        let start = self.get_row_start(cut);
+        let end = self.get_row_end(cut);
         // Conflict analysis can revisit an expired cut. Its (-1, -1) range
         // has length zero in C++, but -1 is not a valid slice offset.
         if (start, end) == (-1, -1) {
             return (&[], &[]);
         }
         let range = start as usize..end as usize;
-        (&self.matrix_.get_ar_index()[range.clone()], &self.matrix_.get_ar_value()[range])
+        (&self.get_ar_index()[range.clone()], &self.get_ar_value()[range])
     }
+}
 
+impl HighsCutPool {
     pub fn sync_cut_pool(&mut self, mipsolver: &HighsMipSolver, syncpool: &mut HighsCutPool) {
+        self.apply_age_resets();
         let cut_index_end = self.matrix_.get_num_rows();
         let mut idxs: Vec<HighsInt> = Vec::new();
         let mut vals: Vec<f64> = Vec::new();
@@ -785,10 +822,14 @@ impl HighsCutPool {
 
     /// Tells every propagation domain that `cut` is deleted.
     fn notify_cut_deleted(&self, cut: HighsInt, deleted_only_for_propagation: bool) {
-        for &pd in &self.propagation_domains {
-            // SAFETY: a registered domain unregisters itself before it is freed.
-            unsafe { (*pd).cut_deleted(cut, deleted_only_for_propagation) };
+        let mut rows = self.rows.write().unwrap();
+        if deleted_only_for_propagation {
+            rows.matrix.unlink_columns(cut);
+        } else {
+            rows.matrix.remove_row(cut);
+            rows.rhs[cut as usize] = kHighsInf;
         }
+        self.propagation_domains.notify(CutEvent::Deleted { cut, propagation_only: deleted_only_for_propagation });
     }
 }
 

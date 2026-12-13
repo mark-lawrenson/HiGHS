@@ -901,7 +901,7 @@ impl HEkkDual {
             }
             ekk.reset_synthetic_clock();
         }
-        ekk.debug_nla_check_invert("HEkkDual::rebuild", -1);
+        ekk.debug_nla_check_invert(&ekk.lp_, "HEkkDual::rebuild", -1);
         if !ekk.status_.has_ar_matrix {
             debug_assert!(ekk.info_.backtracking_);
             ekk.initialise_partitioned_rowwise_matrix();
@@ -1053,8 +1053,8 @@ impl HEkkDual {
             // independent solves run concurrently, never writes to HEkk.
             let ekk = self.ekk();
             self.dualRow.update_flip(ekk, &mut self.col_BFRT);
-            let info = &mut ekk.info_;
-            let nla = &ekk.simplex_nla_;
+            let info = &ekk.info_;
+            let nla = ekk.nla();
             self.col_aq.clear();
             self.col_aq.pack_flag = true;
             ekk.lp_.a_matrix_.collect_aj(&mut self.col_aq, self.variable_in, 1.0);
@@ -1207,7 +1207,7 @@ impl HEkkDual {
             if a.analyse_simplex_summary_data {
                 a.operation_record_before(kSimplexNlaBtranEp, row_ep, ekk.info_.row_ep_density);
             }
-            ekk.simplex_nla_.btran(row_ep, ekk.info_.row_ep_density, a.pointer_serial_factor_clocks());
+            ekk.nla().btran(row_ep, ekk.info_.row_ep_density, a.pointer_serial_factor_clocks());
             if a.analyse_simplex_summary_data {
                 a.operation_record_after(kSimplexNlaBtranEp, row_ep);
             }
@@ -1218,7 +1218,7 @@ impl HEkkDual {
                 self.computed_edge_weight = if ekk.simplex_in_scaled_space_ {
                     row_ep.norm2()
                 } else {
-                    ekk.simplex_nla_.row_ep2_norm_in_scaled_space(self.row_out, row_ep)
+                    ekk.nla().row_ep2_norm_in_scaled_space(self.row_out, row_ep)
                 };
                 ekk.dual_edge_weight_[ro] = self.computed_edge_weight;
                 if self.accept_dual_steepest_edge_weight(updated_edge_weight) {
@@ -1528,7 +1528,7 @@ impl HEkkDual {
         if a.analyse_simplex_summary_data {
             a.operation_record_before(kSimplexNlaFtran, &self.col_aq, ekk.info_.col_aq_density);
         }
-        ekk.simplex_nla_.ftran(&mut self.col_aq, ekk.info_.col_aq_density, a.pointer_serial_factor_clocks());
+        ekk.nla().ftran(&mut self.col_aq, ekk.info_.col_aq_density, a.pointer_serial_factor_clocks());
         if a.analyse_simplex_summary_data {
             a.operation_record_after(kSimplexNlaFtran, &self.col_aq);
         }
@@ -1555,7 +1555,7 @@ impl HEkkDual {
             if a.analyse_simplex_summary_data {
                 a.operation_record_before(kSimplexNlaFtranBfrt, &self.col_BFRT, ekk.info_.col_BFRT_density);
             }
-            ekk.simplex_nla_.ftran(&mut self.col_BFRT, ekk.info_.col_BFRT_density, a.pointer_serial_factor_clocks());
+            ekk.nla().ftran(&mut self.col_BFRT, ekk.info_.col_BFRT_density, a.pointer_serial_factor_clocks());
             if a.analyse_simplex_summary_data {
                 a.operation_record_after(kSimplexNlaFtranBfrt, &self.col_BFRT);
             }
@@ -1579,8 +1579,8 @@ impl HEkkDual {
         if a.analyse_simplex_summary_data {
             a.operation_record_before(kSimplexNlaFtranDse, dse_vector, ekk.info_.row_DSE_density);
         }
-        ekk.simplex_nla_.unapply_basis_matrix_row_scale(dse_vector);
-        ekk.simplex_nla_.ftran_in_scaled_space(dse_vector, ekk.info_.row_DSE_density, a.pointer_serial_factor_clocks());
+        ekk.nla().unapply_basis_matrix_row_scale(dse_vector);
+        ekk.nla().ftran_in_scaled_space(dse_vector, ekk.info_.row_DSE_density, a.pointer_serial_factor_clocks());
         if a.analyse_simplex_summary_data {
             a.operation_record_after(kSimplexNlaFtranDse, dse_vector);
         }
@@ -1671,7 +1671,7 @@ impl HEkkDual {
         }
         ekk.update_bad_basis_change(&self.col_aq, self.theta_primal);
         if self.edge_weight_mode == EdgeWeightMode::kSteepestEdge {
-            let pivot_in_scaled_space = ekk.simplex_nla_.pivot_in_scaled_space(&self.col_aq, self.variable_in, self.row_out);
+            let pivot_in_scaled_space = ekk.nla().pivot_in_scaled_space(&self.col_aq, self.variable_in, self.row_out);
             if ekk.simplex_in_scaled_space_ {
                 debug_assert!(pivot_in_scaled_space == self.alpha_col);
             }
@@ -2179,9 +2179,8 @@ impl HEkkDual {
             );
             return false;
         }
-        // SAFETY: the NLA's LP pointer is set by set_nla_pointers_for_lp_and_scale before any solve
-        let nla_lp = unsafe { &*ekk.simplex_nla_.lp_ };
-        dimensions_ok = lp_num_col == nla_lp.num_col_ && lp_num_row == nla_lp.num_row_;
+        let matrix = &ekk.lp_.a_matrix_;
+        dimensions_ok = lp_num_col == matrix.num_col_ && lp_num_row == matrix.num_row_;
         debug_assert!(dimensions_ok);
         if !dimensions_ok {
             highs_log_dev(
@@ -2189,7 +2188,7 @@ impl HEkkDual {
                 HighsLogType::kError,
                 &format!(
                     "LP-Factor dimension incompatibility ({}, {}) != ({}, {})\n",
-                    lp_num_col, nla_lp.num_col_, lp_num_row, nla_lp.num_row_
+                    lp_num_col, matrix.num_col_, lp_num_row, matrix.num_row_
                 ),
             );
             return false;
@@ -2303,7 +2302,7 @@ impl HEkkDual {
         if dual_col.count != 0 {
             let quad_precision = false;
             let expected_density = 1.0;
-            ekk.simplex_nla_.btran(dual_col, expected_density, None);
+            ekk.nla().btran(dual_col, expected_density, None);
             lp.a_matrix_.price_by_column(quad_precision, dual_row, dual_col, kDebugReportOff);
         }
         ekk.compute_simplex_dual_infeasible();

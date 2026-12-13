@@ -1,16 +1,14 @@
 //! Port of `highs/lp_data/HighsCallback.cpp`, `highs/lp_data/HighsCallback.h`.
-//!
-//! The C++ `Highs*` back-pointers are raw pointers here: the `HighsCallback`
-//! is a member of the `Highs` it points at, or lives on the stack of a test
-//! beside it, so the `Highs` outlives every use.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::sync::{Arc, Mutex};
 
 use crate::highs_api::highs::Highs;
 use crate::io::highs_io::highs_log_user;
 use crate::lp_data::h_const::*;
-use crate::lp_data::highs_callback_struct::{HighsCCallbackType, HighsCallbackDataIn, HighsCallbackDataOut};
+use crate::lp_data::highs_callback_struct::{HighsCallbackDataIn, HighsCallbackDataOut};
+use crate::lp_data::highs_lp::HighsLp;
+use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::highs_solution::assess_user_col_values;
 use crate::lp_data::highs_status::HighsStatus;
 use crate::util::highs_int::HighsInt;
@@ -30,7 +28,6 @@ pub const kExternalMipSolutionQueryOriginEvaluateRootNode4: ExternalMipSolutionQ
 /// Struct to handle callback output data
 #[derive(Clone, Debug)]
 pub struct HighsCallbackOutput {
-    pub highs: *mut Highs,
     pub log_type: HighsLogType,
     pub running_time: f64,
     pub simplex_iteration_count: HighsInt,
@@ -60,7 +57,6 @@ impl Default for HighsCallbackOutput {
     /// them before any use. They are zero here
     fn default() -> Self {
         HighsCallbackOutput {
-            highs: std::ptr::null_mut(),
             log_type: HighsLogType::kInfo,
             running_time: 0.0,
             simplex_iteration_count: 0,
@@ -87,29 +83,20 @@ impl Default for HighsCallbackOutput {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct HighsCallbackInput {
-    pub highs: *mut Highs,
+    // Validate and repair solutions against the original model, not the presolved one.
+    model: Option<Box<(HighsLp, HighsOptions)>>,
     pub user_interrupt: bool,
     pub user_has_solution: bool,
     pub user_solution: Vec<f64>,
 }
 
-impl Default for HighsCallbackInput {
-    fn default() -> Self {
-        HighsCallbackInput { highs: std::ptr::null_mut(), user_interrupt: false, user_has_solution: false, user_solution: Vec::new() }
-    }
-}
-
-pub type HighsCallbackFunctionType = Box<dyn FnMut(i32, &str, &HighsCallbackOutput, &mut HighsCallbackInput, *mut c_void) + Send>;
 // The logger and IIS subsolver share the registered FnMut with the solver.
-pub type SharedCallback = Arc<Mutex<HighsCallbackFunctionType>>;
+pub type SharedCallback = Arc<Mutex<dyn FnMut(i32, &str, &HighsCallbackOutput, &mut HighsCallbackInput) + Send>>;
 
 pub struct HighsCallback {
     pub user_callback: Option<SharedCallback>,
-    pub c_callback: HighsCCallbackType,
-    pub user_callback_data: *mut c_void,
-    pub highs: *mut Highs,
     pub active: Vec<HighsBool>,
     pub data_out: HighsCallbackOutput,
     pub data_in: HighsCallbackInput,
@@ -124,23 +111,22 @@ impl Default for HighsCallback {
 impl HighsCallback {
     /// `HighsCallback(Highs* highs)`: a `&mut Highs` or `None` (nullptr)
     pub fn new<'a>(highs: impl Into<Option<&'a mut Highs>>) -> HighsCallback {
-        let highs: *mut Highs = match highs.into() {
-            Some(h) => h as *mut Highs,
-            None => std::ptr::null_mut(),
-        };
         let mut callback = HighsCallback {
             user_callback: None,
-            c_callback: None,
-            user_callback_data: std::ptr::null_mut(),
-            highs,
             active: Vec::new(),
             data_out: HighsCallbackOutput::default(),
             data_in: HighsCallbackInput::default(),
         };
-        callback.data_out.highs = highs;
-        callback.data_in.highs = highs;
         callback.clear();
+        if let Some(highs) = highs.into() {
+            callback.set_model(highs.get_lp(), highs.get_options());
+        }
         callback
+    }
+
+    pub(crate) fn set_model(&mut self, lp: &HighsLp, options: &HighsOptions) {
+        self.data_in.model = Some(Box::new((lp.clone(), options.clone())));
+        self.clear_highs_callback_input();
     }
 
     pub fn clear_highs_callback_output(&mut self) {
@@ -167,8 +153,7 @@ impl HighsCallback {
     }
 
     pub fn clear_highs_callback_input(&mut self) {
-        // SAFETY: highs is null or the Highs that owns this callback
-        let num_col = if self.highs.is_null() { 0 } else { (unsafe { (*self.highs).get_num_col() }) as usize };
+        let num_col = self.data_in.model.as_deref().map_or(0, |(lp, _)| lp.num_col_ as usize);
         // Always reset: setSolution accumulates values into this buffer, and
         // user_has_solution may be false although values were written
         self.data_in.user_solution.clear();
@@ -179,7 +164,7 @@ impl HighsCallback {
 
     pub fn clear(&mut self) {
         self.user_callback = None;
-        self.user_callback_data = std::ptr::null_mut();
+        self.data_in.model = None;
         self.active = vec![0; kNumCallbackType as usize];
         self.clear_highs_callback_output();
         self.clear_highs_callback_input();
@@ -206,9 +191,8 @@ impl HighsCallback {
         if !self.callback_active(callback_type) {
             return false;
         }
-        let user_callback_data = self.user_callback_data;
         let mut user_callback = self.user_callback.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
-        user_callback(callback_type, message, &self.data_out, &mut self.data_in, user_callback_data);
+        user_callback(callback_type, message, &self.data_out, &mut self.data_in);
         // Assess any action
         let action = self.data_in.user_interrupt;
 
@@ -229,15 +213,9 @@ impl HighsCallback {
 
 // Conversions for C API
 
-fn ptr_or_null<T>(v: &[T]) -> *mut T {
-    if v.is_empty() { std::ptr::null_mut() } else { v.as_ptr() as *mut T }
-}
-
 impl HighsCallbackOutput {
-    /// `operator HighsCallbackDataOut()`: the pointer-based data
-    pub fn to_data_out(&self) -> HighsCallbackDataOut {
+    pub fn to_data_out(&self) -> HighsCallbackDataOut<'_> {
         HighsCallbackDataOut {
-            cbdata: self as *const HighsCallbackOutput as *mut c_void,
             log_type: self.log_type as c_int,
             running_time: self.running_time,
             simplex_iteration_count: self.simplex_iteration_count,
@@ -251,17 +229,17 @@ impl HighsCallbackOutput {
             mip_dual_bound: self.mip_dual_bound,
             mip_gap: self.mip_gap,
             mip_solution_size: self.mip_solution.len() as HighsInt,
-            mip_solution: ptr_or_null(&self.mip_solution),
+            mip_solution: &self.mip_solution,
             cutpool_num_col: self.cutpool_num_col,
             cutpool_num_cut: self.cutpool_lower.len() as HighsInt,
             cutpool_num_nz: self.cutpool_value.len() as HighsInt,
-            cutpool_start: ptr_or_null(&self.cutpool_start),
-            cutpool_index: ptr_or_null(&self.cutpool_index),
-            cutpool_value: ptr_or_null(&self.cutpool_value),
-            cutpool_lower: ptr_or_null(&self.cutpool_lower),
-            cutpool_upper: ptr_or_null(&self.cutpool_upper),
+            cutpool_start: &self.cutpool_start,
+            cutpool_index: &self.cutpool_index,
+            cutpool_value: &self.cutpool_value,
+            cutpool_lower: &self.cutpool_lower,
+            cutpool_upper: &self.cutpool_upper,
             qp_solution_size: self.qp_solution.len() as HighsInt,
-            qp_solution: ptr_or_null(&self.qp_solution),
+            qp_solution: &self.qp_solution,
             external_solution_query_origin: self.external_solution_query_origin,
         }
     }
@@ -269,22 +247,13 @@ impl HighsCallbackOutput {
 
 impl HighsCallbackInput {
     /// `operator HighsCallbackDataIn()`
-    pub fn to_data_in(&self) -> HighsCallbackDataIn {
+    pub fn to_data_in(&mut self) -> HighsCallbackDataIn<'_> {
         HighsCallbackDataIn {
-            cbdata: self as *const HighsCallbackInput as *mut c_void,
             user_interrupt: if self.user_interrupt { 1 } else { 0 },
             user_has_solution: if self.user_has_solution { 1 } else { 0 },
             user_solution_size: self.user_solution.len() as HighsInt,
-            user_solution: ptr_or_null(&self.user_solution),
+            user_solution: &mut self.user_solution,
         }
-    }
-
-    /// `operator=(const HighsCallbackDataIn&)`: user_solution.data() is
-    /// data_in.user_solution, so only the flags are copied back
-    pub fn assign_from_data_in(&mut self, data_in: &HighsCallbackDataIn) {
-        debug_assert!(ptr_or_null(&self.user_solution) == data_in.user_solution);
-        self.user_interrupt = data_in.user_interrupt != 0;
-        self.user_has_solution = data_in.user_has_solution != 0;
     }
 
     /// `setSolution(num_entries, value)`: a full solution, so num_entries
@@ -296,14 +265,11 @@ impl HighsCallbackInput {
     /// `setSolution(num_entries, index, value)`: a partial solution, or a
     /// full solution if index is empty (nullptr)
     pub fn set_solution_by_index(&mut self, num_entries: HighsInt, index: &[HighsInt], value: &[f64]) -> HighsStatus {
-        // SAFETY: highs is the Highs that owns the callback, which outlives
-        // the callback's calls
-        let highs = unsafe { &*self.highs };
+        let Some((lp, options)) = self.model.as_deref() else { return HighsStatus::kError };
         if num_entries > 0 && value.is_empty() {
-            return highs.null_argument_error("setSolution", "value");
+            highs_log_user(&options.log_options, HighsLogType::kError, "Highs::setSolution: Parameter \"value\" cannot be NULL\n");
+            return HighsStatus::kError;
         }
-        let lp = highs.get_lp();
-        let options = highs.get_options();
 
         debug_assert!(self.user_solution.len() == lp.num_col_ as usize);
 
@@ -330,23 +296,22 @@ impl HighsCallbackInput {
     }
 
     pub fn repair_solution(&mut self) -> HighsStatus {
-        // SAFETY: as in set_solution_by_index
-        let highs = unsafe { &mut *self.highs };
+        let Some((lp, options)) = self.model.as_deref() else { return HighsStatus::kError };
         if !self.user_has_solution {
             highs_log_user(
-                &highs.get_options().log_options,
+                &options.log_options,
                 HighsLogType::kError,
                 "repairSolution: No user solution has been set\n",
             );
             return HighsStatus::kError;
-        } else if self.user_solution.len() != highs.get_num_col() as usize {
+        } else if self.user_solution.len() != lp.num_col_ as usize {
             highs_log_user(
-                &highs.get_options().log_options,
+                &options.log_options,
                 HighsLogType::kError,
                 &format!(
                     "repairSolution: User solution size {} does not match model number of columns {}\n",
                     self.user_solution.len() as i32,
-                    highs.get_num_col() as i32
+                    lp.num_col_
                 ),
             );
             return HighsStatus::kError;
@@ -355,22 +320,19 @@ impl HighsCallbackInput {
         // after fixing variables
         let mut clone = Highs::new();
         clone.set_option_value("output_flag", false);
-        clone.pass_model(highs.get_model().clone());
+        clone.pass_model(lp.clone());
 
-        let mut vtype = HighsVarType::kContinuous;
-        let tolerance = highs.get_options().mip_feasibility_tolerance;
+        let tolerance = options.mip_feasibility_tolerance;
 
         // fix the variables
         for i in 0..self.user_solution.len() as HighsInt {
             if self.user_solution[i as usize] != kHighsUndefined {
                 let mut value = self.user_solution[i as usize];
-                highs.get_col_integrality(i, &mut vtype);
-
-                if vtype == HighsVarType::kInteger {
+                if lp.integrality_.get(i as usize) == Some(&HighsVarType::kInteger) {
                     // check if the provided solution value is integer feasible
                     if !HighsIntegers::is_integral(value, tolerance) {
                         highs_log_user(
-                            &highs.get_options().log_options,
+                            &options.log_options,
                             HighsLogType::kError,
                             &format!(
                                 "repairSolution: User solution (index {}) is outside integrality tolerance (value {:.6})\n",
@@ -390,21 +352,13 @@ impl HighsCallbackInput {
 
         // set callback to stop at first feasible solution
         let mut interrupt = false;
-        let mip_callback: HighsCallbackFunctionType = Box::new(
-            move |callback_type: i32,
-                  _message: &str,
-                  _data_out: &HighsCallbackOutput,
-                  data_in: &mut HighsCallbackInput,
-                  _user_callback_data: *mut c_void| {
-                if callback_type == kCallbackMipSolution {
-                    interrupt = true;
-                } else {
-                    data_in.user_interrupt = interrupt;
-                }
-            },
-        );
-
-        clone.set_callback(mip_callback, std::ptr::null_mut());
+        clone.set_callback(move |callback_type, _, _, data_in| {
+            if callback_type == kCallbackMipSolution {
+                interrupt = true;
+            } else {
+                data_in.user_interrupt = interrupt;
+            }
+        });
         clone.start_callback(kCallbackMipSolution);
         clone.start_callback(kCallbackMipInterrupt);
         clone.start_callback(kCallbackSimplexInterrupt);
@@ -421,7 +375,7 @@ impl HighsCallbackInput {
             HighsStatus::kOk
         } else {
             highs_log_user(
-                &highs.get_options().log_options,
+                &options.log_options,
                 HighsLogType::kError,
                 "repairSolution: No feasible solution found\n",
             );

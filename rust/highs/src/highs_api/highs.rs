@@ -168,10 +168,8 @@ fn analyse_set_create_error(
     HighsStatus::kError
 }
 
-/// The members of the C++ `Highs`. `callback_.highs`, `ekk_instance_.options_` and
-/// `.timer_` point into this struct. The C++ constructor sets `callback_(this)`;
-/// a Rust constructor returns by value, so the pointers are set where the C++
-/// uses them, and a `Highs` must not move while it solves.
+/// `ekk_instance_.options_` and `.timer_` point into this struct, so a `Highs`
+/// must not move while it solves.
 pub struct Highs {
     pub solution_: HighsSolution,
     pub basis_: HighsBasis,
@@ -644,25 +642,23 @@ impl Highs {
         HighsStatus::kOk
     }
 
-    pub fn set_callback(&mut self, user_callback: HighsCallbackFunctionType, user_callback_data: *mut c_void) -> HighsStatus {
-        self.install_callback(Some(std::sync::Arc::new(std::sync::Mutex::new(user_callback))), user_callback_data)
+    pub fn set_callback(
+        &mut self,
+        callback: impl FnMut(i32, &str, &HighsCallbackOutput, &mut HighsCallbackInput) + Send + 'static,
+    ) -> HighsStatus {
+        self.install_callback(Some(std::sync::Arc::new(std::sync::Mutex::new(callback))))
     }
 
     pub fn set_shared_callback(&mut self, callback: &HighsCallback) -> HighsStatus {
-        self.install_callback(callback.user_callback.clone(), callback.user_callback_data)
+        self.install_callback(callback.user_callback.clone())
     }
 
-    fn install_callback(&mut self, callback: Option<SharedCallback>, data: *mut c_void) -> HighsStatus {
-        let this = self as *mut Highs;
-        self.callback_.highs = this;
-        self.callback_.data_in.highs = this;
-        self.callback_.data_out.highs = this;
+    fn install_callback(&mut self, callback: Option<SharedCallback>) -> HighsStatus {
         self.callback_.clear();
         self.callback_.user_callback = callback.clone();
-        self.callback_.user_callback_data = data;
         let log = &mut self.options_.log_options;
-        log.user_callback = callback.map(|cb| -> crate::io::highs_io::HighsLogUserCallback {
-            std::sync::Arc::new(move |log_type, message, data| {
+        log.user_callback = callback.map(|cb| -> HighsUserLogCallback {
+            std::sync::Arc::new(move |log_type, message| {
                 // A callback can itself issue a diagnostic (e.g. invalid user solution).
                 // Never re-enter an FnMut that is still handling that event.
                 let mut f = match cb.try_lock() {
@@ -671,36 +667,30 @@ impl Highs {
                     Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 };
                 let out = HighsCallbackOutput { log_type, ..Default::default() };
-                f(kCallbackLogging, message, &out, &mut HighsCallbackInput::default(), data);
+                f(kCallbackLogging, message, &out, &mut HighsCallbackInput::default());
             })
         });
-        log.user_callback_data = data;
         log.user_callback_active = false;
         HighsStatus::kOk
     }
 
-    pub fn set_c_callback(&mut self, c_callback: HighsCCallbackType, user_callback_data: *mut c_void) -> HighsStatus {
-        let Some(callback) = c_callback else { return self.install_callback(None, user_callback_data) };
-        self.set_callback(Box::new(move |kind, message, out, input, data| {
+    /// C-style messages and integer flags, with buffers borrowed for the call.
+    pub fn set_c_callback(&mut self, callback: Option<HighsCCallbackType>) -> HighsStatus {
+        let Some(mut callback) = callback else { return self.install_callback(None) };
+        self.set_callback(move |kind, message, out, input| {
             let message = std::ffi::CString::new(message.split('\0').next().unwrap()).unwrap();
-            let cc_out = out.to_data_out();
             let mut cc_in = input.to_data_in();
-            if kind == kCallbackLogging {
-                cc_in.cbdata = std::ptr::null_mut();
-            }
-            // SAFETY: the message and both views borrow live buffers for the duration of the C call.
-            unsafe { callback(kind, message.as_ptr(), &cc_out, &mut cc_in, data) };
+            callback(kind, &message, &out.to_data_out(), &mut cc_in);
             if kind != kCallbackLogging {
-                input.assign_from_data_in(&cc_in);
+                (input.user_interrupt, input.user_has_solution) = (cc_in.user_interrupt != 0, cc_in.user_has_solution != 0);
             }
-        }), user_callback_data)
+        })
     }
 
     /// Deprecated
-    pub fn set_log_callback(&mut self, user_log_callback: HighsUserLogCallback, user_log_callback_data: *mut c_void) -> HighsStatus {
+    pub fn set_log_callback(&mut self, callback: impl Fn(HighsLogType, &str) + Send + Sync + 'static) -> HighsStatus {
         self.deprecation_message("setLogCallback", "setCallback");
-        self.options_.log_options.user_log_callback = Some(user_log_callback);
-        self.options_.log_options.user_log_callback_data = user_log_callback_data;
+        self.options_.log_options.user_log_callback = Some(std::sync::Arc::new(callback));
         HighsStatus::kOk
     }
 
@@ -1897,14 +1887,13 @@ impl Highs {
         let ekk = &mut self.ekk_instance_;
         *has_dual_ray = ekk.dual_ray_record_.index != kNoRayIndex;
         if *has_dual_ray {
-            ekk.set_nla_pointers_for_lp_and_scale(&self.model_.lp_);
             row_ep_buffer.clear();
             row_ep_buffer.count = 1;
             row_ep_buffer.pack_flag = true;
             let row = ekk.dual_ray_record_.index;
             row_ep_buffer.index[0] = row;
             row_ep_buffer.array[row as usize] = ekk.dual_ray_record_.sign as f64;
-            ekk.btran(row_ep_buffer, ekk.info_.row_ep_density);
+            ekk.nla_for(&self.model_.lp_).btran(row_ep_buffer, ekk.info_.row_ep_density, None);
         }
         HighsStatus::kOk
     }
@@ -3495,7 +3484,7 @@ impl Highs {
         self.invalidate_model_status_solution_and_info();
 
         // Determine any implications for simplex data
-        self.ekk_instance_.add_cols(&self.model_.lp_, &local_a_matrix);
+        self.ekk_instance_.add_cols();
 
         // Extend any Hessian with zeros on the diagonal
         if self.model_.hessian_.dim_ != 0 {
@@ -3518,7 +3507,7 @@ impl Highs {
         // matrix data are held row-wise, so we have to insert data into the
         // column-wise matrix of the LP.
         if kExtendInvertWhenAddingRows && self.ekk_instance_.status_.has_nla {
-            self.ekk_instance_.debug_nla_check_invert("Start of Highs::addRowsInterface", kHighsDebugLevelExpensive + 1);
+            self.ekk_instance_.debug_nla_check_invert(&self.model_.lp_, "Start of Highs::addRowsInterface", kHighsDebugLevelExpensive + 1);
         }
         let mut return_status = HighsStatus::kOk;
         if ext_num_new_row < 0 {
@@ -4908,8 +4897,13 @@ impl Highs {
         // Only a user callback can throw a C++-style exception. Keep solver
         // panics visible when no callback is registered.
         let status = if self.callback_.user_callback.is_some() || self.options_.log_options.user_log_callback.is_some() {
+            if (kCallbackMin..=kCallbackMax).any(|kind| kind != kCallbackLogging && self.callback_.callback_active(kind)) {
+                self.callback_.set_model(&self.model_.lp_, &self.options_);
+            }
             let saved_solver = self.options_.solver.clone();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.called_optimize_model(&mut context))) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.called_optimize_model(&mut context)));
+            self.callback_.data_in = HighsCallbackInput::default();
+            match result {
                 Ok(status) => status,
                 Err(_) => {
                     self.optimize_model_running_ = false;
@@ -5055,11 +5049,7 @@ impl Highs {
         if num_row == 0 {
             return HighsStatus::kOk;
         }
-        // EKK must have an INVERT, but simplex NLA may need the pointer to
-        // its LP to be refreshed so that it can use its scale factors
         debug_assert!(self.ekk_instance_.status_.has_invert);
-        // Reset the simplex NLA LP and scale pointers for the unscaled LP
-        self.ekk_instance_.set_nla_pointers_for_lp_and_scale(&self.model_.lp_);
         debug_assert!(!self.model_.lp_.is_moved_);
         // Set up solve vector with suitably scaled RHS
         let mut solve_vector = HVector::default();
@@ -5076,9 +5066,9 @@ impl Highs {
         solve_vector.count = rhs_num_nz;
         let expected_density = 1.0;
         if transpose {
-            self.ekk_instance_.btran(&mut solve_vector, expected_density);
+            self.ekk_instance_.nla_for(&self.model_.lp_).btran(&mut solve_vector, expected_density, None);
         } else {
-            self.ekk_instance_.ftran(&mut solve_vector, expected_density);
+            self.ekk_instance_.nla_for(&self.model_.lp_).ftran(&mut solve_vector, expected_density, None);
         }
         let n = num_row as usize;
         // Extract the solution
@@ -5210,14 +5200,13 @@ impl Highs {
     pub fn get_basis_inverse_row_sparse(&mut self, row: HighsInt, row_ep_buffer: &mut HVector) -> HighsStatus {
         // Ported by factor
         self.log_header();
-        self.ekk_instance_.set_nla_pointers_for_lp_and_scale(&self.model_.lp_);
         row_ep_buffer.clear();
         row_ep_buffer.count = 1;
         row_ep_buffer.index[0] = row;
         row_ep_buffer.array[row as usize] = 1.0;
         row_ep_buffer.pack_flag = true;
         let row_ep_density = self.ekk_instance_.info_.row_ep_density;
-        self.ekk_instance_.btran(row_ep_buffer, row_ep_density);
+        self.ekk_instance_.nla_for(&self.model_.lp_).btran(row_ep_buffer, row_ep_density, None);
         HighsStatus::kOk
     }
 
@@ -6429,8 +6418,7 @@ impl Highs {
             self.presolve_.data_.post_solve_stack = solver.get_postsolve_stack();
             self.presolve_.presolve_status_ = presolve_return_status;
         } else {
-            self.presolve_.init(lp, &mut self.timer_, false);
-            self.presolve_.options_ = &self.options_;
+            self.presolve_.init(lp);
             if self.options_.time_limit > 0.0 && self.options_.time_limit < kHighsInf {
                 let current = self.timer_.read(0);
                 let time_init = current - start_presolve;
@@ -6453,7 +6441,7 @@ impl Highs {
                     ),
                 );
             }
-            presolve_return_status = self.presolve_.run();
+            presolve_return_status = self.presolve_.run(&self.options_, &self.timer_);
             crate::lp_data::highs_lp_utils::report_presolve_reductions(
                 &self.options_.log_options,
                 presolve_return_status,
@@ -6534,12 +6522,6 @@ impl Highs {
 
     pub fn call_solve_lp(&mut self, lp: &mut HighsLp, message: &str) -> HighsStatus {
         debug_assert!(lp.a_matrix_.is_colwise());
-        // The C++ constructor sets callback_(this); a Rust Highs may have
-        // moved since it was built
-        let this: *mut Highs = self;
-        self.callback_.highs = this;
-        self.callback_.data_out.highs = this;
-        self.callback_.data_in.highs = this;
         let mut solver_object = crate::lp_data::highs_lp_solver_object::HighsLpSolverObject::new(
             lp,
             &mut self.basis_,
@@ -6573,10 +6555,6 @@ impl Highs {
             self.solution_.row_value = std::mem::take(&mut previous_solution.row_value);
         }
         debug_assert!(self.model_.lp_.a_matrix_.is_colwise());
-        let this: *mut Highs = self;
-        self.callback_.highs = this;
-        self.callback_.data_out.highs = this;
-        self.callback_.data_in.highs = this;
         let mut solver_object = crate::lp_data::highs_mip_solver_object::HighsMipSolverObject::new(
             &mut self.model_.lp_,
             &mut self.solution_,

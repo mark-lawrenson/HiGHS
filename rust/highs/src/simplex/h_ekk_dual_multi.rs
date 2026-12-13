@@ -202,7 +202,7 @@ impl HEkkDual {
         let analysis = self.analysis();
         analysis.simplex_timer_start(BtranClock);
 
-        let nla = &ekk.simplex_nla_;
+        let nla = ekk.nla();
         let density = ekk.info_.row_ep_density;
         let steepest = self.edge_weight_mode == EdgeWeightMode::kSteepestEdge;
         TaskGroup::scope(|group| {
@@ -613,7 +613,7 @@ impl HEkkDual {
 
         // Perform FTRAN
         TaskGroup::scope(|group| {
-            let nla = &ekk.simplex_nla_;
+            let nla = ekk.nla();
             for (rhs, density) in multi_vector.into_iter().rev() {
                 group.spawn(move || nla.ftran(rhs, density, None));
             }

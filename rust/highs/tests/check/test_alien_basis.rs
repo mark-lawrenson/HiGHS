@@ -66,8 +66,8 @@ fn alien_basis_rectangular_completion() {
     // The column set is all matrix columns except 2
     let mut col_set: Vec<HighsInt> = vec![0, 1, 3, 4];
     let mut factor = HFactor::default();
-    factor.setup(&matrix, &mut col_set, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
-    let mut rank_deficiency = factor.build(None);
+    factor.setup(&matrix, col_set.len() as HighsInt, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
+    let mut rank_deficiency = factor.build(&matrix, &mut col_set, None);
     assert!(rank_deficiency == required_rank_deficiency);
     // Now illustrate how col_set can be extended with two more logicals
     for k in rank_deficiency..num_row - num_basic_col + 1 {
@@ -76,9 +76,9 @@ fn alien_basis_rectangular_completion() {
         col_set.push(introduce_column);
     }
     // Need to call HFactor::setup again as the dimension of col_set has changed
-    factor.setup(&matrix, &mut col_set, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
+    factor.setup(&matrix, col_set.len() as HighsInt, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
     required_rank_deficiency = 0;
-    rank_deficiency = factor.build(None);
+    rank_deficiency = factor.build(&matrix, &mut col_set, None);
     assert!(rank_deficiency == required_rank_deficiency);
     // Demonstrate the existence of a factorizaion
     let mut random = HighsRandom::default();
@@ -129,8 +129,8 @@ fn alien_basis_delay_singularity0() {
     let required_rank_deficiency = 2;
     let mut col_set: Vec<HighsInt> = vec![0, 1, 2, 3, 4, 5];
     let mut factor = HFactor::default();
-    factor.setup(&matrix, &mut col_set, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
-    let rank_deficiency = factor.build(None);
+    factor.setup(&matrix, col_set.len() as HighsInt, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
+    let rank_deficiency = factor.build(&matrix, &mut col_set, None);
     assert!(rank_deficiency == required_rank_deficiency);
 }
 
@@ -154,8 +154,8 @@ fn alien_basis_delay_singularity1() {
     let required_rank_deficiency = 1;
     let mut col_set: Vec<HighsInt> = vec![0, 1, 2, 3, 4];
     let mut factor = HFactor::default();
-    factor.setup(&matrix, &mut col_set, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
-    let rank_deficiency = factor.build(None);
+    factor.setup(&matrix, col_set.len() as HighsInt, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
+    let rank_deficiency = factor.build(&matrix, &mut col_set, None);
     assert!(rank_deficiency == required_rank_deficiency);
 }
 
@@ -176,8 +176,8 @@ fn alien_basis_qap10() {
     let mut col_set: Vec<HighsInt> = vec![0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 15];
     let required_rank_deficiency = 10;
     let mut factor = HFactor::default();
-    factor.setup(&matrix, &mut col_set, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
-    let rank_deficiency = factor.build(None);
+    factor.setup(&matrix, col_set.len() as HighsInt, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
+    let rank_deficiency = factor.build(&matrix, &mut col_set, None);
     assert!(rank_deficiency == required_rank_deficiency);
 }
 
@@ -199,8 +199,8 @@ fn get_dependent_cols(
     required_rank_deficiency: HighsInt,
 ) {
     let mut factor = HFactor::default();
-    factor.setup(matrix, col_set, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
-    let rank_deficiency = factor.build(None);
+    factor.setup(matrix, col_set.len() as HighsInt, kDefaultPivotThreshold, kDefaultPivotTolerance, kHighsDebugLevelMin, None);
+    let rank_deficiency = factor.build(matrix, col_set, None);
     assert!(rank_deficiency == required_rank_deficiency);
     dependent_col_set.clear();
     for k in 0..rank_deficiency as usize {

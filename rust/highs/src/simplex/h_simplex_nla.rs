@@ -1,10 +1,7 @@
 //! Port of `highs/simplex/HSimplexNla.cpp`, `highs/simplex/HSimplexNla.h`.
 //!
-//! The C++ holds pointers to the LP, scale, basic index, options, timer and
-//! analysis of its HEkk; so does this port (see the SAFETY note on the
-//! struct). Its methods are private with HEkk, HEkkPrimal and HEkkDual as
-//! friends; here they are pub.
-use crate::lp_data::h_const::HighsDebugStatus;
+//! The factor survives LP moves and basis replacements. Borrow the current
+//! LP and basic indices only for the duration of a solve or group of solves.
 use crate::lp_data::h_struct::HighsScale;
 use crate::lp_data::highs_analysis::HighsTimerClock;
 use crate::lp_data::highs_lp::HighsLp;
@@ -12,11 +9,10 @@ use crate::lp_data::highs_options::HighsOptions;
 use crate::simplex::highs_simplex_analysis::HighsSimplexAnalysis;
 use crate::simplex::simplex_struct::SimplexBasis;
 use crate::util::h_factor::{HFactor, InvertibleRepresentation};
+use crate::util::h_factor_const::kUpdateMethodFt;
 use crate::util::h_vector::HVector;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
-use crate::util::highs_timer::HighsTimer;
-use crate::util::h_factor_const::kUpdateMethodFt;
 use crate::util::highs_utils::analyse_vector_values;
 
 pub const kReportItemLimit: HighsInt = 25;
@@ -42,18 +38,8 @@ pub struct SimplexIterate {
     pub dual_edge_weight_: Vec<f64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HSimplexNla {
-    // SAFETY: lp_, scale_, basic_index_, options_, timer_ and analysis_ point
-    // into the HEkk (or its Highs) that owns this HSimplexNla, which outlives
-    // it and resets them with set_pointers whenever they move.
-    pub lp_: *const HighsLp,
-    pub scale_: *const HighsScale,
-    pub basic_index_: *mut HighsInt,
-    pub options_: *const HighsOptions,
-    pub timer_: *mut HighsTimer,
-    pub analysis_: *mut HighsSimplexAnalysis,
-
     pub factor_: HFactor,
 
     pub report_: bool,
@@ -65,58 +51,30 @@ pub struct HSimplexNla {
     pub simplex_iterate_: SimplexIterate,
 }
 
-// SAFETY: the raw pointers are only dereferenced by the thread that owns
-// the HEkk, as in the C++.
-unsafe impl Send for HSimplexNla {}
-unsafe impl Sync for HSimplexNla {}
-
-impl Default for HSimplexNla {
-    fn default() -> Self {
-        HSimplexNla {
-            lp_: std::ptr::null(),
-            scale_: std::ptr::null(),
-            basic_index_: std::ptr::null_mut(),
-            options_: std::ptr::null(),
-            timer_: std::ptr::null_mut(),
-            analysis_: std::ptr::null_mut(),
-            factor_: HFactor::default(),
-            report_: false,
-            build_synthetic_tick_: 0.0,
-            update_: ProductFormUpdate::default(),
-            simplex_iterate_: SimplexIterate::default(),
-        }
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct NlaSolve<'a> {
+    pub(super) nla: &'a HSimplexNla,
+    pub(super) lp: &'a HighsLp,
+    basic_index: &'a [HighsInt],
+    scale: Option<&'a HighsScale>,
 }
 
 impl HSimplexNla {
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve<'a>(&'a self, lp: &'a HighsLp, basic_index: &'a [HighsInt]) -> NlaSolve<'a> {
+        let scale = (lp.scale_.has_scaling && !lp.is_scaled_).then_some(&lp.scale_);
+        NlaSolve { nla: self, lp, basic_index, scale }
+    }
+
     pub fn setup(
         &mut self,
-        lp: *const HighsLp,
-        basic_index: *mut HighsInt,
-        options: *const HighsOptions,
-        timer: *mut HighsTimer,
-        analysis: *mut HighsSimplexAnalysis,
+        options: &HighsOptions,
         factor_a_matrix: &HighsSparseMatrix,
         factor_pivot_threshold: f64,
     ) {
-        // SAFETY: see the struct
-        self.set_lp_and_scale_pointers(lp);
-        self.basic_index_ = basic_index;
-        self.options_ = options;
-        self.timer_ = timer;
-        self.analysis_ = analysis;
         self.report_ = false;
-        let lp = unsafe { &*self.lp_ };
-        let options = unsafe { &*self.options_ };
-        self.factor_.setup_general_raw(
-            lp.num_col_,
-            lp.num_row_,
-            lp.num_row_,
-            factor_a_matrix.start_.as_ptr(),
-            factor_a_matrix.index_.as_ptr(),
-            factor_a_matrix.value_.as_ptr(),
-            self.basic_index_,
+        self.factor_.setup_general(
+            factor_a_matrix,
+            factor_a_matrix.num_row_,
             factor_pivot_threshold,
             options.factor_pivot_tolerance,
             options.highs_debug_level,
@@ -124,79 +82,29 @@ impl HSimplexNla {
             true,
             kUpdateMethodFt,
         );
-        debug_assert!(self.debug_check_data("After HSimplexNla::setup") == HighsDebugStatus::kOk);
-    }
-
-    pub fn set_lp_and_scale_pointers(&mut self, lp: *const HighsLp) {
-        self.lp_ = lp;
-        self.scale_ = std::ptr::null();
-        // SAFETY: see the struct
-        let for_lp = unsafe { &*lp };
-        if for_lp.scale_.has_scaling && !for_lp.is_scaled_ {
-            self.scale_ = &for_lp.scale_;
-        }
-    }
-
-    pub fn set_basic_index_pointers(&mut self, basic_index: *mut HighsInt) {
-        self.basic_index_ = basic_index;
-        self.factor_.basic_index = basic_index;
-    }
-
-    /// Null pointers (None) leave the current pointer unchanged
-    pub fn set_pointers(
-        &mut self,
-        for_lp: *const HighsLp,
-        factor_a_matrix: Option<&HighsSparseMatrix>,
-        basic_index: *mut HighsInt,
-        options: *const HighsOptions,
-        timer: *mut HighsTimer,
-        analysis: *mut HighsSimplexAnalysis,
-    ) {
-        self.set_lp_and_scale_pointers(for_lp);
-        if let Some(factor_a_matrix) = factor_a_matrix {
-            self.factor_.setup_matrix(factor_a_matrix);
-        }
-        if !basic_index.is_null() {
-            self.set_basic_index_pointers(basic_index);
-        }
-        if !options.is_null() {
-            self.options_ = options;
-        }
-        if !timer.is_null() {
-            self.timer_ = timer;
-        }
-        if !analysis.is_null() {
-            self.analysis_ = analysis;
-        }
     }
 
     pub fn clear(&mut self) {
-        self.lp_ = std::ptr::null();
-        self.scale_ = std::ptr::null();
-        self.basic_index_ = std::ptr::null_mut();
-        self.options_ = std::ptr::null();
-        self.timer_ = std::ptr::null_mut();
-        self.analysis_ = std::ptr::null_mut();
         self.report_ = false;
         self.build_synthetic_tick_ = 0.0;
     }
 
-    pub fn invert(&mut self) -> HighsInt {
-        // SAFETY: analysis_ points into the owning HEkk, apart from factor_
-        let analysis = unsafe { &*self.analysis_ };
+    pub fn invert(&mut self, matrix: &HighsSparseMatrix, basic_index: &mut [HighsInt], analysis: &HighsSimplexAnalysis) -> HighsInt {
         let mut factor_timer_clock_pointer: Option<&HighsTimerClock> = None;
         if analysis.analyse_factor_time {
             // The C++ asks for the clock of highs::parallel::thread_num(),
             // which is 0 on the thread that runs the simplex
             factor_timer_clock_pointer = analysis.get_thread_factor_timer_clock_pointer();
         }
-        let rank_deficiency = self.factor_.build(factor_timer_clock_pointer);
+        let rank_deficiency = self.factor_.build(matrix, basic_index, factor_timer_clock_pointer);
         // Must not have timed out
         debug_assert!(rank_deficiency >= 0);
         self.build_synthetic_tick_ = self.factor_.build_synthetic_tick;
         rank_deficiency
     }
+}
 
+impl NlaSolve<'_> {
     pub fn btran(&self, rhs: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
         self.apply_basis_matrix_col_scale(rhs);
         self.btran_in_scaled_space(rhs, expected_density, factor_timer_clock_pointer);
@@ -210,15 +118,17 @@ impl HSimplexNla {
     }
 
     pub fn btran_in_scaled_space(&self, rhs: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
-        self.factor_.btran_call(rhs, expected_density, factor_timer_clock_pointer);
+        self.nla.factor_.btran_call(rhs, expected_density, factor_timer_clock_pointer);
     }
 
     pub fn ftran_in_scaled_space(&self, rhs: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
-        self.factor_.ftran_call(rhs, expected_density, factor_timer_clock_pointer);
+        self.nla.factor_.ftran_call(rhs, expected_density, factor_timer_clock_pointer);
     }
+}
 
+impl HSimplexNla {
     /// One pivot or a PAMI batch in minor iteration order.
-    pub fn update(&mut self, pivots: &[(&HVector, &HVector, HighsInt)], hint: &mut HighsInt) {
+    pub fn update(&mut self, pivots: &[(&HVector, &HVector, HighsInt)], hint: &mut HighsInt, matrix: &HighsSparseMatrix, basic_index: &[HighsInt]) {
         let (aq, ep, mut pivot_row) = pivots[0];
         self.report_pack_value("  pack: aq Bf ", aq, false);
         self.report_pack_value("  pack: ep Bf ", ep, false);
@@ -228,7 +138,7 @@ impl HSimplexNla {
         } else if pivots.len() > 1 {
             self.factor_.update_cft(pivots);
         } else {
-            self.factor_.update(aq, ep, &[pivot_row], hint);
+            self.factor_.update(aq, ep, pivot_row, hint, matrix, basic_index);
         }
     }
 
@@ -239,19 +149,24 @@ impl HSimplexNla {
     pub fn get_invert(&mut self) {
         self.factor_.set_invert(&self.simplex_iterate_.invert_);
     }
+    pub fn set_pivot_threshold(&mut self, new_pivot_threshold: f64) {
+        self.factor_.set_pivot_threshold(new_pivot_threshold);
+    }
+}
 
+impl NlaSolve<'_> {
     pub fn transform_for_update(&self, column: &mut HVector, row_ep: &mut HVector, variable_in: HighsInt, row_out: HighsInt) {
-        if self.scale_.is_null() {
+        if self.scale.is_none() {
             return;
         }
         let aq = column;
         let ep = row_ep;
-        self.report_pack_value("pack aq Bf ", aq, false);
+        self.nla.report_pack_value("pack aq Bf ", aq, false);
         let cq_scale_factor = self.variable_scale_factor(variable_in);
         for ix in 0..aq.pack_count as usize {
             aq.pack_value[ix] *= cq_scale_factor;
         }
-        self.report_pack_value("pack aq Af ", aq, false);
+        self.nla.report_pack_value("pack aq Af ", aq, false);
         // Now focus on the pivot value, aq.array[row_out]
         let pivot_in_scaled_space = self.pivot_in_scaled_space(aq, variable_in, row_out);
         // First scale by cq
@@ -267,11 +182,8 @@ impl HSimplexNla {
         }
     }
     pub fn variable_scale_factor(&self, i_var: HighsInt) -> f64 {
-        if self.scale_.is_null() {
-            return 1.0;
-        }
-        // SAFETY: see the struct
-        let (lp, scale) = unsafe { (&*self.lp_, &*self.scale_) };
+        let Some(scale) = self.scale else { return 1.0 };
+        let lp = self.lp;
         if i_var < lp.num_col_ {
             scale.col[i_var as usize]
         } else {
@@ -279,7 +191,7 @@ impl HSimplexNla {
         }
     }
     pub fn basic_col_scale_factor(&self, i_col: HighsInt) -> f64 {
-        if self.scale_.is_null() {
+        if self.scale.is_none() {
             return 1.0;
         }
         self.variable_scale_factor(self.basic_index_at(i_col))
@@ -288,32 +200,17 @@ impl HSimplexNla {
         aq.array[row_out as usize] * self.variable_scale_factor(variable_in)
             / self.variable_scale_factor(self.basic_index_at(row_out))
     }
-    pub fn set_pivot_threshold(&mut self, new_pivot_threshold: f64) {
-        self.factor_.set_pivot_threshold(new_pivot_threshold);
-    }
-
     /// basic_index_[i] in the C++
     pub(crate) fn basic_index_at(&self, i: HighsInt) -> HighsInt {
-        // SAFETY: see the struct
-        unsafe { *self.basic_index_.add(i as usize) }
-    }
-
-    pub fn pass_lp_pointer(&mut self, lp: *const HighsLp) {
-        self.lp_ = lp;
-    }
-    pub fn pass_scale_pointer(&mut self, scale: *const HighsScale) {
-        self.scale_ = scale;
+        self.basic_index[i as usize]
     }
     pub fn apply_basis_matrix_col_scale(&self, rhs: &mut HVector) {
-        if self.scale_.is_null() {
-            return;
-        }
-        // SAFETY: see the struct
-        let (lp, scale) = unsafe { (&*self.lp_, &*self.scale_) };
+        let Some(scale) = self.scale else { return };
+        let lp = self.lp;
         let col_scale = &scale.col;
         let row_scale = &scale.row;
         let mut to_entry: HighsInt = 0;
-        let use_row_indices = self.sparse_loop_style(rhs.count, lp.num_row_, &mut to_entry);
+        let use_row_indices = self.nla.sparse_loop_style(rhs.count, lp.num_row_, &mut to_entry);
         for i_entry in 0..to_entry {
             let i_col = if use_row_indices { rhs.index[i_entry as usize] } else { i_entry };
             let i_var = self.basic_index_at(i_col);
@@ -325,39 +222,27 @@ impl HSimplexNla {
         }
     }
     pub fn apply_basis_matrix_row_scale(&self, rhs: &mut HVector) {
-        if self.scale_.is_null() {
-            return;
-        }
-        // SAFETY: see the struct
-        let (lp, scale) = unsafe { (&*self.lp_, &*self.scale_) };
+        let Some(scale) = self.scale else { return };
         let row_scale = &scale.row;
         let mut to_entry: HighsInt = 0;
-        let use_row_indices = self.sparse_loop_style(rhs.count, lp.num_row_, &mut to_entry);
+        let use_row_indices = self.nla.sparse_loop_style(rhs.count, self.lp.num_row_, &mut to_entry);
         for i_entry in 0..to_entry {
             let i_row = if use_row_indices { rhs.index[i_entry as usize] } else { i_entry } as usize;
             rhs.array[i_row] *= row_scale[i_row];
         }
     }
     pub fn unapply_basis_matrix_row_scale(&self, rhs: &mut HVector) {
-        if self.scale_.is_null() {
-            return;
-        }
-        // SAFETY: see the struct
-        let (lp, scale) = unsafe { (&*self.lp_, &*self.scale_) };
+        let Some(scale) = self.scale else { return };
         let row_scale = &scale.row;
         let mut to_entry: HighsInt = 0;
-        let use_row_indices = self.sparse_loop_style(rhs.count, lp.num_row_, &mut to_entry);
+        let use_row_indices = self.nla.sparse_loop_style(rhs.count, self.lp.num_row_, &mut to_entry);
         for i_entry in 0..to_entry {
             let i_row = if use_row_indices { rhs.index[i_entry as usize] } else { i_entry } as usize;
             rhs.array[i_row] /= row_scale[i_row];
         }
     }
     pub fn row_ep2_norm_in_scaled_space(&self, i_row: HighsInt, row_ep: &HVector) -> f64 {
-        if self.scale_.is_null() {
-            return row_ep.norm2();
-        }
-        // SAFETY: see the struct
-        let (lp, scale) = unsafe { (&*self.lp_, &*self.scale_) };
+        let Some(scale) = self.scale else { return row_ep.norm2() };
         let row_scale = &scale.row;
         // The C++ DSE_check, which is const false, is left out
         //
@@ -369,7 +254,7 @@ impl HSimplexNla {
         // the scaling that was applied after BTRAN
         let mut row_ep_2norm = 0.0;
         let mut to_entry: HighsInt = 0;
-        let use_row_indices = self.sparse_loop_style(row_ep.count, lp.num_row_, &mut to_entry);
+        let use_row_indices = self.nla.sparse_loop_style(row_ep.count, self.lp.num_row_, &mut to_entry);
         for i_entry in 0..to_entry {
             let i_row = if use_row_indices { row_ep.index[i_entry as usize] } else { i_entry } as usize;
             let value_in_scaled_space = row_ep.array[i_row] / (row_scale[i_row] * col_scale_value);
@@ -377,14 +262,9 @@ impl HSimplexNla {
         }
         row_ep_2norm
     }
-    pub fn add_cols(&mut self, updated_lp: *const HighsLp) {
-        self.set_lp_and_scale_pointers(updated_lp);
-    }
-    pub fn add_rows(&mut self, updated_lp: *const HighsLp, basic_index: *mut HighsInt, scaled_ar_matrix: &HighsSparseMatrix) {
-        self.set_lp_and_scale_pointers(updated_lp);
-        self.set_basic_index_pointers(basic_index);
-        self.factor_.add_rows(scaled_ar_matrix);
-    }
+}
+
+impl HSimplexNla {
     pub fn sparse_loop_style(&self, count: HighsInt, dim: HighsInt, to_entry: &mut HighsInt) -> bool {
         // Parameter to decide whether to use just the values in a HVector, or
         // use the indices of their nonzeros
@@ -406,8 +286,7 @@ impl HSimplexNla {
         if num_index <= 0 {
             return;
         }
-        // SAFETY: see the struct
-        let num_row = unsafe { (*self.lp_).num_row_ };
+        let num_row = self.factor_.num_row;
         if num_index > kReportItemLimit {
             analyse_vector_values(None, message, num_row, vector_value, true, "Unknown");
         } else {
@@ -429,8 +308,7 @@ impl HSimplexNla {
         if !self.report_ && !force {
             return;
         }
-        // SAFETY: see the struct
-        let num_row = unsafe { (*self.lp_).num_row_ };
+        let num_row = self.factor_.num_row;
         if num_row > kReportItemLimit {
             self.report_array_sparse_offset(message, offset, vector, force);
         } else {
@@ -452,8 +330,7 @@ impl HSimplexNla {
         if !self.report_ && !force {
             return;
         }
-        // SAFETY: see the struct
-        let num_row = unsafe { (*self.lp_).num_row_ };
+        let num_row = self.factor_.num_row;
         if vector.count > kReportItemLimit {
             analyse_vector_values(None, message, num_row, &vector.array, true, "Unknown");
         } else if vector.count < num_row {

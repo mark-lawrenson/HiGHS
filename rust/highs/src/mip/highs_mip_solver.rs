@@ -641,7 +641,6 @@ impl HighsMipSolver {
                 md,
                 master,
                 profiling: profiling_ptr,
-                tg: TaskGroup::new(),
                 max_num_workers,
                 num_workers: 1,
                 // Maximum node processing budget for each worker in a batch
@@ -693,7 +692,7 @@ impl HighsMipSolver {
 
                 // Only update worker's pseudo-costs that have been assigned
                 // a node
-                st.reset_worker_pseudo_costs(&search_indices);
+                st.reset_worker_pseudo_costs(search_indices.len());
 
                 // Assign nodes to workers
                 let mut limit_reached;
@@ -973,10 +972,9 @@ impl HighsMipSolver {
     }
 
     /// `runTask(f, tg, parallel_lock, force_serial, indices = {0})`.
-    pub fn run_task(
+    fn run_task(
         &self,
         f: &dyn Fn(HighsInt),
-        tg: &mut TaskGroup,
         parallel_lock: bool,
         force_serial: bool,
         indices: &[HighsInt],
@@ -985,6 +983,7 @@ impl HighsMipSolver {
             return;
         }
         self.set_parallel_lock(parallel_lock);
+        let tg = TaskGroup::new();
         let spawn_tasks = !force_serial && indices.len() > 1 && !self.options().mip_search_simulate_concurrency;
         /// The C++ captures `f` by reference in each task.
         struct SendFn(*const (dyn Fn(HighsInt) + 'static));
@@ -1541,6 +1540,48 @@ pub fn new_pseudocost(mipsolver: &HighsMipSolver) -> Box<HighsPseudocost> {
     pc
 }
 
+fn reset_pseudo_costs(global: &HighsPseudocost, workers: &mut [Box<HighsPseudocost>], simulate: bool) {
+    if simulate || workers.len() <= 1 {
+        for worker in workers {
+            global.sync_pseudo_cost(worker);
+        }
+    } else {
+        TaskGroup::scope(|tasks| {
+            for worker in workers {
+                tasks.spawn(move || global.sync_pseudo_cost(worker));
+            }
+        });
+    }
+}
+
+#[test]
+fn worker_pseudo_costs_merge_each_observation_once() {
+    use crate::parallel::highs_task_executor::HighsTaskExecutor;
+
+    HighsTaskExecutor::initialize(2);
+    for simulate in [false, true] {
+        let mut global = HighsPseudocost::with_num_col(2, 1);
+        global.add_observation(1, 0.5, 4.);
+        let mut workers = [0, 1].map(|_| Box::new(HighsPseudocost::with_num_col(2, 1)));
+        reset_pseudo_costs(&global, &mut workers, simulate);
+        workers[0].add_observation(0, -0.25, 3.);
+        workers[1].add_observation(1, 0.5, 2.);
+        for worker in &mut workers {
+            global.flush_pseudo_cost(worker);
+        }
+        reset_pseudo_costs(&global, &mut workers, simulate);
+        for worker in &mut workers {
+            assert_eq!(worker.get_num_observations_down(0), 1);
+            assert_eq!(worker.get_num_observations_up(1), 2);
+            assert_eq!(worker.get_avg_pseudocost(), 8.);
+            global.flush_pseudo_cost(worker);
+        }
+        assert_eq!(global.get_num_observations(0), 1);
+        assert_eq!(global.get_num_observations(1), 2);
+    }
+    HighsTaskExecutor::shutdown(true);
+}
+
 impl Drop for HighsMipSolver {
     fn drop(&mut self) {
         self.set_mipdata(None);
@@ -1569,7 +1610,6 @@ struct RunState {
     md: *mut HighsMipSolverData,
     master: *mut HighsMipWorker,
     profiling: *mut HighsProfiling,
-    tg: TaskGroup<'static>,
     max_num_workers: HighsInt,
     num_workers: HighsInt,
     max_nodes_per_worker_lim: HighsInt,
@@ -1615,24 +1655,17 @@ impl RunState {
         unsafe { &*self.ms().options_mip_ }
     }
 
-    /// `runTask(f, tg, parallel_lock, force_serial, indices)`.
-    fn run_task(&mut self, f: &dyn Fn(HighsInt), parallel_lock: bool, force_serial: bool, indices: &[HighsInt]) {
-        let tg: *mut TaskGroup<'static> = &mut self.tg;
-        // SAFETY: the task group outlives the call, which waits for its tasks.
-        self.ms().run_task(f, unsafe { &mut *tg }, parallel_lock, force_serial, indices);
-    }
-
     fn destroy_old_workers(&mut self) {
         let md = self.md();
         if md.workers.len() <= 1 {
             return;
         }
-        md.domains.truncate(1);
-        md.lps.truncate(1);
-        md.pseudocosts.truncate(1);
         md.workers.truncate(1);
+        md.pseudocosts.truncate(1);
+        md.domains.truncate(1);
         md.cutpools.truncate(1);
         md.conflictpools.truncate(1);
+        md.lps.truncate(1);
     }
 
     fn create_new_workers(&mut self, num_new_workers: HighsInt) {
@@ -1804,16 +1837,13 @@ impl RunState {
                 HighsLogType::kInfo,
                 &format!("added {} global bound changes\n", md.get_domain().get_changed_cols().len() as HighsInt),
             );
-            let dom: *mut HighsDomain = md.get_domain_mut();
-            // SAFETY: the clique table and the domain are distinct fields.
-            md.cliquetable.cleanup_fixed(unsafe { &mut *dom });
+            md.cliquetable.cleanup_fixed(&mut md.domains[0]);
             if md.has_multiple_workers() && reset_workers {
                 // Sync worker domains here. cleanupFixed might have found
                 // extra changes
-                let indices: Vec<HighsInt> = (0..self.num_workers).collect();
-                let st: *const RunState = self;
-                // SAFETY: the state outlives the tasks, which run_task waits for.
-                self.run_task(&|i| unsafe { (*st).do_reset_worker_domain(i) }, false, true, &indices);
+                for i in 0..self.num_workers {
+                    self.do_reset_worker_domain(i);
+                }
             }
             let changed: Vec<HighsInt> = md.get_domain().get_changed_cols().clone();
             for col in changed {
@@ -1836,23 +1866,21 @@ impl RunState {
         if !md.has_multiple_workers() {
             return;
         }
-        for i in 0..md.workers.len() {
-            let worker = self.worker(i as HighsInt);
-            md.get_pseudo_cost_mut().flush_pseudo_cost(worker.get_pseudocost());
+        let (global, workers) = md.pseudocosts.split_first_mut().unwrap();
+        for worker in workers {
+            global.flush_pseudo_cost(worker);
         }
     }
 
-    fn reset_worker_pseudo_costs(&mut self, indices: &[HighsInt]) {
-        if !self.md().has_multiple_workers() {
+    fn reset_worker_pseudo_costs(&mut self, active: usize) {
+        let md = self.md();
+        if !md.has_multiple_workers() {
             return;
         }
-        let st: *const RunState = self;
-        let do_reset_worker_pseudo_cost = |i: HighsInt| {
-            // SAFETY: see the struct.
-            let st = unsafe { &*st };
-            st.md().get_pseudo_cost().sync_pseudo_cost(st.worker(i).get_pseudocost());
-        };
-        self.run_task(&do_reset_worker_pseudo_cost, false, false, indices);
+        // get_search_indices_with_no_nodes assigns the first `active` workers.
+        // In multi-worker mode even the master has its own copy after slot 0.
+        let (global, workers) = md.pseudocosts.split_first_mut().unwrap();
+        reset_pseudo_costs(global, &mut workers[..active], self.options().mip_search_simulate_concurrency);
     }
 
     fn nodes_installed(&self) -> bool {
@@ -2225,19 +2253,17 @@ impl RunState {
 
     #[allow(unused_assignments)]
     fn process_worker_nodes(
-        &mut self,
+        &self,
         i: HighsInt,
-        restarts: &mut [RestartVote],
-        stall_nodes: &mut [HighsInt],
         skip_separation: bool,
         node_lim: HighsInt,
         plunge_limit: HighsInt,
         avgiter: f64,
-    ) {
+    ) -> (RestartVote, HighsInt) {
         let md = self.md();
         let ms = self.ms();
         let worker = self.worker(i);
-        let iu = i as usize;
+        let mut stalls = 0;
         worker.prep_node_idx = 0;
         let mut total_nodes_explored: i64 = 0;
         let mut consider_heuristics = true;
@@ -2249,7 +2275,7 @@ impl RunState {
             worker.search_mut().install_node(node);
             worker.prep_node_idx += 1;
             if worker.search().get_current_estimate() >= worker.upper_limit {
-                stall_nodes[iu] += 1;
+                stalls += 1;
             }
             if !skip_separation {
                 self.evaluate_node(i);
@@ -2353,12 +2379,13 @@ impl RunState {
                     curr_tree_weight += std_ldexp(1.0, 1 - node_treeweight_pair.0.depth);
                 }
             }
-            restarts[iu] = self.check_restart(worker, 1, curr_tree_weight);
+            return (self.check_restart(worker, 1, curr_tree_weight), stalls);
         }
+        (RestartVote::kNoCheck, stalls)
     }
 
     fn process_nodes(
-        &mut self,
+        &self,
         indices: &[HighsInt],
         restarts: &mut [RestartVote],
         stall_nodes: &mut [HighsInt],
@@ -2367,15 +2394,18 @@ impl RunState {
         plunge_limit: HighsInt,
         avgiter: f64,
     ) {
-        let st: *mut RunState = self;
-        let rs: *mut [RestartVote] = restarts;
-        let sn: *mut [HighsInt] = stall_nodes;
-        // SAFETY: each task works on its own worker and its own entries of
-        // restarts and stall_nodes, as in the C++; run_task waits for them.
-        let process_worker_nodes = |i: HighsInt| unsafe {
-            (*st).process_worker_nodes(i, &mut *rs, &mut *sn, skip_separation, node_lim, plunge_limit, avgiter)
+        let mut results = vec![std::sync::OnceLock::new(); restarts.len()];
+        let process_worker_nodes = |i: HighsInt| {
+            let result = self.process_worker_nodes(i, skip_separation, node_lim, plunge_limit, avgiter);
+            results[i as usize].set(result).expect("one result per active worker");
         };
-        self.run_task(&process_worker_nodes, true, false, indices);
+        self.ms().run_task(&process_worker_nodes, true, false, indices);
+        for &i in indices {
+            let i = i as usize;
+            let (vote, stalls) = results[i].take().expect("worker finished before merge");
+            restarts[i] = vote;
+            stall_nodes[i] += stalls;
+        }
     }
 
     fn sync_sepa_stats(&self, worker: &mut HighsMipWorker) {

@@ -5,16 +5,11 @@ use highs::lp_data::{
     h_const::*,
     h_struct::HighsSolution,
     highs_callback::*,
-    highs_callback_struct::*,
     highs_lp::HighsLp,
     highs_options::{hipo_available, kHiPdlpString, kHipoString, kIpxString},
     highs_status::HighsStatus::*,
 };
-use std::{
-    ffi::{c_char, c_void},
-    ptr::null_mut,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 fn quiet() -> Highs {
     let mut h = Highs::new();
@@ -33,30 +28,65 @@ fn user_interrupt_callback(
     _: &str,
     out: &HighsCallbackOutput,
     input: &mut HighsCallbackInput,
-    data: *mut c_void,
 ) {
-    if kind == kCallbackMipImprovingSolution {
-        assert!(!data.is_null());
-        // SAFETY: highs_callback_mip_improving owns the objective throughout run.
-        let previous = unsafe { &mut *data.cast::<f64>() };
-        assert!(*previous >= out.objective_function_value);
-        *previous = out.objective_function_value;
-    } else if kind == kCallbackSimplexInterrupt {
-        // SAFETY: highs_callback_simplex_interrupt keeps this count alive throughout run.
-        let first = unsafe { *data.cast::<i32>() };
-        assert_eq!((out.simplex_iteration_count - first) % SIMPLEX_FREQUENCY, 0);
-        input.user_interrupt = out.simplex_iteration_count > 30;
-    } else {
-        if !data.is_null() {
-            assert_eq!(data as usize, 99);
-        }
-        match kind {
-            kCallbackIpmInterrupt => input.user_interrupt = out.ipm_iteration_count > 5,
-            kCallbackPdlpInterrupt => input.user_interrupt = out.pdlp_iteration_count > 1,
-            kCallbackMipInterrupt => input.user_interrupt = out.objective_function_value < 610.,
-            _ => (),
-        }
+    match kind {
+        kCallbackIpmInterrupt => input.user_interrupt = out.ipm_iteration_count > 5,
+        kCallbackPdlpInterrupt => input.user_interrupt = out.pdlp_iteration_count > 1,
+        kCallbackMipInterrupt => input.user_interrupt = out.objective_function_value < 610.,
+        _ => panic!("unexpected callback {kind}"),
     }
+}
+
+fn install_logging(h: &mut Highs) {
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let sink = messages.clone();
+    let data = 99;
+    h.set_callback(move |kind, message, _, _| {
+        assert_eq!(kind, kCallbackLogging);
+        sink.lock().unwrap().push((data, message.to_owned()));
+    });
+    h.start_callback(kCallbackLogging);
+    let mut log = h.get_options().log_options.clone();
+    log.output_flag = true;
+    log.log_to_console = false;
+    highs_log_user(&log, HighsLogType::kInfo, "probe");
+    assert_eq!(*messages.lock().unwrap(), [(99, "probe".to_owned())]);
+}
+
+#[test]
+fn cloned_log_keeps_both_callbacks_alive() {
+    fn thread_safe<T: Send + Sync>() {}
+    thread_safe::<HighsLogOptions>();
+    thread_safe::<HighsCallback>();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = quiet();
+    let legacy = tx.clone();
+    h.set_log_callback(move |_, message| legacy.send(("legacy", message.to_owned())).unwrap());
+    h.set_callback(move |_, message, _, _| tx.send(("general", message.to_owned())).unwrap());
+    h.start_callback(kCallbackLogging);
+    let mut log = h.get_options().log_options.clone();
+    drop(h);
+    log.output_flag = true;
+    log.log_to_console = false;
+    log.log_dev_level = kHighsLogDevLevelInfo;
+    std::thread::spawn(move || {
+        highs_log_user(&log, HighsLogType::kInfo, "user");
+        highs_log_dev(&log, HighsLogType::kInfo, "dev");
+        log.clear();
+        log.output_flag = true;
+        highs_log_user(&log, HighsLogType::kInfo, "cleared");
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            ("legacy", "user".to_owned()),
+            ("general", "user".to_owned()),
+            ("legacy", "dev".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -68,7 +98,7 @@ fn my_callback_logging() {
     log.output_flag = true;
     log.log_to_console = false;
     log.log_dev_level = kHighsLogDevLevelInfo;
-    log.user_callback = Some(Arc::new(move |_, message, _| {
+    log.user_callback = Some(Arc::new(move |_, message| {
         *sink.lock().unwrap() = message.to_owned();
     }));
     log.user_callback_active = true;
@@ -91,8 +121,7 @@ fn my_callback_logging() {
 #[test]
 fn highs_callback_logging() {
     let mut h = quiet();
-    h.set_callback(Box::new(user_interrupt_callback), 99usize as *mut c_void);
-    h.start_callback(kCallbackLogging);
+    install_logging(&mut h);
     h.read_model(&crate::instance("avgas.mps"));
     h.run();
     Highs::reset_thread_scheduler(true);
@@ -102,8 +131,7 @@ fn highs_callback_solution_basis_logging() {
     let mut h = quiet();
     h.read_model(&crate::instance("avgas.mps"));
     h.run();
-    h.set_callback(Box::new(user_interrupt_callback), 99usize as *mut c_void);
-    h.start_callback(kCallbackLogging);
+    install_logging(&mut h);
     Highs::reset_thread_scheduler(true);
 }
 
@@ -112,14 +140,11 @@ fn highs_exception_then_solve_again() {
     let throwing = |h: &mut Highs| {
         let flag = Arc::new(Mutex::new(true));
         let active = flag.clone();
-        h.set_callback(
-            Box::new(move |_, message, _, _, _| {
-                if *active.lock().unwrap() && message.contains("Solving the presolved LP") {
-                    panic!("test exception");
-                }
-            }),
-            null_mut(),
-        );
+        h.set_callback(move |_, message, _, _| {
+            if *active.lock().unwrap() && message.contains("Solving the presolved LP") {
+                panic!("test exception");
+            }
+        });
         h.start_callback(kCallbackLogging);
         h.read_model(&crate::instance("adlittle.mps"));
         flag
@@ -160,10 +185,14 @@ fn interrupted(h: &mut Highs) {
 }
 #[test]
 fn highs_callback_simplex_interrupt() {
-    let mut first = 0i32;
+    let first = 0i32;
     let mut h = quiet();
     h.set_option_value("simplex_callback_frequency", SIMPLEX_FREQUENCY);
-    h.set_callback(Box::new(user_interrupt_callback), (&raw mut first).cast());
+    h.set_callback(move |kind, _, out, input| {
+        assert_eq!(kind, kCallbackSimplexInterrupt);
+        assert_eq!((out.simplex_iteration_count - first) % SIMPLEX_FREQUENCY, 0);
+        input.user_interrupt = out.simplex_iteration_count > 30;
+    });
     h.start_callback(kCallbackSimplexInterrupt);
     h.read_model(&crate::instance("adlittle.mps"));
     interrupted(&mut h);
@@ -174,7 +203,7 @@ fn highs_callback_simplex_interrupt() {
 #[test]
 fn highs_callback_ipm_interrupt() {
     let mut h = quiet();
-    h.set_callback(Box::new(user_interrupt_callback), null_mut());
+    h.set_callback(user_interrupt_callback);
     h.start_callback(kCallbackIpmInterrupt);
     let path = crate::instance("adlittle.mps");
     h.read_model(&path);
@@ -193,7 +222,7 @@ fn highs_callback_ipm_interrupt() {
 fn highs_callback_pdlp_interrupt() {
     let mut h = no_presolve();
     h.set_option_value("solver", kHiPdlpString);
-    h.set_callback(Box::new(user_interrupt_callback), null_mut());
+    h.set_callback(user_interrupt_callback);
     h.start_callback(kCallbackPdlpInterrupt);
     h.read_model(&crate::instance("adlittle.mps"));
     interrupted(&mut h);
@@ -215,7 +244,7 @@ fn highs_callback_pdlp_interrupt() {
 #[test]
 fn highs_callback_mip_interrupt() {
     let mut h = no_presolve();
-    h.set_callback(Box::new(user_interrupt_callback), null_mut());
+    h.set_callback(user_interrupt_callback);
     h.start_callback(kCallbackMipInterrupt);
     h.read_model(&crate::instance("egout.mps"));
     interrupted(&mut h);
@@ -226,27 +255,31 @@ fn highs_callback_mip_interrupt() {
 fn highs_callback_mip_improving() {
     let mut previous = kHighsInf;
     let mut h = no_presolve();
-    h.set_callback(
-        Box::new(user_interrupt_callback),
-        (&raw mut previous).cast(),
-    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.set_callback(move |kind, _, out, _| {
+        assert_eq!(kind, kCallbackMipImprovingSolution);
+        assert!(previous >= out.objective_function_value);
+        previous = out.objective_function_value;
+        tx.send(previous).unwrap();
+    });
     h.start_callback(kCallbackMipImprovingSolution);
     h.read_model(&crate::instance("egout.mps"));
-    h.run();
+    assert_eq!(h.run(), kOk);
+    assert_eq!(
+        rx.try_iter().last().unwrap(),
+        h.get_info().objective_function_value
+    );
     Highs::reset_thread_scheduler(true);
 }
 #[test]
 fn highs_callback_mip_data() {
     let mut h = no_presolve();
-    h.set_callback(
-        Box::new(|kind, _, _, _, _| {
-            assert!(matches!(
-                kind,
-                kCallbackMipInterrupt | kCallbackMipLogging | kCallbackMipImprovingSolution
-            ))
-        }),
-        null_mut(),
-    );
+    h.set_callback(|kind, _, _, _| {
+        assert!(matches!(
+            kind,
+            kCallbackMipInterrupt | kCallbackMipLogging | kCallbackMipImprovingSolution
+        ))
+    });
     h.start_callback(kCallbackMipImprovingSolution);
     h.start_callback(kCallbackMipLogging);
     h.read_model(&crate::instance("egout.mps"));
@@ -257,18 +290,20 @@ fn highs_callback_mip_data() {
 fn highs_callback_mip_solution() {
     let mut h = no_presolve();
     h.read_model(&crate::instance("egout.mps"));
-    let mut lp = h.get_lp().clone();
-    let mut data = (lp.num_col_, lp.integrality_.as_mut_ptr());
-    h.set_callback(Box::new(|_, _, _, _, _| {}), (&raw mut data).cast());
+    let num_col = h.get_num_col() as usize;
+    h.set_callback(move |kind, _, out, _| {
+        assert_eq!(kind, kCallbackMipSolution);
+        assert_eq!(out.mip_solution.len(), num_col);
+    });
     h.start_callback(kCallbackMipSolution);
-    h.run();
+    assert_eq!(h.run(), kOk);
     Highs::reset_thread_scheduler(true);
 }
 #[test]
 fn highs_callback_mip_cut_pool() {
     let mut h = quiet();
     h.read_model(&crate::instance("flugpl.mps"));
-    h.set_callback(Box::new(|_, _, _, _, _| {}), null_mut());
+    h.set_callback(|_, _, _, _| {});
     h.start_callback(kCallbackMipGetCutPool);
     h.run();
     Highs::reset_thread_scheduler(true);
@@ -288,14 +323,11 @@ fn run_mip_user_solution_test(
         let optimal = h.get_solution().col_value.clone();
         let obj = h.get_info().objective_function_value;
         h.clear_solver();
-        h.set_callback(
-            Box::new(move |_, _, out, input, _| {
-                if out.external_solution_query_origin == origin as i32 {
-                    callback(out, input, obj, &optimal);
-                }
-            }),
-            null_mut(),
-        );
+        h.set_callback(move |_, _, out, input| {
+            if out.external_solution_query_origin == origin as i32 {
+                callback(out, input, obj, &optimal);
+            }
+        });
         h.start_callback(kCallbackMipUserSolution);
         h.run();
         h.stop_callback(kCallbackMipUserSolution);
@@ -331,41 +363,35 @@ fn highs_callback_mip_user_set_partial_solution() {
 }
 #[test]
 fn highs_callback_mip_user_solution_c() {
-    unsafe extern "C" fn callback(
-        kind: i32,
-        _: *const c_char,
-        _: *const HighsCallbackDataOut,
-        input: *mut HighsCallbackDataIn,
-        data: *mut c_void,
-    ) {
-        assert!(!data.is_null());
-        if kind == kCallbackMipLogging || kind == kCallbackMipInterrupt {
-            // SAFETY: HighsCallback supplies the mutable input for this callback invocation.
-            unsafe {
-                (*input).user_interrupt = 1;
-            }
-        }
-    }
-    let mut data = 5.5f64;
+    let data = 5.5f64;
+    let (tx, rx) = std::sync::mpsc::channel();
     let mut h = no_presolve();
     h.read_model(&crate::instance("egout.mps"));
-    h.set_c_callback(Some(callback), (&raw mut data).cast());
+    h.set_c_callback(Some(Box::new(move |kind, _, out, input| {
+        if kind == kCallbackMipLogging || kind == kCallbackMipInterrupt {
+            input.user_interrupt = 1;
+        } else {
+            assert_eq!(out.mip_solution_size as usize, out.mip_solution.len());
+            tx.send((kind, data)).unwrap();
+        }
+    })));
     h.start_callback(kCallbackMipSolution);
-    h.run();
+    assert_eq!(h.run(), kOk);
+    assert_eq!(rx.try_recv().unwrap(), (kCallbackMipSolution, 5.5));
+    h.clear_solver();
+    h.start_callback(kCallbackMipInterrupt);
+    interrupted(&mut h);
     Highs::reset_thread_scheduler(true);
 }
 #[test]
 fn highs_callback_qpasm() {
     let mut h = quiet();
     h.read_model(&crate::instance("primal1.mps"));
-    h.set_callback(
-        Box::new(|kind, _, out, input, _| {
-            if kind == kCallbackQpInterrupt {
-                input.user_interrupt = out.qpasm_iteration_count > 5;
-            }
-        }),
-        null_mut(),
-    );
+    h.set_callback(|kind, _, out, input| {
+        if kind == kCallbackQpInterrupt {
+            input.user_interrupt = out.qpasm_iteration_count > 5;
+        }
+    });
     h.start_callback(kCallbackQpFirstFeasiblePoint);
     h.start_callback(kCallbackQpInterrupt);
     h.run();
@@ -403,16 +429,13 @@ fn issue_3340() {
     h.set_solution(&start);
     let bounds = Arc::new(Mutex::new(Vec::new()));
     let queries = bounds.clone();
-    h.set_callback(
-        Box::new(move |_, _, out, input, _| {
-            if queries.lock().unwrap().is_empty() {
-                input.user_has_solution = true;
-                input.user_solution = solution.clone();
-            }
-            queries.lock().unwrap().push(out.mip_primal_bound);
-        }),
-        null_mut(),
-    );
+    h.set_callback(move |_, _, out, input| {
+        if queries.lock().unwrap().is_empty() {
+            input.user_has_solution = true;
+            input.user_solution = solution.clone();
+        }
+        queries.lock().unwrap().push(out.mip_primal_bound);
+    });
     h.start_callback(kCallbackMipUserSolution);
     h.run();
     for &bound in bounds.lock().unwrap().iter().skip(1) {
@@ -441,32 +464,29 @@ fn issue_3821() {
         let result = Arc::new(Mutex::new(None));
         let saved = result.clone();
         let mut first = true;
-        h.set_callback(
-            Box::new(move |_, _, _, input, _| {
-                if saved.lock().unwrap().is_some() {
-                    return;
-                }
-                if mode == 4 && first {
-                    first = false;
+        h.set_callback(move |_, _, _, input| {
+            if saved.lock().unwrap().is_some() {
+                return;
+            }
+            if mode == 4 && first {
+                first = false;
+                input.set_solution_by_index(1, &[0], &[1.]);
+                input.user_has_solution = false;
+                return;
+            }
+            let status = match mode {
+                0 => input.set_solution(1, &[1.]),
+                1 => {
                     input.set_solution_by_index(1, &[0], &[1.]);
-                    input.user_has_solution = false;
-                    return;
+                    input.set_solution_by_index(1, &[1], &[2.])
                 }
-                let status = match mode {
-                    0 => input.set_solution(1, &[1.]),
-                    1 => {
-                        input.set_solution_by_index(1, &[0], &[1.]);
-                        input.set_solution_by_index(1, &[1], &[2.])
-                    }
-                    2 => input.set_solution_by_index(3, &[0, 0, 1], &[0., 1., 2.]),
-                    3 => input.set_solution_by_index(2, &[0, 1], &[11., 2.]),
-                    _ => input.set_solution_by_index(1, &[1], &[2.]),
-                };
-                *saved.lock().unwrap() =
-                    Some((status, input.user_has_solution, input.user_solution.clone()));
-            }),
-            null_mut(),
-        );
+                2 => input.set_solution_by_index(3, &[0, 0, 1], &[0., 1., 2.]),
+                3 => input.set_solution_by_index(2, &[0, 1], &[11., 2.]),
+                _ => input.set_solution_by_index(1, &[1], &[2.]),
+            };
+            *saved.lock().unwrap() =
+                Some((status, input.user_has_solution, input.user_solution.clone()));
+        });
         h.start_callback(kCallbackMipUserSolution);
         h.run();
         let (status, has, solution) = result.lock().unwrap().take().expect("callback completed");

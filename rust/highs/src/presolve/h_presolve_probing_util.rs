@@ -186,8 +186,7 @@ impl HPresolve {
     }
 
     pub fn normalise_clique_rows(&mut self, stack: &mut HighsPostsolveStack) -> Result {
-        // SAFETY: options are held by the MIP solver throughout probing.
-        let small = unsafe { (*self.options).small_matrix_value };
+        let small = self.options.small_matrix_value;
         let mut coefs = Vec::new();
         let mut perm = Vec::new();
         'rows: for r in 0..self.rowsize.len() {

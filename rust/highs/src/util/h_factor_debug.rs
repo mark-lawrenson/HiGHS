@@ -26,7 +26,7 @@ pub fn debug_report_rank_deficiency(
     num_row: HighsInt,
     permute: &[HighsInt],
     iwork: &[HighsInt],
-    basic_index: *const HighsInt,
+    basic_index: &[HighsInt],
     rank_deficiency: HighsInt,
     row_with_no_pivot: &[HighsInt],
     col_with_no_pivot: &[HighsInt],
@@ -34,18 +34,16 @@ pub fn debug_report_rank_deficiency(
     if highs_debug_level == kHighsDebugLevelNone {
         return;
     }
-    // SAFETY: basic_index is HFactor's pointer to its owner's basic index,
-    // of at least num_row entries here
-    let basic = |i: usize| unsafe { *basic_index.add(i) };
+    let num_basic = num_row.min(basic_index.len() as HighsInt);
     if call_id == 0 {
         if num_row > 123 {
             return;
         }
         warn(log_options, "buildRankDeficiency0:");
         row_of(log_options, "\nIndex  ", num_row, |i| i as HighsInt);
-        row_of(log_options, "\nPerm   ", num_row, |i| permute[i]);
-        row_of(log_options, "\nIwork  ", num_row, |i| iwork[i]);
-        row_of(log_options, "\nBaseI  ", num_row, basic);
+        row_of(log_options, "\nPerm   ", num_basic, |i| permute[i]);
+        row_of(log_options, "\nIwork  ", num_row.min(iwork.len() as HighsInt), |i| iwork[i]);
+        row_of(log_options, "\nBaseI  ", num_basic, |i| basic_index[i]);
         warn(log_options, "\n");
     } else if call_id == 1 {
         if rank_deficiency > 100 {
@@ -145,7 +143,7 @@ pub fn debug_report_mark_sing_c(
     log_options: &HighsLogOptions,
     num_row: HighsInt,
     iwork: &[HighsInt],
-    basic_index: *const HighsInt,
+    basic_index: &[HighsInt],
 ) {
     if highs_debug_level == kHighsDebugLevelNone {
         return;
@@ -153,17 +151,16 @@ pub fn debug_report_mark_sing_c(
     if num_row > 123 {
         return;
     }
-    // SAFETY: as in debug_report_rank_deficiency
-    let basic = |i: usize| unsafe { *basic_index.add(i) };
+    let num_basic = num_row.min(basic_index.len() as HighsInt);
     if call_id == 0 {
         warn(log_options, "\nMarkSingC1");
         row_of(log_options, "\nIndex  ", num_row, |i| i as HighsInt);
         row_of(log_options, "\niwork  ", num_row, |i| iwork[i]);
-        row_of(log_options, "\nBaseI  ", num_row, basic);
+        row_of(log_options, "\nBaseI  ", num_basic, |i| basic_index[i]);
     } else if call_id == 1 {
         warn(log_options, "\nMarkSingC2");
         row_of(log_options, "\nIndex  ", num_row, |i| i as HighsInt);
-        row_of(log_options, "\nNwBaseI", num_row, basic);
+        row_of(log_options, "\nNwBaseI", num_basic, |i| basic_index[i]);
         warn(log_options, "\n");
     }
 }

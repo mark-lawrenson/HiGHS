@@ -100,8 +100,7 @@ impl HPresolve {
         if pivot < 0. {
             std::mem::swap(&mut lower_finite, &mut upper_finite);
         }
-        // SAFETY: set_input retains options for this solve.
-        let tol = unsafe { (*self.options).dual_feasibility_tolerance };
+        let tol = self.options.dual_feasibility_tolerance;
         if dual.abs() * kHighsTiny > tol {
             None
         } else if lower_finite && hi != kHighsInf && dual <= tol {
@@ -115,8 +114,7 @@ impl HPresolve {
 
     pub(super) fn aggregator(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let on = self.start_rule(kPresolveRuleAggregator);
-        // SAFETY: options are immutable throughout presolve.
-        let options = unsafe { &*self.options };
+        let options = self.options;
         let mut opportunities = Vec::new();
         for c in 0..self.colsize.len() {
             if self.col_deleted[c] {
@@ -257,8 +255,9 @@ impl HPresolve {
         }
         if cost != 0.0 {
             let objscale = HighsCDouble::from(cost) * scale;
-            // SAFETY: set_input keeps the LP and options live during presolve.
-            let (lp, small) = unsafe { (&mut *self.model, (*self.options).small_matrix_value) };
+            let small = self.options.small_matrix_value;
+            // SAFETY: set_input keeps the LP live during presolve.
+            let lp = unsafe { &mut *self.model };
             lp.offset_ = (lp.offset_ - objscale * rhs).to_f64();
             for p in positions {
                 let price = &mut lp.col_cost_[self.a_col[p] as usize];
