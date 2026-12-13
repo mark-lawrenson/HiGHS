@@ -25,8 +25,7 @@ impl HPresolve<'_> {
     pub(super) fn enumerate_solutions(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         let mut first = false;
         checked!(self.prepare_probing(stack, &mut first));
-        let solver = self.input.solver();
-        let data = solver.mipdata();
+        let data = self.input.solver().mipdata();
         let domain = data.get_domain();
         let binary_row = |cols: &[HighsInt], dom: &HighsDomain| {
             let mut vars = Vec::with_capacity(MAX_SIZE);
@@ -42,9 +41,9 @@ impl HPresolve<'_> {
             pdqsort(&mut vars);
             (!vars.is_empty()).then_some(vars)
         };
-        let mut random = HighsRandom::new(solver.options().random_seed as u32);
+        let mut random = HighsRandom::new(self.options.random_seed as u32);
         let mut rows = Vec::new();
-        for row in 0..solver.num_row() {
+        for row in 0..self.model().num_row_ {
             if domain.is_redundant_row(row) {
                 continue;
             }

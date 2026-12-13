@@ -11,7 +11,7 @@ use crate::mip::highs_mip_solver::MipViolation;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
-use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_domain::{HighsDomain, Propagation};
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress, SearchInputs};
 use crate::mip::highs_node_queue::OpenNode;
@@ -104,11 +104,11 @@ impl<'a> MipView<'a> {
     pub fn mipdata(self) -> SearchInputs<'a> {
         match self { Self::Serial(s) => s.mipdata().search_inputs(), Self::Parallel(p, _) => p.inputs }
     }
-    pub fn master_domain(self) -> &'a HighsDomain {
-        match self { Self::Serial(s) => s.mipdata().get_domain(), Self::Parallel(p, _) => p.domain }
+    pub fn master_domain(self, live: &'a HighsDomain) -> &'a HighsDomain {
+        match self { Self::Serial(_) => live, Self::Parallel(p, _) => p.domain }
     }
-    pub fn master_cuts(self) -> &'a HighsCutPool {
-        match self { Self::Serial(s) => s.mipdata().get_cut_pool(), Self::Parallel(p, _) => p.cuts }
+    pub fn parallel_master_cuts(self) -> Option<&'a HighsCutPool> {
+        match self { Self::Serial(_) => None, Self::Parallel(p, _) => Some(p.cuts) }
     }
     pub fn model(self) -> &'a HighsLp {
         match self { Self::Serial(s) => s.model(), Self::Parallel(p, _) => p.model }
@@ -128,8 +128,8 @@ impl<'a> MipView<'a> {
     pub fn submip_level(self) -> HighsInt {
         match self { Self::Serial(s) => s.submip_level, Self::Parallel(p, _) => p.submip_level }
     }
-    pub fn worker_count(self) -> usize {
-        match self { Self::Serial(s) => s.mipdata().workers.len(), Self::Parallel(p, _) => p.worker_count }
+    pub fn node_reduction_factor(self) -> HighsInt {
+        match self { Self::Serial(_) => 1, Self::Parallel(p, _) => (p.worker_count as HighsInt / 4).max(1) }
     }
     pub fn terminator(self) -> &'a super::highs_mip_solver::HighsTerminator {
         match self { Self::Serial(s) => &s.terminator_, Self::Parallel(p, _) => p.terminator }
@@ -194,6 +194,10 @@ impl<'a> ActiveWorker<'a> {
         }
     }
 
+    pub(super) fn get_upper_limit(&self) -> f64 {
+        if self.solver.parallel() { self.state.upper_limit } else { self.mipdata().progress.upper_limit }
+    }
+
     pub(super) fn get_optimality_limit(&self) -> f64 {
         if self.solver.parallel() { self.state.optimality_limit } else { self.mipdata().progress.optimality_limit }
     }
@@ -228,8 +232,7 @@ pub struct HighsMipWorker {
 }
 
 impl HighsMipWorker {
-    pub fn new(mipsolver: &HighsMipSolver, domain: &HighsDomain) -> Box<Self> {
-        let mipdata = mipsolver.mipdata();
+    pub fn new(mipsolver: &HighsMipSolver, domain: &HighsDomain, progress: &MipProgress, propagation: Propagation<'_>) -> Box<Self> {
         let mut w = Box::new(HighsMipWorker {
             heuristics_allowed: true,
             heur_stats: HeurStatistics::default(),
@@ -239,14 +242,14 @@ impl HighsMipWorker {
             processed_nodes: Vec::new(),
             prepared_nodes: Vec::new(),
             prep_node_idx: 0,
-            upper_bound: mipdata.progress.upper_bound,
-            upper_limit: mipdata.progress.upper_limit,
-            optimality_limit: mipdata.progress.optimality_limit,
+            upper_bound: progress.upper_bound,
+            upper_limit: progress.upper_limit,
+            optimality_limit: progress.optimality_limit,
             early_termination: false,
             solutions_: Vec::new(),
             randgen: HighsRandom::new(mipsolver.options().random_seed as u32),
         });
-        w.reset_search(mipsolver, domain);
+        w.reset_search(mipsolver.submip, domain, propagation);
         w
     }
 
@@ -267,9 +270,9 @@ impl HighsMipWorker {
         result
     }
 
-    pub fn reset_search(&mut self, solver: &HighsMipSolver, domain: &HighsDomain) {
+    pub fn reset_search(&mut self, submip: bool, domain: &HighsDomain, propagation: Propagation<'_>) {
         self.search_ptr_ = None;
-        self.search_ptr_ = Some(Box::new(HighsSearch::new(solver, domain)));
+        self.search_ptr_ = Some(Box::new(HighsSearch::new(submip, domain, propagation)));
     }
 
     pub fn reset_sepa(&mut self, solver: &HighsMipSolver) {

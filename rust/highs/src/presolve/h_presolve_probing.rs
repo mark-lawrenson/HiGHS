@@ -34,9 +34,9 @@ impl HPresolve<'_> {
         let mut first = false;
         checked!(self.prepare_probing(stack, &mut first));
         let options = self.options;
-        let solver = self.input.solver();
-        let submip = solver.submip;
-        let data = solver.mipdata();
+        let mip = self.input.solver();
+        let submip = mip.solver.submip;
+        let data = mip.mipdata();
         let domain = data.get_domain();
         let table = &data.cliquetable;
         let impls = &data.implications;

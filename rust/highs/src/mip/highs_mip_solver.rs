@@ -215,12 +215,9 @@ pub struct HighsMipSolver {
     pub max_submip_level: HighsInt,
     pub(super) pscostinit: Option<HighsPseudocostInitialization>,
 
-    /// `std::unique_ptr<HighsMipSolverData>`: a pointer from `Box::into_raw`
-    /// (null when unset), freed in `Drop` and by `set_mipdata`. The C++
-    /// writes to `mipdata_->` through `const HighsMipSolver&` everywhere, so
-    /// `mipdata_ptr` hands out the pointer; a reference taken through it must
-    /// not outlive the next `set_mipdata`.
-    pub mipdata_: *mut HighsMipSolverData,
+    /// Null or the sole owner of a box installed by `set_mipdata`.
+    /// Only `take_mipdata` converts it back to a box.
+    mipdata_: *mut HighsMipSolverData,
 
     pub(super) termination_status_: OnceLock<HighsModelStatus>,
     pub terminator_: HighsTerminator,
@@ -329,18 +326,6 @@ impl HighsMipSolver {
         self.original.as_deref().unwrap_or(&self.model)
     }
 
-    pub(crate) fn prepare_presolve(&mut self) {
-        if self.original.is_none() {
-            self.original = Some(self.model.clone());
-        } else {
-            let (model, data) = self.model_and_data_mut();
-            model.col_lower_.clone_from(&data.get_domain().col_lower_);
-            model.col_upper_.clone_from(&data.get_domain().col_upper_);
-        }
-        let (model, data) = self.model_and_data_mut();
-        data.implications.resize(model.num_col_, model.num_row_);
-    }
-
     #[inline]
     pub(super) fn profiling(&self) -> Option<RefMut<'_, HighsProfiling>> {
         self.profiling_.as_ref().map(RefCell::borrow_mut)
@@ -364,19 +349,15 @@ impl HighsMipSolver {
         (&mut self.model, unsafe { &mut *self.mipdata_ })
     }
 
-    /// The C++ `mipdata_.get()`: for writes through a shared solver.
-    #[inline]
-    pub fn mipdata_ptr(&self) -> *mut HighsMipSolverData {
-        self.mipdata_
+    fn take_mipdata(&mut self) -> Option<Box<HighsMipSolverData>> {
+        let old = std::mem::replace(&mut self.mipdata_, std::ptr::null_mut());
+        // SAFETY: clearing the private slot transfers sole ownership back to the box.
+        (!old.is_null()).then(|| unsafe { Box::from_raw(old) })
     }
 
-    /// `mipdata_ = std::unique_ptr(...)`: frees the old data, if any.
     pub fn set_mipdata(&mut self, mipdata: Option<Box<HighsMipSolverData>>) {
-        let old = std::mem::replace(&mut self.mipdata_, mipdata.map_or(std::ptr::null_mut(), Box::into_raw));
-        if !old.is_null() {
-            // SAFETY: it came from Box::into_raw and nothing else frees it.
-            drop(unsafe { Box::from_raw(old) });
-        }
+        drop(self.take_mipdata());
+        self.mipdata_ = mipdata.map_or(std::ptr::null_mut(), Box::into_raw);
     }
 
     pub fn run(&mut self) {
@@ -401,25 +382,22 @@ impl HighsMipSolver {
             self.improving_solution_file_ = std::fs::File::create(&self.options().mip_improving_solution_file).ok();
         }
 
-        self.set_mipdata(Some(HighsMipSolverData::new(self)));
-        // SAFETY: mipdata_ is set until the solver is dropped; the C++ reads
-        // and writes it through a pointer as well.
-        let md = self.mipdata_ptr();
-        macro_rules! md {
-            () => {{
-                #[allow(unused_unsafe)]
-                let r = unsafe { &mut *md };
-                r
-            }};
-        }
+        let mut data = HighsMipSolverData::new(self);
         // The solve time clock shouldn't be running on entry
         debug_assert!(!self.profiling().unwrap().running(kSolveTime, kChooseRecord));
         self.profiling().unwrap().start(kPresolveTime, false);
         self.profiling().unwrap().start(kMipClockInit, false);
-        md!().init_with_tables(self, cliques, implications);
+        data.init_with_tables(self, cliques, implications);
+        self.set_mipdata(Some(data));
         self.profiling().unwrap().stop(kMipClockInit);
         self.profiling().unwrap().start(kMipClockRunPresolve, false);
         self.presolve_initialized_model(self.options().presolve_reduction_limit);
+        // The active search still shares data with serial solver views. Cleanup
+        // takes ownership only on paths that return immediately afterwards.
+        let md = self.mipdata_;
+        macro_rules! md {
+            () => {{ unsafe { &mut *md } }};
+        }
         self.profiling().unwrap().stop(kMipClockRunPresolve);
         self.profiling().unwrap().stop(kPresolveTime);
         let options = &self.options;
@@ -512,7 +490,7 @@ impl HighsMipSolver {
         // Initialise master worker.
         {
             let d = md!();
-            let worker = HighsMipWorker::new(self, d.get_domain());
+            let worker = HighsMipWorker::new(self, d.get_domain(), &d.progress, d.propagation());
             d.workers.push(worker);
         }
 
@@ -624,8 +602,9 @@ impl HighsMipSolver {
 
             {
                 let data = md!();
+                let ctx = data.implications.state(data.progress.upper_limit, data.parallel_lock_active()).with_cliques(&data.cliquetable);
                 let mw = &mut data.workers[0];
-                mw.reset_search(self, &data.domains[0]);
+                mw.reset_search(self.submip, &data.domains[0], ctx);
                 mw.reset_sepa(self);
                 mw.upper_bound = data.progress.upper_bound;
                 mw.upper_limit = data.progress.upper_limit;
@@ -954,10 +933,8 @@ impl HighsMipSolver {
         self.original_solution.get_mut().unwrap().objective = kHighsInf;
     }
 
-    pub fn cleanup_solve(&mut self) {
-        let md = self.mipdata_ptr();
-        // SAFETY: mipdata_ is set while the solve runs.
-        let mipdata = unsafe { &mut *md };
+    fn cleanup_solve(&mut self) {
+        let mut mipdata = self.take_mipdata().expect("initialized MIP solve");
         for worker in &mipdata.workers {
             debug_assert!(worker.solutions_.is_empty());
         }
@@ -1067,23 +1044,21 @@ impl HighsMipSolver {
             } else {
                 "-"
             };
-            self.solving_report(solutionstatus);
+            self.solving_report(&mipdata, solutionstatus);
         }
 
         debug_assert!(self.modelstatus_.get() != HighsModelStatus::kNotset);
 
-        // fclose
         self.improving_solution_file_ = None;
+        self.set_mipdata(Some(mipdata));
     }
 
-    pub fn solving_report(&self, solutionstatus: &str) {
+    fn solving_report(&self, mipdata: &HighsMipSolverData, solutionstatus: &str) {
         let violation = self.original_solution.read().unwrap().violation;
         let options = self.options();
         let log = &options.log_options;
         let info = HighsLogType::kInfo;
         let gap_string = get_gap_string(self.gap_, self.primal_bound_, options);
-        let mipdata = self.mipdata();
-
         let timeless_log = options.timeless_log;
         highs_log_user(log, info, "\nSolving report\n");
         if !self.orig_model().model_name_.is_empty() {
@@ -1216,16 +1191,7 @@ impl HighsMipSolver {
     }
 
     pub fn setup_domain_propagation(&mut self) {
-        let (model, data) = self.model_and_data_mut();
-        data.setup_propagation_rows(model);
-
-        let mut domain = HighsDomain::new(self);
-        let data = self.mipdata();
-        domain.setup_propagation(self, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
-        let costs = new_pseudocost(self, &data.progress.post_solve_stack);
-        let data = self.mipdata_mut();
-        data.pseudocosts[0] = costs;
-        data.domains[0] = domain;
+        PresolveMip { solver: self, active: None }.setup_domain_propagation();
     }
 
     pub fn run_mip_presolve(&mut self, presolve_reduction_limit: HighsInt) {
@@ -1236,24 +1202,24 @@ impl HighsMipSolver {
     }
 
     pub fn presolve_initialized_model(&mut self, presolve_reduction_limit: HighsInt) {
+        self.presolve_with_data(None, presolve_reduction_limit);
+    }
+
+    pub(super) fn presolve_with_data(&mut self, active: Option<&mut HighsMipSolverData>, presolve_reduction_limit: HighsInt) {
         use crate::lp_data::highs_lp_utils::report_presolve_reductions;
         use crate::presolve::h_presolve::HPresolve;
 
         self.timer_.start(self.timer_.presolve_clock);
-        // Even with reductions off, HPresolve returns restart cuts to the pool
-        // before perform_restart removes their postsolve indices.
-        let mut stack = std::mem::take(&mut self.mipdata_mut().progress.post_solve_stack);
+        let mip = PresolveMip { solver: self, active };
+        let first_run = mip.mipdata().num_restarts == 0;
         let mut presolve = HPresolve::default();
-        presolve.set_input_mip(self, presolve_reduction_limit);
-        let status = presolve.run(&mut stack);
+        presolve.set_mip(mip, presolve_reduction_limit);
+        let status = presolve.run_mip();
         let failed = presolve.failed();
         let presolve_status = presolve.get_presolve_status();
-        let data = self.mipdata_mut();
-        data.presolve_status = presolve_status;
-        data.progress.post_solve_stack = stack;
         self.modelstatus_.set(status);
         self.timer_.stop(self.timer_.presolve_clock);
-        if !failed && self.options().presolve != kHighsOffString && self.mipdata().num_restarts == 0 {
+        if !failed && self.options().presolve != kHighsOffString && first_run {
             report_presolve_reductions(&self.options().log_options, presolve_status, self.orig_model(), self.model());
         }
     }
@@ -1270,12 +1236,12 @@ impl HighsMipSolver {
         self.mipdata().progress.post_solve_stack.clone()
     }
 
-    pub fn callback_get_cut_pool(&self) {
+    pub(super) fn callback_get_cut_pool(&self, data: &HighsMipSolverData) {
         let Some(mut callback) = self.callback.event(kCallbackMipGetCutPool) else { return };
         let data_out = &mut callback.data_out;
 
         let mut cut_matrix = HighsSparseMatrix::default();
-        self.mipdata().get_lp().get_cut_pool(self,
+        data.get_lp().get_cut_pool(self,
             &mut data_out.cutpool_num_col,
             &mut data_out.cutpool_num_cut,
             &mut data_out.cutpool_lower,
@@ -1288,7 +1254,7 @@ impl HighsMipSolver {
         data_out.cutpool_index = std::mem::take(&mut cut_matrix.index_);
         data_out.cutpool_value = std::mem::take(&mut cut_matrix.value_);
 
-        let interrupt = self.mipdata().progress.interrupt_from_callback_with_data(self, &mut callback,
+        let interrupt = data.progress.interrupt_from_callback_with_data(self, &mut callback,
             kCallbackMipGetCutPool,
             self.solution_objective(),
             "MIP cut pool",
@@ -1507,6 +1473,54 @@ fn max_f(a: f64, b: f64) -> f64 {
     if a < b { b } else { a }
 }
 
+/// Standalone presolve uses the solver's installed data. A restart already
+/// holds the exclusive borrow and must use it for every presolve reduction.
+pub(crate) struct PresolveMip<'a> {
+    pub solver: &'a mut HighsMipSolver,
+    pub active: Option<&'a mut HighsMipSolverData>,
+}
+
+impl PresolveMip<'_> {
+    pub fn mipdata(&self) -> &HighsMipSolverData {
+        self.active.as_deref().unwrap_or_else(|| self.solver.mipdata())
+    }
+
+    pub fn mipdata_mut(&mut self) -> &mut HighsMipSolverData {
+        self.model_and_data_mut().1
+    }
+
+    pub fn model_and_data_mut(&mut self) -> (&mut HighsLp, &mut HighsMipSolverData) {
+        match &mut self.active {
+            Some(data) => (self.solver.model_mut(), data),
+            None => self.solver.model_and_data_mut(),
+        }
+    }
+
+    pub fn prepare_presolve(&mut self) {
+        if self.solver.original.is_none() {
+            self.solver.original = Some(self.solver.model.clone());
+        } else {
+            let (model, data) = self.model_and_data_mut();
+            model.col_lower_.clone_from(&data.get_domain().col_lower_);
+            model.col_upper_.clone_from(&data.get_domain().col_upper_);
+        }
+        let (model, data) = self.model_and_data_mut();
+        data.implications.resize(model.num_col_, model.num_row_);
+    }
+
+    pub fn setup_domain_propagation(&mut self) {
+        let (model, data) = self.model_and_data_mut();
+        data.setup_propagation_rows(model);
+        let mut domain = HighsDomain::new(self.solver);
+        let data = self.mipdata();
+        domain.setup_propagation(self.solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+        let costs = new_pseudocost(self.solver, &data.progress.post_solve_stack);
+        let data = self.mipdata_mut();
+        data.pseudocosts[0] = costs;
+        data.domains[0] = domain;
+    }
+}
+
 /// `HighsPseudocost(const HighsMipSolver&)`.
 pub(super) fn new_pseudocost(mipsolver: &HighsMipSolver, stack: &HighsPostsolveStack) -> Box<HighsPseudocost> {
     let mut pc = Box::new(HighsPseudocost::with_num_col(mipsolver.num_col(), mipsolver.options().mip_pscost_minreliable));
@@ -1650,8 +1664,8 @@ impl RunState {
             debug_assert!(dom.get_domain_change_stack().is_empty());
             dom.add_conflict_pool(cf);
             md.pseudocosts.push(new_pseudocost(ms, &md.progress.post_solve_stack));
+            let mut worker = HighsMipWorker::new(ms, md.domains.last().unwrap(), &md.progress, md.propagation());
             let lp = md.lps.last_mut().unwrap().as_mut();
-            let mut worker = HighsMipWorker::new(ms, dom);
             lp.notify_cut_pools_lp_copied(ms, 1);
             worker.randgen.initialise(options.random_seed as u32 + md.workers.len() as u32);
             md.debug_solution.register_domain(worker.search().get_local_domain());
@@ -1675,12 +1689,13 @@ impl RunState {
             options.mip_pool_soft_limit,
         )));
         md.domains.push(HighsDomain::clone_boxed(md.get_domain(), md.locked_pools()));
-        let worker = &mut md.workers[0];
         md.domains[1].add_cutpool(&mut md.cutpools[1]);
         debug_assert!(md.domains[1].get_domain_change_stack().is_empty());
         md.domains[1].add_conflict_pool(&mut md.conflictpools[1]);
         md.pseudocosts.push(new_pseudocost(ms, &md.progress.post_solve_stack));
-        worker.reset_search(ms, &md.domains[1]);
+        let ctx = md.implications.state(md.progress.upper_limit, md.parallel_lock_active()).with_cliques(&md.cliquetable);
+        let worker = &mut md.workers[0];
+        worker.reset_search(ms.submip, &md.domains[1], ctx);
         worker.reset_sepa(ms);
     }
 

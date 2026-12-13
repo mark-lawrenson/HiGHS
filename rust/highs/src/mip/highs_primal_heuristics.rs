@@ -433,15 +433,11 @@ impl HighsPrimalHeuristics {
             profiling.start(kSolveTime as HighsInt, restart);
         }
         drop(profiling);
-        if submipsolver.mipdata_.is_null() {
-            print!("HighsPrimalHeuristics::solveSubMip: submipsolver.mipdata_ is nullptr\n");
-            debug_assert!(!submipsolver.mipdata_.is_null());
-        }
         if submipsolver.terminate() {
             worker.state.set_heur_termination_status(submipsolver.termination_status());
             return false;
         }
-        if !submipsolver.mipdata_.is_null() {
+        {
             let subdata = submipsolver.mipdata();
             let num_unfixed = (mipdata.integral_cols.len() + mipdata.continuous_cols.len()) as f64;
             let adjustmentfactor = ((1.0 - fixing_rate) * mipdata.integral_cols.len() as f64
@@ -506,7 +502,7 @@ impl HighsPrimalHeuristics {
     pub(super) fn root_reduced_cost(&mut self, worker: &mut ActiveWorker<'_>, cliques: &mut CutCliques<'_>) {
         let mipsolver = worker.solver;
         let mipdata = mipsolver.mipdata();
-        let mut lurking_bounds = cliques.redcost.get_lurking_bounds(mipsolver.serial(), worker.global);
+        let mut lurking_bounds = cliques.redcost.get_lurking_bounds(cliques.integral_cols, worker.global);
         if 10 * lurking_bounds.len() < mipdata.integral_cols.len() {
             return;
         }
@@ -787,11 +783,7 @@ impl HighsPrimalHeuristics {
 
         heurlp.remove_obsolete_rows(mipsolver, None);
         let mipdata = mipsolver.mipdata();
-        let node_reduction_factor: HighsInt = if mipsolver.parallel() {
-            std::cmp::max(1 as HighsInt, mipsolver.worker_count() as HighsInt / 4)
-        } else {
-            1
-        };
+        let node_reduction_factor = mipsolver.node_reduction_factor();
         let maxnodes = (200 + mipdata.progress.num_nodes / (node_reduction_factor as i64 * 20)) as HighsInt;
         let solve_sub_mip_return = self.solve_sub_mip(
             worker,
@@ -1099,11 +1091,7 @@ impl HighsPrimalHeuristics {
 
         heurlp.remove_obsolete_rows(mipsolver, None);
         let mipdata = mipsolver.mipdata();
-        let node_reduction_factor: HighsInt = if mipsolver.parallel() {
-            std::cmp::max(1 as HighsInt, mipsolver.worker_count() as HighsInt / 4)
-        } else {
-            1
-        };
+        let node_reduction_factor = mipsolver.node_reduction_factor();
         let maxnodes = (200 + mipdata.progress.num_nodes / (node_reduction_factor as i64 * 20)) as HighsInt;
         let solve_sub_mip_return = self.solve_sub_mip(
             worker,
@@ -1135,13 +1123,13 @@ impl HighsPrimalHeuristics {
 
     pub(super) fn feasibility_pump(&mut self, worker: &mut ActiveWorker<'_>, active_lp: &HighsLpRelaxation, cliques: &mut CutCliques<'_>) {
         let mipsolver = worker.solver;
-        let mipdata = mipsolver.serial().mipdata();
+        let mipdata = worker.mipdata();
         // LP relaxation instantiation
         let mut lprelax = HighsLpRelaxation::clone_from_other(active_lp);
         // Never iterated, so the hash order does not matter.
         let mut referencepoints: HashSet<Vec<HighsInt>> = HashSet::new();
         let mut roundedsol: Vec<f64>;
-        let mut status = lprelax.resolve_lp(mipsolver, worker.cutpool, None, Some((worker.state, worker.global)))
+        let mut status = lprelax.resolve_worker_lp(worker, None)
                 .finish_worker(worker, Some(cliques));
         *worker.state.get_heur_lp_iterations() += lprelax.get_num_lp_iterations();
 
@@ -1170,7 +1158,7 @@ impl HighsPrimalHeuristics {
             let mut referencepoint: Vec<HighsInt> = Vec::with_capacity(mipdata.integer_cols.len());
 
             let mut localdom = HighsDomain::clone_boxed(worker.global, worker.locked_pools());
-            for &i in &mipdata.integer_cols {
+            for &i in mipdata.integer_cols {
                 debug_assert!(mipsolver.is_col_integer(i));
                 let iu = i as usize;
                 let mut intval = (roundedsol[iu] + randgen!().real(0.4, 0.6)).floor();
@@ -1217,13 +1205,13 @@ impl HighsPrimalHeuristics {
                 break;
             }
 
-            for &i in &mipdata.integer_cols {
+            for &i in mipdata.integer_cols {
                 debug_assert!(mipsolver.is_col_integer(i));
                 let iu = i as usize;
 
                 if mipdata.uplocks[iu] == 0 || mipdata.downlocks[iu] == 0 {
                     cost[iu] = 0.0;
-                } else if lpsol[iu] > roundedsol[iu] - mipdata.progress.feastol {
+                } else if lpsol[iu] > roundedsol[iu] - cliques.progress.feastol {
                     cost[iu] = -1.0 + randgen!().real(-1e-4, 1e-4);
                 } else {
                     cost[iu] = 1.0 + randgen!().real(-1e-4, 1e-4);
@@ -1232,7 +1220,7 @@ impl HighsPrimalHeuristics {
 
             lprelax.get_lp_solver_mut().change_cols_cost_by_mask(&mask, &cost);
             let mut niters = -lprelax.get_num_lp_iterations();
-            status = lprelax.resolve_lp(mipsolver, worker.cutpool, None, Some((worker.state, worker.global)))
+            status = lprelax.resolve_worker_lp(worker, None)
                 .finish_worker(worker, Some(cliques));
             niters += lprelax.get_num_lp_iterations();
             if niters == 0 {
@@ -1248,18 +1236,19 @@ impl HighsPrimalHeuristics {
     }
 
     pub(super) fn central_rounding(&mut self, worker: &mut ActiveWorker<'_>, cliques: &mut CutCliques<'_>) {
-        let mipdata = worker.solver.serial().mipdata();
-        if mipdata.analytic_center.len() != worker.solver.num_col() as usize {
+        let inputs = worker.mipdata();
+        let centre = inputs.analytic_center;
+        if centre.len() != worker.solver.num_col() as usize {
             return;
         }
-
-        if !mipdata.firstlpsol.is_empty() {
-            self.linesearch_rounding(worker, cliques, &mipdata.firstlpsol, &mipdata.analytic_center, kSolutionSourceCentralRounding);
-        } else if !mipdata.rootlpsol.is_empty() {
-            self.linesearch_rounding(worker, cliques, &mipdata.rootlpsol, &mipdata.analytic_center, kSolutionSourceCentralRounding);
+        let start = if !inputs.firstlpsol.is_empty() {
+            inputs.firstlpsol
+        } else if !inputs.rootlpsol.is_empty() {
+            inputs.rootlpsol
         } else {
-            self.linesearch_rounding(worker, cliques, &mipdata.analytic_center, &mipdata.analytic_center, kSolutionSourceCentralRounding);
-        }
+            centre
+        };
+        self.linesearch_rounding(worker, cliques, start, centre, kSolutionSourceCentralRounding);
     }
 
     pub(super) fn merge_statistics(mipsolver: &mut HighsMipSolver, mipdata: &mut HighsMipSolverData, worker: usize) {
@@ -1312,7 +1301,7 @@ impl HighsPrimalHeuristics {
             let mut lprelax =
                 setup_rounding_lp(mipsolver, worker, &localdom, numintcols, "HighsPrimalHeuristics::tryRoundedPoint");
 
-            let st = lprelax.resolve_lp(mipsolver, worker.cutpool, None, Some((worker.state, worker.global)))
+            let st = lprelax.resolve_worker_lp(worker, None)
                 .finish_worker(worker, Some(cliques));
 
             if st == Status::kInfeasible {
@@ -1441,7 +1430,7 @@ impl HighsPrimalHeuristics {
                 "HighsPrimalHeuristics::randomizedRounding",
             );
 
-            let st = lprelax.resolve_lp(mipsolver, worker.cutpool, None, Some((worker.state, worker.global)))
+            let st = lprelax.resolve_worker_lp(worker, None)
                 .finish_worker(worker, cliques.as_deref_mut());
 
             if st == Status::kInfeasible {
@@ -1461,8 +1450,8 @@ impl HighsPrimalHeuristics {
         if relaxationsol.len() != mipsolver.num_col() as usize {
             return;
         }
-        let mipdata = mipsolver.serial().mipdata();
-        let feastol = mipdata.progress.feastol;
+        let mipdata = worker.mipdata();
+        let feastol = cliques.progress.feastol;
 
         let mut current_relax_solution: Vec<f64> = relaxationsol.to_vec();
         let mut t: HighsInt = 0;
@@ -1472,7 +1461,7 @@ impl HighsPrimalHeuristics {
         let mut current_fractional_integers: Vec<(HighsInt, f64)> =
             active_lp.get_fractional_integers().clone();
         let use_worker_randgen = mipsolver.parallel();
-        let mut current_infeasible_rows = mipdata.get_infeasible_rows(mipsolver.serial(), &current_relax_solution);
+        let mut current_infeasible_rows = mipdata.get_infeasible_rows(current_lp, &current_relax_solution);
         let mut previous_infeasible_rows_size = current_infeasible_rows.len();
         let mut has_infeasible_constraints = !current_infeasible_rows.is_empty();
         let mut iterations_without_reductions: HighsInt = 0;
@@ -1677,7 +1666,7 @@ impl HighsPrimalHeuristics {
                     fractional_integers_reduced = true;
                 }
             }
-            current_infeasible_rows = mipdata.get_infeasible_rows(mipsolver.serial(), &current_relax_solution);
+            current_infeasible_rows = mipdata.get_infeasible_rows(current_lp, &current_relax_solution);
             has_infeasible_constraints = !current_infeasible_rows.is_empty();
             if current_infeasible_rows.len() < previous_infeasible_rows_size || fractional_integers_reduced {
                 iterations_without_reductions = 0;

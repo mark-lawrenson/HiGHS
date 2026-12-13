@@ -247,7 +247,7 @@ impl Separator for HighsTableauSeparator {
                 lp_aggregator.add_row(mip, cut_gen.cutpool(), lp_relaxation, row_weight.0, row_weight.1);
             }
 
-            lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
+            lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
 
             // size_t arithmetic: the difference wraps when negative
             if 10usize.wrapping_mul(base_row_inds.len().wrapping_sub(fracvar.row_ep.len()))
@@ -285,7 +285,7 @@ impl Separator for HighsTableauSeparator {
                 break;
             }
 
-            lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
+            lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
             rhs = 0.;
             cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
             if domain.global.infeasible() {

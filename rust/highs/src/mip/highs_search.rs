@@ -2,15 +2,14 @@
 #![forbid(unsafe_code)]
 use crate::lp_data::h_const::{HighsModelStatus, kHighsIInf, kHighsInf};
 use crate::mip::highs_cut_generation::HighsCutGeneration;
-use crate::mip::highs_domain::Reason;
-use crate::mip::highs_mip_solver::HighsMipSolver;
+use crate::mip::highs_domain::{Propagation, Reason};
 use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress};
 use crate::util::highs_c_double::std_ldexp;
 use crate::util::highs_utils::fractionality;
 use crate::lp_data::h_struct::HighsBasis;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
-use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, Playground, Status};
+use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, LpDomain, Playground, Status};
 use crate::mip::highs_mip_solver_data::{kSolutionSourceBranching, kSolutionSourceEvaluateNode, kSolutionSourceHeuristic};
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
 use crate::lp_data::h_const::{kHighsOnString, kSolutionStatusFeasible};
@@ -147,13 +146,15 @@ pub struct HighsSearch {
 }
 
 impl HighsSearch {
-    pub fn new(ms: &HighsMipSolver, global: &HighsDomain) -> Self {
-        let localdom = HighsDomain::clone_boxed(global, ms.mipdata().locked_pools());
-        let childselrule = if ms.submip { ChildSelectionRule::kHybridInferenceCost } else { ChildSelectionRule::kRootSol };
-        Self::from_domain(localdom, ms.mipdata().propagation(), childselrule)
+    pub fn new(submip: bool, global: &HighsDomain, propagation: Propagation<'_>) -> Self {
+        // Worker searches are created between batches, before the master pools lock.
+        debug_assert!(!propagation.state.parallel);
+        let localdom = HighsDomain::clone_boxed(global, None);
+        let childselrule = if submip { ChildSelectionRule::kHybridInferenceCost } else { ChildSelectionRule::kRootSol };
+        Self::from_domain(localdom, propagation, childselrule)
     }
 
-    fn from_domain(mut localdom: Box<HighsDomain>, propagation: super::highs_domain::Propagation<'_>, childselrule: ChildSelectionRule) -> Self {
+    fn from_domain(mut localdom: Box<HighsDomain>, propagation: Propagation<'_>, childselrule: ChildSelectionRule) -> Self {
         // the infeasibility flag is overwritten and lost when setDomainChangeStack
         // is called. therefore, assert that localdom is not infeasible here.
         debug_assert!(!localdom.infeasible());
@@ -309,7 +310,7 @@ impl HighsSearch {
 
     pub fn get_cutoff_bound(&self, worker: &ActiveWorker<'_>) -> f64 {
         // std::min(a, b): `a` unless `b < a`
-        let a = self.get_upper_limit(worker);
+        let a = worker.get_upper_limit();
         if self.upper_limit < a { self.upper_limit } else { a }
     }
 
@@ -359,9 +360,9 @@ impl HighsSearch {
     }
 
     fn add_bound_exceeding_conflict(&mut self, worker: &mut ActiveWorker<'_>, cliques: &mut Option<CutCliques<'_>>, lp: &HighsLpRelaxation) {
-        if self.get_upper_limit(worker) != kHighsInf {
+        if worker.get_upper_limit() != kHighsInf {
             let mut rhs = 0.0;
-            let ul = self.get_upper_limit(worker);
+            let ul = worker.get_upper_limit();
             if lp.compute_dual_proof(worker.solver, worker.global, ul, &mut self.inds, &mut self.vals, &mut rhs) {
                 if let Some(serial) = cliques {
                     serial.extract(worker.global, &self.inds, &self.vals, rhs);
@@ -610,7 +611,7 @@ impl HighsSearch {
                 return candidate;
             }
 
-            let ul = self.get_upper_limit(worker);
+            let ul = worker.get_upper_limit();
             playground.lp.set_objective_limit(solver, ul);
 
             let col = fracints[cu].0;
@@ -678,11 +679,17 @@ impl HighsSearch {
             self.node_domain_infeasible(worker, &parent);
         } else {
             lp.flush_domain(&mut self.localdom, false);
-            lp.set_objective_limit(solver, self.get_upper_limit(worker));
+            lp.set_objective_limit(solver, worker.get_upper_limit());
 
             let oldnumiters = lp.get_num_lp_iterations();
-            let status = lp.resolve_lp(solver, worker.cutpool, Some(&mut self.localdom), use_worker.then_some((&mut *worker.state, &*worker.global)))
-                .finish_worker(worker, cliques.as_mut());
+            let result_lp = if use_worker {
+                lp.resolve_worker_lp(worker, Some(&mut self.localdom))
+            } else {
+                // The fresh model-only LP uses the master's proof bounds even in a parallel dive.
+                let domain = LpDomain::Local { changes: Some(&mut self.localdom), global: solver.master_domain(worker.global) };
+                lp.resolve_lp(solver, worker.cutpool, domain, solver.mipdata().progress.upper_limit)
+            };
+            let status = result_lp.finish_worker(worker, cliques.as_mut());
             self.lpiterations += lp.get_num_lp_iterations() - oldnumiters;
 
             let olb = self.localdom.get_objective_lower_bound();
@@ -716,8 +723,8 @@ impl HighsSearch {
                     let source = if self.heuristic_costs.is_some() { kSolutionSourceHeuristic } else { kSolutionSourceEvaluateNode };
                     let sol: &[f64] = &lp.get_lp_solver().get_solution().col_value;
                     worker.publish(cliques.as_mut(), sol, lp.get_objective(), source, true);
-                    if self.get_upper_limit(worker) < cutoffbnd {
-                        lp.set_objective_limit(solver, self.get_upper_limit(worker));
+                    if worker.get_upper_limit() < cutoffbnd {
+                        lp.set_objective_limit(solver, worker.get_upper_limit());
                     }
                 }
 
@@ -729,9 +736,9 @@ impl HighsSearch {
                         if self.nodestack[top].lower_bound > self.get_cutoff_bound(worker) {
                             result = NodeResult::kBoundExceeding;
                             self.add_bound_exceeding_conflict(worker, cliques, lp);
-                        } else if self.get_upper_limit(worker) != kHighsInf {
+                        } else if worker.get_upper_limit() != kHighsInf {
                             if self.heuristic_costs.is_none() {
-                                let gap = self.get_upper_limit(worker) - lp.get_objective();
+                                let gap = worker.get_upper_limit() - lp.get_objective();
                                 let threshold = gap + smax(10.0 * worker.mipdata().progress.feastol, worker.mipdata().progress.epsilon * gap);
                                 let globaldom = &mut *worker.global;
                                 let pool = &mut *worker.conflicts;
@@ -740,7 +747,7 @@ impl HighsSearch {
                                     local: &mut self.localdom, global: globaldom, conflicts: pool, pseudocost: pc,
                                 }));
                             }
-                            let ul = self.get_upper_limit(worker);
+                            let ul = worker.get_upper_limit();
                             HighsRedcostFixing::propagate_red_cost(solver, &mut self.localdom, worker.global, lp, worker.conflicts, worker.pc, ul);
                             self.localdom.propagate(worker.mipdata().propagation());
                             if self.localdom.infeasible() {
@@ -1032,7 +1039,7 @@ impl HighsSearch {
             let ms = solver;
             let mut lp_copy = Box::new(HighsLpRelaxation::new(ms.options()));
             // The fresh LP uses the master bounds even inside a parallel dive.
-            lp_copy.load_model(ms, match ms { MipView::Serial(_) => &*worker.global, MipView::Parallel(batch, _) => batch.domain });
+            lp_copy.load_model(ms, ms.master_domain(worker.global));
             lp_copy
                 .get_lp_solver_mut()
                 .change_cols_bounds_by_range(0, ms.num_col() - 1, &self.localdom.col_lower_, &self.localdom.col_upper_);
@@ -1211,17 +1218,12 @@ impl HighsSearch {
         }
     }
 
-    pub fn get_upper_limit(&self, worker: &ActiveWorker<'_>) -> f64 {
-        if worker.solver.parallel() { worker.state.upper_limit } else { worker.mipdata().progress.upper_limit }
-    }
-
     /// `checkLimits(nodeOffset = 0)`.
     pub fn check_limits(&self, worker: &ActiveWorker<'_>, node_offset: i64) -> bool {
         if worker.solver.parallel() {
             return self.check_local_limits(worker);
         }
-        let solver = worker.solver.serial();
-        solver.mipdata().check_limits(solver, node_offset)
+        worker.mipdata().check_limits(worker.solver.serial(), node_offset)
     }
 
     pub fn check_local_limits(&self, worker: &ActiveWorker<'_>) -> bool {
@@ -1604,8 +1606,8 @@ impl HighsSearch {
                 let source = if self.heuristic_costs.is_some() { kSolutionSourceHeuristic } else { kSolutionSourceBranching };
                 let lpsol: &[f64] = &lp.get_lp_solver().get_solution().col_value;
                 worker.publish(cliques.as_mut(), lpsol, solobj, source, true);
-                if self.get_upper_limit(worker) < cutoffbnd {
-                    lp.set_objective_limit(worker.solver, self.get_upper_limit(worker));
+                if worker.get_upper_limit() < cutoffbnd {
+                    lp.set_objective_limit(worker.solver, worker.get_upper_limit());
                 }
             }
 

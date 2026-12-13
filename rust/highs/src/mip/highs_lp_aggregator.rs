@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::mip::highs_cut_pool::HighsCutPool;
+use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_worker::MipView;
 use crate::util::highs_int::HighsInt;
@@ -38,10 +39,10 @@ impl HighsLpAggregator {
     /// returns the current aggregation of LP rows. The aggregation includes slack
     /// variables so that it is always an equation with right hand side 0.
     pub(super) fn get_current_aggregation(
-        &mut self, mipsolver: MipView<'_>, lprelaxation: &HighsLpRelaxation, inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, negate: bool,
+        &mut self, mipsolver: MipView<'_>, global: &HighsDomain, lprelaxation: &HighsLpRelaxation, inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, negate: bool,
     ) {
         let droptol = mipsolver.options().small_matrix_value;
-        let domain = mipsolver.master_domain();
+        let domain = mipsolver.master_domain(global);
         let num_col = lprelaxation.num_cols();
         self.vectorsum.cleanup(|col: HighsInt, val: f64| {
             // only drop values for columns and not for slack variables of rows as

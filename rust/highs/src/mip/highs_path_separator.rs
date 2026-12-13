@@ -333,7 +333,7 @@ impl Separator for HighsPathSeparator {
                 aggregated_path.clear();
 
                 while curr_path_len != maxPathLen {
-                    lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
+                    lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
                     let base_row_len = base_row_inds.len();
                     let mut added_substitution_rows = false;
 
@@ -419,7 +419,7 @@ impl Separator for HighsPathSeparator {
                     let mut rhs = 0.;
                     success = cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
 
-                    lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
+                    lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
                     if !aggregated_path.is_empty() || best_out_arc_col != -1 || best_in_arc_col != -1 {
                         aggregated_path.push((base_row_inds.clone(), base_row_vals.clone()));
                     }

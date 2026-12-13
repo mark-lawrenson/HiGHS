@@ -8,7 +8,7 @@ use crate::mip::highs_cut_pool::{HighsCutPool, HighsCutSet};
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_implications::{HighsImplications, Probing};
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
-use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, LpCutPools, Status};
+use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, LpCutPools, LpDomain, Status};
 use crate::mip::highs_machine_sched_separator::HighsMachineSchedSeparator;
 use crate::mip::highs_mip_solver::{HighsMipSolver, NodeBatch, NodeHeuristics};
 use crate::mip::highs_mip_solver_data::{CutCliques, HighsMipSolverData, MipProgress};
@@ -232,8 +232,11 @@ impl<'a> SeparationRound<'a> {
     fn resolve(&mut self, mipsolver: MipView<'_>, local: Option<&mut HighsDomain>, worker: &mut HighsMipWorker) -> Status {
         let (lp, mut active, mut serial) = self.search(mipsolver, worker);
         let result = match local {
-            Some(domain) => lp.resolve_lp(mipsolver, active.cutpool, Some(domain), Some((active.state, active.global))),
-            None => lp.resolve_lp(mipsolver, active.cutpool, Some(active.global), None),
+            Some(domain) => lp.resolve_worker_lp(&active, Some(domain)),
+            None => {
+                let upper_limit = serial.as_ref().expect("root separation is serial").progress.upper_limit;
+                lp.resolve_lp(mipsolver, active.cutpool, LpDomain::Root(active.global), upper_limit)
+            }
         };
         let status = result.finish_worker(&mut active, serial.as_mut());
         if let Some(resources) = serial {
@@ -339,7 +342,7 @@ impl<'a> SeparationRound<'a> {
         }
         let sol = &self.lp.get_lp_solver().get_solution().col_value;
         match &mut self.cliques {
-            SeparationInput::Serial(table) => table.separate_cliques(mipsolver.serial(), sol, self.cutpool, feastol),
+            SeparationInput::Serial(table) => table.separate_cliques(mipsolver, self.global, sol, self.cutpool, feastol),
             SeparationInput::Parallel(table) => {
                 table.find_clique_cuts(mipsolver, sol, self.cutpool, feastol, &mut worker.randgen, &mut worker.sepa_stats.num_neighbourhood_queries);
             }

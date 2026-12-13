@@ -2254,7 +2254,7 @@ fn redcost_fixing_large_bounds() {
             root.lpsolver.solution_.col_dual = vec![redcost];
             let data = solver.mipdata();
             fixing.add_root_redcost(solver, data.get_cut_pool(), &mut root, &data.domains[0], &data.integral_cols, data.progress.lower_bound, data.progress.feastol);
-            fixing.get_lurking_bounds(solver, data.get_domain())
+            fixing.get_lurking_bounds(&data.integral_cols, data.get_domain())
         })
     };
 

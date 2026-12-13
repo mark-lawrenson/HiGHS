@@ -239,7 +239,7 @@ impl Separator for HighsModkSeparator {
                 lp_aggregator.add_row(mipsolver, cut_gen.cutpool(), lp_relaxation, row, weight);
             }
 
-            lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut inds, &mut vals, false);
+            lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut inds, &mut vals, false);
 
             let mut rhs = 0.0;
             cut_gen.generate_cut(trans_lp, domain, &mut inds, &mut vals, &mut rhs, true);
@@ -253,7 +253,7 @@ impl Separator for HighsModkSeparator {
                 }
             }
 
-            lp_aggregator.get_current_aggregation(domain.solver, lp_relaxation, &mut inds, &mut vals, true);
+            lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut inds, &mut vals, true);
 
             rhs = 0.0;
             cut_gen.generate_cut(trans_lp, domain, &mut inds, &mut vals, &mut rhs, true);

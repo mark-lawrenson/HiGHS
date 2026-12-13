@@ -52,13 +52,13 @@ pub struct HighsRedcostFixing {
 }
 
 impl HighsRedcostFixing {
-    pub fn get_lurking_bounds(&self, mipsolver: &HighsMipSolver, globaldom: &HighsDomain) -> Vec<(f64, HighsDomainChange)> {
+    pub fn get_lurking_bounds(&self, integral_cols: &[HighsInt], globaldom: &HighsDomain) -> Vec<(f64, HighsDomainChange)> {
         let mut domchgs: Vec<(f64, HighsDomainChange)> = Vec::new();
         if self.lurking_col_lower.is_empty() {
             return domchgs;
         }
 
-        for &col in &mipsolver.mipdata().integral_cols {
+        for &col in integral_cols {
             let c = col as usize;
             for (key, vals) in &self.lurking_col_lower[c] {
                 for &v in vals {

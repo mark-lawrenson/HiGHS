@@ -1213,8 +1213,7 @@ impl HighsImplications {
         let mut try_add_cut = |impl_col: HighsInt, inds: &mut [HighsInt; 2], vals: &mut [f64; 2], rhs: f64| {
             let viol = sol[inds[0] as usize] * vals[0] + sol[inds[1] as usize] * vals[1] - rhs;
             if viol > feastol {
-                let master = (cutpool.index_ != 0).then(|| ms.master_cuts());
-                cutpool.insert_cut(ms.model(), ms.mipdata().debug_solution, master, inds, vals, rhs, !ms.is_col_continuous(impl_col), false, false);
+                cutpool.insert_cut(ms.model(), ms.mipdata().debug_solution, ms.parallel_master_cuts(), inds, vals, rhs, !ms.is_col_continuous(impl_col), false, false);
             }
         };
 

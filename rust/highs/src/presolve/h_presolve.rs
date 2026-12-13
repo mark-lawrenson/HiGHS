@@ -7,7 +7,7 @@ use crate::lp_data::h_const::*;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::{may_require_basis_postsolve, may_require_dual_postsolve, use_pdlp, HighsOptions};
 use crate::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
-use crate::mip::highs_mip_solver::HighsMipSolver;
+use crate::mip::highs_mip_solver::{HighsMipSolver, PresolveMip};
 use crate::presolve::highs_postsolve_stack::{HighsPostsolveStack, RowType};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
@@ -62,25 +62,25 @@ pub(super) enum Input<'a> {
     #[default]
     Unset,
     Lp(&'a mut HighsLp),
-    Mip(&'a mut HighsMipSolver),
+    Mip(PresolveMip<'a>),
 }
 
-impl Input<'_> {
+impl<'a> Input<'a> {
     pub(super) fn is_mip(&self) -> bool {
         matches!(self, Self::Mip(_))
     }
-    pub(super) fn solver(&self) -> &HighsMipSolver {
+    pub(super) fn solver(&self) -> &PresolveMip<'a> {
         let Self::Mip(solver) = self else { unreachable!() };
         solver
     }
-    pub(super) fn solver_mut(&mut self) -> &mut HighsMipSolver {
+    pub(super) fn solver_mut(&mut self) -> &mut PresolveMip<'a> {
         let Self::Mip(solver) = self else { unreachable!() };
         solver
     }
     pub(super) fn model_mut(&mut self) -> &mut HighsLp {
         match self {
             Self::Lp(lp) => lp,
-            Self::Mip(solver) => solver.model_mut(),
+            Self::Mip(mip) => mip.solver.model_mut(),
             Self::Unset => unreachable!(),
         }
     }
@@ -179,25 +179,29 @@ impl<'a> HPresolve<'a> {
         };
     }
     pub fn set_input_mip(&mut self, mipsolver: &'a mut HighsMipSolver, presolve_reduction_limit: HighsInt) {
-        self.presolve_clique_table.rebuild(&mipsolver.mipdata().cliquetable);
+        self.set_mip(PresolveMip { solver: mipsolver, active: None }, presolve_reduction_limit);
+    }
+
+    pub(crate) fn set_mip(&mut self, mut mip: PresolveMip<'a>, presolve_reduction_limit: HighsInt) {
+        self.presolve_clique_table.rebuild(&mip.mipdata().cliquetable);
         self.probing_contingent = 1000;
         self.num_probed = 0;
         self.probing_num_del_col = 0;
-        self.num_probes = vec![0; mipsolver.num_col() as usize];
-        mipsolver.prepare_presolve();
+        self.num_probes = vec![0; mip.solver.num_col() as usize];
+        mip.prepare_presolve();
         self.configure(
-            mipsolver.model(),
-            mipsolver.options(),
+            mip.solver.model(),
+            mip.solver.options(),
             presolve_reduction_limit,
-            Some(&mipsolver.timer_),
+            Some(&mip.solver.timer_),
             true,
         );
-        self.input = Input::Mip(mipsolver);
+        self.input = Input::Mip(mip);
     }
     pub fn model(&self) -> &HighsLp {
         match &self.input {
             Input::Lp(lp) => lp,
-            Input::Mip(solver) => solver.model(),
+            Input::Mip(mip) => mip.solver.model(),
             Input::Unset => unreachable!(),
         }
     }
@@ -671,12 +675,12 @@ impl<'a> HPresolve<'a> {
                 highs_conflict_pool::HighsConflictPool, highs_cut_pool::HighsCutPool, highs_domain::HighsDomain,
                 highs_objective_function::HighsObjectiveFunction,
             };
-            let solver = self.input.solver_mut();
+            let mip = self.input.solver_mut();
             let options = self.options;
-            solver.mipdata_mut().row_matrix_set = false;
-            solver.mipdata_mut().progress.objective_function = HighsObjectiveFunction::new(solver);
-            solver.mipdata_mut().domains[0] = HighsDomain::new(solver);
-            let data = solver.mipdata_mut();
+            mip.mipdata_mut().row_matrix_set = false;
+            mip.mipdata_mut().progress.objective_function = HighsObjectiveFunction::new(mip.solver);
+            mip.mipdata_mut().domains[0] = HighsDomain::new(mip.solver);
+            let data = mip.mipdata_mut();
             data.cliquetable
                 .rebuild(n as HighsInt, stack, &data.domains[0], &cols, &rows);
             self.presolve_clique_table.rebuild(&data.cliquetable);
@@ -726,8 +730,7 @@ impl<'a> HPresolve<'a> {
         if cuts.is_empty() {
             return;
         }
-        let solver = self.input.solver();
-        let small = solver.options().small_matrix_value;
+        let small = self.options.small_matrix_value;
         let mut inds = Vec::with_capacity(self.model().num_col_ as usize);
         let mut vals = Vec::with_capacity(inds.capacity());
         for row in cuts {
@@ -783,6 +786,17 @@ impl<'a> HPresolve<'a> {
             }
         }
         self.input.solver_mut().mipdata_mut().implications.reindex_rows(n as HighsInt, &new_row_index);
+    }
+
+    pub(crate) fn run_mip(&mut self) -> HighsModelStatus {
+        // Even with reductions off, return restart cuts to the pool before
+        // perform_restart removes their postsolve indices.
+        let mut stack = std::mem::take(&mut self.input.solver_mut().mipdata_mut().progress.post_solve_stack);
+        let status = self.run(&mut stack);
+        let data = self.input.solver_mut().mipdata_mut();
+        data.presolve_status = self.presolve_status_;
+        data.progress.post_solve_stack = stack;
+        status
     }
 
     pub fn run(&mut self, stack: &mut HighsPostsolveStack) -> HighsModelStatus {

@@ -1669,20 +1669,20 @@ impl HighsCliqueTable {
         &self.cliqueentries[c.start as usize..c.end as usize]
     }
 
-    pub fn separate_cliques(
+    pub(super) fn separate_cliques(
         &mut self,
-        mipsolver: &HighsMipSolver,
+        mipsolver: super::highs_mip_worker::MipView<'_>,
+        globaldom: &HighsDomain,
         sol: &[f64],
         cutpool: &mut HighsCutPool,
         feastol: f64,
     ) {
         let mut randgen = std::mem::take(&mut self.randgen);
         let mut queries = 0;
-        let mut cliques = self.find_clique_cuts(mipsolver.into(), sol, cutpool, feastol, &mut randgen, &mut queries);
+        let mut cliques = self.find_clique_cuts(mipsolver, sol, cutpool, feastol, &mut randgen, &mut queries);
         self.randgen = randgen;
         self.num_neighbourhood_queries += queries;
         if self.cliques.len() > 2 {
-            let globaldom = mipsolver.mipdata().get_domain();
             for clique in &mut cliques {
                 let nremoved = self.run_clique_subsumption(globaldom, clique);
                 if !clique.is_empty() && nremoved != 0 {
@@ -1787,8 +1787,7 @@ impl HighsCliqueTable {
 
             rhs = (rhs + 0.5f64).floor();
 
-            let master = (cutpool.index_ != 0).then(|| mipsolver.master_cuts());
-            cutpool.insert_cut(mipsolver.model(), md.debug_solution, master, &mut inds, &mut vals, rhs, true, false, false);
+            cutpool.insert_cut(mipsolver.model(), md.debug_solution, mipsolver.parallel_master_cuts(), &mut inds, &mut vals, rhs, true, false, false);
         }
 
         *queries += data.num_neighbourhood_queries;

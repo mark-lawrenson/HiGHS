@@ -1617,9 +1617,8 @@ impl HighsCutGeneration<'_> {
 
         globaldom.tighten_coefficients(&mut self.inds, &mut self.vals, proofrhs);
 
-        let master = (self.cutpool.index_ != 0).then(|| mipsolver.master_cuts());
         let cutindex = self.cutpool.insert_cut(
-            mipsolver.model(), mipsolver.mipdata().debug_solution, master,
+            mipsolver.model(), mipsolver.mipdata().debug_solution, mipsolver.parallel_master_cuts(),
             &mut self.inds, &mut self.vals, *proofrhs, cutintegral, true, true,
         );
 
