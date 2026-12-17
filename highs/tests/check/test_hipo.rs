@@ -376,6 +376,27 @@ fn test_hipo_presolve_offset_gap() {
 }
 
 #[test]
+fn test_hipo_ipx_diverged_feasible() {
+    // HiPO reaches the optimum of this feasible LP, of 312.875, and gives its
+    // point to IPX for crossover. On reference BLAS, IPX's dual iterate then
+    // diverges and IPX called the LP primal infeasible with nothing to prove it
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOnString);
+    for system in [kHighsChooseString, kHipoAugmentedString, kHipoNormalEqString] {
+        highs.set_option_value("hipo_system", system);
+        highs.read_model(&crate::instance("hipo-ipx-diverged-feasible.mps"));
+        assert!(highs.run() == HighsStatus::kOk);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!((highs.get_objective_value() - 312.875).abs() < 1e-6);
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn test_hipo_freevar() {
     let expected_status = HighsModelStatus::kOptimal;
     let mut highs = Highs::default();

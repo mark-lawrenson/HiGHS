@@ -1095,20 +1095,43 @@ impl<'a> Solver<'a> {
             self.ipx_lps_.solve();
         }
         self.info_.ipx_info = self.ipx_lps_.get_info();
-        let ipx = &self.info_.ipx_info;
         let usable = |s| s != IPX_STATUS_not_run && s != IPX_STATUS_failed;
-        if usable(ipx.status_ipm) {
+        let (status_ipm, status_crossover) = (self.info_.ipx_info.status_ipm, self.info_.ipx_info.status_crossover);
+        if usable(status_ipm) && self.ipx_claim_stands() {
             self.info_.ipx_used = true;
-            let status = IpxToHipoStatus(ipx.status_ipm);
+            let status = IpxToHipoStatus(status_ipm);
             if refine {
                 self.status_phase1 = status;
             } else {
                 self.status_phase2 = status;
             }
-            if usable(ipx.status_crossover) {
-                self.status_phase2 = IpxToHipoStatus(ipx.status_crossover);
+            if usable(status_crossover) {
+                self.status_phase2 = IpxToHipoStatus(status_crossover);
             }
+        } else if !refine
+            && self.status_phase1 == kStatusOptimal
+            && self.status_phase2 == kStatusNotSet
+            && !self.check_termination_kkt(false)
+        {
+            // HiPO's point is the answer, but it only met the scaled measures
+            // that start crossover, so hold it to the check it meets without
+            // crossover
+            self.status_phase1 = kStatusImprecise;
         }
+    }
+    /// IPX's dual iterate can diverge as HiPO's can, here from HiPO's own
+    /// primal-dual feasible point, and IPX then calls a feasible LP primal
+    /// infeasible. As for HiPO, that claim stands only when the row
+    /// multipliers, here IPX's, certify it on the LP. Otherwise IPX's answer
+    /// is left out, as when IPX fails
+    fn ipx_claim_stands(&mut self) -> bool {
+        if self.info_.ipx_info.status_ipm != IPX_STATUS_primal_infeas {
+            return true;
+        }
+        self.info_.ipx_used = true;
+        let certified = self.certify_primal_infeasible();
+        self.info_.ipx_used = false;
+        certified
     }
     pub fn solve(&mut self) {
         if !self.model_.ready_ {
