@@ -77,6 +77,9 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
       ind_max_diag = i;
     }
   }
+  // Every diagonal entry left is NaN: leave the pivot to the kernel, which
+  // rejects it
+  if (ind_max_diag < 0) return false;
   assert(ind_max_diag >= j);
 
   // put column with max pivot as first column
@@ -90,7 +93,9 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
   double Ajj = sign_j > 0 ? A[j + lda * j] + options.reg_d
                           : A[j + lda * j] - options.reg_p;
 
-  if (std::max(std::abs(Ajj), gamma_j) <= thresh || sign_j * Ajj < 0 ||
+  // r < 0 when no entry off the diagonal is a number, so there is no other
+  // pivot to choose
+  if (r < 0 || std::max(std::abs(Ajj), gamma_j) <= thresh || sign_j * Ajj < 0 ||
       j == n - 1) {
     // Must accept current pivot
     double old_pivot = A[j + lda * j];

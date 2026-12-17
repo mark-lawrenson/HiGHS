@@ -8,8 +8,10 @@
 #include "HighsExternalApi.h"
 #include "catch.hpp"
 #include "io/Filereader.h"
+#include "ipm/hipo/factorhighs/DenseFact.h"
 #include "ipm/hipo/factorhighs/FactorHighs.h"
 #include "ipm/hipo/factorhighs/FactorHighs_c_api.h"
+#include "ipm/hipo/factorhighs/ReturnValues.h"
 #include "ipm/hipo/ipm/Solver.h"
 #include "ipm/hipo/ipm/Status.h"
 #include "lp_data/HighsCallback.h"
@@ -568,4 +570,33 @@ TEST_CASE("test-hipo-serial-blas", "[highs_hipo]") {
 
   HighsExtras::blas::openblas_set_num_threads(initial_threads);
   highs.resetThreadScheduler(true);
+}
+
+// A frontal matrix whose diagonal is all NaN, as a diverged iterate can give.
+// The pivot search found no column to swap in, swapped with column -1, and
+// wrote outside the matrix, the pivot signs and the swaps. The kernel must
+// reject the pivot and touch nothing outside its arrays
+TEST_CASE("test-hipo-dense-kernel-nan", "[highs_hipo]") {
+  const hipo::Int n = 3, pad = 8;
+  const double guard = 7.0;
+  const hipo::Int guard_int = 5;
+  std::vector<double> A(pad + n * n + pad, guard);
+  std::vector<hipo::Int> sign(pad + n + pad, guard_int);
+  std::vector<hipo::Int> swaps(pad + n + pad, guard_int);
+  for (hipo::Int k = 0; k < n * n; ++k) A[pad + k] = std::nan("");
+  for (hipo::Int k = 0; k < n; ++k) sign[pad + k] = 1;
+  std::vector<double> totalreg(n), pivot_2x2(n);
+  hipo::DataCollector data;
+  hipo::FHoptions options;
+  REQUIRE(hipo::denseFactK('U', n, &A[pad], n, &sign[pad], 1e-8,
+                           totalreg.data(), &swaps[pad], pivot_2x2.data(), data,
+                           options) == hipo::kRetInvalidPivot);
+  for (hipo::Int k = 0; k < pad; ++k) {
+    REQUIRE(A[k] == guard);
+    REQUIRE(A[pad + n * n + k] == guard);
+    REQUIRE(sign[k] == guard_int);
+    REQUIRE(sign[pad + n + k] == guard_int);
+    REQUIRE(swaps[k] == guard_int);
+    REQUIRE(swaps[pad + n + k] == guard_int);
+  }
 }
