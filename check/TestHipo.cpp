@@ -341,6 +341,20 @@ TEST_CASE("test-hipo-ray-stalls", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-elastic-infeasible", "[highs_hipo]") {
+  // An LP that misses feasibility by 3.8e-6 in one row. HiPO stalls at a
+  // point that is feasible to its own measure, and the multipliers of its
+  // iterate certify nothing. The row multipliers of the elastic LP, which
+  // minimises the violation of the rows, are a Farkas certificate.
+  Highs highs;
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("hipo_system", kHipoAugmentedString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  runHipoTest(highs, "hipo-elastic-infeasible.mps", 0,
+              HighsModelStatus::kInfeasible, kHighsOffString);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

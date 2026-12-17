@@ -41,6 +41,50 @@ double maxScaledViolation(const HighsLp& lp, const std::vector<double>& x) {
                                       lp.row_upper_[i], size[i]));
   return worst;
 }
+
+// Whether the row multipliers y are a Farkas certificate of the LP: with
+// r = A^T y, every x within the bounds has
+//   r^T x <= sum_j max(r_j l_j, r_j u_j),
+// and every x within the row bounds has
+//   r^T x = y^T A x >= sum_i min(y_i L_i, y_i U_i).
+// If the second sum exceeds the first by more than the feasibility tolerance
+// allows, no point is feasible even within the tolerance. Either sign of y
+// may be the certificate.
+bool farkasCertifies(const HighsLp& lp, const std::vector<double>& row_dual,
+                     const double tol) {
+  HighsSparseMatrix A = lp.a_matrix_;
+  A.ensureColwise();
+  for (const double sign : {1.0, -1.0}) {
+    // A multiplier on a row side that is infinite proves nothing: drop it
+    std::vector<double> y(lp.num_row_);
+    double row_term = 0.0, norm_y = 0.0;
+    for (Int i = 0; i < lp.num_row_; ++i) {
+      const double yi = sign * row_dual[i];
+      const double side = yi > 0 ? lp.row_lower_[i] : lp.row_upper_[i];
+      if (yi == 0.0 || !std::isfinite(side)) continue;
+      y[i] = yi;
+      row_term += yi * side;
+      norm_y += std::abs(yi);
+    }
+
+    bool valid = norm_y > 0.0;
+    double col_term = 0.0, norm_r = 0.0;
+    for (Int j = 0; valid && j < lp.num_col_; ++j) {
+      double r = 0.0;
+      for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el)
+        r += A.value_[el] * y[A.index_[el]];
+      // A nonzero entry on an infinite bound leaves r^T x unbounded
+      if (r == 0.0) continue;
+      const double bound = r > 0 ? lp.col_upper_[j] : lp.col_lower_[j];
+      if (!std::isfinite(bound)) valid = false;
+      col_term += r * bound;
+      norm_r += std::abs(r);
+    }
+
+    if (valid && row_term - col_term > tol * (norm_y + norm_r)) return true;
+  }
+  return false;
+}
 }  // namespace
 
 Int Solver::load(const HighsLp& lp, const HighsHessian& Q) {
@@ -213,14 +257,19 @@ void Solver::doSolve() {
   runIpx();
   if (errorOrInterrupt()) return;
 
-  // Neither HiPO nor IPX concluded. An unbounded LP is a common cause, so
-  // look for a ray. With crossover on, HiGHS cleans up the point with
-  // simplex, which concludes
-  if (getStatus() == kStatusNoProgress && !crossoverIsOn() &&
-      certifyDualInfeasible()) {
-    logger_.print("=== Dual infeasible: the LP has a ray\n");
-    setStatus1(kStatusDualInfeasible);
-    setStatus2(kStatusNotSet);
+  // Neither HiPO nor IPX concluded. An LP that is unbounded, or infeasible
+  // by little, is a common cause, so look for a certificate of either. With
+  // crossover on, HiGHS cleans up the point with simplex, which concludes
+  if (getStatus() == kStatusNoProgress && !crossoverIsOn()) {
+    if (certifyDualInfeasible()) {
+      logger_.print("=== Dual infeasible: the LP has a ray\n");
+      setStatus1(kStatusDualInfeasible);
+      setStatus2(kStatusNotSet);
+    } else if (certifyPrimalInfeasibleElastic()) {
+      logger_.print("=== Primal infeasible: the elastic LP certifies it\n");
+      setStatus1(kStatusPrimalInfeasible);
+      setStatus2(kStatusNotSet);
+    }
   }
 
   it_->finalResiduals();
@@ -1307,13 +1356,7 @@ shouldTerminate Solver::checkTermination() {
 }
 
 isSuccess Solver::certifyPrimalInfeasible() const {
-  // Check the row multipliers y of the iterate as a Farkas certificate on the
-  // original LP: with r = A^T y, every x within the bounds has
-  //   r^T x <= sum_j max(r_j l_j, r_j u_j),
-  // and every x within the row bounds has
-  //   r^T x = y^T A x >= sum_i min(y_i L_i, y_i U_i).
-  // If the second sum exceeds the first by more than the feasibility
-  // tolerance allows, no point is feasible even within the tolerance.
+  // Check the row multipliers y of the iterate as a Farkas certificate
   const HighsLp* lp = model_.lpOrig();
   if (!lp || model_.qp()) return false;
 
@@ -1322,44 +1365,10 @@ isSuccess Solver::certifyPrimalInfeasible() const {
                            model_.rhsOrig(), model_.constraintsOrig(), *this,
                            HighsModelStatus::kUnknown, solution);
   if (!solution.dual_valid) return false;
-
-  HighsSparseMatrix A = lp->a_matrix_;
-  A.ensureColwise();
-  const double tol = options_.feasibility_tol;
-
-  for (const double sign : {1.0, -1.0}) {
-    // A multiplier on a row side that is infinite proves nothing: drop it
-    std::vector<double> y(lp->num_row_);
-    double row_term = 0.0, norm_y = 0.0;
-    for (Int i = 0; i < lp->num_row_; ++i) {
-      const double yi = sign * solution.row_dual[i];
-      const double side = yi > 0 ? lp->row_lower_[i] : lp->row_upper_[i];
-      if (yi == 0.0 || !std::isfinite(side)) continue;
-      y[i] = yi;
-      row_term += yi * side;
-      norm_y += std::abs(yi);
-    }
-
-    bool valid = norm_y > 0.0;
-    double col_term = 0.0, norm_r = 0.0;
-    for (Int j = 0; valid && j < lp->num_col_; ++j) {
-      double r = 0.0;
-      for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el)
-        r += A.value_[el] * y[A.index_[el]];
-      // A nonzero entry on an infinite bound leaves r^T x unbounded
-      if (r == 0.0) continue;
-      const double bound = r > 0 ? lp->col_upper_[j] : lp->col_lower_[j];
-      if (!std::isfinite(bound)) valid = false;
-      col_term += r * bound;
-      norm_r += std::abs(r);
-    }
-
-    if (valid && row_term - col_term > tol * (norm_y + norm_r)) {
-      logger_.printInfo("Row multipliers certify primal infeasibility\n");
-      return true;
-    }
-  }
-  return false;
+  if (!farkasCertifies(*lp, solution.row_dual, options_.feasibility_tol))
+    return false;
+  logger_.printInfo("Row multipliers certify primal infeasibility\n");
+  return true;
 }
 
 isSuccess Solver::solveAuxiliary(const HighsLp& lp, HighsSolution& solution) {
@@ -1429,6 +1438,49 @@ isSuccess Solver::certifyDualInfeasible() {
       decrease <= tol * norm_c)
     return false;
   logger_.printInfo("A ray decreases the objective by %g\n", decrease);
+  return true;
+}
+
+isSuccess Solver::certifyPrimalInfeasibleElastic() {
+  // The elastic LP lets each side of a row be violated at a cost of 1 a unit:
+  //   min sum_i (p_i + n_i)  s.t.  L <= Ax + p - n <= U,  l <= x <= u,
+  // with p, n >= 0. It is feasible and bounded, and at its optimum the row
+  // multipliers are a Farkas certificate of this LP when the least violation
+  // is positive. The certificate is checked on this LP.
+  const HighsLp* lp = model_.lpOrig();
+  if (!lp || model_.qp() || solving_auxiliary_) return false;
+
+  HighsLp elastic;
+  elastic.num_row_ = lp->num_row_;
+  elastic.row_lower_ = lp->row_lower_;
+  elastic.row_upper_ = lp->row_upper_;
+  elastic.col_cost_.assign(lp->num_col_, 0.0);
+  elastic.col_lower_ = lp->col_lower_;
+  elastic.col_upper_ = lp->col_upper_;
+  elastic.a_matrix_ = lp->a_matrix_;
+  elastic.a_matrix_.ensureColwise();
+  HighsSparseMatrix& A = elastic.a_matrix_;
+  for (Int i = 0; i < lp->num_row_; ++i) {
+    for (const double side : {lp->row_lower_[i], lp->row_upper_[i]}) {
+      if (!std::isfinite(side)) continue;
+      // p raises the activity toward the lower side, n lowers it
+      A.index_.push_back(i);
+      A.value_.push_back(side == lp->row_lower_[i] ? 1.0 : -1.0);
+      A.start_.push_back(static_cast<Int>(A.index_.size()));
+      elastic.col_cost_.push_back(1.0);
+      elastic.col_lower_.push_back(0.0);
+      elastic.col_upper_.push_back(kHighsInf);
+    }
+  }
+  elastic.num_col_ = static_cast<Int>(elastic.col_cost_.size());
+  A.num_col_ = elastic.num_col_;
+
+  logger_.printInfo("Looking for the least violation of the rows\n");
+  HighsSolution solution;
+  if (!solveAuxiliary(elastic, solution) || !solution.dual_valid) return false;
+  if (!farkasCertifies(*lp, solution.row_dual, options_.feasibility_tol))
+    return false;
+  logger_.printInfo("Its row multipliers certify primal infeasibility\n");
   return true;
 }
 

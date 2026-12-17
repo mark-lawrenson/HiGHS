@@ -298,6 +298,7 @@ class Solver {
   isSuccess certifyPrimalInfeasible() const;
   isSuccess solveAuxiliary(const HighsLp& lp, HighsSolution& solution);
   isSuccess certifyDualInfeasible();
+  isSuccess certifyPrimalInfeasibleElastic();
 
   // ===================================================================================
   // Check for user interrupt or time limit
