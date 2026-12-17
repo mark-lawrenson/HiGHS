@@ -1146,9 +1146,24 @@ shouldTerminate Solver::checkBadIter() {
       iter_ > 5 && (pobj_is_very_large || dobj_is_very_large);
 
   if (stagnation || mu_is_large || clearly_infeasible) {
+    // An objective that diverges along a ray is evidence that the other
+    // problem is infeasible. Along a ray the residuals of its own side stay
+    // tiny next to the iterate, so an objective that diverges because a bad
+    // step blew them up is no evidence.
+    const double norm_x = infNorm(it_->x);
+    const double norm_yz =
+        std::max(infNorm(it_->y), std::max(infNorm(it_->zl), infNorm(it_->zu)));
+    const bool primal_is_feasible =
+        it_->pinf <=
+        std::max(options_.feasibility_tol, kRayResidualTol * norm_x);
+    const bool dual_is_feasible =
+        it_->dinf <=
+        std::max(options_.feasibility_tol, kRayResidualTol * norm_yz);
     bool pobj_is_larger =
+        primal_is_feasible &&
         it_->pobj < -std::max(std::abs(it_->dobj) * kDivergeTol, 1.0);
     bool dobj_is_larger =
+        dual_is_feasible &&
         it_->dobj > std::max(std::abs(it_->pobj) * kDivergeTol, 1.0);
 
     if (pobj_is_larger) {
@@ -1171,7 +1186,11 @@ shouldTerminate Solver::checkBadIter() {
           setStatus2(kStatusNoProgress);
           resetToBestIter(iter_);
         } else {
-          if (checkTerminationKkt()) {
+          // The last steps may have made the iterate worse, so judge and
+          // return the best one. HiPO did not converge to it, so accept it
+          // only within the tolerances, and otherwise leave it to IPX.
+          resetToBestIter(iter_);
+          if (checkTerminationKkt(true)) {
             logger_.printw(
                 "HiPO stagnated but HiGHS considers the solution "
                 "acceptable\n");
@@ -1179,7 +1198,6 @@ shouldTerminate Solver::checkBadIter() {
             setStatus1(kStatusOptimal);
           } else {
             setStatus1(kStatusNoProgress);
-            resetToBestIter(iter_);
           }
         }
 
@@ -1223,7 +1241,7 @@ shouldTerminate Solver::checkTermination() {
   return terminate;
 }
 
-isSuccess Solver::checkTerminationKkt() {
+isSuccess Solver::checkTerminationKkt(bool strict) {
   if (model_.qp()) {
     // Not yet implemented for QP
     logger_.printInfo("kktCheck skipped for QP\n");
@@ -1250,7 +1268,21 @@ isSuccess Solver::checkTerminationKkt() {
     lpNoBasisKktCheck(model_status, highs_info, *model_.lpOrig(),
                       highs_solution, Hoptions_, "During HiPO solve");
 
-    if (model_status == HighsModelStatus::kOptimal) {
+    // kktCheck keeps "optimal" for violations up to 100 times the tolerances.
+    // A strict check allows none.
+    const double optimality_tolerance =
+        Hoptions_.kkt_tolerance != kDefaultKktTolerance
+            ? Hoptions_.kkt_tolerance
+            : Hoptions_.optimality_tolerance;
+    const bool within_tolerances =
+        highs_info.num_relative_primal_infeasibilities == 0 &&
+        highs_info.num_relative_dual_infeasibilities == 0 &&
+        highs_info.num_relative_primal_residual_errors == 0 &&
+        highs_info.num_relative_dual_residual_errors == 0 &&
+        highs_info.primal_dual_objective_error <= optimality_tolerance;
+
+    if (model_status == HighsModelStatus::kOptimal &&
+        (!strict || within_tolerances)) {
       logger_.printInfo("Check successful\n");
       return true;
     } else

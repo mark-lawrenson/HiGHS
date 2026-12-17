@@ -10,6 +10,7 @@ const Int kMaxIterDefault = 200;
 const double kIpmTolDefault = 1e-8;
 const Int kMaxBadIter = 5;
 const double kDivergeTol = 1e3;
+const double kRayResidualTol = 1e-6;
 
 // parameters for correctors
 const double kGammaCorrector = 0.1;

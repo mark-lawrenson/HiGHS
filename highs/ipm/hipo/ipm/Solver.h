@@ -288,7 +288,7 @@ class Solver {
   //  - relative dual gap    < tolerance
   // ===================================================================================
   shouldTerminate checkTermination();
-  isSuccess checkTerminationKkt();
+  isSuccess checkTerminationKkt(bool strict = false);
 
   // ===================================================================================
   // Check for user interrupt or time limit
