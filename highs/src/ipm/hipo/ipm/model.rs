@@ -39,6 +39,8 @@ pub struct Model {
     pub inf_norm_cols_: Vec<f64>,
     pub inf_norm_rows_: Vec<f64>,
     pub free_variables_: Vec<Int>,
+    // largest violation of 0 vs b over the rows that preprocessing left empty
+    pub empty_row_violation_: f64,
     pub best_lower_: Vec<f64>,
     pub best_upper_: Vec<f64>,
 }

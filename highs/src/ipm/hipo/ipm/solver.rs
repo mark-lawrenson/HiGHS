@@ -334,7 +334,18 @@ impl<'a> Solver<'a> {
                 }
                 self.info_.error = kErrorNan;
             }
-            if self.control_.time_limit_reached() || !self.switch_to_multifrontal() {
+            if self.control_.time_limit_reached() {
+                return None;
+            }
+            if !self.switch_to_multifrontal() {
+                if self.info_.error == kErrorNan {
+                    // Every linear solver lost the direction, which happens
+                    // when the Newton system is close to singular. The best
+                    // iterate is still good, so stop at it as when HiPO
+                    // stagnates, instead of failing.
+                    self.info_.error = kOk;
+                    self.stop_at_best_iter(self.iter_ - 1);
+                }
                 return None;
             }
             self.it_.data.back().factorisation_used = self.ls_.solver_type();
@@ -576,11 +587,29 @@ impl<'a> Solver<'a> {
             && (it.pobj < -(it.dobj.abs() * kDivergeTol * kDivergeTol).max(1.)
                 || it.dobj > (it.pobj.abs() * kDivergeTol * kDivergeTol).max(1.));
         if stagnation || large || infeasible {
-            if it.pobj < -(it.dobj.abs() * kDivergeTol).max(1.) {
+            // An objective that diverges along a ray is evidence that the
+            // other problem is infeasible. Along a ray the residuals of its
+            // own side stay tiny next to the iterate, so an objective that
+            // diverges because a bad step blew them up is no evidence.
+            let p = &it.point;
+            let norm_x = inf_norm(&p.x);
+            let norm_yz = inf_norm(&p.y).max(inf_norm(&p.zl).max(inf_norm(&p.zu)));
+            let tol = self.options_.feasibility_tol;
+            let primal_is_feasible = it.pinf <= tol.max(kRayResidualTol * norm_x);
+            let dual_is_feasible = it.dinf <= tol.max(kRayResidualTol * norm_yz);
+            let pobj_is_larger = primal_is_feasible && it.pobj < -(it.dobj.abs() * kDivergeTol).max(1.);
+            let mut dobj_is_larger = it.dobj > (it.pobj.abs() * kDivergeTol).max(1.);
+            // When the dual residuals have grown too, the diverging dual
+            // objective proves nothing, but the multipliers may still prove
+            // infeasibility.
+            if dobj_is_larger && !dual_is_feasible {
+                dobj_is_larger = self.certify_primal_infeasible();
+            }
+            if pobj_is_larger {
                 self.set_status(kStatusDualInfeasible);
                 return true;
             }
-            if it.dobj > (it.pobj.abs() * kDivergeTol).max(1.) {
+            if dobj_is_larger {
                 self.set_status(kStatusPrimalInfeasible);
                 return true;
             }
@@ -589,21 +618,99 @@ impl<'a> Solver<'a> {
                     self.it_.reset_best(&mut self.model_, self.iter_);
                     return false;
                 }
-                if self.status_phase1 == kStatusOptimal {
-                    self.status_phase2 = kStatusNoProgress;
-                    self.it_.reset_best(&mut self.model_, self.iter_);
-                } else if self.check_termination_kkt() {
-                    self.status_phase1 = kStatusOptimal;
+                if self.certify_primal_infeasible() {
+                    self.set_status(kStatusPrimalInfeasible);
                 } else {
-                    self.status_phase1 = kStatusNoProgress;
-                    self.it_.reset_best(&mut self.model_, self.iter_);
+                    self.stop_at_best_iter(self.iter_);
                 }
                 return true;
             }
         }
         false
     }
-    fn check_termination_kkt(&self) -> bool {
+    fn stop_at_best_iter(&mut self, iter: Int) {
+        if self.status_phase1 == kStatusOptimal {
+            debug_assert!(self.crossover_is_on());
+            self.status_phase2 = kStatusNoProgress;
+            self.it_.reset_best(&mut self.model_, iter);
+        } else {
+            // The last steps may have made the iterate worse, so judge and
+            // return the best one. HiPO did not converge to it, so accept it
+            // only within the tolerances, and otherwise leave it to IPX.
+            self.it_.reset_best(&mut self.model_, iter);
+            self.status_phase1 = if self.check_termination_kkt(true) {
+                kStatusOptimal
+            } else {
+                kStatusNoProgress
+            };
+        }
+    }
+    /// Check the row multipliers y of the iterate as a Farkas certificate on
+    /// the original LP: with r = A^T y, every x within the bounds has
+    ///   r^T x <= sum_j max(r_j l_j, r_j u_j),
+    /// and every x within the row bounds has
+    ///   r^T x = y^T A x >= sum_i min(y_i L_i, y_i U_i).
+    /// If the second sum exceeds the first by more than the feasibility
+    /// tolerance allows, no point is feasible even within the tolerance.
+    fn certify_primal_infeasible(&self) -> bool {
+        if self.model_.qp() {
+            return false;
+        }
+        let lp = self.lp;
+        let mut options = self.highs_options.clone();
+        options.output_flag = false;
+        options.set_log_options();
+        let mut solution = Default::default();
+        crate::ipm::ipx_wrapper::get_hipo_non_vertex_solution(&options, self, &mut solution);
+        let solution: crate::lp_data::h_struct::HighsSolution = solution;
+        if !solution.dual_valid {
+            return false;
+        }
+        let mut a = lp.a_matrix_.clone();
+        a.ensure_colwise();
+        let tol = self.options_.feasibility_tol;
+        let num_row = lp.num_row_ as usize;
+        for sign in [1.0, -1.0] {
+            // A multiplier on a row side that is infinite proves nothing: drop it
+            let mut y = vec![0.0; num_row];
+            let (mut row_term, mut norm_y) = (0.0, 0.0);
+            for i in 0..num_row {
+                let yi = sign * solution.row_dual[i];
+                let side = if yi > 0. { lp.row_lower_[i] } else { lp.row_upper_[i] };
+                if yi == 0. || !side.is_finite() {
+                    continue;
+                }
+                y[i] = yi;
+                row_term += yi * side;
+                norm_y += yi.abs();
+            }
+            let mut valid = norm_y > 0.;
+            let (mut col_term, mut norm_r) = (0.0, 0.0);
+            let mut j = 0;
+            while valid && j < lp.num_col_ as usize {
+                let mut r = 0.0;
+                for el in a.start_[j] as usize..a.start_[j + 1] as usize {
+                    r += a.value_[el] * y[a.index_[el] as usize];
+                }
+                j += 1;
+                // A nonzero entry on an infinite bound leaves r^T x unbounded
+                if r == 0. {
+                    continue;
+                }
+                let bound = if r > 0. { lp.col_upper_[j - 1] } else { lp.col_lower_[j - 1] };
+                if !bound.is_finite() {
+                    valid = false;
+                }
+                col_term += r * bound;
+                norm_r += r.abs();
+            }
+            if valid && row_term - col_term > tol * (norm_y + norm_r) {
+                return true;
+            }
+        }
+        false
+    }
+    fn check_termination_kkt(&self, strict: bool) -> bool {
         if self.model_.qp() {
             return false;
         }
@@ -613,15 +720,21 @@ impl<'a> Solver<'a> {
         options.set_log_options();
         let mut solution = Default::default();
         crate::ipm::ipx_wrapper::get_hipo_non_vertex_solution(&options, self, &mut solution);
-        lp_no_basis_kkt_check(
-            &mut status,
-            &mut Default::default(),
-            self.lp,
-            &solution,
-            &options,
-            "During HiPO solve",
-        );
-        status == HighsModelStatus::kOptimal
+        let mut info = crate::lp_data::highs_info::HighsInfo::default();
+        lp_no_basis_kkt_check(&mut status, &mut info, self.lp, &solution, &options, "During HiPO solve");
+        // kktCheck keeps "optimal" for violations up to 100 times the
+        // tolerances. A strict check allows none.
+        let optimality_tolerance = if options.kkt_tolerance != kDefaultKktTolerance {
+            options.kkt_tolerance
+        } else {
+            options.optimality_tolerance
+        };
+        let within_tolerances = info.num_relative_primal_infeasibilities == 0
+            && info.num_relative_dual_infeasibilities == 0
+            && info.num_relative_primal_residual_errors == 0
+            && info.num_relative_dual_residual_errors == 0
+            && info.primal_dual_objective_error <= optimality_tolerance;
+        status == HighsModelStatus::kOptimal && (!strict || within_tolerances)
     }
     fn check_termination(&mut self) -> bool {
         let it = &self.it_;
@@ -632,7 +745,7 @@ impl<'a> Solver<'a> {
                 self.status_phase1 = kStatusOptimal;
                 return it.infeas_after_dropping(&self.model_) < o.crossover_tol;
             }
-            if self.model_.qp() || self.check_termination_kkt() {
+            if self.model_.qp() || self.check_termination_kkt(false) {
                 self.status_phase1 = kStatusOptimal;
                 return true;
             }
@@ -799,7 +912,10 @@ impl<'a> Solver<'a> {
             self.info_.error = kErrorModel;
         } else if !HighsTaskExecutor::is_running() {
             self.info_.error = kErrorScheduler;
-        } else if !self.check_interrupt() {
+        } else if self.check_interrupt() {
+        } else if self.model_.empty_row_violation_ > self.options_.feasibility_tol {
+            self.set_status(kStatusPrimalInfeasible);
+        } else {
             self.run_ipm();
             if !self.error_or_interrupt() {
                 self.run_ipx();

@@ -1461,7 +1461,10 @@ pub fn lp_kkt_check(
     let mut max_primal_tolerance_relative_violation: f64 = 0.0;
     let mut max_dual_tolerance_relative_violation: f64 = 0.0;
     let mut primal_dual_objective_tolerance_relative_violation = 0.0;
-    let max_allowed_tolerance_relative_violation = 1e2;
+    // A solver that claims optimality may keep that claim with violations up
+    // to 100 times the tolerances. Without that claim a solution is feasible,
+    // or promoted to optimal, only within the tolerances themselves.
+    let max_allowed_tolerance_relative_violation = if was_optimal { 1e2 } else { 1.0 };
     if basis.valid {
         if info.num_primal_infeasibilities > 0 {
             max_primal_tolerance_relative_violation = (info.max_primal_infeasibility / primal_feasibility_tolerance)
@@ -1665,6 +1668,14 @@ pub fn lp_kkt_check(
                     ),
                 );
             }
+        }
+        // Relative measures divide by norms of the whole LP, so a row can be
+        // violated by far more than the tolerance. Without a claim of
+        // optimality, hold the point to the tolerances as absolute ones too.
+        if !was_optimal {
+            max_primal_tolerance_relative_violation = max_primal_tolerance_relative_violation
+                .max_cpp(info.max_primal_infeasibility / primal_feasibility_tolerance)
+                .max_cpp(info.max_primal_residual_error / primal_residual_tolerance);
         }
         info.primal_solution_status = if max_primal_tolerance_relative_violation > max_allowed_tolerance_relative_violation {
             kSolutionStatusInfeasible

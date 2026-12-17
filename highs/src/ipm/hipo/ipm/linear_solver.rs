@@ -98,6 +98,12 @@ impl LinearSolver {
         scaling: &[f64],
     ) -> Int {
         debug_assert!(!self.valid_);
+        // Without rows the normal equations are empty, and FactorHighs cannot
+        // factorise an empty matrix. There is nothing to factorise.
+        if matches!(self.factor_, Factor::Multifrontal(_)) && self.kkt_.is_ne() && self.kkt_.n() == 0 {
+            self.valid_ = true;
+            return kOk;
+        }
         let k = &mut self.kkt_;
         if k.is_as() {
             k.build_as_values(model, info, scaling);
@@ -135,6 +141,7 @@ impl LinearSolver {
         debug_assert!(self.valid_);
         let mut clock = Clock::new();
         let n = rhs_x.len();
+        let empty_ne = self.kkt_.is_ne() && self.kkt_.n() == 0;
         let x = if self.kkt_.is_as() {
             self.as_buffer_.clear();
             self.as_buffer_.extend_from_slice(rhs_x);
@@ -148,6 +155,9 @@ impl LinearSolver {
         clock.start();
         match &self.factor_ {
             Factor::Multifrontal(fh) => {
+                if empty_ne {
+                    return kOk;
+                }
                 if fh.fh_.solve(x, 1) != 0 {
                     return kErrorSolve;
                 }

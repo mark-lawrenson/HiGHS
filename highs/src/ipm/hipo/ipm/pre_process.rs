@@ -147,7 +147,21 @@ impl Preprocessor {
         for &row in &a.index_ {
             entries[row as usize] += 1;
         }
+        // An empty row states 0 <= b, 0 >= b or 0 = b. Removing it is only
+        // right when that holds, so record by how much it fails.
         let empty = entries.iter().filter(|&&v| v == 0).count();
+        model.empty_row_violation_ = 0.0;
+        for i in 0..m {
+            if entries[i] > 0 {
+                continue;
+            }
+            let violation = match model.constraints_[i] {
+                b'<' => -model.b_[i],
+                b'>' => model.b_[i],
+                _ => model.b_[i].abs(),
+            };
+            model.empty_row_violation_ = model.empty_row_violation_.max(violation);
+        }
         if empty == 0 {
             return;
         }

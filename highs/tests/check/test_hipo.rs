@@ -127,6 +127,119 @@ fn test_hipo_infeas() {
     Highs::reset_thread_scheduler(true);
 }
 
+fn colwise_lp(
+    cost: &[f64],
+    col: (&[f64], &[f64]),
+    row: (&[f64], &[f64]),
+    start: &[HighsInt],
+    index: &[HighsInt],
+    value: &[f64],
+) -> HighsLp {
+    let mut lp = HighsLp::default();
+    lp.num_col_ = cost.len() as HighsInt;
+    lp.num_row_ = row.0.len() as HighsInt;
+    lp.col_cost_ = cost.to_vec();
+    lp.col_lower_ = col.0.to_vec();
+    lp.col_upper_ = col.1.to_vec();
+    lp.row_lower_ = row.0.to_vec();
+    lp.row_upper_ = row.1.to_vec();
+    lp.a_matrix_.start_ = start.to_vec();
+    lp.a_matrix_.index_ = index.to_vec();
+    lp.a_matrix_.value_ = value.to_vec();
+    lp.a_matrix_.num_col_ = lp.num_col_;
+    lp.a_matrix_.num_row_ = lp.num_row_;
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp
+}
+
+#[test]
+fn test_hipo_empty_row_infeas() {
+    // HiPO removes rows without entries, including those left empty once fixed
+    // columns are removed. A removed row must still hold as 0 vs its bounds.
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("presolve", kHighsOffString);
+
+    // 0 >= 2^-12, next to a row that is fine
+    let lp = colwise_lp(&[-1.0], (&[0.0], &[3.0]), (&[0.000244140625, -kHighsInf], &[kHighsInf, 23.5]), &[0, 1], &[1], &[9.0]);
+    assert!(highs.pass_model(lp) == HighsStatus::kOk);
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kInfeasible);
+
+    // 9 * y <= -10 with y fixed at -1, so the row is empty once y is removed
+    let lp = colwise_lp(&[2.0, 5.0], (&[-3.0, -1.0], &[5.0, -1.0]), (&[-kHighsInf], &[-10.0]), &[0, 0, 1], &[0], &[9.0]);
+    assert!(highs.pass_model(lp) == HighsStatus::kOk);
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kInfeasible);
+
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_no_rows_left() {
+    // Once y is removed as fixed, the row 9 * y <= -8 is empty and holds, so
+    // HiPO solves a model without rows. The multifrontal factorisation used to
+    // crash on its empty normal equations.
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value("hipo_factor", kHipoFactorMultifrontal);
+
+    let lp = colwise_lp(&[2.0, 5.0], (&[-3.0, -1.0], &[5.0, -1.0]), (&[-kHighsInf], &[-8.0]), &[0, 0, 1], &[0], &[9.0]);
+    assert!(highs.pass_model(lp) == HighsStatus::kOk);
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_objective_value() + 11.0).abs() < 1e-6);
+
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_unknown_point_feasibility() {
+    // When HiPO stops without a conclusion, the KKT check labels its point.
+    // Here x0 + x1 >= 1 is violated by 1e-5, which a relative measure scaled
+    // by the bound 1e4 of x1 hides. Only a claim of optimality may keep such
+    // a point; an unknown one is not primal feasible.
+    use highs::lp_data::highs_info::HighsInfo;
+    use highs::lp_data::highs_solution::lp_no_basis_kkt_check;
+    let mut options = HighsOptions::default();
+    options.output_flag = dev_run;
+    let lp = colwise_lp(&[1.0, 0.0], (&[0.0, 0.0], &[1e4, 1e4]), (&[1.0], &[kHighsInf]), &[0, 1, 2], &[0, 0], &[1.0, 1.0]);
+    let mut solution = HighsSolution::default();
+    solution.col_value = vec![0.99999, 0.0];
+    solution.row_value = vec![0.99999];
+    solution.col_dual = vec![0.0, 0.0];
+    solution.row_dual = vec![1.0];
+    solution.value_valid = true;
+    solution.dual_valid = true;
+
+    let mut info = HighsInfo::default();
+    let mut model_status = HighsModelStatus::kUnknown;
+    lp_no_basis_kkt_check(&mut model_status, &mut info, &lp, &solution, &options, "");
+    assert!(model_status == HighsModelStatus::kUnknown);
+    assert!(info.primal_solution_status == kSolutionStatusInfeasible);
+
+    // The same point within the tolerance is feasible
+    solution.col_value = vec![1.0 - 1e-8, 0.0];
+    solution.row_value = vec![1.0 - 1e-8];
+    lp_no_basis_kkt_check(&mut model_status, &mut info, &lp, &solution, &options, "");
+    assert!(info.primal_solution_status == kSolutionStatusFeasible);
+}
+
+#[test]
+fn test_hipo_near_feasible_infeasible() {
+    // An LP that misses feasibility by about 1e-5. HiPO stalls with growing
+    // multipliers and residuals that eventually blow up; the multipliers
+    // still certify infeasibility, which IPX alone does not find.
+    let mut highs = Highs::default();
+    highs.set_option_value("hipo_system", kHipoNormalEqString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    run_hipo_test(&mut highs, "hipo-near-feasible-infeasible.mps", 0.0, HighsModelStatus::kInfeasible, kHighsOffString);
+    Highs::reset_thread_scheduler(true);
+}
+
 #[test]
 fn test_hipo_freevar() {
     let expected_status = HighsModelStatus::kOptimal;

@@ -6,6 +6,7 @@ pub const kMaxIterDefault: Int = 200;
 pub const kIpmTolDefault: f64 = 1e-8;
 pub const kMaxBadIter: Int = 5;
 pub const kDivergeTol: f64 = 1e3;
+pub const kRayResidualTol: f64 = 1e-6;
 
 // parameters for correctors
 pub const kGammaCorrector: f64 = 0.1;
