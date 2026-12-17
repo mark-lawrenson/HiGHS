@@ -13,6 +13,7 @@
 #include "ipm/hipo/ipm/Solver.h"
 #include "ipm/hipo/ipm/Status.h"
 #include "lp_data/HighsCallback.h"
+#include "lp_data/HighsSolution.h"
 #include "parallel/HighsParallel.h"
 #include "util/stringutil.h"
 
@@ -195,6 +196,47 @@ TEST_CASE("test-hipo-no-rows-left", "[highs_hipo]") {
   REQUIRE(std::abs(highs.getObjectiveValue() + 11) < 1e-6);
 
   highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("test-hipo-unknown-point-feasibility", "[highs_hipo]") {
+  // When HiPO stops without a conclusion, the KKT check labels its point.
+  // Here x0 + x1 >= 1 is violated by 1e-5, which a relative measure scaled
+  // by the bound 1e4 of x1 hides. Only a claim of optimality may keep such
+  // a point; an unknown one is not primal feasible.
+  HighsOptions options;
+  options.output_flag = dev_run;
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1e4, 1e4};
+  lp.row_lower_ = {1};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, 1};
+  lp.a_matrix_.num_col_ = 2;
+  lp.a_matrix_.num_row_ = 1;
+  HighsSolution solution;
+  solution.col_value = {0.99999, 0};
+  solution.row_value = {0.99999};
+  solution.col_dual = {0, 0};
+  solution.row_dual = {1};
+  solution.value_valid = true;
+  solution.dual_valid = true;
+
+  HighsInfo info;
+  HighsModelStatus model_status = HighsModelStatus::kUnknown;
+  lpNoBasisKktCheck(model_status, info, lp, solution, options, "");
+  REQUIRE(model_status == HighsModelStatus::kUnknown);
+  REQUIRE(info.primal_solution_status == kSolutionStatusInfeasible);
+
+  // The same point within the tolerance is feasible
+  solution.col_value = {1 - 1e-8, 0};
+  solution.row_value = {1 - 1e-8};
+  lpNoBasisKktCheck(model_status, info, lp, solution, options, "");
+  REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
 }
 
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {

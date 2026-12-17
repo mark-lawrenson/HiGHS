@@ -1214,7 +1214,11 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
   double max_primal_tolerance_relative_violation = 0;
   double max_dual_tolerance_relative_violation = 0;
   double primal_dual_objective_tolerance_relative_violation = 0;
-  const double max_allowed_tolerance_relative_violation = 1e2;
+  // A solver that claims optimality may keep that claim with violations up
+  // to 100 times the tolerances. Without that claim a solution is feasible,
+  // or promoted to optimal, only within the tolerances themselves.
+  const double max_allowed_tolerance_relative_violation =
+      was_optimal ? 1e2 : 1;
   if (basis.valid) {
     if (info.num_primal_infeasibilities > 0) {
       max_primal_tolerance_relative_violation =
@@ -1399,6 +1403,15 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
             "                    %8.3g relative P-D objective error    "
             "(tolerance = %4.0e)\n",
             info.primal_dual_objective_error, optimality_tolerance);
+    }
+    // Relative measures divide by norms of the whole LP, so a row can be
+    // violated by far more than the tolerance. Without a claim of
+    // optimality, hold the point to the tolerances as absolute ones too.
+    if (!was_optimal) {
+      max_primal_tolerance_relative_violation = std::max(
+          {max_primal_tolerance_relative_violation,
+           info.max_primal_infeasibility / primal_feasibility_tolerance,
+           info.max_primal_residual_error / primal_residual_tolerance});
     }
     // Set the primal and dual solution status according to tolerance failure
     if (max_primal_tolerance_relative_violation >
