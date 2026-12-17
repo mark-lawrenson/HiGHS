@@ -368,6 +368,24 @@ TEST_CASE("test-hipo-elastic-infeasible-equality", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-presolve-offset-gap", "[highs_hipo]") {
+  // Presolve removes a column of this LP and moves about 1445 into the
+  // objective offset, where the optimum is 0. Relative to the objective less
+  // that offset, a gap of 1e-5 looked like 7e-9.
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("hipo_system", kHipoAugmentedString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-presolve-offset-gap.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getObjectiveValue()) < 1e-6);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

@@ -160,14 +160,19 @@ void Iterate::dualObj() {
 }
 void Iterate::pdGap() {
   // relative primal-dual gap
-  // Uses the offset-free objectives.
   // Assume pobj = offset + p, dobj = offset + d.
-  // If |offset| >> |p|,|d| then |pobj+dobj| ~ 2*offset and the gap gets small
-  // much earlier than it should.
-  // If offset ~ -p, -d, then |pobj+dobj| ~ 0, so the gap gets small much later
-  // than it should.
+  // If |offset| >> |p|,|d| then |pobj+dobj| ~ 2*offset, and relative to it the
+  // gap gets small much earlier than it should.
+  // If offset ~ -p, -d, then |p+d| is large where the objective is ~0, and
+  // relative to it the gap gets small much earlier than it should too.
+  // Presolve makes such an offset of the costs of the columns it removes, and
+  // HiGHS judges the gap on the LP as the user gave it. So the gap is relative
+  // to the smaller of the two.
+  const double objective = std::abs(pobj + dobj);
+  const double objective_less_offset =
+      std::abs(pobj + dobj - 2 * model.offset());
   pdgap = std::abs(pobj - dobj) /
-          (1.0 + 0.5 * std::abs(pobj + dobj - 2 * model.offset()));
+          (1.0 + 0.5 * std::min(objective, objective_less_offset));
 }
 
 void Iterate::primalInfeas() {
