@@ -12,6 +12,37 @@
 
 namespace hipo {
 
+namespace {
+// The largest violation of a bound of the LP by the point x, each relative to
+// the size of what it bounds: max(1, |bound|, largest |a_ij x_j|) for the
+// activity of a row, and max(1, |bound|) for a column.
+double maxScaledViolation(const HighsLp& lp, const std::vector<double>& x) {
+  const auto violation = [](double value, double lower, double upper,
+                            double size) {
+    if (value < lower) return (lower - value) / std::max(size, std::abs(lower));
+    if (value > upper) return (value - upper) / std::max(size, std::abs(upper));
+    return 0.0;
+  };
+  HighsSparseMatrix A = lp.a_matrix_;
+  A.ensureColwise();
+  std::vector<double> activity(lp.num_row_, 0.0), size(lp.num_row_, 1.0);
+  double worst = 0.0;
+  for (Int j = 0; j < lp.num_col_; ++j) {
+    worst = std::max(worst,
+                     violation(x[j], lp.col_lower_[j], lp.col_upper_[j], 1.0));
+    for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el) {
+      const double term = A.value_[el] * x[j];
+      activity[A.index_[el]] += term;
+      size[A.index_[el]] = std::max(size[A.index_[el]], std::abs(term));
+    }
+  }
+  for (Int i = 0; i < lp.num_row_; ++i)
+    worst = std::max(worst, violation(activity[i], lp.row_lower_[i],
+                                      lp.row_upper_[i], size[i]));
+  return worst;
+}
+}  // namespace
+
 Int Solver::load(const HighsLp& lp, const HighsHessian& Q) {
   if (model_.init(lp, Q)) {
     logger_.printInfo("Error with model\n");
@@ -1336,7 +1367,18 @@ isSuccess Solver::checkTerminationKkt(bool strict) {
         highs_info.num_relative_dual_residual_errors == 0 &&
         highs_info.primal_dual_objective_error <= optimality_tolerance;
 
-    if (model_status == HighsModelStatus::kOptimal &&
+    // kktCheck divides the residual of a row by the largest active bound of
+    // the whole LP, so a row with small bounds can be violated by far more
+    // than the tolerance. Hold every row to its own size as well.
+    const double feasibility_tolerance =
+        Hoptions_.kkt_tolerance != kDefaultKktTolerance
+            ? Hoptions_.kkt_tolerance
+            : Hoptions_.primal_feasibility_tolerance;
+    const bool rows_feasible =
+        maxScaledViolation(*model_.lpOrig(), highs_solution.col_value) <=
+        feasibility_tolerance;
+
+    if (model_status == HighsModelStatus::kOptimal && rows_feasible &&
         (!strict || within_tolerances)) {
       logger_.printInfo("Check successful\n");
       return true;

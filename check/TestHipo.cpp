@@ -285,6 +285,47 @@ TEST_CASE("test-hipo-diverged-dual-feasible", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-small-row-feasible", "[highs_hipo]") {
+  // An LP with optimum 302.5 and the row -512 z = 0. Without crossover HiPO
+  // used to stop with z about 4e-8, which violates that row by 2.3e-5: the
+  // KKT check divides the residual by the largest active bound, 1952. Every
+  // row of the point returned as optimal must hold to the tolerance.
+  Highs highs;
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  runHipoTest(highs, "hipo-small-row-violated.mps", 302.5,
+              HighsModelStatus::kOptimal, kHighsOffString);
+  const HighsLp& lp = highs.getLp();
+  const std::vector<double>& x = highs.getSolution().col_value;
+  for (HighsInt i = 0; i < lp.num_row_; ++i) {
+    double activity = 0, size = 1;
+    for (HighsInt j = 0; j < lp.num_col_; ++j)
+      for (HighsInt el = lp.a_matrix_.start_[j];
+           el < lp.a_matrix_.start_[j + 1]; ++el)
+        if (lp.a_matrix_.index_[el] == i) {
+          activity += lp.a_matrix_.value_[el] * x[j];
+          size = std::max(size, std::abs(lp.a_matrix_.value_[el] * x[j]));
+        }
+    REQUIRE(activity >= lp.row_lower_[i] - 1e-7 * size);
+    REQUIRE(activity <= lp.row_upper_[i] + 1e-7 * size);
+  }
+  highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("test-hipo-empty-ranged-row-infeas", "[highs_hipo]") {
+  // A ranged row becomes -s = 0 with s in its range, so a ranged row without
+  // entries is no empty row to HiPO. Here 2^-14 <= 0 <= 0.3126 cannot hold,
+  // but next to the bound 3264 of another row the residual of the point
+  // looked small, and without crossover HiPO called the LP optimal.
+  Highs highs;
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("hipo_system", kHipoAugmentedString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  runHipoTest(highs, "hipo-empty-ranged-row.mps", 0,
+              HighsModelStatus::kInfeasible, kHighsOffString);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;
