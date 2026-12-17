@@ -136,6 +136,10 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
   // initialise records for primal correction reporting
   localReportIter(true);
   correctPrimal(true);
+  // Cycling is a return to an earlier basis under the same costs. A basis
+  // visited under other costs, in the other phase or by the dual simplex
+  // before this solve, is no evidence of it
+  HighsInt phase_of_visited_bases = kSolvePhaseUnknown;
   while (solve_phase) {
     HighsInt it0 = ekk_instance_.iteration_count_;
     // When starting a new phase the (updated) primal objective function
@@ -158,6 +162,12 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
       }
     }
     assert(solve_phase == kSolvePhase1 || solve_phase == kSolvePhase2);
+    if (solve_phase != phase_of_visited_bases) {
+      ekk_instance_.visited_basis_.clear();
+      ekk_instance_.visited_basis_.insert(ekk_instance_.basis_.hash);
+      ekk_instance_.previous_iteration_cycling_detected = -kHighsIInf;
+      phase_of_visited_bases = solve_phase;
+    }
     if (solve_phase == kSolvePhase1) {
       //
       // Phase 1

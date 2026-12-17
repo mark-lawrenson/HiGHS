@@ -772,3 +772,33 @@ TEST_CASE("issue-3756", "[highs_lp_solver]") {
 
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("primal-cycling-across-phases", "[highs_lp_solver]") {
+  // An unbounded LP: x5 >= x1 with x1 <= 0 lets x5 grow without limit. The
+  // dual simplex visits a basis in phase 1, the primal simplex undoes a
+  // pivot in its own phase 1, and its first pivot of phase 2 returns to the
+  // basis of the dual. Two returns in a row looked like cycling, so the only
+  // pivot was taboo and the solve ended with status unknown. Under other
+  // costs a return to a basis is no cycling.
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {0, 0, 0, 0, 0, -1, -2, 0};
+  lp.col_lower_ = {0, -1, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {0, 0, 0, 0, 0, kHighsInf, 1, 0};
+  lp.row_lower_ = {-kHighsInf, 0, 0, 0, 0, -kHighsInf};
+  lp.row_upper_ = {0, 0, kHighsInf, kHighsInf, 0, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 0, 1, 1, 1, 1, 2, 3, 3};
+  lp.a_matrix_.index_ = {2, 2, 3};
+  lp.a_matrix_.value_ = {-2, 2, 1};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+
+  h.resetThreadScheduler(true);
+}
