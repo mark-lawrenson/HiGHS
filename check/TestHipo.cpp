@@ -239,6 +239,25 @@ TEST_CASE("test-hipo-unknown-point-feasibility", "[highs_hipo]") {
   REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
 }
 
+// IPX ends imprecise on this LP with a point that is primal feasible and a
+// primal-dual objective gap of 15 times the tolerance. As for a claim of
+// optimality, the gap may be up to 100 times the tolerance: only the primal
+// tolerances are held exactly when the KKT check promotes an unknown point
+TEST_CASE("test-ipx-imprecise-gap-optimal", "[highs_hipo]") {
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kIpxString);
+  highs.setOptionValue("run_crossover", kHighsOffString);
+  highs.setOptionValue("presolve", kHighsOffString);
+  REQUIRE(highs.readModel(std::string(HIGHS_DIR) +
+                          "/check/instances/ipx-imprecise-gap.mps") ==
+          HighsStatus::kOk);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getInfo().objective_function_value - 0.125) < 1e-6);
+  REQUIRE(highs.getInfo().primal_solution_status == kSolutionStatusFeasible);
+}
+
 TEST_CASE("test-hipo-near-feasible-infeasible", "[highs_hipo]") {
   // An LP that misses feasibility by about 1e-5. HiPO stalls with growing
   // multipliers and residuals that eventually blow up; the multipliers

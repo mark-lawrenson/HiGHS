@@ -1214,11 +1214,13 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
   double max_primal_tolerance_relative_violation = 0;
   double max_dual_tolerance_relative_violation = 0;
   double primal_dual_objective_tolerance_relative_violation = 0;
-  // A solver that claims optimality may keep that claim with violations up
-  // to 100 times the tolerances. Without that claim a solution is feasible,
-  // or promoted to optimal, only within the tolerances themselves.
-  const double max_allowed_tolerance_relative_violation =
-      was_optimal ? 1e2 : 1;
+  // A solution may be optimal with violations up to 100 times the
+  // tolerances. Without a claim of optimality it is primal feasible, and so
+  // may be promoted to optimal, only within the primal tolerances themselves:
+  // HiGHS reports its point as the solution, so the point is held to them.
+  const double max_allowed_tolerance_relative_violation = 1e2;
+  const double max_allowed_primal_tolerance_relative_violation =
+      was_optimal ? max_allowed_tolerance_relative_violation : 1;
   if (basis.valid) {
     if (info.num_primal_infeasibilities > 0) {
       max_primal_tolerance_relative_violation =
@@ -1327,7 +1329,7 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
     // occurred - pretty inconceivable since absolute residuals should
     // be small with a basis
     if (max_primal_tolerance_relative_violation >
-        max_allowed_tolerance_relative_violation)
+        max_allowed_primal_tolerance_relative_violation)
       info.primal_solution_status = kSolutionStatusInfeasible;
     if (max_dual_tolerance_relative_violation >
         max_allowed_tolerance_relative_violation)
@@ -1415,7 +1417,7 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
     }
     // Set the primal and dual solution status according to tolerance failure
     if (max_primal_tolerance_relative_violation >
-        max_allowed_tolerance_relative_violation) {
+        max_allowed_primal_tolerance_relative_violation) {
       info.primal_solution_status = kSolutionStatusInfeasible;
     } else {
       info.primal_solution_status = kSolutionStatusFeasible;
@@ -1457,6 +1459,8 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
                    max_tolerance_relative_violation);
     }
   } else if (model_status == HighsModelStatus::kUnknown &&
+             max_primal_tolerance_relative_violation <=
+                 max_allowed_primal_tolerance_relative_violation &&
              max_tolerance_relative_violation <=
                  max_allowed_tolerance_relative_violation) {
     model_status = HighsModelStatus::kOptimal;
