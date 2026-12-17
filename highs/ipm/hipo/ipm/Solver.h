@@ -338,6 +338,7 @@ class Solver {
 
   isFailure initialiseLinearSolver();
   isSuccess switchToMultifrontal();
+  isSuccess switchToAugmented();
 
   void chooseAllowedParallelism(const HighsOptions& highs_options);
 };

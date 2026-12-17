@@ -408,6 +408,28 @@ TEST_CASE("test-hipo-ipx-diverged-feasible", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-normaleq-stalls", "[highs_hipo]") {
+  // Near the optimum of this LP, of 243.5, the normal equations give no
+  // usable direction with any factorisation, and HiPO stopped at a point that
+  // misses the primal tolerance, with nothing to promote it. The augmented
+  // system finishes the solve
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  for (const std::string system : {kHighsChooseString, kHipoNormalEqString}) {
+    highs.setOptionValue("hipo_system", system);
+    highs.readModel(std::string(HIGHS_DIR) +
+                    "/check/instances/hipo-normaleq-stalls.mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::abs(highs.getObjectiveValue() - 243.5) < 1e-6);
+  }
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

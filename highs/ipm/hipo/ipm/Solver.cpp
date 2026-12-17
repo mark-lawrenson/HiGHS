@@ -568,6 +568,15 @@ isFailure Solver::solveNewtonSystem(NewtonDir& delta) {
       delta.clear();
       it_->data.back().omega = 0.0;
       terminate = solveNewtonSystem(delta);
+    } else if (switchToAugmented()) {
+      // The normal equations lost the direction with every factorisation
+      it_->data.back().factorisation_used = LS_->type();
+      logger_.printInfo(
+          "Switching to the augmented system because of bad direction\n");
+      resetToBestIter(iter_ - 1);
+      delta.clear();
+      it_->data.back().omega = 0.0;
+      terminate = solveNewtonSystem(delta);
     } else if (info_.error == kErrorNan) {
       // Every linear solver lost the direction, which happens when the
       // Newton system is close to singular. The best iterate is still good,
@@ -1331,6 +1340,10 @@ shouldTerminate Solver::checkBadIter() {
       if (switchToMultifrontal()) {
         logger_.printInfo("Switching to FactorHighs because of no progress\n");
         resetToBestIter(iter_);
+      } else if (switchToAugmented()) {
+        logger_.printInfo(
+            "Switching to the augmented system because of no progress\n");
+        resetToBestIter(iter_);
       } else if (certifyPrimalInfeasible()) {
         logger_.print("=== Primal infeasible\n");
         setStatus(kStatusPrimalInfeasible);
@@ -1675,6 +1688,43 @@ isSuccess Solver::switchToMultifrontal() {
   }
 
   return switch_successful;
+}
+
+isSuccess Solver::switchToAugmented() {
+  // The normal equations square the conditioning of the Newton system, and
+  // near the optimum of some LPs no factorisation of them gives a usable
+  // direction, so HiPO stops short of the tolerances. The augmented system
+  // is better conditioned, so continue on it once FactorHighs has failed on
+  // the normal equations too. HiPO switches only once, and only without
+  // crossover: with it, HiGHS cleans up the point with simplex, which
+  // concludes, and the switch would only cost time.
+  if (crossoverIsOn() || kkt_->nla() != kHipoNormalEqString ||
+      LS_->type() == kUpLookingType || model_.nonSeparableQp())
+    return false;
+
+  std::unique_ptr<KktMatrix> kkt_ne = std::move(kkt_);
+  std::unique_ptr<LinearSolver> LS_ne = std::move(LS_);
+  const std::string nla = options_.nla;
+  options_.nla = kHipoAugmentedString;
+  kkt_.reset(new KktMatrix(model_, regul_, info_, logger_, options_));
+  LS_.reset(new FactorHighsSolver(*kkt_, options_, model_, regul_, info_,
+                                  it_->data, logger_, control_));
+  if (LS_->setup()) {
+    // Keep the normal equations if the augmented system can't be analysed
+    LS_ = std::move(LS_ne);
+    kkt_ = std::move(kkt_ne);
+    options_.nla = nla;
+    info_.error = kOk;
+    return false;
+  }
+  LS_->clear();
+  it_->bad_iter_ = 0;
+  it_->best_pinf_ = kHighsInf;
+  it_->best_dinf_ = kHighsInf;
+  it_->largest_dx_x_ = 0;
+  it_->largest_dy_y_ = 0;
+  info_.error = kOk;
+  return true;
 }
 
 void Solver::printHeader() const {
