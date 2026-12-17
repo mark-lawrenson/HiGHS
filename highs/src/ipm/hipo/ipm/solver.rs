@@ -593,17 +593,23 @@ impl<'a> Solver<'a> {
             // diverges because a bad step blew them up is no evidence.
             let p = &it.point;
             let norm_x = inf_norm(&p.x);
-            let norm_yz = inf_norm(&p.y).max(inf_norm(&p.zl).max(inf_norm(&p.zu)));
             let tol = self.options_.feasibility_tol;
             let primal_is_feasible = it.pinf <= tol.max(kRayResidualTol * norm_x);
+            let norm_yz = inf_norm(&p.y).max(inf_norm(&p.zl).max(inf_norm(&p.zu)));
             let dual_is_feasible = it.dinf <= tol.max(kRayResidualTol * norm_yz);
             let pobj_is_larger = primal_is_feasible && it.pobj < -(it.dobj.abs() * kDivergeTol).max(1.);
             let mut dobj_is_larger = it.dobj > (it.pobj.abs() * kDivergeTol).max(1.);
-            // When the dual residuals have grown too, the diverging dual
-            // objective proves nothing, but the multipliers may still prove
-            // infeasibility.
-            if dobj_is_larger && !dual_is_feasible {
-                dobj_is_larger = self.certify_primal_infeasible();
+            // A diverging dual objective proves nothing on its own: a broken
+            // step can blow the whole dual iterate up so far that even its
+            // residuals look small next to it. For an LP, claim infeasibility
+            // only when the multipliers prove it; a QP has no such certificate
+            // yet.
+            if dobj_is_larger {
+                dobj_is_larger = if self.model_.qp() {
+                    dual_is_feasible
+                } else {
+                    self.certify_primal_infeasible()
+                };
             }
             if pobj_is_larger {
                 self.set_status(kStatusDualInfeasible);
