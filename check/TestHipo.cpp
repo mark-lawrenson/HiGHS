@@ -239,6 +239,18 @@ TEST_CASE("test-hipo-unknown-point-feasibility", "[highs_hipo]") {
   REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
 }
 
+TEST_CASE("test-hipo-near-feasible-infeasible", "[highs_hipo]") {
+  // An LP that misses feasibility by about 1e-5. HiPO stalls with growing
+  // multipliers and residuals that eventually blow up; the multipliers
+  // still certify infeasibility, which IPX alone does not find.
+  Highs highs;
+  highs.setOptionValue("hipo_system", kHipoNormalEqString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  runHipoTest(highs, "hipo-near-feasible-infeasible.mps", 0,
+              HighsModelStatus::kInfeasible, kHighsOffString);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

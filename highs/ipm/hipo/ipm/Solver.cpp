@@ -1171,8 +1171,11 @@ shouldTerminate Solver::checkBadIter() {
         primal_is_feasible &&
         it_->pobj < -std::max(std::abs(it_->dobj) * kDivergeTol, 1.0);
     bool dobj_is_larger =
-        dual_is_feasible &&
         it_->dobj > std::max(std::abs(it_->pobj) * kDivergeTol, 1.0);
+    // When the dual residuals have grown too, the diverging dual objective
+    // proves nothing, but the multipliers may still prove infeasibility.
+    if (dobj_is_larger && !dual_is_feasible)
+      dobj_is_larger = certifyPrimalInfeasible();
 
     if (pobj_is_larger) {
       // problem is likely to be primal unbounded, i.e. dual infeasible
@@ -1188,6 +1191,10 @@ shouldTerminate Solver::checkBadIter() {
       if (switchToMultifrontal()) {
         logger_.printInfo("Switching to FactorHighs because of no progress\n");
         resetToBestIter(iter_);
+      } else if (certifyPrimalInfeasible()) {
+        logger_.print("=== Primal infeasible\n");
+        setStatus(kStatusPrimalInfeasible);
+        terminate = true;
       } else {
         stopAtBestIter(iter_);
         terminate = true;
@@ -1228,6 +1235,64 @@ shouldTerminate Solver::checkTermination() {
   }
 
   return terminate;
+}
+
+isSuccess Solver::certifyPrimalInfeasible() const {
+  // Check the row multipliers y of the iterate as a Farkas certificate on the
+  // original LP: with r = A^T y, every x within the bounds has
+  //   r^T x <= sum_j max(r_j l_j, r_j u_j),
+  // and every x within the row bounds has
+  //   r^T x = y^T A x >= sum_i min(y_i L_i, y_i U_i).
+  // If the second sum exceeds the first by more than the feasibility
+  // tolerance allows, no point is feasible even within the tolerance.
+  const HighsLp* lp = model_.lpOrig();
+  if (!lp || model_.qp()) return false;
+
+  HighsSolution solution;
+  getHipoNonVertexSolution(Hoptions_, *lp, model_.n_orig(), model_.m_orig(),
+                           model_.rhsOrig(), model_.constraintsOrig(), *this,
+                           HighsModelStatus::kUnknown, solution);
+  if (!solution.dual_valid) return false;
+
+  HighsSparseMatrix A = lp->a_matrix_;
+  A.ensureColwise();
+  const double tol = options_.feasibility_tol;
+
+  for (const double sign : {1.0, -1.0}) {
+    // A multiplier on a row side that is infinite proves nothing: drop it
+    std::vector<double> y(lp->num_row_);
+    double row_term = 0.0, norm_y = 0.0;
+    for (Int i = 0; i < lp->num_row_; ++i) {
+      const double yi = sign * solution.row_dual[i];
+      const double side = yi > 0 ? lp->row_lower_[i] : lp->row_upper_[i];
+      if (yi == 0.0 || !std::isfinite(side)) continue;
+      y[i] = yi;
+      row_term += yi * side;
+      norm_y += std::abs(yi);
+    }
+
+    bool valid = norm_y > 0.0;
+    double col_term = 0.0, norm_r = 0.0;
+    for (Int j = 0; valid && j < lp->num_col_; ++j) {
+      double r = 0.0, size = 0.0;
+      for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el) {
+        r += A.value_[el] * y[A.index_[el]];
+        size += std::abs(A.value_[el] * y[A.index_[el]]);
+      }
+      // An entry at rounding level is zero; any other entry needs a bound
+      if (std::abs(r) <= 1e-12 * size) continue;
+      const double bound = r > 0 ? lp->col_upper_[j] : lp->col_lower_[j];
+      if (!std::isfinite(bound)) valid = false;
+      col_term += r * bound;
+      norm_r += std::abs(r);
+    }
+
+    if (valid && row_term - col_term > tol * (norm_y + norm_r)) {
+      logger_.printInfo("Row multipliers certify primal infeasibility\n");
+      return true;
+    }
+  }
+  return false;
 }
 
 isSuccess Solver::checkTerminationKkt(bool strict) {

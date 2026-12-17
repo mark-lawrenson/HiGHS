@@ -289,6 +289,7 @@ class Solver {
   // ===================================================================================
   shouldTerminate checkTermination();
   isSuccess checkTerminationKkt(bool strict = false);
+  isSuccess certifyPrimalInfeasible() const;
 
   // ===================================================================================
   // Check for user interrupt or time limit
