@@ -431,6 +431,14 @@ isFailure Solver::solveNewtonSystem(NewtonDir& delta) {
       delta.clear();
       it_->data.back().omega = 0.0;
       terminate = solveNewtonSystem(delta);
+    } else if (info_.error == kErrorNan) {
+      // Every linear solver lost the direction, which happens when the
+      // Newton system is close to singular. The best iterate is still good,
+      // so stop at it as when HiPO stagnates, instead of failing.
+      logger_.printInfo(
+          "Stopping at the best iterate because of bad direction\n");
+      info_.error = kOk;
+      stopAtBestIter(iter_ - 1);
     }
   }
 
@@ -1181,26 +1189,7 @@ shouldTerminate Solver::checkBadIter() {
         logger_.printInfo("Switching to FactorHighs because of no progress\n");
         resetToBestIter(iter_);
       } else {
-        if (getStatus1() == kStatusOptimal) {
-          assert(crossoverIsOn());
-          setStatus2(kStatusNoProgress);
-          resetToBestIter(iter_);
-        } else {
-          // The last steps may have made the iterate worse, so judge and
-          // return the best one. HiPO did not converge to it, so accept it
-          // only within the tolerances, and otherwise leave it to IPX.
-          resetToBestIter(iter_);
-          if (checkTerminationKkt(true)) {
-            logger_.printw(
-                "HiPO stagnated but HiGHS considers the solution "
-                "acceptable\n");
-            logger_.print("=== Primal-dual feasible point found\n");
-            setStatus1(kStatusOptimal);
-          } else {
-            setStatus1(kStatusNoProgress);
-          }
-        }
-
+        stopAtBestIter(iter_);
         terminate = true;
       }
     }
@@ -1300,6 +1289,27 @@ shouldTerminate Solver::checkInterrupt() {
     terminate = true;
   }
   return terminate;
+}
+
+void Solver::stopAtBestIter(Int iter) {
+  if (getStatus1() == kStatusOptimal) {
+    assert(crossoverIsOn());
+    setStatus2(kStatusNoProgress);
+    resetToBestIter(iter);
+  } else {
+    // The last steps may have made the iterate worse, so judge and return
+    // the best one. HiPO did not converge to it, so accept it only within
+    // the tolerances, and otherwise leave it to IPX.
+    resetToBestIter(iter);
+    if (checkTerminationKkt(true)) {
+      logger_.printw(
+          "HiPO stopped early but HiGHS considers the solution acceptable\n");
+      logger_.print("=== Primal-dual feasible point found\n");
+      setStatus1(kStatusOptimal);
+    } else {
+      setStatus1(kStatusNoProgress);
+    }
+  }
 }
 
 void Solver::resetToBestIter(Int iter, bool print) {
