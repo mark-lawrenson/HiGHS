@@ -16,6 +16,21 @@ use crate::ipm::hipo::auxiliary::logger::Logger;
 use crate::lp_data::h_const::kHighsInf;
 use crate::parallel::highs_parallel::TaskGroup;
 
+/// Permuted lower triangle with sorted columns, and for each of its entries
+/// the position of the input value it holds. Interior point iterations
+/// factorise values on a fixed pattern, so FHsolver keeps this and rebuilds it
+/// only when the input pattern or the permutation changes.
+#[derive(Default)]
+pub struct PermutedPattern {
+    pub one_indexing: bool,
+    pub input_ptr: Vec<Int>,
+    pub input_rows: Vec<Int>,
+    pub iperm: Vec<Int>,
+    pub ptr: Vec<Int>,
+    pub rows: Vec<Int>,
+    pub source: Vec<Int>,
+}
+
 #[derive(Default)]
 struct Node {
     frontal: Vec<f64>,
@@ -64,6 +79,7 @@ impl<'a> Factorise<'a> {
         data: &'a DataCollector,
         sn_columns: &'a mut Vec<Vec<f64>>,
         stack: Option<&'a mut CliqueStack>,
+        pattern: &mut PermutedPattern,
     ) -> Self {
         let mut f = Factorise {
             rowsM_: Vec::new(),
@@ -97,45 +113,74 @@ impl<'a> Factorise<'a> {
         }
 
         let nu = n as usize;
-        f.rowsM_ = rowsM[..nz as usize].to_vec();
-        f.valM_ = valM[..nz as usize].to_vec();
-        f.ptrM_ = ptrM[..nu + 1].to_vec();
+        let nzu = nz as usize;
+        let same_pattern = pattern.one_indexing == FH_opt.one_indexing
+            && pattern.input_ptr.len() == nu + 1
+            && pattern.input_rows.len() == nzu
+            && ptrM[..nu + 1] == pattern.input_ptr[..]
+            && rowsM[..nzu] == pattern.input_rows[..]
+            && pattern.iperm == *S.iperm();
 
-        // adjust data if one-based indexing is used
-        if FH_opt.one_indexing {
-            for i in f.rowsM_.iter_mut() {
-                *i -= 1;
+        if !same_pattern {
+            pattern.one_indexing = FH_opt.one_indexing;
+            pattern.input_ptr.clear();
+            pattern.input_ptr.extend_from_slice(&ptrM[..nu + 1]);
+            pattern.input_rows.clear();
+            pattern.input_rows.extend_from_slice(&rowsM[..nzu]);
+            pattern.iperm.clone_from(S.iperm());
+
+            pattern.rows.clone_from(&pattern.input_rows);
+            pattern.ptr.clone_from(&pattern.input_ptr);
+
+            // adjust data if one-based indexing is used
+            if FH_opt.one_indexing {
+                for i in pattern.rows.iter_mut() {
+                    *i -= 1;
+                }
+                for i in pattern.ptr.iter_mut() {
+                    *i -= 1;
+                }
             }
-            for i in f.ptrM_.iter_mut() {
-                *i -= 1;
-            }
+
+            // Move the input positions as the values would move. Positions
+            // are below 2^53, so they are exact as doubles.
+            let mut position: Vec<f64> = (0..nzu).map(|el| el as f64).collect();
+
+            // Permute the matrix.
+            // This also removes any entry not in the lower triangle.
+            permute_sym(S.iperm(), &mut pattern.ptr, &mut pattern.rows, &mut position, true);
+
+            // double transpose to sort columns
+            let nz_permuted = *pattern.ptr.last().unwrap() as usize;
+            let mut temp_ptr = vec![0 as Int; nu + 1];
+            let mut temp_rows = vec![0 as Int; nz_permuted];
+            let mut temp_position = vec![0.0f64; nz_permuted];
+            transpose_val_vec(
+                &pattern.ptr,
+                &pattern.rows,
+                &position,
+                &mut temp_ptr,
+                &mut temp_rows,
+                &mut temp_position,
+            );
+            transpose_val_vec(
+                &temp_ptr,
+                &temp_rows,
+                &temp_position,
+                &mut pattern.ptr,
+                &mut pattern.rows,
+                &mut position,
+            );
+
+            pattern.source.clear();
+            pattern.source.extend(position[..nz_permuted].iter().map(|&p| p as Int));
         }
 
-        // Permute the matrix.
-        permute_sym(S.iperm(), &mut f.ptrM_, &mut f.rowsM_, &mut f.valM_, true);
+        // gather the values into the permuted pattern
+        f.ptrM_.clone_from(&pattern.ptr);
+        f.rowsM_.clone_from(&pattern.rows);
         f.nzM_ = *f.ptrM_.last().unwrap();
-
-        // double transpose to sort columns
-        let nzm = f.nzM_ as usize;
-        let mut temp_ptr = vec![0 as Int; nu + 1];
-        let mut temp_rows = vec![0 as Int; nzm];
-        let mut temp_val = vec![0.0f64; nzm];
-        transpose_val_vec(
-            &f.ptrM_,
-            &f.rowsM_,
-            &f.valM_,
-            &mut temp_ptr,
-            &mut temp_rows,
-            &mut temp_val,
-        );
-        transpose_val_vec(
-            &temp_ptr,
-            &temp_rows,
-            &temp_val,
-            &mut f.ptrM_,
-            &mut f.rowsM_,
-            &mut f.valM_,
-        );
+        f.valM_ = pattern.source[..f.nzM_ as usize].iter().map(|&el| valM[el as usize]).collect();
 
         // create linked lists of children in supernodal elimination tree
         children_linked_list(S.sn_parent(), &mut f.first_child_reverse_, &mut f.next_child_reverse_);

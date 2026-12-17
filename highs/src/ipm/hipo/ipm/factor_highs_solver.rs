@@ -14,6 +14,7 @@ use crate::lp_data::{
     h_const::{hipo::ParallelTechnique::*, kHighsChooseString, kHighsIInf},
     highs_options::*,
 };
+use crate::parallel::highs_parallel::num_threads;
 use crate::util::highs_available_memory::{available_memory_bytes, available_memory_bytes_set_for_testing};
 
 #[derive(Default)]
@@ -126,9 +127,12 @@ impl FactorHighsSolver {
         options: &Options,
         info: &mut Info,
         s: &mut Symbolic,
+        amd_only: bool,
     ) -> Int {
         let status = if ne {
-            kkt.build_ne_structure(model, info)
+            if kkt.ne_ready { kOk } else { kkt.build_ne_structure(model, info) }
+        } else if kkt.as_ready {
+            kOk
         } else {
             kkt.build_as_structure(model, info)
         };
@@ -142,7 +146,7 @@ impl FactorHighsSolver {
         };
         signs.extend(std::iter::repeat_n(1, model.m_ as usize));
         let clock = Clock::new();
-        let status = self.choose_ordering(ne, kkt, &signs, options, s);
+        let status = self.choose_ordering(ne, kkt, &signs, options, s, amd_only);
         info.times[if ne { kAnalyseTime_NE } else { kAnalyseTime_AS }] += clock.stop();
         status
     }
@@ -158,7 +162,7 @@ impl FactorHighsSolver {
         if options.nla != kHighsChooseString {
             let ne = options.nla == kHipoNormalEqString;
             let mut s = Symbolic::default();
-            let status = self.analyse(ne, kkt, model, options, info, &mut s);
+            let status = self.analyse(ne, kkt, model, options, info, &mut s, false);
             kkt.s = s.into();
             return status;
         }
@@ -166,20 +170,91 @@ impl FactorHighsSolver {
         let skip_as =
             possible && model.as_nz_ as f64 > model.ne_nz_ub_ as f64 * kSkipSystemNzBoundsRatio;
         let skip_ne = model.ne_nz_lb_ as f64 > model.as_nz_ as f64 * kSkipSystemNzBoundsRatio;
+        let limit_from = |aug: &Symbolic| ((aug.nz() as f64 * kSystemSymbNzMult) as i64).min(kHighsIInf as i64);
+
+        // Whether normal holds the choice among all orderings
+        let mut finished_ne = false;
+        // A structure of NE that stopped at a limit stops at any lower limit too
+        let mut staged_ne_status = kOk;
+        let mut staged_ne_limit: i64 = 0;
+
+        // With one thread, compare the systems with amd first. Metis can make
+        // AS up to kStagedOrderingMargin times cheaper, so pay for it only
+        // when NE wins by more than that and fits in memory. Otherwise the
+        // full selection below decides, and reuses these analyses.
+        let clear_ne_winner = |normal: &Symbolic, aug: &Symbolic| {
+            let effort = |s: &Symbolic| s.flops() + s.spops() * kSystemSpopsWeight;
+            let avg = |s: &Symbolic| s.size() as f64 / s.sn() as f64;
+            let ratio_ops = effort(normal) / effort(aug);
+            let ratio_sn = avg(aug) / avg(normal);
+            let margin = kStagedOrderingMargin;
+            if ratio_ops * margin >= 1. / kSystemRatioOpsThresh
+                && (ratio_ops * margin > kSystemRatioOpsThresh || ratio_sn * margin > kSystemRatioSnThresh)
+            {
+                return false;
+            }
+            let required = kMemoryMarginSerial * normal.storage();
+            if normal.storage() > kParallelLargeStorageGB * 1024. * 1024. * 1024. {
+                return false;
+            }
+            if required < kMemoryCheckMinBytes && !available_memory_bytes_set_for_testing() {
+                return true;
+            }
+            let available = available_memory_bytes();
+            available < 0. || required <= available
+        };
+
+        if possible
+            && !skip_as
+            && !skip_ne
+            && options.ordering == kHighsChooseString
+            && num_threads() == 1
+            && kkt.build_as_structure(model, info) == 0
+            && self.analyse(false, kkt, model, options, info, &mut aug, true) == 0
+        {
+            kkt.ne_nz_limit = limit_from(&aug);
+            staged_ne_status = kkt.build_ne_structure(model, info);
+            if staged_ne_status != 0 {
+                staged_ne_limit = kkt.ne_nz_limit;
+            } else if self.analyse(true, kkt, model, options, info, &mut normal, true) == 0
+                && clear_ne_winner(&normal, &aug)
+            {
+                finished_ne = self.analyse(true, kkt, model, options, info, &mut normal, false) == 0;
+                if finished_ne && clear_ne_winner(&normal, &aug) {
+                    options.nla = kHipoNormalEqString.into();
+                    kkt.s = normal.into();
+                    kkt.free_as_memory();
+                    return kOk;
+                }
+            }
+            // The full selection starts without a limit, as it would have
+            kkt.ne_nz_limit = kHighsIInf as i64;
+        }
+
         let mut sa = kErrorAnalyse;
         let mut sn = kErrorAnalyse;
         if !skip_as {
-            sa = self.analyse(false, kkt, model, options, info, &mut aug);
+            sa = self.analyse(false, kkt, model, options, info, &mut aug, false);
             if sa == 0 {
-                kkt.ne_nz_limit =
-                    ((aug.nz() as f64 * kSystemSymbNzMult) as i64).min(kHighsIInf as i64);
+                kkt.ne_nz_limit = limit_from(&aug);
             }
         }
         if possible && (!skip_ne || sa != 0) {
-            sn = self.analyse(true, kkt, model, options, info, &mut normal);
+            sn = if !kkt.ne_ready && staged_ne_status != 0 && kkt.ne_nz_limit <= staged_ne_limit {
+                staged_ne_status
+            } else if finished_ne {
+                // A finished NE still stops at the limit, as analysing it would
+                if *kkt.ptr_ne.last().unwrap() as i64 >= kkt.ne_nz_limit {
+                    kErrorAnalyse
+                } else {
+                    kOk
+                }
+            } else {
+                self.analyse(true, kkt, model, options, info, &mut normal, false)
+            };
         }
         if skip_as && sn != 0 {
-            sa = self.analyse(false, kkt, model, options, info, &mut aug);
+            sa = self.analyse(false, kkt, model, options, info, &mut aug, false);
         }
         let use_as = if sn != 0 && sa != 0 {
             return if sn == kErrorOverflow && sa == kErrorOverflow {
@@ -217,6 +292,7 @@ impl FactorHighsSolver {
         signs: &[Int],
         options: &Options,
         s: &mut Symbolic,
+        amd_only: bool,
     ) -> Int {
         let (ptr, rows) = if ne {
             (&kkt.ptr_ne, &kkt.rows_ne)
@@ -230,14 +306,24 @@ impl FactorHighsSolver {
         let nz = rows.len() as Int;
         let (mut fp, mut fr) = (vec![], vec![]);
         full_from_lower(n, nz, ptr, rows, &mut fp, &mut fr);
-        let orderings = if options.ordering == kHighsChooseString {
-            vec![kHipoAmdString, kHipoMetisString]
-        } else {
+        // If amd_only, run amd alone. A later call with the result in s runs
+        // the other orderings and chooses among all of them.
+        let orderings = if options.ordering != kHighsChooseString {
             vec![options.ordering.as_str()]
+        } else if amd_only {
+            vec![kHipoAmdString]
+        } else {
+            vec![kHipoAmdString, kHipoMetisString]
         };
+        let first = usize::from(!s.empty() && orderings.len() > 1);
         let mut success = vec![];
         let mut best = f64::INFINITY;
-        for order in orderings {
+        if first == 1 {
+            let sym = std::mem::take(s);
+            best = best.min(sym.flops());
+            success.push((orderings[0], sym));
+        }
+        for &order in &orderings[first..] {
             let mut perm = vec![0; n as usize];
             if n > 0 {
                 let status = match order {
@@ -258,7 +344,7 @@ impl FactorHighsSolver {
                     continue;
                 }
             }
-            let mut sym = s.clone();
+            let mut sym = Symbolic::default();
             if self.fh_.analyse(&mut sym, n, nz, rows, ptr, signs, &perm) != 0 {
                 continue;
             }

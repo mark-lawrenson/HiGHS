@@ -1,7 +1,7 @@
 //! Port of `highs/ipm/hipo/factorhighs/FactorHighs.cpp`, `FactorHighs.h`.
 use super::analyse::Analyse;
 use super::clique_stack::CliqueStack;
-use super::factorise::Factorise;
+use super::factorise::{Factorise, PermutedPattern};
 use super::numeric::Numeric;
 use super::data_collector::DataCollector;
 use super::factor_highs_options::FHoptions;
@@ -32,6 +32,8 @@ pub struct FHsolver {
     // Columns of factorisation, stored by supernode, allocated the first time
     // they are used and reused by later factorisations.
     sn_columns_: Vec<Vec<f64>>,
+    // Permuted pattern of the last matrix factorised, reused while it holds.
+    pattern_: PermutedPattern,
 }
 
 /// Full copy of the matrix, without diagonal entries, as metis, amd and rcm
@@ -111,6 +113,7 @@ impl FHsolver {
             &self.data_,
             &mut self.sn_columns_,
             Some(&mut self.serial_stack_),
+            &mut self.pattern_,
         );
         fact_obj.run(&mut self.N_) as Int
     }

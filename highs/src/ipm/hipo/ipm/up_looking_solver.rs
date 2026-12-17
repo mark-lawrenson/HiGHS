@@ -12,15 +12,28 @@ pub struct UpLookingSolver {
     pub signs_: Vec<Int>,
     pub parent_: Vec<Int>,
     pub flops_: f64,
+    // Permuted upper triangle, built once by setup, and for each of its
+    // entries the position in the KKT values of the value it holds.
+    pub ptr_t_: Vec<Int>,
+    pub rows_t_: Vec<Int>,
+    pub source_t_: Vec<Int>,
+    pub val_t_: Vec<f64>,
 }
 impl UpLookingSolver {
     pub fn setup(&mut self, kkt: &KktMatrix, model: &Model) {
         let (ptr, rows, _) = kkt.matrix();
         let n = ptr.len() - 1;
+        // Move the positions of the values with the pattern, so that each
+        // factorisation only gathers values. Positions are below 2^53, so they
+        // are exact as doubles.
+        let position: Vec<f64> = (0..rows.len()).map(|el| el as f64).collect();
         let mut pt = vec![0; n + 1];
         let mut rt = vec![0; rows.len()];
-        transpose_vec(ptr, rows, &mut pt, &mut rt);
-        permute_sym(kkt.s.iperm(), &mut pt, &mut rt, &mut vec![], false);
+        let mut position_t = vec![0.; rows.len()];
+        transpose_val_vec(ptr, rows, &position, &mut pt, &mut rt, &mut position_t);
+        permute_sym(kkt.s.iperm(), &mut pt, &mut rt, &mut position_t, false);
+        self.source_t_ = position_t.iter().map(|&p| p as Int).collect();
+        self.val_t_ = vec![0.; self.source_t_.len()];
         self.parent_.resize(n, 0);
         let mut count = vec![0; n];
         Highs_qdldl_etree(
@@ -31,6 +44,8 @@ impl UpLookingSolver {
             &mut count,
             &mut vec![0; n],
         );
+        self.ptr_t_ = pt;
+        self.rows_t_ = rt;
         let mut nz = 0;
         self.flops_ = 0.;
         for &i in &count {
@@ -49,13 +64,12 @@ impl UpLookingSolver {
         permute_vector_inverse(&mut self.signs_, kkt.s.iperm());
     }
     pub fn factor(&mut self, kkt: &KktMatrix, regul: &Regularisation, control: &Control) -> Int {
-        let (ptr, rows, val) = kkt.matrix();
+        let (ptr, _, val) = kkt.matrix();
         let n = ptr.len() - 1;
-        let mut pt = vec![0; n + 1];
-        let mut rt = vec![0; rows.len()];
-        let mut vt = vec![0.; val.len()];
-        transpose_val_vec(ptr, rows, val, &mut pt, &mut rt, &mut vt);
-        permute_sym(kkt.s.iperm(), &mut pt, &mut rt, &mut vt, false);
+        // gather values into the permuted upper triangle
+        for (v, &el) in self.val_t_.iter_mut().zip(&self.source_t_) {
+            *v = val[el as usize];
+        }
         let mut mark = vec![0; n];
         let mut stack = vec![0; n];
         let mut revpattern = vec![0; n];
@@ -71,9 +85,9 @@ impl UpLookingSolver {
             }
             let mut d = Highs_qdldl_factor_row(
                 row as Int,
-                &pt,
-                &rt,
-                &vt,
+                &self.ptr_t_,
+                &self.rows_t_,
+                &self.val_t_,
                 &self.parent_,
                 &self.ptr_l_,
                 &mut self.rows_l_,
@@ -104,18 +118,25 @@ impl UpLookingSolver {
     }
     pub fn solve(&self, x: &mut [f64], iperm: &[Int]) {
         permute_vector_inverse(x, iperm);
+        // Column i of L holds the diagonal first and then rows below i only,
+        // so x[i] can be held in a local without changing any operation or
+        // its order.
+        let (ptr_l, rows_l, val_l) = (&self.ptr_l_, &self.rows_l_, &self.val_l_);
         for i in 0..x.len() {
-            for el in self.ptr_l_[i] as usize + 1..self.ptr_l_[i + 1] as usize {
-                x[self.rows_l_[el] as usize] -= self.val_l_[el] * x[i];
+            let xi = x[i];
+            for el in ptr_l[i] as usize + 1..ptr_l[i + 1] as usize {
+                x[rows_l[el] as usize] -= val_l[el] * xi;
             }
         }
         for i in 0..x.len() {
-            x[i] *= self.val_l_[self.ptr_l_[i] as usize];
+            x[i] *= val_l[ptr_l[i] as usize];
         }
         for i in (0..x.len()).rev() {
-            for el in self.ptr_l_[i] as usize + 1..self.ptr_l_[i + 1] as usize {
-                x[i] -= self.val_l_[el] * x[self.rows_l_[el] as usize];
+            let mut t = x[i];
+            for el in ptr_l[i] as usize + 1..ptr_l[i + 1] as usize {
+                t -= val_l[el] * x[rows_l[el] as usize];
             }
+            x[i] = t;
         }
         permute_vector(x, iperm);
     }

@@ -21,6 +21,9 @@ pub const kSystemSpopsWeight: f64 = 30.0;
 pub const kSystemRatioOpsThresh: f64 = 10.0;
 pub const kSystemRatioSnThresh: f64 = 1.5;
 pub const kSystemSymbNzMult: f64 = 5.0;
+// how many times cheaper metis may make a system than amd, when amd alone
+// decides between the systems
+pub const kStagedOrderingMargin: f64 = 2.0;
 
 // parameters for choice of parallelism
 pub const kParallelLargeFlopsThresh: f64 = 1e7;

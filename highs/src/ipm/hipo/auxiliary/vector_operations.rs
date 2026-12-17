@@ -31,7 +31,21 @@ pub fn norm2(x: &[f64]) -> f64 {
     dot_prod(x, x).sqrt()
 }
 pub fn inf_norm(x: &[f64]) -> f64 {
-    x.iter().fold(0_f64, |norm, x| norm.max(x.abs()))
+    // Four running maxima break the dependency chain of a single one. Each
+    // starts at zero and skips a NaN as the single one does, and the maximum of
+    // non-negative numbers does not depend on the order they are visited in.
+    let (mut n0, mut n1, mut n2, mut n3) = (0_f64, 0_f64, 0_f64, 0_f64);
+    let mut chunks = x.chunks_exact(4);
+    for c in &mut chunks {
+        n0 = n0.max(c[0].abs());
+        n1 = n1.max(c[1].abs());
+        n2 = n2.max(c[2].abs());
+        n3 = n3.max(c[3].abs());
+    }
+    for v in chunks.remainder() {
+        n0 = n0.max(v.abs());
+    }
+    n0.max(n1).max(n2.max(n3))
 }
 pub fn is_nan_vector(x: &[f64]) -> bool {
     x.iter().any(|v| v.is_nan())

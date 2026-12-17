@@ -160,22 +160,37 @@ impl HybridSolveHandler {
                 }
             }
 
-            for row in 0..jb {
-                for col in 0..row {
-                    xa!(x, x_start + row) -= cols[(col + jb * row) as usize] * xa!(x, x_start + col);
+            // Each entry is accumulated in a local in the same column order as
+            // before, so the result is unchanged. The entries below the
+            // diagonal block are rows of other supernodes, so they never alias
+            // x[x_start + col].
+            let jbu = jb as usize;
+            let xs0 = x_start as usize;
+            for row in 0..jbu {
+                let l_row = &cols[jbu * row..jbu * row + row];
+                let (head, tail) = x[xs0..].split_at_mut(row);
+                let mut t = tail[0];
+                for (l, xc) in l_row.iter().zip(head.iter()) {
+                    t -= l * xc;
                 }
+                tail[0] = t;
             }
 
-            for row in jb..ld_sn {
-                let r = S.rows(start_row + row as Int64);
+            let sn_rows = &S.rows_[start_row as usize..start_row as usize + ld_sn as usize];
+            for row in jbu..ld_sn as usize {
+                let l_row = &cols[jbu * row..jbu * row + jbu];
+                let r = sn_rows[row];
                 if r < end_col_in_task {
-                    for col in 0..jb {
-                        xa!(x, r - offset) -= cols[(col + jb * row) as usize] * xa!(x, x_start + col);
+                    let ri = (r - offset) as usize;
+                    let mut t = x[ri];
+                    for (l, xc) in l_row.iter().zip(&x[xs0..xs0 + jbu]) {
+                        t -= l * xc;
                     }
+                    x[ri] = t;
                 } else {
                     let mut value = 0.;
-                    for col in 0..jb {
-                        value += cols[(col + jb * row) as usize] * xa!(x, x_start + col);
+                    for (l, xc) in l_row.iter().zip(&x[xs0..xs0 + jbu]) {
+                        value += l * xc;
                     }
                     deferred.push((r, value));
                 }
@@ -283,27 +298,30 @@ impl HybridSolveHandler {
                 }
             }
 
-            let mut row = ld_sn - 1;
-            while row >= jb {
-                let xr = S.rows(start_row + row as Int64);
-                let mut col = jb - 1;
-                while col >= 0 {
-                    xa!(x, x_start + col) -= cols[(col + row * jb) as usize]
-                        * x.get((xr - offset) as usize)
-                            .copied()
-                            .unwrap_or_else(|| ancestors[xr as usize]);
-                    col -= 1;
+            // The multiplier is held in a local. Each entry of x still
+            // receives its subtractions in the same row order, and the
+            // multiplier is never one of the entries the inner loop writes.
+            let jbu = jb as usize;
+            let xs0 = x_start as usize;
+            let sn_rows = &S.rows_[start_row as usize..start_row as usize + ld_sn as usize];
+            for row in (jbu..ld_sn as usize).rev() {
+                let l_row = &cols[jbu * row..jbu * row + jbu];
+                let xr = sn_rows[row];
+                let x_row = x
+                    .get((xr - offset) as usize)
+                    .copied()
+                    .unwrap_or_else(|| ancestors[xr as usize]);
+                for (xc, l) in x[xs0..xs0 + jbu].iter_mut().zip(l_row) {
+                    *xc -= l * x_row;
                 }
-                row -= 1;
             }
-            let mut row = jb - 1;
-            while row >= 0 {
-                let mut col = row - 1;
-                while col >= 0 {
-                    xa!(x, x_start + col) -= cols[(col + row * jb) as usize] * xa!(x, x_start + row);
-                    col -= 1;
+            for row in (0..jbu).rev() {
+                let l_row = &cols[jbu * row..jbu * row + row];
+                let (head, tail) = x[xs0..].split_at_mut(row);
+                let x_row = tail[0];
+                for (xc, l) in head.iter_mut().zip(l_row) {
+                    *xc -= l * x_row;
                 }
-                row -= 1;
             }
 
             if any_swaps_in_block && opts.pivoting {

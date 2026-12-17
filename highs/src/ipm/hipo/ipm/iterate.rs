@@ -17,6 +17,13 @@ impl NewtonDir {
             slack: vec![],
         }
     }
+    /// Zeros of the sizes of a direction, reusing the storage
+    pub fn clear_to(&mut self, m: usize, n: usize) {
+        for (v, len) in [(&mut self.x, n), (&mut self.xl, n), (&mut self.xu, n), (&mut self.y, m), (&mut self.zl, n), (&mut self.zu, n)] {
+            v.clear();
+            v.resize(len, 0.);
+        }
+    }
     pub fn vectors(&self) -> [&[f64]; 6] {
         [&self.x, &self.xl, &self.xu, &self.y, &self.zl, &self.zu]
     }
@@ -86,6 +93,12 @@ pub struct Iterate {
     pub best_violation: f64,
     pub best_iter: Int,
     pub best: PreprocessorPoint,
+    // scratch for residuals6x6: |A| * |dx|, and the 4th denominators for QPs
+    pub abs_prod_a_: Vec<f64>,
+    pub abs_prod_at_: Vec<f64>,
+    // scratch for iterative refinement, kept across calls
+    pub refine_correction: NewtonDir,
+    pub refine_temp: NewtonDir,
 }
 impl Iterate {
     pub fn new(model: &Model) -> Self {
@@ -95,6 +108,8 @@ impl Iterate {
             res: Residuals::new(m, n),
             delta: NewtonDir::new(m, n),
             ires: Residuals::new(m, n),
+            refine_correction: NewtonDir::new(m, n),
+            refine_temp: NewtonDir::new(m, n),
             best_pinf_: INF,
             best_dinf_: INF,
             best_violation: INF,
@@ -330,52 +345,153 @@ impl Iterate {
         }
         (pinf / (1. + m.norm_scaled_rhs_)).max(dinf / (1. + m.norm_scaled_obj_))
     }
-    pub fn residuals6x6(&mut self, m: &Model, d: &NewtonDir, reg: &Regularisation) {
+    /// Residuals of the 6x6 system for iterative refinement in `ires`, and
+    /// the backward error of direction `d` (Arioli, Demmel, Duff), from one
+    /// pass over A. Each sum is accumulated in the order separate passes would
+    /// use; the maxima of omega ignore NaN and do not depend on visiting order.
+    pub fn residuals6x6(&mut self, m: &Model, d: &NewtonDir, reg: &Regularisation) -> f64 {
         let (r, t, p) = (&self.res, &mut self.ires, &self.point);
         let (rp, rd) = self.total_reg.split_at(self.total_reg.len() - d.y.len());
+        let (nm, nn) = (d.y.len(), d.x.len());
+
+        let norm = d.vectors().into_iter().map(inf_norm).fold(0_f64, f64::max);
+        let tau_const = 1000. * (5 * nn + nm) as f64 * 1e-16;
+        let (mut omega1, mut omega2) = (0_f64, 0_f64);
+        let mut update = |tau: f64, num: f64, den1: f64, den2: f64, den3: f64| {
+            if den1 + den2 > tau {
+                omega1 = f64::max(omega1, num / (den1 + den2));
+            } else {
+                omega2 = f64::max(omega2, num / (den1 + den3));
+            }
+        };
+
+        // Block 4 can be finished column by column unless Q adds to ires4 later
+        let qp = m.qp();
         t.r1.clone_from(&r.r1);
-        m.a_.alpha_product_plus_y(-1., &d.x, &mut t.r1, false);
-        for i in 0..d.y.len() {
-            t.r1[i] -= rd[i] * d.y[i];
+        self.abs_prod_a_.clear();
+        self.abs_prod_a_.resize(nm, 0.);
+        if qp {
+            self.abs_prod_at_.resize(nn, 0.);
         }
-        t.r4.clone_from(&r.r4);
-        for i in 0..d.x.len() {
-            t.r2[i] = if m.has_lb(i) {
-                r.r2[i] - d.x[i] + d.xl[i]
-            } else {
-                0.
-            };
-            t.r3[i] = if m.has_ub(i) {
-                r.r3[i] - d.x[i] - d.xu[i]
-            } else {
-                0.
-            };
-            if m.has_lb(i) {
-                t.r4[i] -= d.zl[i];
+        let a = &m.a_;
+        let (a_start, a_index, a_value) = (&a.start_[..], &a.index_[..], &a.value_[..]);
+        let (dy, r1, abs_prod_a) = (&d.y[..nm], &mut t.r1[..nm], &mut self.abs_prod_a_[..nm]);
+        for i in 0..nn {
+            let (has_lb, has_ub) = (m.has_lb(i), m.has_ub(i));
+            let dx_i = d.x[i];
+            let abs_dx_i = dx_i.abs();
+
+            let mut r4 = r.r4[i];
+            if has_lb {
+                r4 -= d.zl[i];
             }
-            if m.has_ub(i) {
-                t.r4[i] += d.zu[i];
+            if has_ub {
+                r4 += d.zu[i];
+            }
+            let mut abs_prod_at = 0.;
+            let (s0, s1) = (a_start[i] as usize, a_start[i + 1] as usize);
+            for (&row, &val) in a_index[s0..s1].iter().zip(&a_value[s0..s1]) {
+                let row = row as usize;
+                let abs_val = val.abs();
+                let dy_row = dy[row];
+                r1[row] += -1. * val * dx_i;
+                r4 += -1. * val * dy_row;
+                abs_prod_a[row] += abs_val * abs_dx_i;
+                abs_prod_at += abs_val * dy_row.abs();
+            }
+            let reg_p = rp.get(i).copied().unwrap_or(reg.primal);
+            r4 += reg_p * dx_i;
+            t.r4[i] = r4;
+
+            // Second block
+            if has_lb {
+                let r2 = r.r2[i] - dx_i + d.xl[i];
+                t.r2[i] = r2;
+                let tau = tau_const * (1. * norm + r.r2[i].abs());
+                update(tau, r2.abs(), abs_dx_i + d.xl[i].abs(), r.r2[i].abs(), 2. * norm);
+            } else {
+                t.r2[i] = 0.;
+            }
+
+            // Third block
+            if has_ub {
+                let r3 = r.r3[i] - dx_i - d.xu[i];
+                t.r3[i] = r3;
+                let tau = tau_const * (1. * norm + r.r3[i].abs());
+                update(tau, r3.abs(), abs_dx_i + d.xu[i].abs(), r.r3[i].abs(), 2. * norm);
+            } else {
+                t.r3[i] = 0.;
+            }
+
+            // Fourth block
+            let mut denom4 = abs_prod_at;
+            if has_lb {
+                denom4 += d.zl[i].abs();
+            }
+            if has_ub {
+                denom4 += d.zu[i].abs();
+            }
+            denom4 += reg_p.abs() * abs_dx_i;
+            if qp {
+                self.abs_prod_at_[i] = denom4;
+            } else {
+                let tau = tau_const * (f64::max(f64::max(m.inf_norm_cols_[i], 1.), reg_p.abs()) * norm + r.r4[i].abs());
+                update(tau, r4.abs(), denom4, r.r4[i].abs(), (m.one_norm_cols_[i] + 2. + reg_p.abs()) * norm);
+            }
+
+            // Fifth block
+            if has_lb {
+                let r5 = r.r5[i] - p.zl[i] * d.xl[i] - p.xl[i] * d.zl[i];
+                t.r5[i] = r5;
+                let (x, z) = (p.xl[i].abs(), p.zl[i].abs());
+                let tau = tau_const * (f64::max(x, z) * norm + r.r5[i].abs());
+                update(tau, r5.abs(), z * d.xl[i].abs() + x * d.zl[i].abs(), r.r5[i].abs(), (z + x) * norm);
+            } else {
+                t.r5[i] = 0.;
+            }
+
+            // Sixth block
+            if has_ub {
+                let r6 = r.r6[i] - p.zu[i] * d.xu[i] - p.xu[i] * d.zu[i];
+                t.r6[i] = r6;
+                let (x, z) = (p.xu[i].abs(), p.zu[i].abs());
+                let tau = tau_const * (f64::max(x, z) * norm + r.r6[i].abs());
+                update(tau, r6.abs(), z * d.xu[i].abs() + x * d.zu[i].abs(), r.r6[i].abs(), (z + x) * norm);
+            } else {
+                t.r6[i] = 0.;
             }
         }
-        m.a_.alpha_product_plus_y(-1., &d.y, &mut t.r4, true);
-        for i in 0..d.x.len() {
-            t.r4[i] += rp.get(i).copied().unwrap_or(reg.primal) * d.x[i];
+
+        // First block
+        for i in 0..nm {
+            r1[i] -= rd[i] * dy[i];
+            let reg_d = rd[i].abs();
+            let tau = tau_const * (f64::max(m.inf_norm_rows_[i], reg_d) * norm + r.r1[i].abs());
+            update(
+                tau,
+                r1[i].abs(),
+                abs_prod_a[i] + reg_d * dy[i].abs(),
+                r.r1[i].abs(),
+                (m.one_norm_rows_[i] + reg_d) * norm,
+            );
         }
-        if m.qp() {
+
+        // Fourth block, when Q * dx is added after the pass over A
+        if qp {
             m.q_.alpha_product_plus_y(1., &d.x, &mut t.r4);
+            for i in 0..nn {
+                let reg_p = rp.get(i).copied().unwrap_or(reg.primal).abs();
+                let tau = tau_const * (f64::max(f64::max(m.inf_norm_cols_[i], 1.), reg_p) * norm + r.r4[i].abs());
+                update(
+                    tau,
+                    t.r4[i].abs(),
+                    self.abs_prod_at_[i],
+                    r.r4[i].abs(),
+                    (m.one_norm_cols_[i] + 2. + reg_p) * norm,
+                );
+            }
         }
-        for i in 0..d.x.len() {
-            t.r5[i] = if m.has_lb(i) {
-                r.r5[i] - p.zl[i] * d.xl[i] - p.xl[i] * d.zl[i]
-            } else {
-                0.
-            };
-            t.r6[i] = if m.has_ub(i) {
-                r.r6[i] - p.zu[i] * d.xu[i] - p.xu[i] * d.zu[i]
-            } else {
-                0.
-            };
-        }
+        omega1 + omega2
     }
     pub fn make_step(&mut self, ap: f64, ad: f64) {
         if ap.min(ad) < 0.05 {

@@ -15,17 +15,16 @@ pub const kFactoriseTime: TimeProfileItem = 6;
 pub const kSolveTime: TimeProfileItem = 7;
 pub const kInsertSplitTime: TimeProfileItem = 8;
 pub const kRefinementResTime: TimeProfileItem = 9;
-pub const kRefinementOmegaTime: TimeProfileItem = 10;
-pub const kInitialiseTime: TimeProfileItem = 11;
-pub const kPrepareTime: TimeProfileItem = 12;
-pub const kPredictorTime: TimeProfileItem = 13;
-pub const kCorrectorsTime: TimeProfileItem = 14;
-pub const kStepTime: TimeProfileItem = 15;
-pub const kSolve2x2Time: TimeProfileItem = 16;
-pub const kRecoverTime: TimeProfileItem = 17;
-pub const kRefineTime: TimeProfileItem = 18;
-pub const kResidualsTime: TimeProfileItem = 19;
-pub const KTimeProfileItemCount: TimeProfileItem = 20;
+pub const kInitialiseTime: TimeProfileItem = 10;
+pub const kPrepareTime: TimeProfileItem = 11;
+pub const kPredictorTime: TimeProfileItem = 12;
+pub const kCorrectorsTime: TimeProfileItem = 13;
+pub const kStepTime: TimeProfileItem = 14;
+pub const kSolve2x2Time: TimeProfileItem = 15;
+pub const kRecoverTime: TimeProfileItem = 16;
+pub const kRefineTime: TimeProfileItem = 17;
+pub const kResidualsTime: TimeProfileItem = 18;
+pub const KTimeProfileItemCount: TimeProfileItem = 19;
 
 #[derive(Clone, Debug)]
 pub struct Info {
