@@ -251,6 +251,19 @@ TEST_CASE("test-hipo-near-feasible-infeasible", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-diverged-dual-feasible", "[highs_hipo]") {
+  // A feasible LP with optimum 374.5. After a bad direction, one step blows
+  // the dual iterate up to about 1e266, where the dual objective diverges and
+  // the dual residuals look small next to the iterate. That is no proof of
+  // infeasibility.
+  Highs highs;
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  runHipoTest(highs, "hipo-diverged-dual-feasible.mps", 374.5,
+              HighsModelStatus::kOptimal, kHighsOffString);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

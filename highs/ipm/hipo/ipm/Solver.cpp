@@ -1159,11 +1159,11 @@ shouldTerminate Solver::checkBadIter() {
     // tiny next to the iterate, so an objective that diverges because a bad
     // step blew them up is no evidence.
     const double norm_x = infNorm(it_->x);
-    const double norm_yz =
-        std::max(infNorm(it_->y), std::max(infNorm(it_->zl), infNorm(it_->zu)));
     const bool primal_is_feasible =
         it_->pinf <=
         std::max(options_.feasibility_tol, kRayResidualTol * norm_x);
+    const double norm_yz =
+        std::max(infNorm(it_->y), std::max(infNorm(it_->zl), infNorm(it_->zu)));
     const bool dual_is_feasible =
         it_->dinf <=
         std::max(options_.feasibility_tol, kRayResidualTol * norm_yz);
@@ -1172,10 +1172,13 @@ shouldTerminate Solver::checkBadIter() {
         it_->pobj < -std::max(std::abs(it_->dobj) * kDivergeTol, 1.0);
     bool dobj_is_larger =
         it_->dobj > std::max(std::abs(it_->pobj) * kDivergeTol, 1.0);
-    // When the dual residuals have grown too, the diverging dual objective
-    // proves nothing, but the multipliers may still prove infeasibility.
-    if (dobj_is_larger && !dual_is_feasible)
-      dobj_is_larger = certifyPrimalInfeasible();
+    // A diverging dual objective proves nothing on its own: a broken step can
+    // blow the whole dual iterate up so far that even its residuals look
+    // small next to it. For an LP, claim infeasibility only when the
+    // multipliers prove it; a QP has no such certificate yet.
+    if (dobj_is_larger)
+      dobj_is_larger =
+          model_.qp() ? dual_is_feasible : certifyPrimalInfeasible();
 
     if (pobj_is_larger) {
       // problem is likely to be primal unbounded, i.e. dual infeasible
