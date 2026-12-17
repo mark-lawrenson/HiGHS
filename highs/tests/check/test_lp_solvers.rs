@@ -704,3 +704,33 @@ fn issue_3756() {
 
     Highs::reset_thread_scheduler(true);
 }
+
+#[test]
+fn primal_cycling_across_phases() {
+    // An unbounded LP: x5 >= x1 with x1 <= 0 lets x5 grow without limit. The
+    // dual simplex visits a basis in phase 1, the primal simplex undoes a
+    // pivot in its own phase 1, and its first pivot of phase 2 returns to the
+    // basis of the dual. Two returns in a row looked like cycling, so the only
+    // pivot was taboo and the solve ended with status unknown. Under other
+    // costs a return to a basis is no cycling.
+    let mut h = Highs::default();
+    h.set_option_value("output_flag", dev_run);
+    h.set_option_value("presolve", kHighsOffString);
+    h.set_option_value("solver", kSimplexString);
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 8;
+    lp.num_row_ = 6;
+    lp.col_cost_ = vec![0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -2.0, 0.0];
+    lp.col_lower_ = vec![0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    lp.col_upper_ = vec![0.0, 0.0, 0.0, 0.0, 0.0, kHighsInf, 1.0, 0.0];
+    lp.row_lower_ = vec![-kHighsInf, 0.0, 0.0, 0.0, 0.0, -kHighsInf];
+    lp.row_upper_ = vec![0.0, 0.0, kHighsInf, kHighsInf, 0.0, 0.0];
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.start_ = vec![0, 0, 1, 1, 1, 1, 2, 3, 3];
+    lp.a_matrix_.index_ = vec![2, 2, 3];
+    lp.a_matrix_.value_ = vec![-2.0, 2.0, 1.0];
+    assert!(h.pass_model(lp) == HighsStatus::kOk);
+    h.run();
+    assert!(*h.get_model_status() == HighsModelStatus::kUnbounded);
+    Highs::reset_thread_scheduler(true);
+}

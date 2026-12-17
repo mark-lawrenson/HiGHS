@@ -229,6 +229,25 @@ fn test_hipo_unknown_point_feasibility() {
 }
 
 #[test]
+fn test_ipx_imprecise_gap_optimal() {
+    // IPX ends imprecise on this LP with a point that is primal feasible and a
+    // primal-dual objective gap of 15 times the tolerance. As for a claim of
+    // optimality, the gap may be up to 100 times the tolerance: only the primal
+    // tolerances are held exactly when the KKT check promotes an unknown point
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kIpxString);
+    highs.set_option_value("run_crossover", kHighsOffString);
+    highs.set_option_value("presolve", kHighsOffString);
+    let model = crate::instance("ipx-imprecise-gap.mps");
+    assert!(highs.read_model(&model) == HighsStatus::kOk);
+    highs.run();
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_info().objective_function_value - 0.125).abs() < 1e-6);
+    assert!(highs.get_info().primal_solution_status == kSolutionStatusFeasible);
+}
+
+#[test]
 fn test_hipo_near_feasible_infeasible() {
     // An LP that misses feasibility by about 1e-5. HiPO stalls with growing
     // multipliers and residuals that eventually blow up; the multipliers
@@ -250,6 +269,78 @@ fn test_hipo_diverged_dual_feasible() {
     highs.set_option_value("threads", 1);
     highs.set_option_value(kRunCrossoverString, kHighsOffString);
     run_hipo_test(&mut highs, "hipo-diverged-dual-feasible.mps", 374.5, HighsModelStatus::kOptimal, kHighsOffString);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_small_row_feasible() {
+    // An LP with optimum 302.5 and the row -512 z = 0. Without crossover HiPO
+    // used to stop with z about 4e-8, which violates that row by 2.3e-5: the
+    // KKT check divides the residual by the largest active bound, 1952. Every
+    // row of the point returned as optimal must hold to the tolerance. With
+    // reference BLAS HiPO hands over to IPX, whose point missed the same row by
+    // 3.5e-6, since IPX also scales its tolerance by the norm of the bounds.
+    let mut highs = Highs::default();
+    highs.set_option_value("threads", 1);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    run_hipo_test(&mut highs, "hipo-small-row-violated.mps", 302.5, HighsModelStatus::kOptimal, kHighsOffString);
+    let lp = highs.get_lp();
+    let x = &highs.get_solution().col_value;
+    let a = &lp.a_matrix_;
+    for i in 0..lp.num_row_ {
+        let (mut activity, mut size) = (0.0f64, 1.0f64);
+        for j in 0..lp.num_col_ as usize {
+            for el in a.start_[j] as usize..a.start_[j + 1] as usize {
+                if a.index_[el] == i {
+                    activity += a.value_[el] * x[j];
+                    size = size.max((a.value_[el] * x[j]).abs());
+                }
+            }
+        }
+        assert!(activity >= lp.row_lower_[i as usize] - 1e-7 * size);
+        assert!(activity <= lp.row_upper_[i as usize] + 1e-7 * size);
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_empty_ranged_row_infeas() {
+    // A ranged row becomes -s = 0 with s in its range, so a ranged row without
+    // entries is no empty row to HiPO. Here 2^-14 <= 0 <= 0.3126 cannot hold,
+    // but next to the bound 3264 of another row the residual of the point
+    // looked small, and without crossover HiPO called the LP optimal.
+    let mut highs = Highs::default();
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("hipo_system", kHipoAugmentedString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    run_hipo_test(&mut highs, "hipo-empty-ranged-row.mps", 0.0, HighsModelStatus::kInfeasible, kHighsOffString);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_ray_stalls() {
+    // An unbounded LP, maximised, on which HiPO and IPX both stall with the
+    // primal residual stuck: their iterates move along no ray. A ray of the LP
+    // is found by minimising c^T d over the directions that keep every bound.
+    let mut highs = Highs::default();
+    highs.set_option_value("threads", 1);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    highs.set_option_value("allow_unbounded_or_infeasible", true);
+    run_hipo_test(&mut highs, "hipo-ray-stalls.mps", 0.0, HighsModelStatus::kUnboundedOrInfeasible, kHighsOffString);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_elastic_infeasible() {
+    // An LP that misses feasibility by 3.8e-6 in one row. HiPO stalls at a
+    // point that is feasible to its own measure, and the multipliers of its
+    // iterate certify nothing. The row multipliers of the elastic LP, which
+    // minimises the violation of the rows, are a Farkas certificate.
+    let mut highs = Highs::default();
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("hipo_system", kHipoAugmentedString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    run_hipo_test(&mut highs, "hipo-elastic-infeasible.mps", 0.0, HighsModelStatus::kInfeasible, kHighsOffString);
     Highs::reset_thread_scheduler(true);
 }
 
@@ -601,4 +692,27 @@ fn test_hipo_serial_blas() {
 
     highs_extras::blas::openblas_set_num_threads(initial_threads);
     Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_dense_kernel_nan() {
+    // A frontal matrix whose diagonal is all NaN, as a diverged iterate can
+    // give. The pivot search found no column to swap in and swapped with
+    // column -1, which in C++ wrote outside the matrix, the pivot signs and
+    // the swaps, and in Rust panics. The kernel must reject the pivot.
+    use highs::ipm::hipo::factorhighs::data_collector::DataCollector;
+    use highs::ipm::hipo::factorhighs::dense_fact_kernel::dense_fact_k;
+    use highs::ipm::hipo::factorhighs::factor_highs_options::FHoptions;
+    use highs::ipm::hipo::factorhighs::return_values::kRetInvalidPivot;
+    let n: Int = 3;
+    let mut a = vec![f64::NAN; (n * n) as usize];
+    let mut sign = vec![1 as Int; n as usize];
+    let mut swaps = vec![0 as Int; n as usize];
+    let (mut totalreg, mut pivot_2x2) = (vec![0.0; n as usize], vec![0.0; n as usize]);
+    let data = DataCollector::default();
+    let options = FHoptions::default();
+    assert_eq!(
+        dense_fact_k(b'U', n, &mut a, n, &mut sign, 1e-8, &mut totalreg, &mut swaps, &mut pivot_2x2, &data, &options),
+        kRetInvalidPivot
+    );
 }

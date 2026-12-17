@@ -259,6 +259,10 @@ impl HEkkPrimal {
         // initialise records for primal correction reporting
         self.local_report_iter(ekk, true);
         self.correct_primal(ekk, true);
+        // Cycling is a return to an earlier basis under the same costs. A
+        // basis visited under other costs, in the other phase or by the dual
+        // simplex before this solve, is no evidence of it
+        let mut phase_of_visited_bases = kSolvePhaseUnknown;
         while self.solve_phase != 0 {
             let it0 = ekk.iteration_count_;
             // When starting a new phase the (updated) primal objective
@@ -279,6 +283,12 @@ impl HEkkPrimal {
                 }
             }
             debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
+            if self.solve_phase != phase_of_visited_bases {
+                ekk.visited_basis_.clear();
+                ekk.visited_basis_.insert(ekk.basis_.hash, ());
+                ekk.previous_iteration_cycling_detected = -kHighsIInf;
+                phase_of_visited_bases = self.solve_phase;
+            }
             if self.solve_phase == kSolvePhase1 {
                 // Phase 1
                 self.solve_phase1(ekk, callback);

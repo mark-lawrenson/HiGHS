@@ -80,6 +80,11 @@ fn block_bunch_kaufman(
             ind_max_diag = i;
         }
     }
+    // Every diagonal entry left is NaN: leave the pivot to the kernel, which
+    // rejects it
+    if ind_max_diag < 0 {
+        return false;
+    }
     debug_assert!(ind_max_diag >= j);
 
     // put column with max pivot as first column
@@ -104,14 +109,19 @@ fn block_bunch_kaufman(
     };
 
     let sjf = sign_j as f64;
-    if Ajj.abs().max(gamma_j) <= thresh || sjf * Ajj < 0.0 || j == n - 1 {
+    // std::max of C++: a NaN first argument is kept, so a NaN pivot stays NaN
+    // and the kernel rejects it
+    let max_jj = if Ajj.abs() < gamma_j { gamma_j } else { Ajj.abs() };
+    // r < 0 when no entry off the diagonal is a number, so there is no other
+    // pivot to choose
+    if r < 0 || max_jj <= thresh || sjf * Ajj < 0.0 || j == n - 1 {
         // Must accept current pivot
         let old_pivot = at!(A, j + lda * j);
         static_reg(&mut at!(A, j + lda * j), sign_j, options, &mut at!(totalreg, j));
         if sjf * at!(A, j + lda * j) < 0.0 {
             data.set_wrong_sign(at!(A, j + lda * j));
         }
-        if Ajj.abs().max(gamma_j) < thresh {
+        if max_jj < thresh {
             // perturbe pivot
             at!(A, j + lda * j) = sjf * thresh;
             data.count_reg_piv();

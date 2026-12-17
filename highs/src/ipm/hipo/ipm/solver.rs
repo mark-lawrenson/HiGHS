@@ -20,6 +20,103 @@ use crate::lp_data::{
 };
 use crate::parallel::{highs_parallel::num_threads, highs_task_executor::HighsTaskExecutor};
 
+/// The largest violation of a bound of the LP by the point x, each relative to
+/// the size of what it bounds: max(1, |bound|, largest |a_ij x_j|) for the
+/// activity of a row, and max(1, |bound|) for a column.
+fn max_scaled_violation(lp: &HighsLp, x: &[f64]) -> f64 {
+    let violation = |value: f64, lower: f64, upper: f64, size: f64| {
+        if value < lower {
+            (lower - value) / max_cpp(size, lower.abs())
+        } else if value > upper {
+            (value - upper) / max_cpp(size, upper.abs())
+        } else {
+            0.0
+        }
+    };
+    let mut a = lp.a_matrix_.clone();
+    a.ensure_colwise();
+    let (num_row, num_col) = (lp.num_row_ as usize, lp.num_col_ as usize);
+    let mut activity = vec![0.0; num_row];
+    let mut size = vec![1.0; num_row];
+    let mut worst = 0.0;
+    for j in 0..num_col {
+        worst = max_cpp(worst, violation(x[j], lp.col_lower_[j], lp.col_upper_[j], 1.0));
+        for el in a.start_[j] as usize..a.start_[j + 1] as usize {
+            let term = a.value_[el] * x[j];
+            let i = a.index_[el] as usize;
+            activity[i] += term;
+            size[i] = max_cpp(size[i], term.abs());
+        }
+    }
+    for i in 0..num_row {
+        worst = max_cpp(worst, violation(activity[i], lp.row_lower_[i], lp.row_upper_[i], size[i]));
+    }
+    worst
+}
+
+/// std::max of C++: the first argument unless the second is larger, so a NaN
+/// first argument is kept.
+fn max_cpp(a: f64, b: f64) -> f64 {
+    if a < b {
+        b
+    } else {
+        a
+    }
+}
+
+/// Whether the row multipliers y are a Farkas certificate of the LP: with
+/// r = A^T y, every x within the bounds has
+///   r^T x <= sum_j max(r_j l_j, r_j u_j),
+/// and every x within the row bounds has
+///   r^T x = y^T A x >= sum_i min(y_i L_i, y_i U_i).
+/// If the second sum exceeds the first by more than the feasibility tolerance
+/// allows, no point is feasible even within the tolerance. Either sign of y
+/// may be the certificate.
+fn farkas_certifies(lp: &HighsLp, row_dual: &[f64], tol: f64) -> bool {
+    let mut a = lp.a_matrix_.clone();
+    a.ensure_colwise();
+    let num_row = lp.num_row_ as usize;
+    for sign in [1.0, -1.0] {
+        // A multiplier on a row side that is infinite proves nothing: drop it
+        let mut y = vec![0.0; num_row];
+        let (mut row_term, mut norm_y) = (0.0, 0.0);
+        for i in 0..num_row {
+            let yi = sign * row_dual[i];
+            let side = if yi > 0. { lp.row_lower_[i] } else { lp.row_upper_[i] };
+            if yi == 0. || !side.is_finite() {
+                continue;
+            }
+            y[i] = yi;
+            row_term += yi * side;
+            norm_y += yi.abs();
+        }
+        let mut valid = norm_y > 0.;
+        let (mut col_term, mut norm_r) = (0.0, 0.0);
+        let mut j = 0;
+        while valid && j < lp.num_col_ as usize {
+            let mut r = 0.0;
+            for el in a.start_[j] as usize..a.start_[j + 1] as usize {
+                r += a.value_[el] * y[a.index_[el] as usize];
+            }
+            j += 1;
+            // A nonzero entry on an infinite bound leaves r^T x unbounded
+            if r == 0. {
+                continue;
+            }
+            let bound = if r > 0. { lp.col_upper_[j - 1] } else { lp.col_lower_[j - 1] };
+            if !bound.is_finite() {
+                valid = false;
+            }
+            col_term += r * bound;
+            norm_r += r.abs();
+        }
+        if valid && row_term - col_term > tol * (norm_y + norm_r) {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct Solver<'a> {
     pub lp: &'a HighsLp,
     pub highs_options: &'a HighsOptions,
@@ -38,6 +135,9 @@ pub struct Solver<'a> {
     pub alpha_dual_: f64,
     pub status_phase1: Status,
     pub status_phase2: Status,
+    /// Whether this solver answers a question about another LP, and must not
+    /// ask one itself
+    pub solving_auxiliary_: bool,
 }
 impl<'a> Solver<'a> {
     pub fn new(lp: &'a HighsLp, h: &'a HighsOptions, model: Model, control: Control<'a>) -> Self {
@@ -93,6 +193,7 @@ impl<'a> Solver<'a> {
             alpha_dual_: 0.,
             status_phase1: kStatusNotSet,
             status_phase2: kStatusNotSet,
+            solving_auxiliary_: false,
         }
     }
     fn choose_allowed_parallelism(o: &mut Options, h: &HighsOptions) {
@@ -651,70 +752,125 @@ impl<'a> Solver<'a> {
             };
         }
     }
-    /// Check the row multipliers y of the iterate as a Farkas certificate on
-    /// the original LP: with r = A^T y, every x within the bounds has
-    ///   r^T x <= sum_j max(r_j l_j, r_j u_j),
-    /// and every x within the row bounds has
-    ///   r^T x = y^T A x >= sum_i min(y_i L_i, y_i U_i).
-    /// If the second sum exceeds the first by more than the feasibility
-    /// tolerance allows, no point is feasible even within the tolerance.
+    /// Check the row multipliers y of the iterate as a Farkas certificate
     fn certify_primal_infeasible(&self) -> bool {
         if self.model_.qp() {
             return false;
         }
-        let lp = self.lp;
         let mut options = self.highs_options.clone();
         options.output_flag = false;
         options.set_log_options();
         let mut solution = Default::default();
         crate::ipm::ipx_wrapper::get_hipo_non_vertex_solution(&options, self, &mut solution);
         let solution: crate::lp_data::h_struct::HighsSolution = solution;
-        if !solution.dual_valid {
+        solution.dual_valid && farkas_certifies(self.lp, &solution.row_dual, self.options_.feasibility_tol)
+    }
+    /// An LP that answers a question about this one, solved by HiPO without
+    /// crossover. Only an optimal solution is returned
+    fn solve_auxiliary(&mut self, lp: &HighsLp) -> Option<crate::lp_data::h_struct::HighsSolution> {
+        let mut options = self.highs_options.clone();
+        options.run_crossover = kHighsOffString.to_string();
+        options.output_flag = false;
+        options.set_log_options();
+        let mut model = Model::default();
+        if model.init(lp, &crate::model::highs_hessian::HighsHessian::default()) != 0 {
+            return None;
+        }
+        let control = Control {
+            timer_: self.control_.timer_,
+            callback_: self.control_.callback_.as_deref_mut(),
+            time_limit: Some(options.time_limit),
+        };
+        let mut solver = Solver::new(lp, &options, model, control);
+        solver.solving_auxiliary_ = true;
+        solver.solve();
+        let (status, iter) = (solver.info_.status, solver.info_.ipm_iter);
+        let mut solution = crate::lp_data::h_struct::HighsSolution::default();
+        if status == kStatusOptimal {
+            crate::ipm::ipx_wrapper::get_hipo_non_vertex_solution(&options, &solver, &mut solution);
+        }
+        drop(solver);
+        self.info_.ipm_iter += iter;
+        (status == kStatusOptimal && solution.value_valid).then_some(solution)
+    }
+    /// A ray is a direction d with c^T d < 0 along which every point keeps
+    /// every bound the LP has, so a feasible LP is unbounded along it, and in
+    /// any case has no dual feasible point. Directions that keep the bounds
+    /// form a cone; minimise c^T d over it within the box |d_j| <= 1. The
+    /// optimum is 0 unless the LP has a ray.
+    fn certify_dual_infeasible(&mut self) -> bool {
+        let lp = self.lp;
+        if self.model_.qp() || self.solving_auxiliary_ {
             return false;
         }
-        let mut a = lp.a_matrix_.clone();
-        a.ensure_colwise();
+        let mut ray = HighsLp::new();
+        ray.num_col_ = lp.num_col_;
+        ray.num_row_ = lp.num_row_;
+        ray.sense_ = lp.sense_;
+        ray.col_cost_ = lp.col_cost_.clone();
+        ray.a_matrix_ = lp.a_matrix_.clone();
+        ray.col_lower_ = lp.col_lower_.iter().map(|&l| if l.is_finite() { 0.0 } else { -1.0 }).collect();
+        ray.col_upper_ = lp.col_upper_.iter().map(|&u| if u.is_finite() { 0.0 } else { 1.0 }).collect();
+        ray.row_lower_ = lp.row_lower_.iter().map(|&l| if l.is_finite() { 0.0 } else { -kHighsInf }).collect();
+        ray.row_upper_ = lp.row_upper_.iter().map(|&u| if u.is_finite() { 0.0 } else { kHighsInf }).collect();
+        let Some(solution) = self.solve_auxiliary(&ray) else {
+            return false;
+        };
+        // Check the direction itself: within the cone, and a decrease of the
+        // objective clearly above the tolerance
         let tol = self.options_.feasibility_tol;
-        let num_row = lp.num_row_ as usize;
-        for sign in [1.0, -1.0] {
-            // A multiplier on a row side that is infinite proves nothing: drop it
-            let mut y = vec![0.0; num_row];
-            let (mut row_term, mut norm_y) = (0.0, 0.0);
-            for i in 0..num_row {
-                let yi = sign * solution.row_dual[i];
-                let side = if yi > 0. { lp.row_lower_[i] } else { lp.row_upper_[i] };
-                if yi == 0. || !side.is_finite() {
+        let sense = ray.sense_ as i32 as f64;
+        let (mut decrease, mut norm_c) = (0.0, 1.0);
+        for j in 0..ray.num_col_ as usize {
+            decrease -= sense * ray.col_cost_[j] * solution.col_value[j];
+            norm_c = max_cpp(norm_c, ray.col_cost_[j].abs());
+        }
+        !(max_scaled_violation(&ray, &solution.col_value) > tol || decrease <= tol * norm_c)
+    }
+    /// The elastic LP lets each side of a row be violated at a cost of 1 a
+    /// unit:
+    ///   min sum_i (p_i + n_i)  s.t.  L <= Ax + p - n <= U,  l <= x <= u,
+    /// with p, n >= 0. It is feasible and bounded, and at its optimum the row
+    /// multipliers are a Farkas certificate of this LP when the least
+    /// violation is positive. The certificate is checked on this LP.
+    fn certify_primal_infeasible_elastic(&mut self) -> bool {
+        let lp = self.lp;
+        if self.model_.qp() || self.solving_auxiliary_ {
+            return false;
+        }
+        let mut elastic = HighsLp::new();
+        elastic.num_row_ = lp.num_row_;
+        elastic.row_lower_ = lp.row_lower_.clone();
+        elastic.row_upper_ = lp.row_upper_.clone();
+        elastic.col_cost_ = vec![0.0; lp.num_col_ as usize];
+        elastic.col_lower_ = lp.col_lower_.clone();
+        elastic.col_upper_ = lp.col_upper_.clone();
+        elastic.a_matrix_ = lp.a_matrix_.clone();
+        elastic.a_matrix_.ensure_colwise();
+        let a = &mut elastic.a_matrix_;
+        for i in 0..lp.num_row_ as usize {
+            for side in [lp.row_lower_[i], lp.row_upper_[i]] {
+                if !side.is_finite() {
                     continue;
                 }
-                y[i] = yi;
-                row_term += yi * side;
-                norm_y += yi.abs();
-            }
-            let mut valid = norm_y > 0.;
-            let (mut col_term, mut norm_r) = (0.0, 0.0);
-            let mut j = 0;
-            while valid && j < lp.num_col_ as usize {
-                let mut r = 0.0;
-                for el in a.start_[j] as usize..a.start_[j + 1] as usize {
-                    r += a.value_[el] * y[a.index_[el] as usize];
-                }
-                j += 1;
-                // A nonzero entry on an infinite bound leaves r^T x unbounded
-                if r == 0. {
-                    continue;
-                }
-                let bound = if r > 0. { lp.col_upper_[j - 1] } else { lp.col_lower_[j - 1] };
-                if !bound.is_finite() {
-                    valid = false;
-                }
-                col_term += r * bound;
-                norm_r += r.abs();
-            }
-            if valid && row_term - col_term > tol * (norm_y + norm_r) {
-                return true;
+                // p raises the activity toward the lower side, n lowers it.
+                // As in C++, an equality row gets +1 for both
+                a.index_.push(i as _);
+                a.value_.push(if side == lp.row_lower_[i] { 1.0 } else { -1.0 });
+                a.start_.push(a.index_.len() as _);
+                elastic.col_cost_.push(1.0);
+                elastic.col_lower_.push(0.0);
+                elastic.col_upper_.push(kHighsInf);
             }
         }
-        false
+        elastic.num_col_ = elastic.col_cost_.len() as _;
+        elastic.a_matrix_.num_col_ = elastic.num_col_;
+        match self.solve_auxiliary(&elastic) {
+            Some(solution) if solution.dual_valid => {
+                farkas_certifies(lp, &solution.row_dual, self.options_.feasibility_tol)
+            }
+            _ => false,
+        }
     }
     fn check_termination_kkt(&self, strict: bool) -> bool {
         if self.model_.qp() {
@@ -740,7 +896,16 @@ impl<'a> Solver<'a> {
             && info.num_relative_primal_residual_errors == 0
             && info.num_relative_dual_residual_errors == 0
             && info.primal_dual_objective_error <= optimality_tolerance;
-        status == HighsModelStatus::kOptimal && (!strict || within_tolerances)
+        // kktCheck divides the residual of a row by the largest active bound
+        // of the whole LP, so a row with small bounds can be violated by far
+        // more than the tolerance. Hold every row to its own size as well.
+        let feasibility_tolerance = if options.kkt_tolerance != kDefaultKktTolerance {
+            options.kkt_tolerance
+        } else {
+            options.primal_feasibility_tolerance
+        };
+        let rows_feasible = max_scaled_violation(self.lp, &solution.col_value) <= feasibility_tolerance;
+        status == HighsModelStatus::kOptimal && rows_feasible && (!strict || within_tolerances)
     }
     fn check_termination(&mut self) -> bool {
         let it = &self.it_;
@@ -862,6 +1027,37 @@ impl<'a> Solver<'a> {
         if !refine && !(self.status_phase1 == kStatusOptimal && self.crossover_is_on()) {
             return;
         }
+        let feasibility_tol = self.options_.feasibility_tol;
+        self.ipx_solve(refine, feasibility_tol);
+        if !refine || self.status_phase1 != kStatusOptimal || self.crossover_is_on() {
+            return;
+        }
+        // IPX accepts a residual up to its tolerance times 1 + the norm of
+        // the bounds, so a row with small bounds can be violated by far more
+        // than the tolerance. Without crossover IPX's point is the answer, so
+        // if it fails a row, solve again from HiPO's point with the tolerance
+        // made absolute, and claim nothing if that fails too
+        if self.check_termination_kkt(false) {
+            return;
+        }
+        let lp = self.lp;
+        let mut norm_bounds = 0.0;
+        for bounds in [&lp.col_lower_, &lp.col_upper_, &lp.row_lower_, &lp.row_upper_] {
+            for &bound in bounds {
+                if bound.is_finite() {
+                    norm_bounds = max_cpp(norm_bounds, bound.abs());
+                }
+            }
+        }
+        self.info_.ipx_used = false;
+        self.status_phase1 = kStatusNoProgress;
+        self.ipx_solve(true, feasibility_tol / (1.0 + norm_bounds));
+        if self.status_phase1 == kStatusOptimal && !self.check_termination_kkt(false) {
+            self.status_phase1 = kStatusImprecise;
+        }
+    }
+    fn ipx_solve(&mut self, refine: bool, feasibility_tol: f64) {
+        let o = &self.options_;
         let param = Parameters {
             display: o.display as Int,
             highs_logging: true,
@@ -872,7 +1068,7 @@ impl<'a> Solver<'a> {
                 kHighsOffString => 0,
                 _ => -1,
             },
-            ipm_feasibility_tol: o.feasibility_tol,
+            ipm_feasibility_tol: feasibility_tol,
             ipm_optimality_tol: o.optimality_tol,
             start_crossover_tol: o.crossover_tol,
             time_limit: o.time_limit,
@@ -927,6 +1123,19 @@ impl<'a> Solver<'a> {
                 self.run_ipx();
             }
             if !self.error_or_interrupt() {
+                // Neither HiPO nor IPX concluded. An LP that is unbounded, or
+                // infeasible by little, is a common cause, so look for a
+                // certificate of either. With crossover on, HiGHS cleans up
+                // the point with simplex, which concludes
+                if self.get_status() == kStatusNoProgress && !self.crossover_is_on() {
+                    if self.certify_dual_infeasible() {
+                        self.status_phase1 = kStatusDualInfeasible;
+                        self.status_phase2 = kStatusNotSet;
+                    } else if self.certify_primal_infeasible_elastic() {
+                        self.status_phase1 = kStatusPrimalInfeasible;
+                        self.status_phase2 = kStatusNotSet;
+                    }
+                }
                 self.it_.final_residuals(&self.model_, &mut self.info_);
             }
         }
