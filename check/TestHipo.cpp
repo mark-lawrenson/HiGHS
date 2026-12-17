@@ -355,6 +355,19 @@ TEST_CASE("test-hipo-elastic-infeasible", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-elastic-infeasible-equality", "[highs_hipo]") {
+  // The LP above, with its violated ranged row written as an equality row
+  // and a slack column. The violation lowers the equality row's activity,
+  // so the certificate needs the elastic column that lowers it.
+  Highs highs;
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("hipo_system", kHipoAugmentedString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  runHipoTest(highs, "hipo-elastic-infeasible-equality.mps", 0,
+              HighsModelStatus::kInfeasible, kHighsOffString);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

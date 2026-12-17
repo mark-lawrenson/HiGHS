@@ -1461,11 +1461,13 @@ isSuccess Solver::certifyPrimalInfeasibleElastic() {
   elastic.a_matrix_.ensureColwise();
   HighsSparseMatrix& A = elastic.a_matrix_;
   for (Int i = 0; i < lp->num_row_; ++i) {
-    for (const double side : {lp->row_lower_[i], lp->row_upper_[i]}) {
+    for (const bool lower : {true, false}) {
+      const double side = lower ? lp->row_lower_[i] : lp->row_upper_[i];
       if (!std::isfinite(side)) continue;
-      // p raises the activity toward the lower side, n lowers it
+      // p raises the activity toward the lower side, n lowers it toward the
+      // upper side. An equality row has both
       A.index_.push_back(i);
-      A.value_.push_back(side == lp->row_lower_[i] ? 1.0 : -1.0);
+      A.value_.push_back(lower ? 1.0 : -1.0);
       A.start_.push_back(static_cast<Int>(A.index_.size()));
       elastic.col_cost_.push_back(1.0);
       elastic.col_lower_.push_back(0.0);
