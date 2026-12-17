@@ -31,6 +31,7 @@ class Control {
   void setOptions(const Options& options);
 
   HighsCallback* callback() const;
+  const HighsTimer* timer() const { return timer_; }
 
   double elapsed() const;
   bool timeLimitReached() const;

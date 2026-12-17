@@ -18,6 +18,7 @@
 #include "ipm/hipo/auxiliary/VectorOperations.h"
 #include "ipm/hipo/factorhighs/FactorHighs.h"
 #include "ipm/ipx/lp_solver.h"
+#include "lp_data/HStruct.h"
 #include "lp_data/HighsCallback.h"
 #include "lp_data/HighsInfo.h"
 #include "lp_data/HighsLp.h"
@@ -58,6 +59,10 @@ class Solver {
   // crossover if it is run, in which case ipx status_crossover is converted to
   // hipo status.
   Status status_phase2 = kStatusNotSet;
+
+  // Whether this solver answers a question about another LP, and must not
+  // ask one itself
+  bool solving_auxiliary_ = false;
 
  public:
   // ===================================================================================
@@ -291,6 +296,8 @@ class Solver {
   shouldTerminate checkTermination();
   isSuccess checkTerminationKkt(bool strict = false);
   isSuccess certifyPrimalInfeasible() const;
+  isSuccess solveAuxiliary(const HighsLp& lp, HighsSolution& solution);
+  isSuccess certifyDualInfeasible();
 
   // ===================================================================================
   // Check for user interrupt or time limit

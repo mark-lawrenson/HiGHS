@@ -328,6 +328,19 @@ TEST_CASE("test-hipo-empty-ranged-row-infeas", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-ray-stalls", "[highs_hipo]") {
+  // An unbounded LP, maximised, on which HiPO and IPX both stall with the
+  // primal residual stuck: their iterates move along no ray. A ray of the LP
+  // is found by minimising c^T d over the directions that keep every bound.
+  Highs highs;
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.setOptionValue("allow_unbounded_or_infeasible", true);
+  runHipoTest(highs, "hipo-ray-stalls.mps", 0,
+              HighsModelStatus::kUnboundedOrInfeasible, kHighsOffString);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

@@ -213,6 +213,16 @@ void Solver::doSolve() {
   runIpx();
   if (errorOrInterrupt()) return;
 
+  // Neither HiPO nor IPX concluded. An unbounded LP is a common cause, so
+  // look for a ray. With crossover on, HiGHS cleans up the point with
+  // simplex, which concludes
+  if (getStatus() == kStatusNoProgress && !crossoverIsOn() &&
+      certifyDualInfeasible()) {
+    logger_.print("=== Dual infeasible: the LP has a ray\n");
+    setStatus1(kStatusDualInfeasible);
+    setStatus2(kStatusNotSet);
+  }
+
   it_->finalResiduals();
 }
 
@@ -1350,6 +1360,76 @@ isSuccess Solver::certifyPrimalInfeasible() const {
     }
   }
   return false;
+}
+
+isSuccess Solver::solveAuxiliary(const HighsLp& lp, HighsSolution& solution) {
+  // An LP that answers a question about this one, solved by HiPO without
+  // crossover. Only an optimal solution is returned
+  HighsOptions options = Hoptions_;
+  options.run_crossover = kHighsOffString;
+  options.output_flag = logger_.debug(2);
+  Solver solver;
+  solver.solving_auxiliary_ = true;
+  solver.setOptions(options);
+  if (control_.timer()) solver.setTimer(*control_.timer());
+  if (control_.callback()) solver.setCallback(*control_.callback());
+  if (solver.load(lp, HighsHessian{})) return false;
+  solver.solve();
+  info_.ipm_iter += solver.getInfo().ipm_iter;
+  if (solver.getInfo().status != kStatusOptimal) return false;
+  getHipoNonVertexSolution(options, lp, solver.model_.n_orig(),
+                           solver.model_.m_orig(), solver.model_.rhsOrig(),
+                           solver.model_.constraintsOrig(), solver,
+                           HighsModelStatus::kOptimal, solution);
+  return solution.value_valid;
+}
+
+isSuccess Solver::certifyDualInfeasible() {
+  // A ray is a direction d with c^T d < 0 along which every point keeps
+  // every bound the LP has, so a feasible LP is unbounded along it, and in
+  // any case has no dual feasible point. Directions that keep the bounds form
+  // a cone; minimise c^T d over it within the box |d_j| <= 1. The optimum is
+  // 0 unless the LP has a ray.
+  const HighsLp* lp = model_.lpOrig();
+  if (!lp || model_.qp() || solving_auxiliary_) return false;
+
+  HighsLp ray;
+  ray.num_col_ = lp->num_col_;
+  ray.num_row_ = lp->num_row_;
+  ray.sense_ = lp->sense_;
+  ray.col_cost_ = lp->col_cost_;
+  ray.a_matrix_ = lp->a_matrix_;
+  ray.col_lower_.resize(ray.num_col_);
+  ray.col_upper_.resize(ray.num_col_);
+  for (Int j = 0; j < ray.num_col_; ++j) {
+    ray.col_lower_[j] = std::isfinite(lp->col_lower_[j]) ? 0.0 : -1.0;
+    ray.col_upper_[j] = std::isfinite(lp->col_upper_[j]) ? 0.0 : 1.0;
+  }
+  ray.row_lower_.resize(ray.num_row_);
+  ray.row_upper_.resize(ray.num_row_);
+  for (Int i = 0; i < ray.num_row_; ++i) {
+    ray.row_lower_[i] = std::isfinite(lp->row_lower_[i]) ? 0.0 : -kHighsInf;
+    ray.row_upper_[i] = std::isfinite(lp->row_upper_[i]) ? 0.0 : kHighsInf;
+  }
+
+  logger_.printInfo("Looking for a ray\n");
+  HighsSolution solution;
+  if (!solveAuxiliary(ray, solution)) return false;
+
+  // Check the direction itself: within the cone, and a decrease of the
+  // objective clearly above the tolerance
+  const double tol = options_.feasibility_tol;
+  double decrease = 0.0, norm_c = 1.0;
+  for (Int j = 0; j < ray.num_col_; ++j) {
+    decrease -= static_cast<double>(ray.sense_) * ray.col_cost_[j] *
+                solution.col_value[j];
+    norm_c = std::max(norm_c, std::abs(ray.col_cost_[j]));
+  }
+  if (maxScaledViolation(ray, solution.col_value) > tol ||
+      decrease <= tol * norm_c)
+    return false;
+  logger_.printInfo("A ray decreases the objective by %g\n", decrease);
+  return true;
 }
 
 isSuccess Solver::checkTerminationKkt(bool strict) {
