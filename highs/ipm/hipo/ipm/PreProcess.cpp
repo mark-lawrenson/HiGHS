@@ -36,9 +36,23 @@ void PreprocessEmptyRows::apply(Model& model) {
     }
   }
 
+  // An empty row states 0 <= b, 0 >= b or 0 = b. Removing it is only right
+  // when that holds, so record by how much it fails.
   empty_rows = 0;
-  for (Int i : entries_per_row)
-    if (i == 0) ++empty_rows;
+  model.empty_row_violation_ = 0.0;
+  for (Int i = 0; i < m; ++i) {
+    if (entries_per_row[i] > 0) continue;
+    ++empty_rows;
+    double violation = 0.0;
+    if (constraints[i] == '<')
+      violation = -b[i];
+    else if (constraints[i] == '>')
+      violation = b[i];
+    else
+      violation = std::abs(b[i]);
+    model.empty_row_violation_ =
+        std::max(model.empty_row_violation_, violation);
+  }
 
   if (empty_rows > 0) {
     rows_shift.assign(m, 0);

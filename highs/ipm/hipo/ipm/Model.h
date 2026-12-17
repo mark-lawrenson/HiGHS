@@ -68,6 +68,9 @@ class Model {
 
   std::vector<double> best_lower_, best_upper_;
 
+  // largest violation of 0 vs b over the rows that preprocessing left empty
+  double empty_row_violation_ = 0.0;
+
   void preprocess();
   Int checkData() const;
   void computeNorms();
@@ -129,6 +132,7 @@ class Model {
   Int64 nzNElb() const { return NE_nz_lb_; }
   Int64 nzNEub() const { return NE_nz_ub_; }
   const std::vector<Int>& freeVars() const { return free_variables_; }
+  double emptyRowViolation() const { return empty_row_violation_; }
 
   Int loadIntoIpx(ipx::LpSolver& lps) const;
 

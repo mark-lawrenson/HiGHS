@@ -169,6 +169,12 @@ void Solver::doSolve() {
 
   printInfo();
 
+  if (model_.emptyRowViolation() > options_.feasibility_tol) {
+    logger_.print("=== Primal infeasible: an empty row is violated\n");
+    setStatus(kStatusPrimalInfeasible);
+    return;
+  }
+
   runIpm();
   // A factorisation stopped by the time limit is reported by finaliseStatus
   if (errorOrInterrupt()) return;

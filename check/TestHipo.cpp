@@ -126,6 +126,48 @@ TEST_CASE("test-hipo-infeas", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-empty-row-infeas", "[highs_hipo]") {
+  // HiPO removes rows without entries, including those left empty once fixed
+  // columns are removed. A removed row must still hold as 0 vs its bounds.
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("presolve", kHighsOffString);
+
+  // 0 >= 2^-12, next to a row that is fine
+  HighsLp lp;
+  lp.num_col_ = 1;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-1};
+  lp.col_lower_ = {0};
+  lp.col_upper_ = {3};
+  lp.row_lower_ = {0.000244140625, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 23.5};
+  lp.a_matrix_.start_ = {0, 1};
+  lp.a_matrix_.index_ = {1};
+  lp.a_matrix_.value_ = {9};
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+
+  // 9 * y <= -10 with y fixed at -1, so the row is empty once y is removed
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {2, 5};
+  lp.col_lower_ = {-3, -1};
+  lp.col_upper_ = {5, -1};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {-10};
+  lp.a_matrix_.start_ = {0, 0, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {9};
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;
