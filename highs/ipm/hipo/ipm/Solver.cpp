@@ -1274,13 +1274,11 @@ isSuccess Solver::certifyPrimalInfeasible() const {
     bool valid = norm_y > 0.0;
     double col_term = 0.0, norm_r = 0.0;
     for (Int j = 0; valid && j < lp->num_col_; ++j) {
-      double r = 0.0, size = 0.0;
-      for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el) {
+      double r = 0.0;
+      for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el)
         r += A.value_[el] * y[A.index_[el]];
-        size += std::abs(A.value_[el] * y[A.index_[el]]);
-      }
-      // An entry at rounding level is zero; any other entry needs a bound
-      if (std::abs(r) <= 1e-12 * size) continue;
+      // A nonzero entry on an infinite bound leaves r^T x unbounded
+      if (r == 0.0) continue;
       const double bound = r > 0 ? lp->col_upper_[j] : lp->col_lower_[j];
       if (!std::isfinite(bound)) valid = false;
       col_term += r * bound;
