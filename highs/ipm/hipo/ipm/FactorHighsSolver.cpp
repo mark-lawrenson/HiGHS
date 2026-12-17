@@ -125,6 +125,13 @@ Int FactorHighsSolver::factorNE(const std::vector<double>& scaling) {
   assert(!this->valid_);
   if (!kkt_.isNE()) return kErrorFactorise;
 
+  // Without rows the normal equations are empty, and FactorHighs cannot
+  // factorise an empty matrix. There is nothing to factorise.
+  if (kkt_.n() == 0) {
+    this->valid_ = true;
+    return kOk;
+  }
+
   kkt_.buildNEvalues(scaling);
 
   // set static regularisation, since it may have changed
@@ -181,6 +188,7 @@ Int FactorHighsSolver::solveNE(const std::vector<double>& rhs,
   assert(kkt_.isNE());
 
   lhs = rhs;
+  if (kkt_.n() == 0) return kOk;
 
   Clock clock;
   if (FH_.solve(lhs.data())) return kErrorSolve;

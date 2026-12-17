@@ -168,6 +168,35 @@ TEST_CASE("test-hipo-empty-row-infeas", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-no-rows-left", "[highs_hipo]") {
+  // Once y is removed as fixed, the row 9 * y <= -8 is empty and holds, so
+  // HiPO solves a model without rows. The multifrontal factorisation used to
+  // crash on its empty normal equations.
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("hipo_factor", kHipoFactorMultifrontal);
+
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {2, 5};
+  lp.col_lower_ = {-3, -1};
+  lp.col_upper_ = {5, -1};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {-8};
+  lp.a_matrix_.start_ = {0, 0, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {9};
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getObjectiveValue() + 11) < 1e-6);
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;
