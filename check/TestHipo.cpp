@@ -289,7 +289,9 @@ TEST_CASE("test-hipo-small-row-feasible", "[highs_hipo]") {
   // An LP with optimum 302.5 and the row -512 z = 0. Without crossover HiPO
   // used to stop with z about 4e-8, which violates that row by 2.3e-5: the
   // KKT check divides the residual by the largest active bound, 1952. Every
-  // row of the point returned as optimal must hold to the tolerance.
+  // row of the point returned as optimal must hold to the tolerance. With
+  // reference BLAS HiPO hands over to IPX, whose point missed the same row by
+  // 3.5e-6, since IPX also scales its tolerance by the norm of the bounds.
   Highs highs;
   highs.setOptionValue("threads", 1);
   highs.setOptionValue(kRunCrossoverString, kHighsOffString);

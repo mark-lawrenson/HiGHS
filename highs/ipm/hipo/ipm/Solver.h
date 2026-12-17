@@ -118,10 +118,11 @@ class Solver {
   // ===================================================================================
   // Interface with IPX
   // ===================================================================================
-  isFailure prepareIpx();
+  isFailure prepareIpx(double feasibility_tol);
   isFailure prepareIpxStartingPoint();
   void runIpx();
   void refineWithIpx();
+  void refineWithIpx(double feasibility_tol);
   void crossoverWithIpx();
 
   // ===================================================================================

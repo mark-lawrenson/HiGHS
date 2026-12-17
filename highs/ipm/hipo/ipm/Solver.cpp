@@ -314,7 +314,7 @@ isFailure Solver::correctors() {
   return false;
 }
 
-isFailure Solver::prepareIpx() {
+isFailure Solver::prepareIpx(double feasibility_tol) {
   assert(!model_.qp());
 
   ipx::Parameters ipx_param;
@@ -330,7 +330,7 @@ isFailure Solver::prepareIpx() {
   else
     ipx_param.run_crossover = -1;
 
-  ipx_param.ipm_feasibility_tol = options_.feasibility_tol;
+  ipx_param.ipm_feasibility_tol = feasibility_tol;
   ipx_param.ipm_optimality_tol = options_.optimality_tol;
   ipx_param.start_crossover_tol = options_.crossover_tol;
   ipx_param.time_limit = options_.time_limit;
@@ -378,7 +378,32 @@ void Solver::runIpx() {
 }
 
 void Solver::refineWithIpx() {
-  if (prepareIpx()) return;
+  refineWithIpx(options_.feasibility_tol);
+  if (getStatus1() != kStatusOptimal || crossoverIsOn()) return;
+
+  // IPX accepts a residual up to its tolerance times 1 + the norm of the
+  // bounds, so a row with small bounds can be violated by far more than the
+  // tolerance. Without crossover IPX's point is the answer, so if it fails a
+  // row, solve again from HiPO's point with the tolerance made absolute, and
+  // claim nothing if that fails too
+  if (checkTerminationKkt()) return;
+  const HighsLp* lp = model_.lpOrig();
+  double norm_bounds = 0.0;
+  for (const std::vector<double>* bounds :
+       {&lp->col_lower_, &lp->col_upper_, &lp->row_lower_, &lp->row_upper_})
+    for (const double bound : *bounds)
+      if (std::isfinite(bound))
+        norm_bounds = std::max(norm_bounds, std::abs(bound));
+  logger_.printInfo("Refining again with IPX to hold every row\n");
+  info_.ipx_used = false;
+  setStatus1(kStatusNoProgress);
+  refineWithIpx(options_.feasibility_tol / (1.0 + norm_bounds));
+  if (getStatus1() == kStatusOptimal && !checkTerminationKkt())
+    setStatus1(kStatusImprecise);
+}
+
+void Solver::refineWithIpx(double feasibility_tol) {
+  if (prepareIpx(feasibility_tol)) return;
   if (prepareIpxStartingPoint()) return;
   ipx_lps_.Solve();
   info_.ipx_info = ipx_lps_.GetInfo();
@@ -406,7 +431,7 @@ void Solver::refineWithIpx() {
 void Solver::crossoverWithIpx() {
   // at the moment this is almost identical to refineWithIpx, but in the
   // future it will use ipx_lps_.CrossoverFromStartingPoint
-  if (prepareIpx()) return;
+  if (prepareIpx(options_.feasibility_tol)) return;
   if (prepareIpxStartingPoint()) return;
   ipx_lps_.Solve();
   info_.ipx_info = ipx_lps_.GetInfo();
