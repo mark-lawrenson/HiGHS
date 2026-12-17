@@ -1,12 +1,16 @@
 //! Port of `extern/metis/GKlib/gk_mkrandom.h`, instantiated as in
 //! `libmetis/gklib.c`: GK_MKRANDOM(i, idx_t, idx_t).
-use crate::ext::metis::gklib::random::gk_randint32;
+use crate::ext::metis::gklib::random::{gk_randint32, gk_randint64};
 use crate::ext::metis::metis::idx_t;
 
-/// Returns a random number
+/// Returns a random number. As in C++, a 64-bit idx_t takes two draws.
 #[inline]
 pub fn irand(rng_state: &mut u32) -> idx_t {
-    gk_randint32(rng_state) as idx_t
+    if std::mem::size_of::<idx_t>() <= std::mem::size_of::<i32>() {
+        gk_randint32(rng_state) as idx_t
+    } else {
+        gk_randint64(rng_state) as idx_t
+    }
 }
 
 /// Returns a random number between [0, max)
