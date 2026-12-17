@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "highspy"
+version = "1.16.1"
+description = "HiGHS Python interface on the pure-Rust solver"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+test = ["pytest", "numpy"]
+
+[tool.maturin]
+python-source = "."
+module-name = "highspy._core"

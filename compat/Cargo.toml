@@ -1,0 +1,23 @@
+[package]
+name = "highs-c-api"
+version = "1.16.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# The raw-pointer C boundary is opt-in and outside the safe solver workspace.
+[workspace]
+
+[lib]
+name = "highs"
+crate-type = ["cdylib"]
+
+[dependencies]
+highs = { path = "../highs" }
+
+[features]
+# HighsInt as int64_t, as the C++ HIGHSINT64 build; consumers must define HIGHSINT64.
+highsint64 = ["highs/highsint64"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

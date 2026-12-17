@@ -1,0 +1,34 @@
+[package]
+name = "highs"
+version = "1.16.1"
+edition.workspace = true
+license.workspace = true
+description = "HiGHS, ported from C++ to Rust"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# Exercise the C++ suite's optional HiPO branches. The solver itself is built in.
+hipo = []
+# HighsInt and HighsUInt are 64-bit, as the C++ HIGHSINT64 build option.
+highsint64 = []
+
+[[test]]
+name = "check"
+path = "tests/check/main.rs"
+
+[dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+libm = "0.2.16"
+rayon-core = "1.13"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["time"] }
+
+# The Mach memory statistics call, behind a safe function.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+highs-mach = { path = "../mach" }
+
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["kernel"] }

@@ -1,0 +1,19 @@
+[package]
+name = "highspy-core"
+version = "1.16.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# The Python boundary is opt-in and outside the safe solver workspace, as compat/ is:
+# PyO3's generated code uses unsafe, which the solver crate forbids.
+[workspace]
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+highs = { path = "../highs" }
+pyo3 = { version = "0.30", features = ["extension-module", "multiple-pymethods"] }
+numpy = "0.30"

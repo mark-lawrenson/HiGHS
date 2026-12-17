@@ -1,0 +1,10 @@
+[package]
+name = "highs-mach"
+version = "1.16.1"
+edition.workspace = true
+license.workspace = true
+description = "The one Mach call HiGHS needs, behind a safe function"
+publish = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
