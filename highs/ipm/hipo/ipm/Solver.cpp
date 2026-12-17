@@ -1461,8 +1461,6 @@ void Solver::printSummary() const {
     logger_.print(" Solve                %.2f\n", info_.times[kSolveTime]);
     logger_.print(" Residual             %.2f\n",
                   info_.times[kRefinementResTime]);
-    logger_.print(" Omega                %.2f\n",
-                  info_.times[kRefinementOmegaTime]);
     logger_.print(" Insert/split         %.2f\n",
                   info_.times[kInsertSplitTime]);
     logger_.print("\n");

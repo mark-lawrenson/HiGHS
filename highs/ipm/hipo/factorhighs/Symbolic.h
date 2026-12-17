@@ -141,6 +141,7 @@ class Symbolic {
   double solveTreeSpeedup() const;
   double storage() const;
   const std::vector<Int64>& ptr() const;
+  const std::vector<Int>& rows() const { return rows_; }
   const std::vector<Int>& iperm() const;
   const std::vector<Int>& snParent() const;
   const std::vector<Int>& snStart() const;

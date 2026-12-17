@@ -38,9 +38,10 @@ class FactorHighsSolver : public LinearSolver {
   void printParallel() const;
   Int chooseOrdering(const std::vector<Int>& rows, const std::vector<Int>& ptr,
                      const std::vector<Int>& signs, Symbolic& S,
-                     std::string& ordering, const std::string& nla);
-  Int analyseAS(Symbolic& S);
-  Int analyseNE(Symbolic& S);
+                     std::string& ordering, const std::string& nla,
+                     bool amd_only);
+  Int analyseAS(Symbolic& S, bool amd_only = false);
+  Int analyseNE(Symbolic& S, bool amd_only = false);
   // An analyse stopped by the time limit is a warning, otherwise an error
   void printAnalyseFailure(const char* message) const;
 

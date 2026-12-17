@@ -33,13 +33,23 @@ void UpLookingSolver::etreeAndCounts(const std::vector<Int>& ptr,
 Int UpLookingSolver::setup() {
   // KktMatrix stores lower triangle, unpermuted.
   // Transform it into upper triangle and permute it.
-  std::vector<Int> ptrT(ptr_.size()), rowsT(rows_.size());
-  transpose(ptr_, rows_, ptrT, rowsT);
-  std::vector<double> empty_val;
-  permuteSym(kkt_.iperm(), ptrT, rowsT, empty_val, false);
+  // Move the positions of the values with the pattern, so that each
+  // factorisation only gathers values. Positions are below 2^53, so they are
+  // exact as doubles.
+  std::vector<double> position(rows_.size());
+  for (size_t el = 0; el < position.size(); ++el) position[el] = el;
+  ptrT_.resize(ptr_.size());
+  rowsT_.resize(rows_.size());
+  std::vector<double> positionT(rows_.size());
+  transpose(ptr_, rows_, position, ptrT_, rowsT_, positionT);
+  permuteSym(kkt_.iperm(), ptrT_, rowsT_, positionT, false);
+  sourceT_.resize(positionT.size());
+  for (size_t el = 0; el < positionT.size(); ++el)
+    sourceT_[el] = static_cast<Int>(positionT[el]);
+  valT_.resize(sourceT_.size());
 
   std::vector<Int64> colcount;
-  etreeAndCounts(ptrT, rowsT, colcount);
+  etreeAndCounts(ptrT_, rowsT_, colcount);
 
   Int64 nzL{};
   flops_ = 0.0;
@@ -64,9 +74,7 @@ Int UpLookingSolver::setup() {
   return kOk;
 }
 
-Int UpLookingSolver::factor(const std::vector<Int>& ptr,
-                            const std::vector<Int>& rows,
-                            const std::vector<double>& val) {
+Int UpLookingSolver::factor() {
   // Up-looking factorisation.
   // It computes L one row at a time.
   // If the first k rows have been computed, then we already have a
@@ -101,7 +109,7 @@ Int UpLookingSolver::factor(const std::vector<Int>& ptr,
     }
 
     double d = HighsExtras::qdldl::factorRow(
-        row, ptr.data(), rows.data(), val.data(), parent_.data(),
+        row, ptrT_.data(), rowsT_.data(), valT_.data(), parent_.data(),
         ptrL_.data(), rowsL_.data(), valL_.data(), next.data(), mark.data(),
         stack.data(), revpattern.data(), x.data(), &work);
 
@@ -127,23 +135,31 @@ Int UpLookingSolver::factor(const std::vector<Int>& ptr,
 }
 
 void UpLookingSolver::solve(std::vector<double>& x) {
+  // Column i of L holds the diagonal first and then rows below i only, so
+  // x[i] can be held in a local without changing any operation or its order.
+  const Int64* const ptrL = ptrL_.data();
+  const Int* const rowsL = rowsL_.data();
+  const double* const valL = valL_.data();
+  double* const xp = x.data();
+
   // forward solve
   for (Int i = 0; i < n_; ++i) {
-    for (Int el = ptrL_[i] + 1; el < ptrL_[i + 1]; ++el) {
-      x[rowsL_[el]] -= valL_[el] * x[i];
-    }
+    const double xi = xp[i];
+    const Int64 end = ptrL[i + 1];
+    for (Int64 el = ptrL[i] + 1; el < end; ++el) xp[rowsL[el]] -= valL[el] * xi;
   }
 
   // diag solve
   for (Int i = 0; i < n_; ++i) {
-    x[i] *= valL_[ptrL_[i]];
+    xp[i] *= valL[ptrL[i]];
   }
 
   // backward solve
   for (Int i = n_ - 1; i >= 0; --i) {
-    for (Int el = ptrL_[i] + 1; el < ptrL_[i + 1]; ++el) {
-      x[i] -= valL_[el] * x[rowsL_[el]];
-    }
+    double t = xp[i];
+    const Int64 end = ptrL[i + 1];
+    for (Int64 el = ptrL[i] + 1; el < end; ++el) t -= valL[el] * xp[rowsL[el]];
+    xp[i] = t;
   }
 }
 
@@ -155,14 +171,12 @@ Int UpLookingSolver::factorAS(const std::vector<double>& scaling) {
   kkt_.buildASvalues(scaling);
   info_.times[kMatrixValuesTime] += clock.stop();
 
-  // construct permuted upper triangle
-  std::vector<Int> ptrT(ptr_.size()), rowsT(rows_.size());
-  std::vector<double> valT(val_.size());
-  transpose(ptr_, rows_, val_, ptrT, rowsT, valT);
-  permuteSym(kkt_.iperm(), ptrT, rowsT, valT, false);
+  // gather values into the permuted upper triangle
+  for (size_t el = 0; el < sourceT_.size(); ++el)
+    valT_[el] = val_[sourceT_[el]];
 
   clock.start();
-  if (Int status = factor(ptrT, rowsT, valT)) return status;
+  if (Int status = factor()) return status;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
 
@@ -177,14 +191,12 @@ Int UpLookingSolver::factorNE(const std::vector<double>& scaling) {
   kkt_.buildNEvalues(scaling);
   info_.times[kMatrixValuesTime] += clock.stop();
 
-  // construct permuted upper triangle
-  std::vector<Int> ptrT(ptr_.size()), rowsT(rows_.size());
-  std::vector<double> valT(val_.size());
-  transpose(ptr_, rows_, val_, ptrT, rowsT, valT);
-  permuteSym(kkt_.iperm(), ptrT, rowsT, valT, false);
+  // gather values into the permuted upper triangle
+  for (size_t el = 0; el < sourceT_.size(); ++el)
+    valT_[el] = val_[sourceT_[el]];
 
   clock.start();
-  if (Int status = factor(ptrT, rowsT, valT)) return status;
+  if (Int status = factor()) return status;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
 

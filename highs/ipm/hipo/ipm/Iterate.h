@@ -45,6 +45,10 @@ struct Iterate {
   double* Rp;
   double* Rd;
   Residuals ires;  // residuals for iterative refinement
+  // scratch for residuals6x6: |A| * |dx|, and the 4th denominators for QPs
+  std::vector<double> abs_prod_A_, abs_prod_At_;
+  // scratch for iterative refinement, kept across calls
+  NewtonDir refine_correction, refine_temp;
 
   // statistics for stagnation
   Int bad_iter_{};
@@ -159,9 +163,10 @@ struct Iterate {
   void finalResiduals() const;
 
   // ===================================================================================
-  // Compute residual of 6x6 linear system for iterative refinement.
+  // Compute residual of 6x6 linear system for iterative refinement in ires and
+  // return the backward error of direction d, from one pass over A.
   // ===================================================================================
-  void residuals6x6(const NewtonDir& d);
+  double residuals6x6(const NewtonDir& d);
 
   void makeStep(double alpha_primal, double alpha_dual);
 

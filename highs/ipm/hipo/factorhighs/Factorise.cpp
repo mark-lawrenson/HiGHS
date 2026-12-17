@@ -19,7 +19,7 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
                      const FHoptions& FH_opt, const Logger* logger,
                      DataCollector& data,
                      std::vector<std::vector<double>>& sn_columns,
-                     CliqueStack* stack)
+                     CliqueStack* stack, PermutedPattern& pattern)
     : S_{S},
       sn_columns_{sn_columns},
       logger_{logger},
@@ -41,29 +41,59 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
     return;
   }
 
-  // Make a copy of the matrix to be factorised
-  rowsM_ = std::vector<Int>(rowsM, rowsM + nz);
-  valM_ = std::vector<double>(valM, valM + nz);
-  ptrM_ = std::vector<Int>(ptrM, ptrM + n + 1);
+  const bool same_pattern =
+      pattern.one_indexing == FH_opt_.one_indexing &&
+      pattern.input_ptr.size() == static_cast<size_t>(n + 1) &&
+      pattern.input_rows.size() == static_cast<size_t>(nz) &&
+      std::equal(ptrM, ptrM + n + 1, pattern.input_ptr.begin()) &&
+      std::equal(rowsM, rowsM + nz, pattern.input_rows.begin()) &&
+      pattern.iperm == S_.iperm();
 
-  // adjust data if one-based indexing is used
-  if (FH_opt_.one_indexing) {
-    for (Int& i : rowsM_) --i;
-    for (Int& i : ptrM_) --i;
+  if (!same_pattern) {
+    pattern.one_indexing = FH_opt_.one_indexing;
+    pattern.input_ptr.assign(ptrM, ptrM + n + 1);
+    pattern.input_rows.assign(rowsM, rowsM + nz);
+    pattern.iperm = S_.iperm();
+
+    pattern.rows = pattern.input_rows;
+    pattern.ptr = pattern.input_ptr;
+
+    // adjust data if one-based indexing is used
+    if (FH_opt_.one_indexing) {
+      for (Int& i : pattern.rows) --i;
+      for (Int& i : pattern.ptr) --i;
+    }
+
+    // Move the input positions as the values would move. Positions are below
+    // 2^53, so they are exact as doubles.
+    std::vector<double> position(nz);
+    for (Int el = 0; el < nz; ++el) position[el] = el;
+
+    // Permute the matrix.
+    // This also removes any entry not in the lower triangle.
+    permuteSym(S_.iperm(), pattern.ptr, pattern.rows, position, true);
+
+    // Double transpose to sort columns
+    const Int nz_permuted = pattern.ptr.back();
+    std::vector<Int> temp_ptr(n_ + 1);
+    std::vector<Int> temp_rows(nz_permuted);
+    std::vector<double> temp_position(nz_permuted);
+    transpose(pattern.ptr, pattern.rows, position, temp_ptr, temp_rows,
+              temp_position);
+    transpose(temp_ptr, temp_rows, temp_position, pattern.ptr, pattern.rows,
+              position);
+
+    pattern.source.resize(nz_permuted);
+    for (Int el = 0; el < nz_permuted; ++el)
+      pattern.source[el] = static_cast<Int>(position[el]);
   }
 
-  // Permute the matrix.
-  // This also removes any entry not in the lower triangle.
-  permute(S_.iperm());
-
+  // Gather the values into the permuted pattern
+  ptrM_ = pattern.ptr;
+  rowsM_ = pattern.rows;
   nzM_ = ptrM_.back();
-
-  // Double transpose to sort columns
-  std::vector<Int> temp_ptr(n_ + 1);
-  std::vector<Int> temp_rows(nzM_);
-  std::vector<double> temp_val(nzM_);
-  transpose(ptrM_, rowsM_, valM_, temp_ptr, temp_rows, temp_val);
-  transpose(temp_ptr, temp_rows, temp_val, ptrM_, rowsM_, valM_);
+  valM_.resize(nzM_);
+  for (Int el = 0; el < nzM_; ++el) valM_[el] = valM[pattern.source[el]];
 
   // create linked lists of children in supernodal elimination tree
   childrenLinkedList(S_.snParent(), first_child_, next_child_);
@@ -95,10 +125,6 @@ Factorise::Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM,
   M_norm1_ = *std::max_element(one_norm_cols.begin(), one_norm_cols.end());
 
   data_.setNorms(M_norm1_, max_diag_);
-}
-
-void Factorise::permute(const std::vector<Int>& iperm) {
-  permuteSym(iperm, ptrM_, rowsM_, valM_, true);
 }
 
 void Factorise::processSupernode(Int sn) {

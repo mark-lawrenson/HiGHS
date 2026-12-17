@@ -47,11 +47,21 @@ double norm2(const std::vector<double>& x) {
 }
 
 double infNorm(const std::vector<double>& x) {
-  double norm{};
-  for (Int i = 0; i < static_cast<Int>(x.size()); ++i) {
-    norm = std::max(norm, std::fabs(x[i]));
+  // Four running maxima break the dependency chain of a single one. Each
+  // starts at zero and skips a NaN as the single one does, and the maximum of
+  // non-negative numbers does not depend on the order they are visited in.
+  const Int size = static_cast<Int>(x.size());
+  const double* p = x.data();
+  double n0{}, n1{}, n2{}, n3{};
+  Int i = 0;
+  for (; i + 4 <= size; i += 4) {
+    n0 = std::max(n0, std::fabs(p[i]));
+    n1 = std::max(n1, std::fabs(p[i + 1]));
+    n2 = std::max(n2, std::fabs(p[i + 2]));
+    n3 = std::max(n3, std::fabs(p[i + 3]));
   }
-  return norm;
+  for (; i < size; ++i) n0 = std::max(n0, std::fabs(p[i]));
+  return std::max(std::max(n0, n1), std::max(n2, n3));
 }
 
 bool isNanVector(const std::vector<double>& x) {

@@ -23,7 +23,6 @@ enum TimeProfileItem {
   kSolveTime,
   kInsertSplitTime,
   kRefinementResTime,
-  kRefinementOmegaTime,
   // ipm phases
   kInitialiseTime,
   kPrepareTime,

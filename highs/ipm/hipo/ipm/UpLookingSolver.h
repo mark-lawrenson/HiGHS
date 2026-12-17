@@ -39,6 +39,11 @@ class UpLookingSolver : public LinearSolver {
   std::vector<Int> parent_;
   double flops_;
 
+  // Permuted upper triangle, built once by setup, and for each of its entries
+  // the position in val_ of the value it holds.
+  std::vector<Int> ptrT_, rowsT_, sourceT_;
+  std::vector<double> valT_;
+
   std::vector<double> as_buffer_;
 
   Info& info_;
@@ -49,8 +54,7 @@ class UpLookingSolver : public LinearSolver {
 
   void etreeAndCounts(const std::vector<Int>& ptr, const std::vector<Int>& rows,
                       std::vector<Int64>& colcount);
-  Int factor(const std::vector<Int>& ptr, const std::vector<Int>& rows,
-             const std::vector<double>& val);
+  Int factor();
   void solve(std::vector<double>& x);
 
  public:

@@ -12,6 +12,16 @@
 
 namespace hipo {
 
+// Permuted lower triangle with sorted columns, and for each of its entries the
+// position of the input value it holds. Interior point iterations factorise
+// values on a fixed pattern, so FHsolver keeps this and rebuilds it only when
+// the input pattern or the permutation changes.
+struct PermutedPattern {
+  bool one_indexing = false;
+  std::vector<Int> input_ptr, input_rows, iperm;
+  std::vector<Int> ptr, rows, source;
+};
+
 class Factorise {
  public:
   // matrix to factorise
@@ -66,7 +76,6 @@ class Factorise {
 
   CliqueStack* stack_;
 
-  void permute(const std::vector<Int>& iperm);
   void processTreeSerial();
   void processTreeParallel();
   void processSupernode(Int sn);
@@ -75,7 +84,7 @@ class Factorise {
   Factorise(const Symbolic& S, Int n, Int nz, const Int* rowsM, const Int* ptrM,
             const double* valM, const FHoptions& FH_opt, const Logger* logger,
             DataCollector& data, std::vector<std::vector<double>>& sn_columns,
-            CliqueStack* stack);
+            CliqueStack* stack, PermutedPattern& pattern);
 
   bool run(Numeric& num);
 };

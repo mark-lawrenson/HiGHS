@@ -95,33 +95,32 @@ void HybridSolveHandler::processForwardSn(Int sn, double* x,
     }
 
     HIPO_CLOCK_START(2);
+    // Each entry is accumulated in a local in the same column order as
+    // before, so the result is unchanged. The entries below the diagonal block
+    // are rows of other supernodes, so they never alias x[x_start + col].
+    const double* const L = sn_columns_[sn].data();
+    double* const xs = &x[x_start];
+    const Int* const sn_rows = S_.rows().data() + start_row;
     for (Int row = 0; row < jb; ++row) {
-      for (Int col = 0; col < row; ++col) {
-        x[x_start + row] -= sn_columns_[sn][col + jb * row] * x[x_start + col];
-      }
+      const double* const L_row = &L[(Int64)jb * row];
+      double t = xs[row];
+      for (Int col = 0; col < row; ++col) t -= L_row[col] * xs[col];
+      xs[row] = t;
     }
 
     for (Int row = jb; row < ldSn; ++row) {
-      if (defer) {
-        assert(end_col_in_task >= 0);
-        const Int row_to_write = S_.rows(start_row + row);
-        if (row_to_write < end_col_in_task) {
-          for (Int col = 0; col < jb; ++col) {
-            x[S_.rows(start_row + row)] -=
-                sn_columns_[sn][col + jb * row] * x[x_start + col];
-          }
-        } else {
-          task_rows_[task].push_back(S_.rows(start_row + row));
-          task_vals_[task].push_back(0.0);
-          for (Int col = 0; col < jb; ++col)
-            task_vals_[task].back() +=
-                sn_columns_[sn][col + jb * row] * x[x_start + col];
-        }
+      const double* const L_row = &L[(Int64)jb * row];
+      const Int row_to_write = sn_rows[row];
+      assert(!defer || end_col_in_task >= 0);
+      if (defer && row_to_write >= end_col_in_task) {
+        task_rows_[task].push_back(row_to_write);
+        task_vals_[task].push_back(0.0);
+        for (Int col = 0; col < jb; ++col)
+          task_vals_[task].back() += L_row[col] * xs[col];
       } else {
-        for (Int col = 0; col < jb; ++col) {
-          x[S_.rows(start_row + row)] -=
-              sn_columns_[sn][col + jb * row] * x[x_start + col];
-        }
+        double t = x[row_to_write];
+        for (Int col = 0; col < jb; ++col) t -= L_row[col] * xs[col];
+        x[row_to_write] = t;
       }
     }
     HIPO_CLOCK_STOP(2, data_, kTimeSolveSolve_dense);
@@ -311,17 +310,22 @@ void HybridSolveHandler::processBackwardSn(Int sn, double* x,
     }
 
     HIPO_CLOCK_START(2);
+    // The multiplier is held in a local. Each entry of xs still receives its
+    // subtractions in the same row order, and the multiplier is never one of
+    // the entries the inner loop writes.
+    const double* const L = sn_columns_[sn].data();
+    double* const xs = &x[x_start];
+    const Int* const sn_rows = S_.rows().data() + start_row;
     for (Int row = ldSn - 1; row >= jb; --row) {
-      for (Int col = jb - 1; col >= 0; --col) {
-        x[x_start + col] -=
-            sn_columns_[sn][col + row * jb] * x[S_.rows(start_row + row)];
-      }
+      const double* const L_row = &L[(Int64)jb * row];
+      const double x_row = x[sn_rows[row]];
+      for (Int col = 0; col < jb; ++col) xs[col] -= L_row[col] * x_row;
     }
 
     for (Int row = jb - 1; row >= 0; --row) {
-      for (Int col = row - 1; col >= 0; --col) {
-        x[x_start + col] -= sn_columns_[sn][col + row * jb] * x[x_start + row];
-      }
+      const double* const L_row = &L[(Int64)jb * row];
+      const double x_row = xs[row];
+      for (Int col = 0; col < row; ++col) xs[col] -= L_row[col] * x_row;
     }
     HIPO_CLOCK_STOP(2, data_, kTimeSolveSolve_dense);
 

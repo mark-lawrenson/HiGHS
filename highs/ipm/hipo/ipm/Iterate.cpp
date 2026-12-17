@@ -1,6 +1,7 @@
 #include "Iterate.h"
 
 #include "Parameters.h"
+#include "ipm/hipo/auxiliary/VectorOperations.h"
 #include "ipm/IpxWrapper.h"
 #include "ipm/hipo/factorhighs/FactorHighsSettings.h"
 #include "model/HighsHessianUtils.h"
@@ -32,7 +33,9 @@ Iterate::Iterate(Model& model_input, Info& info_input, Regularisation& r)
     : model{model_input},
       info{info_input},
       delta(model.m(), model.n()),
-      regul{r} {
+      regul{r},
+      refine_correction(model.m(), model.n()),
+      refine_temp(model.m(), model.n()) {
   clearIter();
   clearRes();
   clearIres();
@@ -520,7 +523,18 @@ void Iterate::getReg(LinearSolver& LS, const std::string& nla) {
   }
 }
 
-void Iterate::residuals6x6(const NewtonDir& d) {
+static void updateOmega(double tau, double& omega1, double& omega2, double num,
+                        double den1, double den2, double den3) {
+  if (den1 + den2 > tau) {
+    double omega = num / (den1 + den2);
+    omega1 = std::max(omega1, omega);
+  } else {
+    double omega = num / (den1 + den3);
+    omega2 = std::max(omega2, omega);
+  }
+}
+
+double Iterate::residuals6x6(const NewtonDir& d) {
   const std::vector<double>& dx = d.x;
   const std::vector<double>& dy = d.y;
   const std::vector<double>& dxl = d.xl;
@@ -531,57 +545,183 @@ void Iterate::residuals6x6(const NewtonDir& d) {
   const Int n = model.n();
   assert(Rd || m == 0);
 
-  // res1,2,3,4,5,6 contain the rhs of the linear system
+  // res1,...,res6 contain the rhs of the linear system. The residuals are
+  //  ires1 = res1 - A * dx - Rd * dy
+  //  ires2 = res2 - dx + dxl
+  //  ires3 = res3 - dx - dxu
+  //  ires4 = res4 - A^T * dy - dzl + dzu + Q * dx + Rp * dx
+  //  ires5 = res5 - zl * dxl - xl * dzl
+  //  ires6 = res6 - zu * dxu - xu * dzu
+  // Each sum is accumulated in the same order as separate passes would.
+  //
+  // The backward error omega follows "Solving sparse linear systems with
+  // sparse backward error", Arioli, Demmel, Duff. It needs |A| * |dx| and
+  // |A^T| * |dy|, which come from the same pass over A. Its maxima ignore NaN
+  // and do not depend on the order in which entries are visited.
 
-  // ires1 = res1 - A * dx - Rd * dy
+  double inf_norm_delta{};
+  inf_norm_delta = std::max(inf_norm_delta, infNorm(dx));
+  inf_norm_delta = std::max(inf_norm_delta, infNorm(dxl));
+  inf_norm_delta = std::max(inf_norm_delta, infNorm(dxu));
+  inf_norm_delta = std::max(inf_norm_delta, infNorm(dy));
+  inf_norm_delta = std::max(inf_norm_delta, infNorm(dzl));
+  inf_norm_delta = std::max(inf_norm_delta, infNorm(dzu));
+
+  // tau_i =
+  // tau_const * (inf_norm_rows(big 6x6 matrix)_i * inf_norm_delta + |rhs_i|)
+  const double tau_const = 1000.0 * (5 * n + m) * 1e-16;
+  double omega_1{}, omega_2{};
+
+  // Block 4 can be finished column by column unless Q adds to ires4 later.
+  const bool qp = model.qp();
+
   ires.r1 = res.r1;
-  model.A().alphaProductPlusY(-1.0, dx, ires.r1);
+  abs_prod_A_.assign(m, 0.0);
+  if (qp) abs_prod_At_.resize(n);
+  // Loads of the matrix and of the vectors the inner loop writes are hoisted
+  // out of it.
+  const HighsSparseMatrix& A = model.A();
+  const Int* a_start = A.start_.data();
+  const Int* a_index = A.index_.data();
+  const double* a_value = A.value_.data();
+  const double* p_dy = dy.data();
+  double* p_r1 = ires.r1.data();
+  double* p_abs_prod_A = abs_prod_A_.data();
+  for (Int i = 0; i < n; ++i) {
+    const bool has_lb = model.hasLb(i);
+    const bool has_ub = model.hasUb(i);
+    const double dx_i = dx[i];
+    const double abs_dx_i = std::abs(dx_i);
+
+    double r4 = res.r4[i];
+    if (has_lb) r4 -= dzl[i];
+    if (has_ub) r4 += dzu[i];
+    double abs_prod_At = 0.0;
+    const Int end = a_start[i + 1];
+    for (Int el = a_start[i]; el < end; ++el) {
+      const Int row = a_index[el];
+      const double val = a_value[el];
+      const double abs_val = std::abs(val);
+      const double dy_row = p_dy[row];
+      p_r1[row] += -1.0 * val * dx_i;
+      r4 += -1.0 * val * dy_row;
+      p_abs_prod_A[row] += abs_val * abs_dx_i;
+      abs_prod_At += abs_val * std::abs(dy_row);
+    }
+    const double reg_p = Rp ? Rp[i] : regul.primal;
+    r4 += reg_p * dx_i;
+    ires.r4[i] = r4;
+
+    // Second block
+    if (has_lb) {
+      const double r2 = res.r2[i] - dx_i + dxl[i];
+      ires.r2[i] = r2;
+      const double tau =
+          tau_const * (1.0 * inf_norm_delta + std::abs(res.r2[i]));
+      updateOmega(tau, omega_1, omega_2, std::abs(r2),
+                  abs_dx_i + std::abs(dxl[i]), std::abs(res.r2[i]),
+                  2 * inf_norm_delta);
+    } else {
+      ires.r2[i] = 0.0;
+    }
+
+    // Third block
+    if (has_ub) {
+      const double r3 = res.r3[i] - dx_i - dxu[i];
+      ires.r3[i] = r3;
+      const double tau =
+          tau_const * (1.0 * inf_norm_delta + std::abs(res.r3[i]));
+      updateOmega(tau, omega_1, omega_2, std::abs(r3),
+                  abs_dx_i + std::abs(dxu[i]), std::abs(res.r3[i]),
+                  2 * inf_norm_delta);
+    } else {
+      ires.r3[i] = 0.0;
+    }
+
+    // Fourth block
+    double denom4 = abs_prod_At;
+    if (has_lb) denom4 += std::abs(dzl[i]);
+    if (has_ub) denom4 += std::abs(dzu[i]);
+    denom4 += std::abs(reg_p) * abs_dx_i;
+    if (qp) {
+      abs_prod_At_[i] = denom4;
+    } else {
+      const double tau =
+          tau_const *
+          (std::max(std::max(model.infNormCols(i), 1.0), std::abs(reg_p)) *
+               inf_norm_delta +
+           std::abs(res.r4[i]));
+      updateOmega(
+          tau, omega_1, omega_2, std::abs(r4), denom4, std::abs(res.r4[i]),
+          (model.oneNormCols(i) + 2 + std::abs(reg_p)) * inf_norm_delta);
+    }
+
+    // Fifth block
+    if (has_lb) {
+      const double r5 = res.r5[i] - zl[i] * dxl[i] - xl[i] * dzl[i];
+      ires.r5[i] = r5;
+      const double tau =
+          tau_const *
+          (std::max(std::abs(xl[i]), std::abs(zl[i])) * inf_norm_delta +
+           std::abs(res.r5[i]));
+      updateOmega(tau, omega_1, omega_2, std::abs(r5),
+                  std::abs(zl[i]) * std::abs(dxl[i]) +
+                      std::abs(xl[i]) * std::abs(dzl[i]),
+                  std::abs(res.r5[i]),
+                  (std::abs(zl[i]) + std::abs(xl[i])) * inf_norm_delta);
+    } else {
+      ires.r5[i] = 0.0;
+    }
+
+    // Sixth block
+    if (has_ub) {
+      const double r6 = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
+      ires.r6[i] = r6;
+      const double tau =
+          tau_const *
+          (std::max(std::abs(xu[i]), std::abs(zu[i])) * inf_norm_delta +
+           std::abs(res.r6[i]));
+      updateOmega(tau, omega_1, omega_2, std::abs(r6),
+                  std::abs(zu[i]) * std::abs(dxu[i]) +
+                      std::abs(xu[i]) * std::abs(dzu[i]),
+                  std::abs(res.r6[i]),
+                  (std::abs(zu[i]) + std::abs(xu[i])) * inf_norm_delta);
+    } else {
+      ires.r6[i] = 0.0;
+    }
+  }
+
+  // First block
   for (Int i = 0; i < m; ++i) {
     ires.r1[i] -= Rd[i] * dy[i];
+    const double tau =
+        tau_const *
+        (std::max(model.infNormRows(i), std::abs(Rd[i])) * inf_norm_delta +
+         std::abs(res.r1[i]));
+    updateOmega(tau, omega_1, omega_2, std::abs(ires.r1[i]),
+                abs_prod_A_[i] + std::abs(Rd[i]) * std::abs(dy[i]),
+                std::abs(res.r1[i]),
+                (model.oneNormRows(i) + std::abs(Rd[i])) * inf_norm_delta);
   }
 
-  // ires2 = res2 - dx + dxl
-  for (Int i = 0; i < n; ++i)
-    if (model.hasLb(i))
-      ires.r2[i] = res.r2[i] - dx[i] + dxl[i];
-    else
-      ires.r2[i] = 0.0;
-
-  // ires3 = res3 - dx - dxu
-  for (Int i = 0; i < n; ++i)
-    if (model.hasUb(i))
-      ires.r3[i] = res.r3[i] - dx[i] - dxu[i];
-    else
-      ires.r3[i] = 0.0;
-
-  // ires4 = res4 - A^T * dy - dzl + dzu + Q * dx + Rp * dx
-  ires.r4 = res.r4;
-  for (Int i = 0; i < n; ++i) {
-    if (model.hasLb(i)) ires.r4[i] -= dzl[i];
-    if (model.hasUb(i)) ires.r4[i] += dzu[i];
-  }
-  model.A().alphaProductPlusY(-1.0, dy, ires.r4, true);
-  for (Int i = 0; i < n; ++i) {
-    double reg_p = Rp ? Rp[i] : regul.primal;
-    ires.r4[i] += reg_p * dx[i];
-  }
-  if (model.qp()) model.Q().alphaProductPlusY(1.0, dx, ires.r4);
-
-  // ires5 = res5 - zl * dxl - xl * dzl
-  for (Int i = 0; i < n; ++i) {
-    if (model.hasLb(i))
-      ires.r5[i] = res.r5[i] - zl[i] * dxl[i] - xl[i] * dzl[i];
-    else
-      ires.r5[i] = 0.0;
+  // Fourth block, when Q * dx is added after the pass over A
+  if (qp) {
+    model.Q().alphaProductPlusY(1.0, dx, ires.r4);
+    for (Int i = 0; i < n; ++i) {
+      const double reg_p = Rp ? Rp[i] : regul.primal;
+      const double tau =
+          tau_const *
+          (std::max(std::max(model.infNormCols(i), 1.0), std::abs(reg_p)) *
+               inf_norm_delta +
+           std::abs(res.r4[i]));
+      updateOmega(
+          tau, omega_1, omega_2, std::abs(ires.r4[i]), abs_prod_At_[i],
+          std::abs(res.r4[i]),
+          (model.oneNormCols(i) + 2 + std::abs(reg_p)) * inf_norm_delta);
+    }
   }
 
-  // ires6 = res6 - zu * dxu - xu * dzu
-  for (Int i = 0; i < n; ++i) {
-    if (model.hasUb(i))
-      ires.r6[i] = res.r6[i] - zu[i] * dxu[i] - xu[i] * dzu[i];
-    else
-      ires.r6[i] = 0.0;
-  }
+  return omega_1 + omega_2;
 }
 
 void Iterate::assertConsistency(Int n, Int m) const {

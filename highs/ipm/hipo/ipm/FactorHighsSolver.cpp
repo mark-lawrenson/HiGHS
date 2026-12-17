@@ -56,7 +56,7 @@ void FactorHighsSolver::clear() {
 // Analyse phase
 // =========================================================================
 
-Int FactorHighsSolver::analyseAS(Symbolic& S) {
+Int FactorHighsSolver::analyseAS(Symbolic& S, bool amd_only) {
   // Perform analyse phase of augmented system and return symbolic factorisation
   // in object S and the status.
 
@@ -72,13 +72,13 @@ Int FactorHighsSolver::analyseAS(Symbolic& S) {
 
   Clock clock;
   Int status = chooseOrdering(kkt_.rowsAS, kkt_.ptrAS, pivot_signs, S,
-                              ordering_AS_, "AS");
+                              ordering_AS_, "AS", amd_only);
   info_.times[kAnalyseTime_AS] += clock.stop();
 
   return status;
 }
 
-Int FactorHighsSolver::analyseNE(Symbolic& S) {
+Int FactorHighsSolver::analyseNE(Symbolic& S, bool amd_only) {
   // Perform analyse phase of normal equations and return symbolic factorisation
   // in object S and the status. Structure of the matrix must be already
   // computed.
@@ -91,7 +91,7 @@ Int FactorHighsSolver::analyseNE(Symbolic& S) {
 
   Clock clock;
   Int status = chooseOrdering(kkt_.rowsNE, kkt_.ptrNE, pivot_signs, S,
-                              ordering_NE_, "NE");
+                              ordering_NE_, "NE", amd_only);
   info_.times[kAnalyseTime_NE] += clock.stop();
 
   return status;
@@ -261,6 +261,71 @@ Int FactorHighsSolver::chooseNla() {
   const bool skip_AS = NE_possible && expect_NE_much_cheaper;
   const bool skip_NE = AS_possible && expect_AS_much_cheaper;
 
+  // Total number of operations, given by dense flops and sparse indexing
+  // operations, weighted with an empirical factor
+  auto ops = [](const Symbolic& S) {
+    return S.flops() + S.spops() * kSystemSpopsWeight;
+  };
+  auto sn_size = [](const Symbolic& S) { return (double)S.size() / S.sn(); };
+
+  // If NE has more nonzeros than the factor of AS, then it's likely that AS
+  // will be preferred, so stop computation of NE.
+  auto set_NE_nz_limit = [&](bool no_limit) {
+    Int64 NE_nz_limit = symb_AS.nz() * kSystemSymbNzMult;
+    if (no_limit || NE_nz_limit > kHighsIInf) NE_nz_limit = kHighsIInf;
+    kkt_.NE_nz_limit.store(NE_nz_limit, std::memory_order_relaxed);
+  };
+
+  // Whether symb_NE holds the choice among all orderings
+  bool finished_NE = false;
+  // A structure of NE that stopped at a limit stops at any lower limit too
+  Int staged_NE_status = kOk;
+  Int64 staged_NE_limit = 0;
+
+  // With one thread, compare the systems with amd first. Metis can make AS up
+  // to kStagedOrderingMargin times cheaper, so pay for it only when NE wins
+  // by more than that and fits in memory. Otherwise the full selection below
+  // decides, and reuses these analyses.
+  auto clear_NE_winner = [&]() {
+    const double ratio_ops = ops(symb_NE) / ops(symb_AS);
+    const double ratio_sn = sn_size(symb_AS) / sn_size(symb_NE);
+    const double margin = kStagedOrderingMargin;
+    if (ratio_ops * margin >= 1.0 / kSystemRatioOpsThresh &&
+        (ratio_ops * margin > kSystemRatioOpsThresh ||
+         ratio_sn * margin > kSystemRatioSnThresh))
+      return false;
+    const double required = kMemoryMarginSerial * symb_NE.storage();
+    if (symb_NE.storage() > kParallelLargeStorageGB * 1024 * 1024 * 1024)
+      return false;
+    if (required < kMemoryCheckMinBytes && !availableMemoryBytesSetForTesting())
+      return true;
+    const double available = availableMemoryBytes();
+    return available < 0 || required <= available;
+  };
+
+  if (NE_possible && !skip_AS && !skip_NE &&
+      options_.ordering == kHighsChooseString &&
+      highs::parallel::num_threads() == 1 && !kkt_.buildASstructure() &&
+      !analyseAS(symb_AS, true)) {
+    set_NE_nz_limit(false);
+    staged_NE_status = kkt_.buildNEstructure();
+    if (staged_NE_status)
+      staged_NE_limit = kkt_.NE_nz_limit.load(std::memory_order_relaxed);
+    else if (!analyseNE(symb_NE, true) && clear_NE_winner()) {
+      finished_NE = !analyseNE(symb_NE);
+      if (finished_NE && clear_NE_winner()) {
+        options_.nla = kHipoNormalEqString;
+        logger_.print("%sNE preferred (staged)\n",
+                      textline("Newton system:").c_str());
+        kkt_.S = std::move(symb_NE);
+        kkt_.freeASmemory();
+        return kOk;
+      }
+    }
+    // The full selection starts without a limit, as it would have
+    set_NE_nz_limit(true);
+  }
+
   bool allow_skip_AS = true;
   bool allow_skip_NE = true;
 
@@ -268,8 +333,12 @@ Int FactorHighsSolver::chooseNla() {
     if (!NE_possible || (skip_NE && allow_skip_NE)) {
       failure_NE = true;
       logger_.printInfo("NE skipped\n");
-    } else {
-      Int status = kkt_.buildNEstructure();
+    } else if (!kkt_.NE_ready) {
+      Int status = staged_NE_status &&
+                           kkt_.NE_nz_limit.load(std::memory_order_relaxed) <=
+                               staged_NE_limit
+                       ? staged_NE_status
+                       : kkt_.buildNEstructure();
       if (status) {
         failure_NE = true;
         if (status == kErrorOverflow) {
@@ -283,7 +352,12 @@ Int FactorHighsSolver::chooseNla() {
 
   auto run_analyse_NE = [&]() {
     if (failure_NE) return;
-    Int NE_status = analyseNE(symb_NE);
+    // A finished NE still stops at the limit, as analyseNE would
+    Int NE_status =
+        !finished_NE ? analyseNE(symb_NE)
+        : kkt_.ptrNE.back() >= kkt_.NE_nz_limit.load(std::memory_order_relaxed)
+            ? kErrorAnalyse
+            : kOk;
     if (NE_status) failure_NE = true;
   };
 
@@ -292,19 +366,14 @@ Int FactorHighsSolver::chooseNla() {
       failure_AS = true;
       logger_.printInfo("AS skipped\n");
     } else {
-      Int AS_status = kkt_.buildASstructure();
+      Int AS_status = kkt_.AS_ready ? kOk : kkt_.buildASstructure();
       if (!AS_status) AS_status = analyseAS(symb_AS);
       if (AS_status) failure_AS = true;
       if (AS_status == kErrorOverflow) {
         logger_.printInfo("Integer overflow forming AS matrix\n");
         overflow_AS = true;
       }
-
-      // If NE has more nonzeros than the factor of AS, then it's likely that AS
-      // will be preferred, so stop computation of NE.
-      Int64 NE_nz_limit = symb_AS.nz() * kSystemSymbNzMult;
-      if (failure_AS || NE_nz_limit > kHighsIInf) NE_nz_limit = kHighsIInf;
-      kkt_.NE_nz_limit.store(NE_nz_limit, std::memory_order_relaxed);
+      set_NE_nz_limit(failure_AS);
     }
   };
 
@@ -353,16 +422,8 @@ Int FactorHighsSolver::chooseNla() {
 
     printAnalyseFailure("Both NE and AS failed analyse phase\n");
   } else {
-    // Total number of operations, given by dense flops and sparse indexing
-    // operations, weighted with an empirical factor
-    double ops_NE = symb_NE.flops() + symb_NE.spops() * kSystemSpopsWeight;
-    double ops_AS = symb_AS.flops() + symb_AS.spops() * kSystemSpopsWeight;
-
-    double sn_size_NE = (double)symb_NE.size() / symb_NE.sn();
-    double sn_size_AS = (double)symb_AS.size() / symb_AS.sn();
-
-    double ratio_ops = ops_NE / ops_AS;
-    double ratio_sn = sn_size_AS / sn_size_NE;
+    double ratio_ops = ops(symb_NE) / ops(symb_AS);
+    double ratio_sn = sn_size(symb_AS) / sn_size(symb_NE);
 
     bool NE_much_more_expensive = ratio_ops > kSystemRatioOpsThresh;
     bool AS_not_too_expensive = ratio_ops > 1.0 / kSystemRatioOpsThresh;
@@ -397,17 +458,19 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
                                       const std::vector<Int>& ptr,
                                       const std::vector<Int>& signs,
                                       Symbolic& S, std::string& ordering,
-                                      const std::string& nla) {
+                                      const std::string& nla, bool amd_only) {
   // Run analyse phase.
   // - If ordering is "amd", "metis", "rcm" run only the ordering requested.
   // - If ordering is "choose", run "amd", "metis", and choose the best.
+  // - If amd_only, run "amd" alone. A later call with the result in S runs the
+  //   other orderings and chooses among all of them.
 
   std::vector<std::string> orderings_to_try;
   if (options_.ordering != kHighsChooseString)
     orderings_to_try.push_back(options_.ordering);
   else {
     orderings_to_try.push_back(kHipoAmdString);
-    orderings_to_try.push_back(kHipoMetisString);
+    if (!amd_only) orderings_to_try.push_back(kHipoMetisString);
 
     // rcm is much worse in general, so no point in trying for now
   }
@@ -432,7 +495,9 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
 
   std::vector<std::vector<Int>> permutations(k, std::vector<Int>(n));
 
-  std::vector<Symbolic> symbolics(k, S);
+  std::vector<Symbolic> symbolics(k);
+  const Int first = !S.empty() && k > 1 ? 1 : 0;
+  if (first) symbolics[0] = std::move(S);
 
   auto run_ordering_and_analyse = [&](Int i) {
     logger_.printInfo("Running %s for %s\n", orderings_to_try[i].c_str(),
@@ -487,9 +552,10 @@ Int FactorHighsSolver::chooseOrdering(const std::vector<Int>& rows,
 
   if (parallel_ordering) {
     highs::parallel::for_each(
-        0, k, [&](Int start, Int end) { run_ordering_and_analyse(start); }, 1);
+        first, k, [&](Int start, Int end) { run_ordering_and_analyse(start); },
+        1);
   } else {
-    for (Int i = 0; i < k; ++i) run_ordering_and_analyse(i);
+    for (Int i = first; i < k; ++i) run_ordering_and_analyse(i);
   }
 
   Int num_success = 0;
