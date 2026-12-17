@@ -345,6 +345,37 @@ fn test_hipo_elastic_infeasible() {
 }
 
 #[test]
+fn test_hipo_elastic_infeasible_equality() {
+    // The LP above, with its violated ranged row written as an equality row
+    // and a slack column. The violation lowers the equality row's activity,
+    // so the certificate needs the elastic column that lowers it.
+    let mut highs = Highs::default();
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("hipo_system", kHipoAugmentedString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    run_hipo_test(&mut highs, "hipo-elastic-infeasible-equality.mps", 0.0, HighsModelStatus::kInfeasible, kHighsOffString);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_presolve_offset_gap() {
+    // Presolve removes a column of this LP and moves about 1445 into the
+    // objective offset, where the optimum is 0. Relative to the objective less
+    // that offset, a gap of 1e-5 looked like 7e-9.
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("hipo_system", kHipoAugmentedString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    highs.read_model(&crate::instance("hipo-presolve-offset-gap.mps"));
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(highs.get_objective_value().abs() < 1e-6);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn test_hipo_freevar() {
     let expected_status = HighsModelStatus::kOptimal;
     let mut highs = Highs::default();

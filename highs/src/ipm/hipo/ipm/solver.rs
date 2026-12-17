@@ -849,14 +849,15 @@ impl<'a> Solver<'a> {
         elastic.a_matrix_.ensure_colwise();
         let a = &mut elastic.a_matrix_;
         for i in 0..lp.num_row_ as usize {
-            for side in [lp.row_lower_[i], lp.row_upper_[i]] {
+            for lower in [true, false] {
+                let side = if lower { lp.row_lower_[i] } else { lp.row_upper_[i] };
                 if !side.is_finite() {
                     continue;
                 }
-                // p raises the activity toward the lower side, n lowers it.
-                // As in C++, an equality row gets +1 for both
+                // p raises the activity toward the lower side, n lowers it
+                // toward the upper side. An equality row has both
                 a.index_.push(i as _);
-                a.value_.push(if side == lp.row_lower_[i] { 1.0 } else { -1.0 });
+                a.value_.push(if lower { 1.0 } else { -1.0 });
                 a.start_.push(a.index_.len() as _);
                 elastic.col_cost_.push(1.0);
                 elastic.col_lower_.push(0.0);

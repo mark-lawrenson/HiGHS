@@ -223,8 +223,18 @@ impl Iterate {
         let (primal, dual) = self.unscaled(m);
         self.pinf = primal / (1. + m.norm_unscaled_rhs_);
         self.dinf = dual / (1. + m.norm_unscaled_obj_);
-        self.pdgap = (self.pobj - self.dobj).abs()
-            / (1. + 0.5 * (self.pobj + self.dobj - 2. * m.offset_).abs());
+        // Relative primal-dual gap. With pobj = offset + p, dobj = offset + d:
+        // if |offset| >> |p|,|d| then |pobj+dobj| ~ 2*offset, and relative to
+        // it the gap gets small much earlier than it should. If offset ~ -p,
+        // -d, then |p+d| is large where the objective is ~0, and relative to it
+        // the gap gets small much earlier than it should too. Presolve makes
+        // such an offset of the costs of the columns it removes, and HiGHS
+        // judges the gap on the LP as the user gave it. So the gap is relative
+        // to the smaller of the two (std::min of C++).
+        let objective = (self.pobj + self.dobj).abs();
+        let objective_less_offset = (self.pobj + self.dobj - 2. * m.offset_).abs();
+        let smaller = if objective_less_offset < objective { objective_less_offset } else { objective };
+        self.pdgap = (self.pobj - self.dobj).abs() / (1. + 0.5 * smaller);
         self.products(m);
     }
     pub fn final_residuals(&self, m: &Model, info: &mut Info) {
