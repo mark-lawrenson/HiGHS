@@ -474,7 +474,7 @@ void Solver::refineWithIpx(double feasibility_tol) {
       info_.ipx_info.status_ipm != IPX_STATUS_not_run &&
       info_.ipx_info.status_ipm != IPX_STATUS_failed;
 
-  if (ipx_status_usable) {
+  if (ipx_status_usable && ipxClaimStands()) {
     info_.ipx_used = true;
     setStatus1(IpxToHipoStatus(info_.ipx_info.status_ipm));
 
@@ -496,13 +496,14 @@ void Solver::crossoverWithIpx() {
   info_.ipx_info = ipx_lps_.GetInfo();
 
   // Hipo status_1 is optimal. If ipx fails, leave current hipo status,
-  // because optimal without crossover is better than failed status.
+  // because optimal without crossover is better than failed status, as long
+  // as HiPO's point passes the KKT check.
 
   const bool ipx_status_usable =
       info_.ipx_info.status_ipm != IPX_STATUS_not_run &&
       info_.ipx_info.status_ipm != IPX_STATUS_failed;
 
-  if (ipx_status_usable) {
+  if (ipx_status_usable && ipxClaimStands()) {
     info_.ipx_used = true;
     setStatus2(IpxToHipoStatus(info_.ipx_info.status_ipm));
 
@@ -512,7 +513,28 @@ void Solver::crossoverWithIpx() {
 
     if (crossover_status_usable)
       setStatus2(IpxToHipoStatus(info_.ipx_info.status_crossover));
+  } else if (getStatus1() == kStatusOptimal && getStatus2() == kStatusNotSet &&
+             !checkTerminationKkt()) {
+    // HiPO's point is the answer, but it only met the scaled measures that
+    // start crossover, so hold it to the check it meets without crossover
+    setStatus1(kStatusImprecise);
   }
+}
+
+bool Solver::ipxClaimStands() {
+  // IPX's dual iterate can diverge as HiPO's can, here from HiPO's own
+  // primal-dual feasible point, and IPX then calls a feasible LP primal
+  // infeasible. As for HiPO, that claim stands only when the row multipliers,
+  // here IPX's, certify it on the LP. Otherwise IPX's answer is left out, as
+  // when IPX fails
+  if (info_.ipx_info.status_ipm != IPX_STATUS_primal_infeas) return true;
+  info_.ipx_used = true;
+  const bool certified = certifyPrimalInfeasible();
+  info_.ipx_used = false;
+  if (!certified)
+    logger_.printInfo(
+        "IPX's multipliers do not certify primal infeasibility\n");
+  return certified;
 }
 
 isFailure Solver::solveNewtonSystem(NewtonDir& delta) {

@@ -129,6 +129,7 @@ class Solver {
   void refineWithIpx();
   void refineWithIpx(double feasibility_tol);
   void crossoverWithIpx();
+  bool ipxClaimStands();
 
   // ===================================================================================
   // Determine the maximum number of correctors to use, based on the relative

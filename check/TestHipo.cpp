@@ -386,6 +386,28 @@ TEST_CASE("test-hipo-presolve-offset-gap", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-ipx-diverged-feasible", "[highs_hipo]") {
+  // HiPO reaches the optimum of this feasible LP, of 312.875, and gives its
+  // point to IPX for crossover. On reference BLAS, IPX's dual iterate then
+  // diverges and IPX called the LP primal infeasible with nothing to prove it
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOnString);
+  for (const std::string system :
+       {kHighsChooseString, kHipoAugmentedString, kHipoNormalEqString}) {
+    highs.setOptionValue("hipo_system", system);
+    highs.readModel(std::string(HIGHS_DIR) +
+                    "/check/instances/hipo-ipx-diverged-feasible.mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::abs(highs.getObjectiveValue() - 312.875) < 1e-6);
+  }
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;
