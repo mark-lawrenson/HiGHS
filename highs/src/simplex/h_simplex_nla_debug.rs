@@ -126,7 +126,7 @@ impl NlaSolve<'_> {
         debug_assert!(num_col == lp.a_matrix_.num_col_);
         let report = options.log_dev_level != 0;
 
-        highs_log_dev(&options.log_options, HighsLogType::kInfo, &format!("\nCheckINVERT: {message}\n"));
+        crate::highs_log_dev!(&options.log_options, HighsLogType::kInfo, "\nCheckINVERT: {message}\n");
 
         let mut column = HVector::default();
         let mut rhs = HVector::default();
@@ -153,7 +153,7 @@ impl NlaSolve<'_> {
                 column.array[i_row as usize] = value;
                 let i_col = self.basic_index_at(i_row);
                 if report_basis {
-                    highs_log_dev(&options.log_options, HighsLogType::kInfo, &format!(" {:1}", i_col));
+                    crate::highs_log_dev!(&options.log_options, HighsLogType::kInfo, " {:1}", i_col);
                 }
                 if i_col < num_col {
                     for i_el in a_matrix_start[i_col as usize]..a_matrix_start[i_col as usize + 1] {
@@ -238,15 +238,13 @@ impl NlaSolve<'_> {
                     inverse_col_error_norm = inverse_error.max(inverse_col_error_norm);
                 }
                 if report_col {
-                    highs_log_dev(
+                    crate::highs_log_dev!(
                         &options.log_options,
                         HighsLogType::kInfo,
-                        &format!(
-                            "CheckINVERT: Basic column {:2} = {:2} has inverse error {}\n",
-                            i_row,
-                            i_col,
-                            g11_4(inverse_col_error_norm)
-                        ),
+                        "CheckINVERT: Basic column {:2} = {:2} has inverse error {}\n",
+                        i_row,
+                        i_col,
+                        g11_4(inverse_col_error_norm),
                     );
                 }
                 inverse_error_norm = inverse_col_error_norm.max(inverse_error_norm);
@@ -301,14 +299,12 @@ impl NlaSolve<'_> {
                     inverse_col_error_norm = inverse_error.max(inverse_col_error_norm);
                 }
                 if report_row {
-                    highs_log_dev(
+                    crate::highs_log_dev!(
                         &options.log_options,
                         HighsLogType::kInfo,
-                        &format!(
-                            "CheckINVERT: Basis matrix row {:2} has inverse error {}\n",
-                            i_row,
-                            g11_4(inverse_col_error_norm)
-                        ),
+                        "CheckINVERT: Basis matrix row {:2} has inverse error {}\n",
+                        i_row,
+                        g11_4(inverse_col_error_norm),
                     );
                 }
                 inverse_error_norm = inverse_col_error_norm.max(inverse_error_norm);
@@ -420,16 +416,14 @@ impl NlaSolve<'_> {
             if force {
                 report_level = HighsLogType::kInfo;
             }
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &options.log_options,
                 report_level,
-                &format!(
-                    "CheckINVERT:   {:<9} ({:>9}) norm for {}{} solve error\n",
-                    value_adjective,
-                    c_format_g(solve_error_norm, 4),
-                    type_,
-                    source
-                ),
+                "CheckINVERT:   {:<9} ({:>9}) norm for {}{} solve error\n",
+                value_adjective,
+                c_format_g(solve_error_norm, 4),
+                type_,
+                source,
             );
         }
         if residual_error_norm != 0.0 {
@@ -448,16 +442,14 @@ impl NlaSolve<'_> {
             if force {
                 report_level = HighsLogType::kInfo;
             }
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &options.log_options,
                 report_level,
-                &format!(
-                    "CheckINVERT:   {:<9} ({:>9}) norm for {}{} residual error\n",
-                    value_adjective,
-                    c_format_g(residual_error_norm, 4),
-                    type_,
-                    source
-                ),
+                "CheckINVERT:   {:<9} ({:>9}) norm for {}{} residual error\n",
+                value_adjective,
+                c_format_g(residual_error_norm, 4),
+                type_,
+                source,
             );
         }
         return_status

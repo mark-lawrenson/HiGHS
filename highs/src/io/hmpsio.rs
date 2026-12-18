@@ -343,10 +343,10 @@ pub fn write_mps(
 ) -> HighsStatus {
     use HighsVarType::*;
     use std::io::{BufWriter, Write};
-    highs_log_dev(
+    crate::highs_log_dev!(
         log_options,
         HighsLogType::kInfo,
-        &format!("writeMPS: Trying to open file {filename}\n"),
+        "writeMPS: Trying to open file {filename}\n",
     );
     let Ok(file) = std::fs::File::create(filename) else {
         highs_log_user(

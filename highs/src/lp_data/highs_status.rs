@@ -31,10 +31,10 @@ pub fn interpret_call_status(
 ) -> HighsStatus {
     let to_return_status = worse_status(call_status, from_return_status);
     if call_status != HighsStatus::kOk {
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kWarning,
-            &format!("{} return of HighsStatus::{}\n", message, highs_status_to_string(call_status)),
+            "{} return of HighsStatus::{}\n", message, highs_status_to_string(call_status),
         );
     }
     to_return_status

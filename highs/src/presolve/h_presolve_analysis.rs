@@ -206,19 +206,19 @@ impl HPresolveAnalysis {
         }
         if (self.original_num_row_, self.original_num_col_) == current_size {
             if sum_removed_row != num_deleted_rows {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kError,
-                    &format!("{} = sum_removed_row != numDeletedRows = {}\n", sum_removed_row, num_deleted_rows),
+                    "{} = sum_removed_row != numDeletedRows = {}\n", sum_removed_row, num_deleted_rows,
                 );
                 debug_assert!(sum_removed_row == num_deleted_rows);
                 return false;
             }
             if sum_removed_col != num_deleted_cols {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kError,
-                    &format!("{} = sum_removed_col != numDeletedCols = {}\n", sum_removed_col, num_deleted_cols),
+                    "{} = sum_removed_col != numDeletedCols = {}\n", sum_removed_col, num_deleted_cols,
                 );
                 debug_assert!(sum_removed_col == num_deleted_cols);
                 return false;

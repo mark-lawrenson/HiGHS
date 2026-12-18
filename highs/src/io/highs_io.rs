@@ -144,6 +144,41 @@ fn truncate_to_buffer(s: &mut String) {
     }
 }
 
+fn has_log_sink(log_options: &HighsLogOptions) -> bool {
+    log_options.log_stream.is_some()
+        || log_options.log_to_console
+        || log_options.user_log_callback.is_some()
+        || (log_options.user_callback.is_some() && log_options.user_callback_active)
+}
+
+/// Whether `highs_log_user` would write a message. The C++ formats only after
+/// this test; a caller that builds its message first should ask it.
+pub fn highs_log_user_enabled(log_options: &HighsLogOptions) -> bool {
+    log_options.output_flag && has_log_sink(log_options)
+}
+
+/// Whether `highs_log_dev` would write a message of this type.
+pub fn highs_log_dev_enabled(log_options: &HighsLogOptions, type_: HighsLogType) -> bool {
+    log_options.output_flag
+        && log_options.log_dev_level != 0
+        && has_log_sink(log_options)
+        && !(type_ == HighsLogType::kDetailed && log_options.log_dev_level < kHighsLogDevLevelDetailed)
+        && !(type_ == HighsLogType::kVerbose && log_options.log_dev_level < kHighsLogDevLevelVerbose)
+}
+
+/// `highsLogDev(log_options, type, format, ...)`: formats the message only when
+/// it is written, as the C++ varargs call does. Solves format nothing when dev
+/// logging is off; formatting first cost 2-3% of node-heavy MIP solves.
+#[macro_export]
+macro_rules! highs_log_dev {
+    ($log_options:expr, $type_:expr, $($arg:tt)*) => {{
+        let (log_options, type_) = ($log_options, $type_);
+        if $crate::io::highs_io::highs_log_dev_enabled(log_options, type_) {
+            $crate::io::highs_io::highs_log_dev(log_options, type_, &format!($($arg)*));
+        }
+    }};
+}
+
 /// For _single-line_ user logging with message type notification
 pub fn highs_log_user(log_options: &HighsLogOptions, type_: HighsLogType, message: &str) {
     if !log_options.output_flag {

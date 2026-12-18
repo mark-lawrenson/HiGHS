@@ -4392,16 +4392,14 @@ impl Highs {
         debug_assert!(!self.basis_.debug_origin_name.is_empty());
         debug_assert!(!self.basis_.alien);
         if self.basis_.was_alien {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options_.log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Highs::setBasis Was alien = {:<5}; Id = {:9}; UpdateCount = {:4}; Origin ({})\n",
-                    highs_bool_to_string(self.basis_.was_alien, 2),
-                    self.basis_.debug_id,
-                    self.basis_.debug_update_count,
-                    self.basis_.debug_origin_name
-                ),
+                "Highs::setBasis Was alien = {:<5}; Id = {:9}; UpdateCount = {:4}; Origin ({})\n",
+                highs_bool_to_string(self.basis_.was_alien, 2),
+                self.basis_.debug_id,
+                self.basis_.debug_update_count,
+                self.basis_.debug_origin_name,
             );
         }
         // Follow implications of a new HiGHS basis
@@ -4664,22 +4662,18 @@ impl Highs {
         // available_core_count() is slow: only call it when it is logged
         if self.options_.output_flag && self.options_.log_dev_level != 0 {
             let available_cores = crate::parallel::highs_task_executor::available_core_count() as i32;
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Scheduler initialized: {} threads (physical cores: {})\n",
-                    self.max_threads_, available_cores
-                ),
+                "Scheduler initialized: {} threads (physical cores: {})\n",
+                self.max_threads_, available_cores,
             );
             if self.max_threads_ > available_cores as HighsInt {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "Thread count ({}) exceeds physical cores ({}); consider reducing threads or calling Highs::resetThreadScheduler()\n",
-                        self.max_threads_, available_cores
-                    ),
+                    "Thread count ({}) exceeds physical cores ({}); consider reducing threads or calling Highs::resetThreadScheduler()\n",
+                    self.max_threads_, available_cores,
                 );
             }
         }
@@ -4695,11 +4689,11 @@ impl Highs {
             return HighsStatus::kError;
         }
         if self.max_threads_ <= 0 {
-            highs_log_dev(log_options, HighsLogType::kError, &format!("max_threads() returns {}\n", self.max_threads_));
+            crate::highs_log_dev!(log_options, HighsLogType::kError, "max_threads() returns {}\n", self.max_threads_);
             debug_assert!(self.max_threads_ > 0);
             return HighsStatus::kError;
         }
-        highs_log_dev(log_options, HighsLogType::kDetailed, &format!("Running with {} thread(s)\n", self.max_threads_));
+        crate::highs_log_dev!(log_options, HighsLogType::kDetailed, "Running with {} thread(s)\n", self.max_threads_);
         HighsStatus::kOk
     }
 
@@ -5575,10 +5569,10 @@ impl Highs {
             }
         }
         if !self.model_.lp_.model_name_.is_empty() {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options_.log_options,
                 HighsLogType::kVerbose,
-                &format!("Solving model: {}\n", self.model_.lp_.model_name_),
+                "Solving model: {}\n", self.model_.lp_.model_name_,
             );
         }
         context.status = HighsStatus::kOk;
@@ -5875,10 +5869,10 @@ impl Highs {
             _ => {
                 debug_assert!(presolve_status == HighsPresolveStatus::kNullError);
                 self.set_highs_model_status_and_clear_solution_and_basis(HighsModelStatus::kPresolveError);
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &self.options_.log_options,
                     HighsLogType::kError,
-                    &format!("Presolve returned status {}\n", self.presolve_status_to_string(presolve_status)),
+                    "Presolve returned status {}\n", self.presolve_status_to_string(presolve_status),
                 );
                 context.status = HighsStatus::kError;
                 true
@@ -6212,6 +6206,9 @@ impl Highs {
         use crate::lp_data::highs_solution::fg;
         let solve_time = self.timer_.read(0) - lp_state.initial_time;
         let log_options = &self.options_.log_options;
+        if !crate::io::highs_io::highs_log_dev_enabled(log_options, HighsLogType::kInfo) {
+            return;
+        }
         let dev = |s: String| highs_log_dev(log_options, HighsLogType::kInfo, &s);
         let f82 = |v: f64| format!("{:8.2}", v);
         if lp_state.postsolve_iteration_count < 0 {
@@ -6288,14 +6285,12 @@ impl Highs {
                 );
                 return HighsPresolveStatus::kTimeout;
             }
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options_.log_options,
                 HighsLogType::kVerbose,
-                &format!(
-                    "Time limit set: reading matrix took {}, presolve time left: {}\n",
-                    c_format_g(start_presolve, 2),
-                    c_format_g(left, 2)
-                ),
+                "Time limit set: reading matrix took {}, presolve time left: {}\n",
+                c_format_g(start_presolve, 2),
+                c_format_g(left, 2),
             );
         }
         let presolve_return_status;
@@ -6339,14 +6334,12 @@ impl Highs {
                     );
                     return HighsPresolveStatus::kTimeout;
                 }
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &self.options_.log_options,
                     HighsLogType::kVerbose,
-                    &format!(
-                        "Time limit set: copying matrix took {}, presolve time left: {}\n",
-                        c_format_g(time_init, 2),
-                        c_format_g(left, 2)
-                    ),
+                    "Time limit set: copying matrix took {}, presolve time left: {}\n",
+                    c_format_g(time_init, 2),
+                    c_format_g(left, 2),
                 );
             }
             presolve_return_status = self.presolve_.run(&self.options_, &self.timer_);
@@ -6357,10 +6350,10 @@ impl Highs {
                 &self.presolve_.data_.reduced_lp_,
             );
         }
-        highs_log_dev(
+        crate::highs_log_dev!(
             &self.options_.log_options,
             HighsLogType::kVerbose,
-            &format!("presolve_.run() returns status: {}\n", self.presolve_status_to_string(presolve_return_status)),
+            "presolve_.run() returns status: {}\n", self.presolve_status_to_string(presolve_return_status),
         );
         let lp = &self.model_.lp_;
         debug_assert!(presolve_return_status == self.presolve_.presolve_status_);
@@ -6718,15 +6711,13 @@ impl Highs {
         let mut return_status =
             crate::lp_data::highs_model_utils::highs_status_from_highs_model_status(self.model_status_);
         if return_status != run_return_status {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options_.log_options,
                 HighsLogType::kError,
-                &format!(
-                    "Highs::returnFromOptimizeModel: run_return_status = {} != {} = return_status = highsStatusFromHighsModelStatus(model_status_ = {})\n",
-                    run_return_status as i32,
-                    return_status as i32,
-                    self.model_status_to_string(self.model_status_)
-                ),
+                "Highs::returnFromOptimizeModel: run_return_status = {} != {} = return_status = highsStatusFromHighsModelStatus(model_status_ = {})\n",
+                run_return_status as i32,
+                return_status as i32,
+                self.model_status_to_string(self.model_status_),
             );
         }
         debug_assert!(return_status == run_return_status);

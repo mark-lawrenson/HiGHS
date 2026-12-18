@@ -76,8 +76,8 @@ impl HEkk {
                     free += 1;
                 }
                 if cols + rows < 25 {
-                    highs_log_dev(log, HighsLogType::kInfo, &format!("{label} {i:3} [{:>11}, {:>11}, {:>11}] {lower:3} {upper:3} {fixed:3} {free:3}\n",
-                        c_format_g(info.workLower_[v], 4), c_format_g(info.workValue_[v], 4), c_format_g(info.workUpper_[v], 4)));
+                    crate::highs_log_dev!(log, HighsLogType::kInfo, "{label} {i:3} [{:>11}, {:>11}, {:>11}] {lower:3} {upper:3} {fixed:3} {free:3}\n",
+                        c_format_g(info.workLower_[v], 4), c_format_g(info.workValue_[v], 4), c_format_g(info.workUpper_[v], 4));
                 }
             }
             [lower + upper + fixed + free, lower, upper, fixed, free, basic]
@@ -88,7 +88,7 @@ impl HEkk {
         debug_assert_eq!(total[5], self.lp_.num_row_);
         debug_assert_eq!(total[0], self.lp_.num_col_);
         let line = |[n, l, u, x, f, b]: [HighsInt; 6]| format!("{n:7} |{l:7}{u:7}{x:7}{f:7} |  {b:7}\n");
-        highs_log_dev(log, HighsLogType::kInfo, &format!("For {cols} columns and {rows} rows\n   NonBasic |  Lower  Upper  Fixed   Free |    Basic\nCol {}Row {}----------------------------------------------------\n    {}", line(col), line(row), line(total)));
+        crate::highs_log_dev!(log, HighsLogType::kInfo, "For {cols} columns and {rows} rows\n   NonBasic |  Lower  Upper  Fixed   Free |    Basic\nCol {}Row {}----------------------------------------------------\n    {}", line(col), line(row), line(total));
     }
 
     pub fn debug_reporting(&mut self, save_mod_recover: HighsInt, log_dev_level: HighsInt) {
@@ -232,28 +232,26 @@ impl HEkk {
             "clearly satisfies"
         };
         let g = |v: f64| format!("{:>11}", c_format_g(v, 4));
-        highs_log_dev(
+        crate::highs_log_dev!(
             &options.log_options,
             HighsLogType::kWarning,
-            &format!(
-                "{} ({}) [Iter {}; Update {}] Col: {}; Row: {}; Diff = {}: Measure {} {} {}\n",
-                method_name,
-                self.lp_.model_name_,
-                self.iteration_count_,
-                self.info_.update_count,
-                g(abs_alpha_from_col),
-                g(abs_alpha_from_row),
-                g(abs_alpha_diff),
-                g(numerical_trouble_measure),
-                adjective,
-                g(numerical_trouble_tolerance)
-            ),
+            "{} ({}) [Iter {}; Update {}] Col: {}; Row: {}; Diff = {}: Measure {} {} {}\n",
+            method_name,
+            self.lp_.model_name_,
+            self.iteration_count_,
+            self.info_.update_count,
+            g(abs_alpha_from_col),
+            g(abs_alpha_from_row),
+            g(abs_alpha_diff),
+            g(numerical_trouble_measure),
+            adjective,
+            g(numerical_trouble_tolerance),
         );
         if wrong_sign {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &options.log_options,
                 HighsLogType::kWarning,
-                &format!("   Incompatible signs for Col: {} and Row: {}\n", g(alpha_from_col), g(alpha_from_row)),
+                "   Incompatible signs for Col: {} and Row: {}\n", g(alpha_from_col), g(alpha_from_row),
             );
         }
         if (numerical_trouble || wrong_sign) && !reinvert {
@@ -409,13 +407,11 @@ impl HEkk {
         }
         let num_errors = n_free + n_lower + n_upper + n_boxed + n_fixed;
         if num_errors != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &options.log_options,
                 HighsLogType::kError,
-                &format!(
-                    "There are {} nonbasicMove errors: {} free; {} lower; {} upper; {} boxed; {} fixed\n",
-                    num_errors, n_free, n_lower, n_upper, n_boxed, n_fixed
-                ),
+                "There are {} nonbasicMove errors: {} free; {} lower; {} upper; {} boxed; {} fixed\n",
+                num_errors, n_free, n_lower, n_upper, n_boxed, n_fixed,
             );
             debug_assert!(num_errors == 0);
             return_status = HighsDebugStatus::kLogicalError;
@@ -653,14 +649,12 @@ mod primal_facing {
                 return_status = debug_worse_status(HighsDebugStatus::kOk, return_status);
             }
             if max_basic_dual > 2.0 * MAX_MAX_BASIC_DUAL.with(|c| c.get()) {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     lo,
                     report_level,
-                    &format!(
-                        "HEkk::debugSimplex - {message}: Iteration {iteration_count} {:<9} max   basic dual = {}\n",
-                        value_adjective,
-                        gw(max_basic_dual, 9)
-                    ),
+                    "HEkk::debugSimplex - {message}: Iteration {iteration_count} {:<9} max   basic dual = {}\n",
+                    value_adjective,
+                    gw(max_basic_dual, 9),
                 );
                 MAX_MAX_BASIC_DUAL.with(|c| c.set(max_basic_dual));
             }
@@ -784,14 +778,12 @@ mod primal_facing {
                     return_status = debug_worse_status(HighsDebugStatus::kOk, return_status);
                 }
                 if residual > 2.0 * max_max.with(|c| c.get()) {
-                    highs_log_dev(
+                    crate::highs_log_dev!(
                         lo,
                         report_level,
-                        &format!(
-                            "HEkk::debugSimplex - {message}: Iteration {iteration_count} {:<9} {what} = {}\n",
-                            value_adjective,
-                            gw(residual, 9)
-                        ),
+                        "HEkk::debugSimplex - {message}: Iteration {iteration_count} {:<9} {what} = {}\n",
+                        value_adjective,
+                        gw(residual, 9),
                     );
                     max_max.with(|c| c.set(residual));
                 }
@@ -837,21 +829,19 @@ mod primal_facing {
                 report_level = HighsLogType::kInfo;
                 return_status = HighsDebugStatus::kLargeError;
             }
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &options.log_options,
                 report_level,
-                &format!(
-                    "UpdatedDual:  {:<9} absolute ({}) or relative ({}) error in updated dual value",
-                    error_adjective,
-                    gw(updated_dual_absolute_error, 9),
-                    gw(updated_dual_relative_error, 9)
-                ),
+                "UpdatedDual:  {:<9} absolute ({}) or relative ({}) error in updated dual value",
+                error_adjective,
+                gw(updated_dual_absolute_error, 9),
+                gw(updated_dual_relative_error, 9),
             );
             if sign_error {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &options.log_options,
                     report_level,
-                    &format!(": Also sign error with ({}, {})\n", gw(updated_dual, 9), gw(computed_dual, 9)),
+                    ": Also sign error with ({}, {})\n", gw(updated_dual, 9), gw(computed_dual, 9),
                 );
             } else {
                 highs_log_dev(&options.log_options, report_level, "\n");
@@ -885,16 +875,16 @@ mod primal_facing {
                 local_nonbasic_flag[i_col as usize] = -1;
                 if flag != 0 {
                     if flag == kNonbasicFlagTrue {
-                        highs_log_dev(
+                        crate::highs_log_dev!(
                             lo,
                             HighsLogType::kError,
-                            &format!("Entry basicIndex_[{i_row}] = {i_col} is not basic\n"),
+                            "Entry basicIndex_[{i_row}] = {i_col} is not basic\n",
                         );
                     } else {
-                        highs_log_dev(
+                        crate::highs_log_dev!(
                             lo,
                             HighsLogType::kError,
-                            &format!("Entry basicIndex_[{i_row}] = {i_col} is already basic\n"),
+                            "Entry basicIndex_[{i_row}] = {i_col} is already basic\n",
                         );
                         debug_assert!(flag == -1);
                     }
@@ -930,10 +920,10 @@ mod primal_facing {
                 }
             }
             if num_basic_variables != lp.num_row_ {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     lo,
                     HighsLogType::kError,
-                    &format!("nonbasicFlag has {}, not {} basic variables\n", num_basic_variables, lp.num_row_),
+                    "nonbasicFlag has {}, not {} basic variables\n", num_basic_variables, lp.num_row_,
                 );
                 debug_assert!(false);
                 return_status = HighsDebugStatus::kLogicalError;
@@ -954,10 +944,10 @@ mod primal_facing {
             if !ok {
                 let report = |flag: bool, name: &str| {
                     if !flag {
-                        highs_log_dev(
+                        crate::highs_log_dev!(
                             lo,
                             HighsLogType::kError,
-                            &format!("Not OK to solve since {name} = {}\n", flag as HighsInt),
+                            "Not OK to solve since {name} = {}\n", flag as HighsInt,
                         );
                     }
                 };
@@ -1321,25 +1311,21 @@ mod primal_facing {
             let large_relative_dual_steepest_edge_weight_error = 1e-3;
             if relative_error > 10.0 * self.debug_max_relative_dual_steepest_edge_weight_error {
                 let lo = &self.options().log_options;
-                highs_log_dev(
+                crate::highs_log_dev!(
                     lo,
                     HighsLogType::kInfo,
-                    &format!(
-                        "Call {:2}; Tick {:8}: ",
-                        self.debug_solve_call_num_, self.debug_initial_build_synthetic_tick_
-                    ),
+                    "Call {:2}; Tick {:8}: ",
+                    self.debug_solve_call_num_, self.debug_initial_build_synthetic_tick_,
                 );
-                highs_log_dev(
+                crate::highs_log_dev!(
                     lo,
                     HighsLogType::kInfo,
-                    &format!(
-                        "HEkk::debugDualSteepestEdgeWeights   Iteration {:5}: Checked {:2} weights: error = {}; norm = {}; relative error = {}\n",
-                        self.iteration_count_,
-                        num_check_weight,
-                        gw(dual_steepest_edge_weight_error, 10),
-                        gw(dual_steepest_edge_weight_norm, 10),
-                        gw(relative_error, 10)
-                    ),
+                    "HEkk::debugDualSteepestEdgeWeights   Iteration {:5}: Checked {:2} weights: error = {}; norm = {}; relative error = {}\n",
+                    self.iteration_count_,
+                    num_check_weight,
+                    gw(dual_steepest_edge_weight_error, 10),
+                    gw(dual_steepest_edge_weight_norm, 10),
+                    gw(relative_error, 10),
                 );
                 self.debug_max_relative_dual_steepest_edge_weight_error = relative_error;
                 if relative_error > large_relative_dual_steepest_edge_weight_error {

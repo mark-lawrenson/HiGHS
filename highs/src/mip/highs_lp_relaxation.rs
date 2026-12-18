@@ -1926,14 +1926,12 @@ impl HighsLpRelaxation {
                 self.lpsolver.set_option_value("output_flag", false);
             }
             if callstatus == HighsStatus::kError {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &options.log_options,
                     HighsLogType::kInfo,
-                    &format!(
-                        "HighsLpRelaxation::run Solver \"{}\" has failed: status = {}, so use simplex\n",
-                        use_solver,
-                        self.lpsolver.model_status_to_string(*self.lpsolver.get_model_status())
-                    ),
+                    "HighsLpRelaxation::run Solver \"{}\" has failed: status = {}, so use simplex\n",
+                    use_solver,
+                    self.lpsolver.model_status_to_string(*self.lpsolver.get_model_status()),
                 );
                 self.lpsolver.set_option_value("solver", kSimplexString);
                 use_simplex = true;
@@ -1956,13 +1954,11 @@ impl HighsLpRelaxation {
         }
         if use_choose {
             let info = self.lpsolver.get_info();
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &options.log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "HighsLpRelaxation::run Solver selection: {} IPM and {} simplex iterations\n",
-                    info.ipm_iteration_count as i32, info.simplex_iteration_count as i32
-                ),
+                "HighsLpRelaxation::run Solver selection: {} IPM and {} simplex iterations\n",
+                info.ipm_iteration_count as i32, info.simplex_iteration_count as i32,
             );
         }
         // Revert the value of lpsolver.options_.solver
@@ -2131,13 +2127,11 @@ impl HighsLpRelaxation {
                     }
                     if use_hipo && !ipm.get_basis().valid {
                         // HiPO has failed to get a solution, so try IPX
-                        highs_log_dev(
+                        crate::highs_log_dev!(
                             &options.log_options,
                             HighsLogType::kInfo,
-                            &format!(
-                                "HighsLpRelaxation::run HiPO has failed to get a valid basis: status = {} Try IPX\n",
-                                ipm.model_status_to_string(*ipm.get_model_status())
-                            ),
+                            "HighsLpRelaxation::run HiPO has failed to get a valid basis: status = {} Try IPX\n",
+                            ipm.model_status_to_string(*ipm.get_model_status()),
                         );
                         ipm.set_option_value("solver", kIpxString);
                         profiling.solve_call("LP4", ms.submip());

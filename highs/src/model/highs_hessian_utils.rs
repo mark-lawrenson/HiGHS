@@ -126,10 +126,10 @@ pub fn assess_hessian(hessian: &mut HighsHessian, options: &HighsOptions, col_na
         hessian.value_.truncate(hessian_num_nz as usize);
     }
     if return_status != HighsStatus::kOk {
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!("assessHessian returns HighsStatus = {}\n", highs_status_to_string(return_status)),
+            "assessHessian returns HighsStatus = {}\n", highs_status_to_string(return_status),
         );
     }
     return_status
@@ -152,13 +152,11 @@ pub fn complete_hessian_diagonal(options: &HighsOptions, hessian: &mut HighsHess
         }
     }
     if num_missing_diagonal_entries > 0 {
-        highs_log_dev(
+        crate::highs_log_dev!(
             &options.log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Hessian has dimension {} and {} nonzeros: inserting {} zeros onto the diagonal\n",
-                dim, num_nz, num_missing_diagonal_entries
-            ),
+            "Hessian has dimension {} and {} nonzeros: inserting {} zeros onto the diagonal\n",
+            dim, num_nz, num_missing_diagonal_entries,
         );
     }
     debug_assert!(num_missing_diagonal_entries >= dim - num_nz);

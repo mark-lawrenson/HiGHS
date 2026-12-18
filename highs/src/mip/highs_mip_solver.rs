@@ -120,49 +120,41 @@ impl MipViolation {
     }
     pub fn log(&self, log_options: &HighsLogOptions, objective_value: f64, source: &str) {
         if log_options.log_dev_level > 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "{} with objective {} has untransformed violations:\n",
-                    source,
-                    c_format_g(objective_value, 6)
-                ),
+                "{} with objective {} has untransformed violations:\n",
+                source,
+                c_format_g(objective_value, 6),
             );
             if self.num_bound_violations != 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "   variable bound   ({}) with max of {} in column {}\n",
-                        self.num_bound_violations as i32,
-                        c_format_g(self.bound_violation, 4),
-                        self.col_of_max_bound_violation as i32
-                    ),
+                    "   variable bound   ({}) with max of {} in column {}\n",
+                    self.num_bound_violations as i32,
+                    c_format_g(self.bound_violation, 4),
+                    self.col_of_max_bound_violation as i32,
                 );
             }
             if self.num_row_violations != 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "   constraint bound ({}) with max of {} in row {}\n",
-                        self.num_row_violations as i32,
-                        c_format_g(self.row_violation, 4),
-                        self.row_of_max_row_violation as i32
-                    ),
+                    "   constraint bound ({}) with max of {} in row {}\n",
+                    self.num_row_violations as i32,
+                    c_format_g(self.row_violation, 4),
+                    self.row_of_max_row_violation as i32,
                 );
             }
             if self.num_integrality_violations != 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "   integrality      ({}) with max of {} in column {}\n",
-                        self.num_integrality_violations as i32,
-                        c_format_g(self.integrality_violation, 4),
-                        self.col_of_max_integrality_violation as i32
-                    ),
+                    "   integrality      ({}) with max of {} in column {}\n",
+                    self.num_integrality_violations as i32,
+                    c_format_g(self.integrality_violation, 4),
+                    self.col_of_max_integrality_violation as i32,
                 );
             }
         } else {
@@ -1776,10 +1768,10 @@ impl RunState {
         // if global propagation found bound changes, we update the domain
         if !md.get_domain().get_changed_cols().is_empty() || force {
             ms.profiling().expect("serial MIP profile").start(kMipClockUpdateLocalDomain as HighsInt, false);
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ms.options().log_options,
                 HighsLogType::kInfo,
-                &format!("added {} global bound changes\n", md.get_domain().get_changed_cols().len() as HighsInt),
+                "added {} global bound changes\n", md.get_domain().get_changed_cols().len() as HighsInt,
             );
             let state = md.implications.state(md.progress.upper_limit, md.parallel_lock_active());
             md.cliquetable.cleanup_fixed(state, &mut md.domains[0]);

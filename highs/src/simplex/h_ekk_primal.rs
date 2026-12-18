@@ -191,15 +191,13 @@ impl HEkkPrimal {
         let unperturbed_max_infeasibility = ekk.info_.max_primal_infeasibility;
         let unperturbed_sum_infeasibilities = ekk.info_.sum_primal_infeasibilities;
         if near_optimal {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kDetailed,
-                &format!(
-                    "Primal feasible and num / max / sum dual infeasibilities of {} / {} / {}, so near-optimal\n",
-                    ekk.info_.num_dual_infeasibilities,
-                    g(ekk.info_.max_dual_infeasibility),
-                    g(ekk.info_.sum_dual_infeasibilities)
-                ),
+                "Primal feasible and num / max / sum dual infeasibilities of {} / {} / {}, so near-optimal\n",
+                ekk.info_.num_dual_infeasibilities,
+                g(ekk.info_.max_dual_infeasibility),
+                g(ekk.info_.sum_dual_infeasibilities),
             );
         }
 
@@ -380,15 +378,13 @@ impl HEkkPrimal {
         }
 
         if self.solve_phase == kSolvePhaseOptimalCleanup {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "HEkkPrimal:: Using dual simplex to try to clean up num / max / sum = {} / {} / {} primal infeasibilities\n",
-                    ekk.info_.num_primal_infeasibilities,
-                    g(ekk.info_.max_primal_infeasibility),
-                    g(ekk.info_.sum_primal_infeasibilities)
-                ),
+                "HEkkPrimal:: Using dual simplex to try to clean up num / max / sum = {} / {} / {} primal infeasibilities\n",
+                ekk.info_.num_primal_infeasibilities,
+                g(ekk.info_.max_primal_infeasibility),
+                g(ekk.info_.sum_primal_infeasibilities),
             );
             ekk.compute_primal_objective_value();
             // Use dual to clean up. This almost always yields optimality,
@@ -421,16 +417,14 @@ impl HEkkPrimal {
             if ekk.model_status_ == HighsModelStatus::kOptimal
                 && ekk.info_.num_primal_infeasibilities + ekk.info_.num_dual_infeasibilities != 0
             {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "HEkkPrimal:: Dual simplex clean up yields  optimality, but with {} (max {}) primal infeasibilities and {} (max {}) dual infeasibilities\n",
-                        ekk.info_.num_primal_infeasibilities,
-                        g(ekk.info_.max_primal_infeasibility),
-                        ekk.info_.num_dual_infeasibilities,
-                        g(ekk.info_.max_dual_infeasibility)
-                    ),
+                    "HEkkPrimal:: Dual simplex clean up yields  optimality, but with {} (max {}) primal infeasibilities and {} (max {}) dual infeasibilities\n",
+                    ekk.info_.num_primal_infeasibilities,
+                    g(ekk.info_.max_primal_infeasibility),
+                    ekk.info_.num_dual_infeasibilities,
+                    g(ekk.info_.max_dual_infeasibility),
                 );
             }
         }
@@ -468,10 +462,10 @@ impl HEkkPrimal {
         // reporting and debug option
         let debug = ekk.options().highs_debug_level > kHighsDebugLevelCheap;
         if self.num_free_col != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!("HEkkPrimal:: LP has {} free columns\n", self.num_free_col),
+                "HEkkPrimal:: LP has {} free columns\n", self.num_free_col,
             );
             self.nonbasic_free_col_set.setup(self.num_free_col, self.num_tot, ekk.options().output_flag, debug, true);
         }
@@ -1166,19 +1160,17 @@ impl HEkkPrimal {
             // The computed dual is small or has a sign error, so don't use it
             let theta_dual_size = if theta_dual_small { "; too small" } else { "" };
             let theta_dual_sign = if theta_dual_sign_error { "; sign error" } else { "" };
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Chosen entering variable {} (Iter = {}; Update = {}) has computed (updated) dual of {} ({}) so don't use it{}{}\n",
-                    self.variable_in,
-                    ekk.iteration_count_,
-                    ekk.info_.update_count,
-                    gw(computed_theta_dual, 10),
-                    gw(updated_theta_dual, 10),
-                    theta_dual_size,
-                    theta_dual_sign
-                ),
+                "Chosen entering variable {} (Iter = {}; Update = {}) has computed (updated) dual of {} ({}) so don't use it{}{}\n",
+                self.variable_in,
+                ekk.iteration_count_,
+                ekk.info_.update_count,
+                gw(computed_theta_dual, 10),
+                gw(updated_theta_dual, 10),
+                theta_dual_size,
+                theta_dual_sign,
             );
             // If a significant computed dual has sign error, consider
             // reinverting
@@ -1962,16 +1954,14 @@ impl HEkkPrimal {
         } else if primal_correction_strategy == kSimplexPrimalCorrectionStrategyNone {
             let primal_infeasibility = if bound_violated < 0 { lower - self.value_in } else { self.value_in - upper };
             info.num_primal_infeasibilities += 1;
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "Entering variable has primal infeasibility of {} for [{}, {}, {}]\n",
-                    g(primal_infeasibility),
-                    g(lower),
-                    g(self.value_in),
-                    g(upper)
-                ),
+                "Entering variable has primal infeasibility of {} for [{}, {}, {}]\n",
+                g(primal_infeasibility),
+                g(lower),
+                g(self.value_in),
+                g(upper),
             );
             self.rebuild_reason = kRebuildReasonPrimalInfeasibleInPrimalSimplex;
         } else {
@@ -2149,10 +2139,10 @@ impl HEkkPrimal {
             }
         }
         if num_primal_correction_skipped != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kError,
-                &format!("correctPrimal: Missed {} bound shifts\n", num_primal_correction_skipped),
+                "correctPrimal: Missed {} bound shifts\n", num_primal_correction_skipped,
             );
             if kAllowDeveloperAssert {
                 debug_assert!(num_primal_correction_skipped == 0);
@@ -2160,15 +2150,13 @@ impl HEkkPrimal {
             return false;
         }
         if max_primal_correction > 2.0 * self.max_max_primal_correction_ {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "phase2CorrectPrimal: num / max / sum primal corrections = {} / {} / {}\n",
-                    num_primal_correction,
-                    g(max_primal_correction),
-                    g(sum_primal_correction)
-                ),
+                "phase2CorrectPrimal: num / max / sum primal corrections = {} / {} / {}\n",
+                num_primal_correction,
+                g(max_primal_correction),
+                g(sum_primal_correction),
             );
             self.max_max_primal_correction_ = max_primal_correction;
         }
@@ -2588,18 +2576,16 @@ impl HEkkPrimal {
         let min_abs_alpha = f64_min(abs_alpha_from_col, abs_alpha_from_row);
         self.numerical_trouble = abs_alpha_diff / min_abs_alpha;
         if self.numerical_trouble > numerical_trouble_tolerance {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Numerical check: Iter {:4}: alpha_col = {:>12}, (From {:>3} alpha_row = {:>12}), aDiff = {:>12}: measure = {:>12}\n",
-                    ekk.iteration_count_,
-                    g(self.alpha_col),
-                    alpha_row_source,
-                    g(self.alpha_row),
-                    g(abs_alpha_diff),
-                    g(self.numerical_trouble)
-                ),
+                "Numerical check: Iter {:4}: alpha_col = {:>12}, (From {:>3} alpha_row = {:>12}), aDiff = {:>12}: measure = {:>12}\n",
+                ekk.iteration_count_,
+                g(self.alpha_col),
+                alpha_row_source,
+                g(self.alpha_row),
+                g(abs_alpha_diff),
+                g(self.numerical_trouble),
             );
         }
         if kAllowDeveloperAssert {
@@ -2772,13 +2758,11 @@ impl HEkkPrimal {
         if remove_nonbasic_free_column {
             let removed_nonbasic_free_column = self.nonbasic_free_col_set.remove(self.variable_in);
             if !removed_nonbasic_free_column {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kError,
-                    &format!(
-                        "HEkkPrimal::phase1update failed to remove nonbasic free column {}\n",
-                        self.variable_in
-                    ),
+                    "HEkkPrimal::phase1update failed to remove nonbasic free column {}\n",
+                    self.variable_in,
                 );
                 debug_assert!(removed_nonbasic_free_column);
             }
@@ -2886,24 +2870,22 @@ impl HEkkPrimal {
             // new_infeasibility should be non-positive, and negative unless
             // bound is excessively large, whereas feasibility is positive
             let error = (new_infeasibility + feasibility).abs();
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log,
                 HighsLogType::kInfo,
-                &format!(
-                    "HEkkPrimal::shiftBound Value({:4}) = {} exceeds {}: old_bound = {}; random_value = {}; value = {}; feasibility = {}; infeasibility = {}; shift = {}; bound = {}; new_infeasibility = {} with error {}\n",
-                    i_var,
-                    gw(value, 10),
-                    type_,
-                    g(old_bound),
-                    g(random_value),
-                    g(value),
-                    g(feasibility),
-                    g(infeasibility),
-                    g(*shift),
-                    g(*bound),
-                    g(new_infeasibility),
-                    g(error)
-                ),
+                "HEkkPrimal::shiftBound Value({:4}) = {} exceeds {}: old_bound = {}; random_value = {}; value = {}; feasibility = {}; infeasibility = {}; shift = {}; bound = {}; new_infeasibility = {} with error {}\n",
+                i_var,
+                gw(value, 10),
+                type_,
+                g(old_bound),
+                g(random_value),
+                g(value),
+                g(feasibility),
+                g(infeasibility),
+                g(*shift),
+                g(*bound),
+                g(new_infeasibility),
+                g(error),
             );
         }
         debug_assert!(new_infeasibility <= 0.0);

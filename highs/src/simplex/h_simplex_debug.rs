@@ -34,15 +34,13 @@ fn debug_dual_chuzc_fail_report(
     let lo = &options.log_options;
     highs_log_dev(lo, HighsLogType::kInfo, headline);
     let (work_data_norm, work_dual_norm) = debug_dual_chuzc_fail_norms(work_count, work_data, work_dual, num_var);
-    highs_log_dev(lo, HighsLogType::kInfo, &format!("DualChuzC:     workCount = {}{}\n", work_count, thetas));
-    highs_log_dev(
+    crate::highs_log_dev!(lo, HighsLogType::kInfo, "DualChuzC:     workCount = {}{}\n", work_count, thetas);
+    crate::highs_log_dev!(
         lo,
         HighsLogType::kInfo,
-        &format!(
-            "DualChuzC:     workDataNorm = {}; workDualNorm = {}\n",
-            c_format_g(work_data_norm, 6),
-            c_format_g(work_dual_norm, 6)
-        ),
+        "DualChuzC:     workDataNorm = {}; workDualNorm = {}\n",
+        c_format_g(work_data_norm, 6),
+        c_format_g(work_dual_norm, 6),
     );
     HighsDebugStatus::kOk
 }

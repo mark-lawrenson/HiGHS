@@ -152,10 +152,10 @@ pub fn assess_lp(lp: &mut HighsLp, options: &HighsOptions) -> HighsStatus {
     // Matrix should have been trimmed in lp.a_matrix_.assess
     debug_assert!(lp.a_matrix_.trim_dimensions(log_options) == HighsStatus::kOk);
     if return_status != HighsStatus::kOk {
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!("assessLp returns HighsStatus = {}\n", highs_status_to_string(return_status)),
+            "assessLp returns HighsStatus = {}\n", highs_status_to_string(return_status),
         );
     }
     return_status
@@ -978,16 +978,14 @@ pub fn scale_lp(options: &HighsOptions, lp: &mut HighsLp, force_scaling: bool) {
     if no_scaling {
         // No matrix scaling, but possible cost scaling
         if options.highs_analysis_level != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &options.log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Scaling: Matrix has [min, max] values of [{}, {}] within [{}, {}] so no scaling performed\n",
-                    g(original_matrix_min_value),
-                    g(original_matrix_max_value),
-                    g(no_scaling_original_matrix_min_value),
-                    g(no_scaling_original_matrix_max_value)
-                ),
+                "Scaling: Matrix has [min, max] values of [{}, {}] within [{}, {}] so no scaling performed\n",
+                g(original_matrix_min_value),
+                g(original_matrix_max_value),
+                g(no_scaling_original_matrix_min_value),
+                g(no_scaling_original_matrix_max_value),
             );
         }
     } else {
@@ -1208,31 +1206,27 @@ pub fn equilibration_scale_matrix(options: &HighsOptions, lp: &mut HighsLp, use_
     let geomean_row_equilibration = (sum_log_row_equilibration / num_row as f64).exp();
     let log_options = &options.log_options;
     if options.log_dev_level != 0 {
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Scaling: Original equilibration: min/mean/max {}/{}/{} (cols); min/mean/max {}/{}/{} (rows)\n",
-                g11_4(min_original_col_equilibration),
-                g11_4(geomean_original_col_equilibration),
-                g11_4(max_original_col_equilibration),
-                g11_4(min_original_row_equilibration),
-                g11_4(geomean_original_row_equilibration),
-                g11_4(max_original_row_equilibration)
-            ),
+            "Scaling: Original equilibration: min/mean/max {}/{}/{} (cols); min/mean/max {}/{}/{} (rows)\n",
+            g11_4(min_original_col_equilibration),
+            g11_4(geomean_original_col_equilibration),
+            g11_4(max_original_col_equilibration),
+            g11_4(min_original_row_equilibration),
+            g11_4(geomean_original_row_equilibration),
+            g11_4(max_original_row_equilibration),
         );
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Scaling: Final    equilibration: min/mean/max {}/{}/{} (cols); min/mean/max {}/{}/{} (rows)\n",
-                g11_4(min_col_equilibration),
-                g11_4(geomean_col_equilibration),
-                g11_4(max_col_equilibration),
-                g11_4(min_row_equilibration),
-                g11_4(geomean_row_equilibration),
-                g11_4(max_row_equilibration)
-            ),
+            "Scaling: Final    equilibration: min/mean/max {}/{}/{} (cols); min/mean/max {}/{}/{} (rows)\n",
+            g11_4(min_col_equilibration),
+            g11_4(geomean_col_equilibration),
+            g11_4(max_col_equilibration),
+            g11_4(min_row_equilibration),
+            g11_4(geomean_row_equilibration),
+            g11_4(max_row_equilibration),
         );
     }
 
@@ -1254,62 +1248,56 @@ pub fn equilibration_scale_matrix(options: &HighsOptions, lp: &mut HighsLp, use_
     let original_matrix_value_ratio = original_matrix_max_value / original_matrix_min_value;
     let matrix_value_ratio_improvement = original_matrix_value_ratio / matrix_value_ratio;
     if options.log_dev_level != 0 {
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Scaling: Extreme equilibration improvement =      ( {} + {}) / ( {} + {})  =      {} / {}  = {}\n",
-                g11_4(original_col_ratio),
-                g11_4(original_row_ratio),
-                g11_4(col_ratio),
-                g11_4(row_ratio),
-                g11_4(original_col_ratio + original_row_ratio),
-                g11_4(col_ratio + row_ratio),
-                g11_4(extreme_equilibration_improvement)
-            ),
+            "Scaling: Extreme equilibration improvement =      ( {} + {}) / ( {} + {})  =      {} / {}  = {}\n",
+            g11_4(original_col_ratio),
+            g11_4(original_row_ratio),
+            g11_4(col_ratio),
+            g11_4(row_ratio),
+            g11_4(original_col_ratio + original_row_ratio),
+            g11_4(col_ratio + row_ratio),
+            g11_4(extreme_equilibration_improvement),
         );
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Scaling: Mean    equilibration improvement = sqrt(( {} * {}) / ( {} * {})) = sqrt({} / {}) = {}\n",
-                g11_4(geomean_original_col),
-                g11_4(geomean_original_row),
-                g11_4(geomean_col),
-                g11_4(geomean_row),
-                g11_4(geomean_original_col * geomean_original_row),
-                g11_4(geomean_col * geomean_row),
-                g11_4(mean_equilibration_improvement)
-            ),
+            "Scaling: Mean    equilibration improvement = sqrt(( {} * {}) / ( {} * {})) = sqrt({} / {}) = {}\n",
+            g11_4(geomean_original_col),
+            g11_4(geomean_original_row),
+            g11_4(geomean_col),
+            g11_4(geomean_row),
+            g11_4(geomean_original_col * geomean_original_row),
+            g11_4(geomean_col * geomean_row),
+            g11_4(mean_equilibration_improvement),
         );
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Scaling: Yields [min, max, ratio] matrix values of [{}, {}, {}]; Originally [{}, {}, {}]: Improvement of {}\n",
-                g4(matrix_min_value),
-                g4(matrix_max_value),
-                g4(matrix_value_ratio),
-                g4(original_matrix_min_value),
-                g4(original_matrix_max_value),
-                g4(original_matrix_value_ratio),
-                g4(matrix_value_ratio_improvement)
-            ),
+            "Scaling: Yields [min, max, ratio] matrix values of [{}, {}, {}]; Originally [{}, {}, {}]: Improvement of {}\n",
+            g4(matrix_min_value),
+            g4(matrix_max_value),
+            g4(matrix_value_ratio),
+            g4(original_matrix_min_value),
+            g4(original_matrix_max_value),
+            g4(original_matrix_value_ratio),
+            g4(matrix_value_ratio_improvement),
         );
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!("Scaling: Improves    mean equilibration by a factor {}\n", g4(mean_equilibration_improvement)),
+            "Scaling: Improves    mean equilibration by a factor {}\n", g4(mean_equilibration_improvement),
         );
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!("Scaling: Improves extreme equilibration by a factor {}\n", g4(extreme_equilibration_improvement)),
+            "Scaling: Improves extreme equilibration by a factor {}\n", g4(extreme_equilibration_improvement),
         );
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!("Scaling: Improves max/min matrix values by a factor {}\n", g4(matrix_value_ratio_improvement)),
+            "Scaling: Improves max/min matrix values by a factor {}\n", g4(matrix_value_ratio_improvement),
         );
     }
     let possibly_abandon_scaling = simplex_scale_strategy != kSimplexScaleStrategyForcedEquilibration;
@@ -1329,74 +1317,62 @@ pub fn equilibration_scale_matrix(options: &HighsOptions, lp: &mut HighsLp, use_
             }
         }
         if options.log_dev_level != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Scaling: Improvement factor {} < {} required, so no scaling applied\n",
-                    g4(improvement_factor),
-                    g4(improvement_factor_required)
-                ),
+                "Scaling: Improvement factor {} < {} required, so no scaling applied\n",
+                g4(improvement_factor),
+                g4(improvement_factor_required),
             );
         }
         return false;
     } else if options.log_dev_level != 0 {
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Scaling: Factors are in [{}, {}] for columns and in [{}, {}] for rows\n",
-                g4(min_col_scale),
-                g4(max_col_scale),
-                g4(min_row_scale),
-                g4(max_row_scale)
-            ),
+            "Scaling: Factors are in [{}, {}] for columns and in [{}, {}] for rows\n",
+            g4(min_col_scale),
+            g4(max_col_scale),
+            g4(min_row_scale),
+            g4(max_row_scale),
         );
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Scaling: Improvement factor is {} >= {} so scale LP\n",
-                g4(improvement_factor),
-                g4(improvement_factor_required)
-            ),
+            "Scaling: Improvement factor is {} >= {} so scale LP\n",
+            g4(improvement_factor),
+            g4(improvement_factor_required),
         );
         if extreme_equilibration_improvement < 1.0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "Scaling: Applying scaling with extreme improvement of {}\n",
-                    g4(extreme_equilibration_improvement)
-                ),
+                "Scaling: Applying scaling with extreme improvement of {}\n",
+                g4(extreme_equilibration_improvement),
             );
         }
         if mean_equilibration_improvement < 1.0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kWarning,
-                &format!("Scaling: Applying scaling with mean improvement of {}\n", g4(mean_equilibration_improvement)),
+                "Scaling: Applying scaling with mean improvement of {}\n", g4(mean_equilibration_improvement),
             );
         }
         if matrix_value_ratio_improvement < 1.0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "Scaling: Applying scaling with matrix value ratio improvement of {}\n",
-                    g4(matrix_value_ratio_improvement)
-                ),
+                "Scaling: Applying scaling with matrix value ratio improvement of {}\n",
+                g4(matrix_value_ratio_improvement),
             );
         }
         if improvement_factor < 10.0 * improvement_factor_required {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "Scaling: Applying scaling with improvement factor {} < 10*({}) improvement\n",
-                    g4(improvement_factor),
-                    g4(improvement_factor_required)
-                ),
+                "Scaling: Applying scaling with improvement factor {} < 10*({}) improvement\n",
+                g4(improvement_factor),
+                g4(improvement_factor_required),
             );
         }
     }
@@ -1505,43 +1481,37 @@ pub fn max_value_scale_matrix(options: &HighsOptions, lp: &mut HighsLp, use_scal
             }
         }
         if options.log_dev_level != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Scaling: Improvement factor {} < {} required, so no scaling applied\n",
-                    g4(improvement_factor),
-                    g4(improvement_factor_required)
-                ),
+                "Scaling: Improvement factor {} < {} required, so no scaling applied\n",
+                g4(improvement_factor),
+                g4(improvement_factor_required),
             );
         }
         false
     } else {
         if options.log_dev_level != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Scaling: Factors are in [{}, {}] for columns and in [{}, {}] for rows\n",
-                    g4(min_col_scale),
-                    g4(max_col_scale),
-                    g4(min_row_scale),
-                    g4(max_row_scale)
-                ),
+                "Scaling: Factors are in [{}, {}] for columns and in [{}, {}] for rows\n",
+                g4(min_col_scale),
+                g4(max_col_scale),
+                g4(min_row_scale),
+                g4(max_row_scale),
             );
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Scaling: Yields [min, max, ratio] matrix values of [{}, {}, {}]; Originally [{}, {}, {}]: Improvement of {}\n",
-                    g4(matrix_min_value),
-                    g4(matrix_max_value),
-                    g4(matrix_value_ratio),
-                    g4(original_matrix_min_value),
-                    g4(original_matrix_max_value),
-                    g4(original_matrix_value_ratio),
-                    g4(matrix_value_ratio_improvement)
-                ),
+                "Scaling: Yields [min, max, ratio] matrix values of [{}, {}, {}]; Originally [{}, {}, {}]: Improvement of {}\n",
+                g4(matrix_min_value),
+                g4(matrix_max_value),
+                g4(matrix_value_ratio),
+                g4(original_matrix_min_value),
+                g4(original_matrix_max_value),
+                g4(original_matrix_value_ratio),
+                g4(matrix_value_ratio_improvement),
             );
         }
         true
@@ -2193,7 +2163,7 @@ pub fn report_matrix(
 /// print and are not ported yet; they are left out until they are.
 pub fn analyse_lp(log_options: &HighsLogOptions, lp: &HighsLp) {
     let message = if lp.is_scaled_ { "Scaled" } else { "Unscaled" };
-    highs_log_dev(log_options, HighsLogType::kInfo, &format!("\n{} model data: Analysis\n", message));
+    crate::highs_log_dev!(log_options, HighsLogType::kInfo, "\n{} model data: Analysis\n", message);
     let lo = Some(log_options);
     let name = &lp.model_name_;
     if lp.is_scaled_ {
@@ -3079,18 +3049,16 @@ pub fn is_less_infeasible_dse_candidate(log_options: &HighsLogOptions, lp: &High
     let mut average_col_num_en = start[lp.num_col_ as usize] as f64;
     average_col_num_en = average_col_num_en / lp.num_col_ as f64;
     li_dse_candidate = li_dse_candidate && average_col_num_en <= max_average_col_num_en as f64;
-    highs_log_dev(
+    crate::highs_log_dev!(
         log_options,
         HighsLogType::kInfo,
-        &format!(
-            "LP {} has all |entries|=1; max column count = {} (limit {}); average column count = {} (limit {}): LP {} a candidate for LiDSE\n",
-            lp.model_name_,
-            max_col_num_en,
-            max_allowed_col_num_en,
-            c_format_g(average_col_num_en, 2),
-            max_average_col_num_en,
-            if li_dse_candidate { "is" } else { "is not" }
-        ),
+        "LP {} has all |entries|=1; max column count = {} (limit {}); average column count = {} (limit {}): LP {} a candidate for LiDSE\n",
+        lp.model_name_,
+        max_col_num_en,
+        max_allowed_col_num_en,
+        c_format_g(average_col_num_en, 2),
+        max_average_col_num_en,
+        if li_dse_candidate { "is" } else { "is not" },
     );
     li_dse_candidate
 }

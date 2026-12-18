@@ -210,10 +210,10 @@ pub fn debug_pivot_value_analysis(
     }
     mean_pivot = (mean_pivot / num_row as f64).exp();
     if highs_debug_level > kHighsDebugLevelCheap || min_pivot < 1e-8 {
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kError,
-            &format!("InvertPivotAnalysis: {num_row} pivots: Min {min_pivot}; Mean {mean_pivot}; Max {max_pivot}\n"),
+            "InvertPivotAnalysis: {num_row} pivots: Min {min_pivot}; Mean {mean_pivot}; Max {max_pivot}\n",
         );
     }
 }

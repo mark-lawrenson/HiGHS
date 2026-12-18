@@ -1301,13 +1301,11 @@ impl HEkk {
         if !self.status_.has_invert {
             let rank_deficiency = self.compute_factor();
             if rank_deficiency != 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &self.options().log_options,
                     HighsLogType::kInfo,
-                    &format!(
-                        "HEkk::initialiseSimplexLpBasisAndFactor ({}) Rank_deficiency {}: Id = {}; UpdateCount = {}\n",
-                        self.basis_.debug_origin_name, rank_deficiency, self.basis_.debug_id, self.basis_.debug_update_count
-                    ),
+                    "HEkk::initialiseSimplexLpBasisAndFactor ({}) Rank_deficiency {}: Id = {}; UpdateCount = {}\n",
+                    self.basis_.debug_origin_name, rank_deficiency, self.basis_.debug_id, self.basis_.debug_update_count,
                 );
                 if only_from_known_basis {
                     highs_log_dev(
@@ -1341,19 +1339,17 @@ impl HEkk {
             let row_out = row_in;
             debug_assert!(self.basis_.basicIndex_[row_out as usize] == variable_in);
             let num_col = self.lp_.num_col_;
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "HEkk::handleRankDeficiency: {:4}: Basic row of leaving variable ({:4} is {} {:4}) is {:4}; Entering logical = {:4} is variable {})\n",
-                    k,
-                    variable_out,
-                    if variable_out < num_col { " column" } else { "logical" },
-                    if variable_out < num_col { variable_out } else { variable_out - num_col },
-                    row_out,
-                    row_in,
-                    variable_in
-                ),
+                "HEkk::handleRankDeficiency: {:4}: Basic row of leaving variable ({:4} is {} {:4}) is {:4}; Entering logical = {:4} is variable {})\n",
+                k,
+                variable_out,
+                if variable_out < num_col { " column" } else { "logical" },
+                if variable_out < num_col { variable_out } else { variable_out - num_col },
+                row_out,
+                row_in,
+                variable_in,
             );
             self.add_bad_basis_change(row_out, variable_in, variable_out, BadBasisChangeReason::kSingular, true);
         }
@@ -1375,13 +1371,11 @@ impl HEkk {
     pub fn is_unconstrained_lp(&self) -> bool {
         let is_unconstrained_lp = self.lp_.num_row_ <= 0;
         if is_unconstrained_lp {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options().log_options,
                 HighsLogType::kError,
-                &format!(
-                    "HEkkDual::solve called for LP with non-positive ({}) number of constraints\n",
-                    self.lp_.num_row_
-                ),
+                "HEkkDual::solve called for LP with non-positive ({}) number of constraints\n",
+                self.lp_.num_row_,
             );
         }
         debug_assert!(!is_unconstrained_lp);
@@ -1529,13 +1523,11 @@ impl HEkk {
 
         let rank_deficiency = self.compute_factor();
         if rank_deficiency != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "HEkk::getNonsingularInverse Rank_deficiency: solve {} (Iteration {})\n",
-                    self.debug_solve_call_num_, self.iteration_count_
-                ),
+                "HEkk::getNonsingularInverse Rank_deficiency: solve {} (Iteration {})\n",
+                self.debug_solve_call_num_, self.iteration_count_,
             );
         }
         let _ = solve_phase; // artificial_rank_deficiency is false
@@ -1559,13 +1551,11 @@ impl HEkk {
             let use_simplex_update_limit = self.info_.update_limit;
             let new_simplex_update_limit = simplex_update_count / 2;
             self.info_.update_limit = new_simplex_update_limit;
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options().log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "Rank deficiency of {} after {} simplex updates, so backtracking: max updates reduced from {} to {}\n",
-                    rank_deficiency, simplex_update_count, use_simplex_update_limit, new_simplex_update_limit
-                ),
+                "Rank deficiency of {} after {} simplex updates, so backtracking: max updates reduced from {} to {}\n",
+                rank_deficiency, simplex_update_count, use_simplex_update_limit, new_simplex_update_limit,
             );
         } else {
             self.put_backtracking_basis_from(&basic_index_before_compute_factor);
@@ -1775,10 +1765,10 @@ impl HEkk {
             self.analysis_.simplex_timer_stop(DseIzClock);
             if initial {
                 let iz_dse_wt_tt = self.analysis_.simplex_timer_read(SimplexIzDseWtClock);
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &self.options().log_options,
                     HighsLogType::kDetailed,
-                    &format!("Computed {} initial DSE weights in {}s\n", num_row, c_format_g(iz_dse_wt_tt, 6)),
+                    "Computed {} initial DSE weights in {}s\n", num_row, c_format_g(iz_dse_wt_tt, 6),
                 );
             }
         }
@@ -1925,13 +1915,11 @@ impl HEkk {
     pub fn lp_factor_row_compatible_with(&self, expected_num_row: HighsInt) -> bool {
         let consistent_num_row = self.simplex_nla_.factor_.num_row == expected_num_row;
         if !consistent_num_row {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options().log_options,
                 HighsLogType::kError,
-                &format!(
-                    "HEkk::initialiseSimplexLpBasisAndFactor: LP({:6}, {:6}) has factor_num_row = {}\n",
-                    self.lp_.num_col_, expected_num_row, self.simplex_nla_.factor_.num_row
-                ),
+                "HEkk::initialiseSimplexLpBasisAndFactor: LP({:6}, {:6}) has factor_num_row = {}\n",
+                self.lp_.num_col_, expected_num_row, self.simplex_nla_.factor_.num_row,
             );
         }
         consistent_num_row
@@ -2047,7 +2035,7 @@ impl HEkk {
         let log_options = &self.options_.log_options;
         let num_col = self.lp_.num_col_ as usize;
         let mut num_original_nonzero_cost: HighsInt = 0;
-        highs_log_dev(log_options, HighsLogType::kInfo, &format!("Cost perturbation for {}\n", self.lp_.model_name_));
+        crate::highs_log_dev!(log_options, HighsLogType::kInfo, "Cost perturbation for {}\n", self.lp_.model_name_);
         let mut min_abs_cost = kHighsInf;
         let mut max_abs_cost = 0.0;
         let mut sum_abs_cost = 0.0;
@@ -2061,21 +2049,19 @@ impl HEkk {
             max_abs_cost = f64_max(max_abs_cost, abs_cost);
         }
         let pct0 = (100 * num_original_nonzero_cost) / self.lp_.num_col_;
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!("   Initially have {} nonzero costs ({:3}%)", num_original_nonzero_cost, pct0),
+            "   Initially have {} nonzero costs ({:3}%)", num_original_nonzero_cost, pct0,
         );
         if num_original_nonzero_cost != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    " with min / average / max = {} / {} / {}\n",
-                    c_format_g(min_abs_cost, 6),
-                    c_format_g(sum_abs_cost / num_original_nonzero_cost as f64, 6),
-                    c_format_g(max_abs_cost, 6)
-                ),
+                " with min / average / max = {} / {} / {}\n",
+                c_format_g(min_abs_cost, 6),
+                c_format_g(sum_abs_cost / num_original_nonzero_cost as f64, 6),
+                c_format_g(max_abs_cost, 6),
             );
         } else {
             max_abs_cost = 1.0;
@@ -2083,13 +2069,11 @@ impl HEkk {
         }
         if max_abs_cost > 100.0 {
             max_abs_cost = max_abs_cost.sqrt().sqrt();
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "   Large so set max_abs_cost = sqrt(sqrt(max_abs_cost)) = {}\n",
-                    c_format_g(max_abs_cost, 6)
-                ),
+                "   Large so set max_abs_cost = sqrt(sqrt(max_abs_cost)) = {}\n",
+                c_format_g(max_abs_cost, 6),
             );
         }
         let mut boxed_rate = 0.0;
@@ -2100,22 +2084,20 @@ impl HEkk {
         boxed_rate /= num_tot as f64;
         if boxed_rate < 0.01 {
             max_abs_cost = f64_min(max_abs_cost, 1.0);
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "   Small boxedRate ({}) so set max_abs_cost = min(max_abs_cost, 1.0) = {}\n",
-                    c_format_g(boxed_rate, 6),
-                    c_format_g(max_abs_cost, 6)
-                ),
+                "   Small boxedRate ({}) so set max_abs_cost = min(max_abs_cost, 1.0) = {}\n",
+                c_format_g(boxed_rate, 6),
+                c_format_g(max_abs_cost, 6),
             );
         }
         self.cost_perturbation_max_abs_cost_ = max_abs_cost;
         self.cost_perturbation_base_ = self.info_.dual_simplex_cost_perturbation_multiplier * 5e-7 * max_abs_cost;
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!("   Perturbation column base = {}\n", c_format_g(self.cost_perturbation_base_, 6)),
+            "   Perturbation column base = {}\n", c_format_g(self.cost_perturbation_base_, 6),
         );
         let info = &mut self.info_;
         for i in 0..num_col {
@@ -2133,10 +2115,10 @@ impl HEkk {
             }
         }
         let row_cost_perturbation_base = info.dual_simplex_cost_perturbation_multiplier * 1e-12;
-        highs_log_dev(
+        crate::highs_log_dev!(
             log_options,
             HighsLogType::kInfo,
-            &format!("   Perturbation row    base = {}\n", c_format_g(row_cost_perturbation_base, 6)),
+            "   Perturbation row    base = {}\n", c_format_g(row_cost_perturbation_base, 6),
         );
         for i in num_col..num_tot {
             let perturbation2 = (0.5 - info.numTotRandomValue_[i]) * row_cost_perturbation_base;
@@ -2713,10 +2695,10 @@ impl HEkk {
             } else {
                 self.analysis_.num_primal_cycling_detections += 1;
             }
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options().log_options,
                 HighsLogType::kWarning,
-                &format!(" basis change ({} out; {} in) is bad\n", variable_out, variable_in),
+                " basis change ({} out; {} in) is bad\n", variable_out, variable_in,
             );
             self.add_bad_basis_change(row_out, variable_out, variable_in, BadBasisChangeReason::kCycling, true);
             return true;
@@ -2868,16 +2850,14 @@ impl HEkk {
             return self.return_from_ekk_solve(return_status);
         }
         if log_dev_enabled(log_options) {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "{} simplex solver returns {} primal and {} dual infeasibilities: Status {}\n",
-                    algorithm_name,
-                    self.info_.num_primal_infeasibilities,
-                    self.info_.num_dual_infeasibilities,
-                    util_model_status_to_string(self.model_status_)
-                ),
+                "{} simplex solver returns {} primal and {} dual infeasibilities: Status {}\n",
+                algorithm_name,
+                self.info_.num_primal_infeasibilities,
+                self.info_.num_dual_infeasibilities,
+                util_model_status_to_string(self.model_status_),
             );
         }
         debug_assert!(self.model_status_ != HighsModelStatus::kNotset);
@@ -3137,14 +3117,12 @@ impl HEkk {
             _ => {
                 let log_options = &self.options().log_options;
                 if log_dev_enabled(log_options) {
-                    highs_log_dev(
+                    crate::highs_log_dev!(
                         log_options,
                         HighsLogType::kError,
-                        &format!(
-                            "{} simplex solver returns status {}\n",
-                            if self.exit_algorithm_ == SimplexAlgorithm::kPrimal { "primal" } else { "dual" },
-                            util_model_status_to_string(self.model_status_)
-                        ),
+                        "{} simplex solver returns status {}\n",
+                        if self.exit_algorithm_ == SimplexAlgorithm::kPrimal { "primal" } else { "dual" },
+                        util_model_status_to_string(self.model_status_),
                     );
                 }
                 return HighsStatus::kError;

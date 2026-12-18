@@ -1,5 +1,5 @@
 //! Port of `highs/simplex/HighsSimplexAnalysis.cpp`, `highs/simplex/HighsSimplexAnalysis.h`.
-use crate::io::highs_io::{HighsLogOptions, c_format_g, highs_log_dev, highs_log_user};
+use crate::io::highs_io::{HighsLogOptions, c_format_g, highs_log_dev, highs_log_user, highs_log_user_enabled};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_analysis::HighsTimerClock;
 use crate::lp_data::highs_lp::HighsLp;
@@ -789,16 +789,18 @@ impl HighsSimplexAnalysis {
         if !force && self.highs_run_time < self.last_user_log_time + self.delta_user_log_time {
             return;
         }
-        let mut line = self.report_iteration_objective(header);
-        line += &self.report_infeasibility(header);
-        if !header && !self.timeless_log {
-            if cfg!(debug_assertions) {
-                line += &format!(" {:>15}s", c_format_g(self.highs_run_time, 8));
-            } else {
-                line += &format!(" {:.1}s", self.highs_run_time);
+        if highs_log_user_enabled(&self.log_options) {
+            let mut line = self.report_iteration_objective(header);
+            line += &self.report_infeasibility(header);
+            if !header && !self.timeless_log {
+                if cfg!(debug_assertions) {
+                    line += &format!(" {:>15}s", c_format_g(self.highs_run_time, 8));
+                } else {
+                    line += &format!(" {:.1}s", self.highs_run_time);
+                }
             }
+            highs_log_user(&self.log_options, HighsLogType::kInfo, &(line + "\n"));
         }
-        highs_log_user(&self.log_options, HighsLogType::kInfo, &(line + "\n"));
         if !header {
             self.last_user_log_time = self.highs_run_time;
         }

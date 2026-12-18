@@ -52,5 +52,5 @@ pub fn report_simplex_phase_iterations(
     if d_swap != 0 {
         report.push_str(&format!("PrSwap {}; ", d_swap));
     }
-    highs_log_dev(log_options, HighsLogType::kInfo, &format!("Simplex iterations: {}Total {}\n", report, d_it));
+    crate::highs_log_dev!(log_options, HighsLogType::kInfo, "Simplex iterations: {}Total {}\n", report, d_it);
 }

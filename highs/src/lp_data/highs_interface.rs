@@ -634,27 +634,27 @@ impl Highs {
         let a_num_nz = lp.a_matrix_.num_nz();
         let q_num_nz = if hessian.dim_ > 0 { hessian.num_nz() } else { 0 };
         if self.options_.log_dev_level != 0 {
-            highs_log_dev(log_options, HighsLogType::kInfo, &format!("{:<4}      : {}\n", problem_type, lp.model_name_));
-            highs_log_dev(log_options, HighsLogType::kInfo, &format!("Rows      : {}\n", lp.num_row_));
-            highs_log_dev(log_options, HighsLogType::kInfo, &format!("Cols      : {}\n", lp.num_col_));
+            crate::highs_log_dev!(log_options, HighsLogType::kInfo, "{:<4}      : {}\n", problem_type, lp.model_name_);
+            crate::highs_log_dev!(log_options, HighsLogType::kInfo, "Rows      : {}\n", lp.num_row_);
+            crate::highs_log_dev!(log_options, HighsLogType::kInfo, "Cols      : {}\n", lp.num_col_);
             if q_num_nz != 0 {
-                highs_log_dev(log_options, HighsLogType::kInfo, &format!("Matrix Nz : {}\n", a_num_nz));
-                highs_log_dev(log_options, HighsLogType::kInfo, &format!("Hessian Nz: {}\n", q_num_nz));
+                crate::highs_log_dev!(log_options, HighsLogType::kInfo, "Matrix Nz : {}\n", a_num_nz);
+                crate::highs_log_dev!(log_options, HighsLogType::kInfo, "Hessian Nz: {}\n", q_num_nz);
             } else {
-                highs_log_dev(log_options, HighsLogType::kInfo, &format!("Nonzeros  : {}\n", a_num_nz));
+                crate::highs_log_dev!(log_options, HighsLogType::kInfo, "Nonzeros  : {}\n", a_num_nz);
             }
             if num_integer != 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kInfo,
-                    &format!("Integer   : {} ({} binary)\n", num_integer, num_binary),
+                    "Integer   : {} ({} binary)\n", num_integer, num_binary,
                 );
             }
             if num_semi_continuous != 0 {
-                highs_log_dev(log_options, HighsLogType::kInfo, &format!("SemiConts : {}\n", num_semi_continuous));
+                crate::highs_log_dev!(log_options, HighsLogType::kInfo, "SemiConts : {}\n", num_semi_continuous);
             }
             if num_semi_integer != 0 {
-                highs_log_dev(log_options, HighsLogType::kInfo, &format!("SemiInt   : {}\n", num_semi_integer));
+                crate::highs_log_dev!(log_options, HighsLogType::kInfo, "SemiInt   : {}\n", num_semi_integer);
             }
         } else {
             let mut stats_line = problem_type.to_string();
@@ -731,13 +731,11 @@ impl Highs {
             }
         }
         let num_basic_row = num_basic - num_basic_col;
-        highs_log_dev(
+        crate::highs_log_dev!(
             &self.options_.log_options,
             HighsLogType::kInfo,
-            &format!(
-                "LP has {} rows and solution yields {} possible basic variables ({} / {}; {} / {})\n",
-                lp.num_row_, num_basic, num_basic_col, lp.num_col_, num_basic_row, lp.num_row_
-            ),
+            "LP has {} rows and solution yields {} possible basic variables ({} / {}; {} / {})\n",
+            lp.num_row_, num_basic, num_basic_col, lp.num_col_, num_basic_row, lp.num_row_,
         );
         self.set_basis(&basis, "")
     }

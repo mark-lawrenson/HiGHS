@@ -137,13 +137,11 @@ pub fn debug_highs_solution(
     if check_model_status_and_highs_info && model_status == HighsModelStatus::kOptimal {
         for (side, n) in [("primal", p), ("dual", d)] {
             if n > 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &options.log_options,
                     HighsLogType::kError,
-                    &format!(
-                        "debugHighsLpSolution: {n} {side} infeasibilities but model status is {}\n",
-                        util_model_status_to_string(status)
-                    ),
+                    "debugHighsLpSolution: {n} {side} infeasibilities but model status is {}\n",
+                    util_model_status_to_string(status),
                 );
             }
         }
@@ -222,13 +220,11 @@ pub fn debug_analyse_primal_dual_errors(options: &HighsOptions, e: &HighsPrimalD
             level = HighsLogType::kInfo;
         }
         let tail = sum.map_or_else(String::new, |s| format!("; sum = {:>9}", c_format_g(s, 4)));
-        highs_log_dev(
+        crate::highs_log_dev!(
             &options.log_options,
             level,
-            &format!(
-                "PrDuErrors : {adjective:<9} {name:<26} num = {n:7}; max = {:>9}{tail}\n",
-                c_format_g(max, 4)
-            ),
+            "PrDuErrors : {adjective:<9} {name:<26} num = {n:7}; max = {:>9}{tail}\n",
+            c_format_g(max, 4),
         );
     }
     result
@@ -242,13 +238,11 @@ pub fn debug_compare_highs_info(options: &HighsOptions, a: &HighsInfo, b: &Highs
         let delta = highs_relative_difference(x, y);
         let (status, level, adjective) = error_level(delta);
         let adjective = if adjective.is_empty() { "OK" } else { adjective };
-        highs_log_dev(
+        crate::highs_log_dev!(
             &options.log_options,
             level,
-            &format!(
-                "SolutionPar:  {adjective:<9} relative difference of {:>9} for {name}\n",
-                c_format_g(delta, 4)
-            ),
+            "SolutionPar:  {adjective:<9} relative difference of {:>9} for {name}\n",
+            c_format_g(delta, 4),
         );
         status
     };
@@ -256,10 +250,10 @@ pub fn debug_compare_highs_info(options: &HighsOptions, a: &HighsInfo, b: &Highs
         if x == y {
             return HighsDebugStatus::kOk;
         }
-        highs_log_dev(
+        crate::highs_log_dev!(
             &options.log_options,
             HighsLogType::kError,
-            &format!("SolutionPar:  difference of {} for {name}\n", y.wrapping_sub(x)),
+            "SolutionPar:  difference of {} for {name}\n", y.wrapping_sub(x),
         );
         HighsDebugStatus::kLogicalError
     };

@@ -834,10 +834,10 @@ impl HighsMipSolverData {
                 }
             }
             if nfixed > 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ms.options().log_options,
                     HighsLogType::kInfo,
-                    &format!("Fixing {} columns ({} integers) sitting at bound at analytic center\n", nfixed, nintfixed),
+                    "Fixing {} columns ({} integers) sitting at bound at analytic center\n", nfixed, nintfixed,
                 );
             }
             self.domains[0].propagate(ctx);

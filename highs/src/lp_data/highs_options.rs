@@ -1448,12 +1448,10 @@ fn set_local_option_value_string(report_log_options: &HighsLogOptions, name: &st
                 None => return OptionStatus::kIllegalValue,
             };
             if scanned_num_char != value_num_char {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     report_log_options,
                     HighsLogType::kError,
-                    &format!(
-                        "setLocalOptionValue: Value = \"{value_trim}\" converts via sscanf as {value_int} by scanning {scanned_num_char} of {value_num_char} characters\n"
-                    ),
+                    "setLocalOptionValue: Value = \"{value_trim}\" converts via sscanf as {value_int} by scanning {scanned_num_char} of {value_num_char} characters\n",
                 );
                 return OptionStatus::kIllegalValue;
             }

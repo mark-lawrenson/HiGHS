@@ -39,10 +39,10 @@ impl HEkk {
     pub fn assess_dse_weight_error(&mut self, computed_edge_weight: f64, updated_edge_weight: f64) {
         self.edge_weight_error_ = (updated_edge_weight - computed_edge_weight).abs() / f64_max(1.0, computed_edge_weight);
         if self.edge_weight_error_ > self.options().dual_steepest_edge_weight_error_tolerance {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &self.options().log_options,
                 HighsLogType::kInfo,
-                &format!("Dual steepest edge weight error is {}\n", c_format_g(self.edge_weight_error_, 6)),
+                "Dual steepest edge weight error is {}\n", c_format_g(self.edge_weight_error_, 6),
             );
         }
         if updated_edge_weight < computed_edge_weight {
@@ -86,18 +86,16 @@ impl HEkk {
                     > k_costly_dse_fraction_num_total_iteration_before_switch * local_num_tot as f64);
             if switch_to_devex {
                 let g = |v: f64| format!("{:>11}", c_format_g(v, 4));
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kInfo,
-                    &format!(
-                        "Switch from DSE to Devex after {} costly DSE iterations of {} with densities C_Aq = {}; R_Ep = {}; R_Ap = {}; DSE = {}\n",
-                        info.num_costly_DSE_iteration,
-                        local_iteration_count,
-                        g(info.col_aq_density),
-                        g(info.row_ep_density),
-                        g(info.row_ap_density),
-                        g(info.row_DSE_density)
-                    ),
+                    "Switch from DSE to Devex after {} costly DSE iterations of {} with densities C_Aq = {}; R_Ep = {}; R_Ap = {}; DSE = {}\n",
+                    info.num_costly_DSE_iteration,
+                    local_iteration_count,
+                    g(info.col_aq_density),
+                    g(info.row_ep_density),
+                    g(info.row_ap_density),
+                    g(info.row_DSE_density),
                 );
             }
         }
@@ -106,14 +104,12 @@ impl HEkk {
             let local_threshold = info.dual_steepest_edge_weight_log_error_threshold;
             switch_to_devex = info.allow_dual_steepest_edge_to_devex_switch && local_measure > local_threshold;
             if switch_to_devex {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     log_options,
                     HighsLogType::kInfo,
-                    &format!(
-                        "Switch from DSE to Devex with log error measure of {} > {} = threshold\n",
-                        c_format_g(local_measure, 6),
-                        c_format_g(local_threshold, 6)
-                    ),
+                    "Switch from DSE to Devex with log error measure of {} > {} = threshold\n",
+                    c_format_g(local_measure, 6),
+                    c_format_g(local_threshold, 6),
                 );
             }
         }

@@ -183,13 +183,11 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
         debug_assert!(!ekk_instance.status_.is_permuted && !ekk_instance.status_.is_dualized);
         if options.cost_scale_factor != 0 {
             let cost_scale_factor = 2.0f64.powf(-(options.cost_scale_factor as f64));
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &options.log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "Objective = {:>11}\n",
-                    c_format_g(cost_scale_factor * ekk_instance.info_.dual_objective_value, 4)
-                ),
+                "Objective = {:>11}\n",
+                c_format_g(cost_scale_factor * ekk_instance.info_.dual_objective_value, 4),
             );
             ekk_instance.model_status_ = HighsModelStatus::kNotset;
             return_status = HighsStatus::kError;
@@ -207,13 +205,11 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
             debug_assert!(!ekk_instance.status_.is_permuted && !ekk_instance.status_.is_dualized);
             if options.cost_scale_factor != 0 {
                 let cost_scale_factor = 2.0f64.powf(-(options.cost_scale_factor as f64));
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &options.log_options,
                     HighsLogType::kInfo,
-                    &format!(
-                        "Objective = {:>11}\n",
-                        c_format_g(cost_scale_factor * ekk_instance.info_.dual_objective_value, 4)
-                    ),
+                    "Objective = {:>11}\n",
+                    c_format_g(cost_scale_factor * ekk_instance.info_.dual_objective_value, 4),
                 );
                 ekk_instance.model_status_ = HighsModelStatus::kNotset;
                 return_status = HighsStatus::kError;
@@ -252,19 +248,17 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
                 || scaled_objective_target_but_unscaled_primal_infeasibilities
                 || scaled_objective_bound_but_unscaled_dual_infeasibilities
             {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &options.log_options,
                     HighsLogType::kInfo,
-                    &format!(
-                        "After unscaling with status {}, have num/max/sum primal ({}/{}/{}) and dual ({}/{}/{}) unscaled infeasibilities\n",
-                        util_model_status_to_string(scaled_model_status),
-                        highs_info.num_primal_infeasibilities,
-                        c_format_g(highs_info.max_primal_infeasibility, 6),
-                        c_format_g(highs_info.sum_primal_infeasibilities, 6),
-                        highs_info.num_dual_infeasibilities,
-                        c_format_g(highs_info.max_dual_infeasibility, 6),
-                        c_format_g(highs_info.sum_dual_infeasibilities, 6)
-                    ),
+                    "After unscaling with status {}, have num/max/sum primal ({}/{}/{}) and dual ({}/{}/{}) unscaled infeasibilities\n",
+                    util_model_status_to_string(scaled_model_status),
+                    highs_info.num_primal_infeasibilities,
+                    c_format_g(highs_info.max_primal_infeasibility, 6),
+                    c_format_g(highs_info.sum_primal_infeasibilities, 6),
+                    highs_info.num_dual_infeasibilities,
+                    c_format_g(highs_info.max_dual_infeasibility, 6),
+                    c_format_g(highs_info.sum_dual_infeasibilities, 6),
                 );
             }
             refine_solution = options.simplex_unscaled_solution_strategy == kSimplexUnscaledSolutionStrategyRefine
@@ -313,28 +307,24 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
             {
                 ekk_instance.options_.simplex_strategy = kSimplexStrategyPrimal;
                 if scaled_model_status == HighsModelStatus::kObjectiveTarget {
-                    highs_log_dev(
+                    crate::highs_log_dev!(
                         &options.log_options,
                         HighsLogType::kInfo,
-                        &format!(
-                            "solveLpSimplex: Calling primal simplex after scaled_model_status == HighsModelStatus::kObjectiveTarget: solve = {}; tick = {}; iter = {}\n",
-                            ekk_instance.debug_solve_call_num_ as i32,
-                            ekk_instance.debug_initial_build_synthetic_tick_ as i32,
-                            ekk_instance.iteration_count_ as i32
-                        ),
+                        "solveLpSimplex: Calling primal simplex after scaled_model_status == HighsModelStatus::kObjectiveTarget: solve = {}; tick = {}; iter = {}\n",
+                        ekk_instance.debug_solve_call_num_ as i32,
+                        ekk_instance.debug_initial_build_synthetic_tick_ as i32,
+                        ekk_instance.iteration_count_ as i32,
                     );
                 }
             } else {
                 debug_assert!(num_unscaled_primal_infeasibilities > 0);
                 if options.simplex_strategy != kSimplexStrategyDual {
-                    highs_log_dev(
+                    crate::highs_log_dev!(
                         &options.log_options,
                         HighsLogType::kInfo,
-                        &format!(
-                            "Forcing change from {} to {}\n",
-                            ekk_instance.simplex_strategy_to_string(options.simplex_strategy),
-                            ekk_instance.simplex_strategy_to_string(kSimplexStrategyDual)
-                        ),
+                        "Forcing change from {} to {}\n",
+                        ekk_instance.simplex_strategy_to_string(options.simplex_strategy),
+                        ekk_instance.simplex_strategy_to_string(kSimplexStrategyDual),
                     );
                 }
                 ekk_instance.options_.simplex_strategy = kSimplexStrategyDual;

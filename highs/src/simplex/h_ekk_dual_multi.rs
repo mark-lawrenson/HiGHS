@@ -64,13 +64,11 @@ impl HEkkDual {
             if self.multi_nFinish != 0 {
                 self.major_update(ekk);
             } else {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "PAMI skipping majorUpdate() due to multi_nFinish = {}; rebuild_reason = {}\n",
-                        self.multi_nFinish, self.rebuild_reason
-                    ),
+                    "PAMI skipping majorUpdate() due to multi_nFinish = {}; rebuild_reason = {}\n",
+                    self.multi_nFinish, self.rebuild_reason,
                 );
             }
             return;

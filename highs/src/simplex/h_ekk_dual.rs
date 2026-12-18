@@ -227,25 +227,21 @@ impl HEkkDual {
             || ekk.info_.max_dual_infeasibility * ekk.info_.max_dual_infeasibility < ekk.options().dual_feasibility_tolerance;
         if ekk.debug_dual_feasible && !dual_feasible_with_unperturbed_costs {
             let info = &ekk.info_;
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "Basis should be dual feasible, but duals without cost perturbation have num / max / sum = {:4} / {} / {} infeasibilities",
-                    info.num_dual_infeasibilities,
-                    c_format_g(info.max_dual_infeasibility, 6),
-                    c_format_g(info.sum_dual_infeasibilities, 6)
-                ),
+                "Basis should be dual feasible, but duals without cost perturbation have num / max / sum = {:4} / {} / {} infeasibilities",
+                info.num_dual_infeasibilities,
+                c_format_g(info.max_dual_infeasibility, 6),
+                c_format_g(info.sum_dual_infeasibilities, 6),
             );
             if !self.force_phase2 {
                 let basis = &ekk.basis_;
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        " !!Not forcing phase 2!! basis Id = {}; update count = {}; name = {}\n",
-                        basis.debug_id, basis.debug_update_count, basis.debug_origin_name
-                    ),
+                    " !!Not forcing phase 2!! basis Id = {}; update count = {}; name = {}\n",
+                    basis.debug_id, basis.debug_update_count, basis.debug_origin_name,
                 );
             } else {
                 highs_log_dev(&ekk.options().log_options, HighsLogType::kWarning, "\n");
@@ -256,15 +252,13 @@ impl HEkkDual {
             && ekk.info_.num_primal_infeasibilities < 1000
             && ekk.info_.max_primal_infeasibility < 1e-3;
         if near_optimal {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kDetailed,
-                &format!(
-                    "Dual feasible with unperturbed costs and num / max / sum primal infeasibilities of {} / {} / {}, so near-optimal\n",
-                    ekk.info_.num_primal_infeasibilities,
-                    c_format_g(ekk.info_.max_primal_infeasibility, 6),
-                    c_format_g(ekk.info_.sum_primal_infeasibilities, 6)
-                ),
+                "Dual feasible with unperturbed costs and num / max / sum primal infeasibilities of {} / {} / {}, so near-optimal\n",
+                ekk.info_.num_primal_infeasibilities,
+                c_format_g(ekk.info_.max_primal_infeasibility, 6),
+                c_format_g(ekk.info_.sum_primal_infeasibilities, 6),
             );
         }
         let perturb_costs = !near_optimal;
@@ -378,13 +372,11 @@ impl HEkkDual {
                 ekk.compute_simplex_infeasible();
             }
             if ekk.dual_simplex_cleanup_level_ > ekk.options().max_dual_simplex_cleanup_level {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "HEkkDual:: Cannot use level {} primal simplex cleanup for {} dual infeasibilities\n",
-                        ekk.dual_simplex_cleanup_level_, ekk.info_.num_dual_infeasibilities
-                    ),
+                    "HEkkDual:: Cannot use level {} primal simplex cleanup for {} dual infeasibilities\n",
+                    ekk.dual_simplex_cleanup_level_, ekk.info_.num_dual_infeasibilities,
                 );
                 ekk.model_status_ = if self.solve_phase == kSolvePhaseOptimalCleanup {
                     HighsModelStatus::kOptimal
@@ -392,15 +384,13 @@ impl HEkkDual {
                     HighsModelStatus::kInfeasible
                 };
             } else {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kInfo,
-                    &format!(
-                        "HEkkDual:: Using primal simplex to try to clean up num / max / sum = {} / {} / {} dual infeasibilities\n",
-                        ekk.info_.num_dual_infeasibilities,
-                        c_format_g(ekk.info_.max_dual_infeasibility, 6),
-                        c_format_g(ekk.info_.sum_dual_infeasibilities, 6)
-                    ),
+                    "HEkkDual:: Using primal simplex to try to clean up num / max / sum = {} / {} / {} dual infeasibilities\n",
+                    ekk.info_.num_dual_infeasibilities,
+                    c_format_g(ekk.info_.max_dual_infeasibility, 6),
+                    c_format_g(ekk.info_.sum_dual_infeasibilities, 6),
                 );
                 let mut return_status = HighsStatus::kOk;
                 ekk.analysis_.simplex_timer_start(SimplexPrimalPhase2Clock);
@@ -422,16 +412,14 @@ impl HEkkDual {
                 if ekk.model_status_ == HighsModelStatus::kOptimal
                     && info.num_primal_infeasibilities + info.num_dual_infeasibilities != 0
                 {
-                    highs_log_dev(
+                    crate::highs_log_dev!(
                         &ekk.options().log_options,
                         HighsLogType::kWarning,
-                        &format!(
-                            "HEkkDual:: Primal simplex clean up yields optimality, but with {} (max {}) primal infeasibilities and {} (max {}) dual infeasibilities\n",
-                            info.num_primal_infeasibilities,
-                            c_format_g(info.max_primal_infeasibility, 6),
-                            info.num_dual_infeasibilities,
-                            c_format_g(info.max_dual_infeasibility, 6)
-                        ),
+                        "HEkkDual:: Primal simplex clean up yields optimality, but with {} (max {}) primal infeasibilities and {} (max {}) dual infeasibilities\n",
+                        info.num_primal_infeasibilities,
+                        c_format_g(info.max_primal_infeasibility, 6),
+                        info.num_dual_infeasibilities,
+                        c_format_g(info.max_dual_infeasibility, 6),
                     );
                 }
             }
@@ -469,13 +457,11 @@ impl HEkkDual {
             pass_num_slice = num_concurrency - 2;
             debug_assert!(pass_num_slice > 0);
             if pass_num_slice <= 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "SIP trying to use using {} slices due to concurrency ({}) being too small: results unpredictable\n",
-                        pass_num_slice, num_concurrency
-                    ),
+                    "SIP trying to use using {} slices due to concurrency ({}) being too small: results unpredictable\n",
+                    pass_num_slice, num_concurrency,
                 );
             }
         } else {
@@ -498,13 +484,11 @@ impl HEkkDual {
             pass_num_slice = (self.multi_num - 1).max(1);
             debug_assert!(pass_num_slice > 0);
             if pass_num_slice <= 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "PAMI trying to use using {} slices due to concurrency ({}) being too small: results unpredictable\n",
-                        pass_num_slice, num_concurrency
-                    ),
+                    "PAMI trying to use using {} slices due to concurrency ({}) being too small: results unpredictable\n",
+                    pass_num_slice, num_concurrency,
                 );
             }
         }
@@ -524,13 +508,11 @@ impl HEkkDual {
         }
         debug_assert!(self.slice_num <= kHighsSlicedLimit);
         if self.slice_num > kHighsSlicedLimit {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "WARNING: {} = slice_num > kHighsSlicedLimit = {} so truncating slice_num\n",
-                    self.slice_num, kHighsSlicedLimit
-                ),
+                "WARNING: {} = slice_num > kHighsSlicedLimit = {} so truncating slice_num\n",
+                self.slice_num, kHighsSlicedLimit,
             );
             self.slice_num = kHighsSlicedLimit;
         }
@@ -731,13 +713,11 @@ impl HEkkDual {
             || self.solve_phase == kSolvePhaseExit
             || self.solve_phase == kSolvePhaseError;
         if !solve_phase_ok {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "HEkkDual::solvePhase1 solve_phase == {} (solve call {}; iter {})\n",
-                    self.solve_phase, ekk.debug_solve_call_num_, ekk.iteration_count_
-                ),
+                "HEkkDual::solvePhase1 solve_phase == {} (solve call {}; iter {})\n",
+                self.solve_phase, ekk.debug_solve_call_num_, ekk.iteration_count_,
             );
         }
         debug_assert!(solve_phase_ok);
@@ -922,13 +902,11 @@ impl HEkkDual {
             ekk.dual_simplex_phase1_cleanup_level_ += 1;
             let excessive = ekk.dual_simplex_phase1_cleanup_level_ > ekk.options().max_dual_simplex_phase1_cleanup_level;
             if excessive {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kError,
-                    &format!(
-                        "Dual simplex cleanup level has exceeded limit of {}\n",
-                        ekk.options().max_dual_simplex_phase1_cleanup_level
-                    ),
+                    "Dual simplex cleanup level has exceeded limit of {}\n",
+                    ekk.options().max_dual_simplex_phase1_cleanup_level,
                 );
                 debug_assert!(!excessive);
             }
@@ -1413,10 +1391,10 @@ impl HEkkDual {
             // packIndex/Value is distributed
             let num_infeasibility = self.dualRow.debug_choose_column_infeasibilities(ekk);
             if num_infeasibility != 0 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kError,
-                    &format!("chooseFinal would create {} dual infeasibilities\n", num_infeasibility),
+                    "chooseFinal would create {} dual infeasibilities\n", num_infeasibility,
                 );
                 ekk.analysis_.simplex_timer_stop(Chuzc4dClock);
                 self.rebuild_reason = kRebuildReasonChooseColumnFail;
@@ -1717,13 +1695,11 @@ impl HEkkDual {
             self.allow_dual_steepest_edge_to_devex_switch = false;
         } else {
             debug_assert!(1 == 0);
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "HEkkDual::interpretDualEdgeWeightStrategy: unrecognised dual_edge_weight_strategy = {} - using dual steepest edge with possible switch to Devex\n",
-                    dual_edge_weight_strategy
-                ),
+                "HEkkDual::interpretDualEdgeWeightStrategy: unrecognised dual_edge_weight_strategy = {} - using dual steepest edge with possible switch to Devex\n",
+                dual_edge_weight_strategy,
             );
             self.edge_weight_mode = EdgeWeightMode::kSteepestEdge;
             self.allow_dual_steepest_edge_to_devex_switch = true;
@@ -1859,15 +1835,13 @@ impl HEkkDual {
             max_shift = f64_max(shift.abs(), max_shift);
             sum_shift += shift.abs();
             let direction = if mov == kNonbasicMoveUp as HighsInt { "  up" } else { "down" };
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kVerbose,
-                &format!(
-                    "Move {}: cost shift = {}; objective change = {}\n",
-                    direction,
-                    c_format_g(shift, 6),
-                    c_format_g(local_dual_objective_change, 6)
-                ),
+                "Move {}: cost shift = {}; objective change = {}\n",
+                direction,
+                c_format_g(shift, 6),
+                c_format_g(local_dual_objective_change, 6),
             );
         }
         ekk.analysis_.num_correct_dual_primal_flip += num_flip;
@@ -1877,20 +1851,18 @@ impl HEkkDual {
             ekk.analysis_.min_correct_dual_primal_flip_dual_infeasibility,
         );
         if num_flip != 0 && self.force_phase2 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kDetailed,
-                &format!(
-                    "Performed num / max / sum = {} / {} / {} flip(s) for num / min / max / sum dual infeasibility of {} / {} / {} / {}; objective change = {}\n",
-                    num_flip,
-                    c_format_g(max_flip, 6),
-                    c_format_g(sum_flip, 6),
-                    num_dual_infeasibilities_for_flip,
-                    c_format_g(min_dual_infeasibility_for_flip, 6),
-                    c_format_g(max_dual_infeasibility_for_flip, 6),
-                    c_format_g(sum_dual_infeasibilities_for_flip, 6),
-                    c_format_g(flip_dual_objective_value_change, 6)
-                ),
+                "Performed num / max / sum = {} / {} / {} flip(s) for num / min / max / sum dual infeasibility of {} / {} / {} / {}; objective change = {}\n",
+                num_flip,
+                c_format_g(max_flip, 6),
+                c_format_g(sum_flip, 6),
+                num_dual_infeasibilities_for_flip,
+                c_format_g(min_dual_infeasibility_for_flip, 6),
+                c_format_g(max_dual_infeasibility_for_flip, 6),
+                c_format_g(sum_dual_infeasibilities_for_flip, 6),
+                c_format_g(flip_dual_objective_value_change, 6),
             );
         }
         ekk.analysis_.num_correct_dual_cost_shift += num_shift;
@@ -1900,19 +1872,17 @@ impl HEkkDual {
             ekk.analysis_.max_correct_dual_cost_shift_dual_infeasibility,
         );
         if num_shift != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kDetailed,
-                &format!(
-                    "Performed num / max / sum = {} / {} / {} shift(s) for num / max / sum dual infeasibility of {} / {} / {}; objective change = {}\n",
-                    num_shift,
-                    c_format_g(max_shift, 6),
-                    c_format_g(sum_shift, 6),
-                    num_dual_infeasibilities_for_shift,
-                    c_format_g(max_dual_infeasibility_for_shift, 6),
-                    c_format_g(sum_dual_infeasibilities_for_shift, 6),
-                    c_format_g(shift_dual_objective_value_change, 6)
-                ),
+                "Performed num / max / sum = {} / {} / {} shift(s) for num / max / sum dual infeasibility of {} / {} / {}; objective change = {}\n",
+                num_shift,
+                c_format_g(max_shift, 6),
+                c_format_g(sum_shift, 6),
+                num_dual_infeasibilities_for_shift,
+                c_format_g(max_dual_infeasibility_for_shift, 6),
+                c_format_g(sum_dual_infeasibilities_for_shift, 6),
+                c_format_g(shift_dual_objective_value_change, 6),
             );
         }
         self.force_phase2 = false;
@@ -1935,14 +1905,12 @@ impl HEkkDual {
         debug_assert!(self.row_out == kNoRowChosen);
         debug_assert!(ekk.info_.dual_objective_value != 0.0);
         debug_assert!(ekk.status_.has_fresh_rebuild);
-        highs_log_dev(
+        crate::highs_log_dev!(
             &ekk.options().log_options,
             HighsLogType::kInfo,
-            &format!(
-                "Optimal in phase 1 but not jumping to phase 2 since dual objective is {:>10}: Costs perturbed = {}\n",
-                c_format_g(ekk.info_.dual_objective_value, 4),
-                ekk.info_.costs_perturbed as HighsInt
-            ),
+            "Optimal in phase 1 but not jumping to phase 2 since dual objective is {:>10}: Costs perturbed = {}\n",
+            c_format_g(ekk.info_.dual_objective_value, 4),
+            ekk.info_.costs_perturbed as HighsInt,
         );
         if ekk.info_.costs_perturbed {
             self.cleanup(ekk);
@@ -1977,13 +1945,11 @@ impl HEkkDual {
                 );
                 self.solve_phase = kSolvePhase2;
             } else {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kInfo,
-                    &format!(
-                        "LP is dual feasible wrt Phase 1 bounds after removing cost perturbations: dual objective is {:>10}\n",
-                        c_format_g(ekk.info_.dual_objective_value, 4)
-                    ),
+                    "LP is dual feasible wrt Phase 1 bounds after removing cost perturbations: dual objective is {:>10}\n",
+                    c_format_g(ekk.info_.dual_objective_value, 4),
                 );
                 ekk.compute_simplex_lp_dual_infeasible();
                 let num_lp_dual_infeasibilities = ekk.analysis_.num_dual_phase_1_lp_dual_infeasibility;
@@ -2001,13 +1967,11 @@ impl HEkkDual {
                 }
             }
         } else {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "LP has {} dual feasibilities wrt Phase 1 bounds after removing cost perturbations so return to phase 1\n",
-                    self.dualInfeasCount
-                ),
+                "LP has {} dual feasibilities wrt Phase 1 bounds after removing cost perturbations so return to phase 1\n",
+                self.dualInfeasCount,
             );
             debug_assert!(self.solve_phase == kSolvePhase1);
         }
@@ -2040,27 +2004,23 @@ impl HEkkDual {
                     ekk.info_.workCost_[iv] = ekk.info_.workCost_[iv] + shift;
                     num_shift += 1;
                     sum_shift += shift.abs();
-                    highs_log_dev(
+                    crate::highs_log_dev!(
                         &ekk.options().log_options,
                         HighsLogType::kVerbose,
-                        &format!(
-                            "Variable {} is free: shift cost to zero dual of {}\n",
-                            i_var,
-                            c_format_g(shift, 6)
-                        ),
+                        "Variable {} is free: shift cost to zero dual of {}\n",
+                        i_var,
+                        c_format_g(shift, 6),
                     );
                 }
             }
         }
         if num_shift != 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kDetailed,
-                &format!(
-                    "Performed {} cost shift(s) for free variables to zero dual values: total = {}\n",
-                    num_shift,
-                    c_format_g(sum_shift, 6)
-                ),
+                "Performed {} cost shift(s) for free variables to zero dual values: total = {}\n",
+                num_shift,
+                c_format_g(sum_shift, 6),
             );
             ekk.info_.costs_shifted = true;
         }
@@ -2075,17 +2035,15 @@ impl HEkkDual {
         } else {
             "feasible"
         };
-        highs_log_dev(
+        crate::highs_log_dev!(
             &ekk.options().log_options,
             HighsLogType::kInfo,
-            &format!(
-                "LP is dual {} with dual phase 1 objective {:>10} and num / max / sum dual infeasibilities = {} / {:>9} / {:>9}\n",
-                lp_dual_status,
-                c_format_g(ekk.info_.dual_objective_value, 4),
-                ekk.analysis_.num_dual_phase_1_lp_dual_infeasibility,
-                c_format_g(ekk.analysis_.max_dual_phase_1_lp_dual_infeasibility, 4),
-                c_format_g(ekk.analysis_.sum_dual_phase_1_lp_dual_infeasibility, 4)
-            ),
+            "LP is dual {} with dual phase 1 objective {:>10} and num / max / sum dual infeasibilities = {} / {:>9} / {:>9}\n",
+            lp_dual_status,
+            c_format_g(ekk.info_.dual_objective_value, 4),
+            ekk.analysis_.num_dual_phase_1_lp_dual_infeasibility,
+            c_format_g(ekk.analysis_.max_dual_phase_1_lp_dual_infeasibility, 4),
+            c_format_g(ekk.analysis_.sum_dual_phase_1_lp_dual_infeasibility, 4),
         );
     }
 
@@ -2096,13 +2054,11 @@ impl HEkkDual {
         let mut dimensions_ok = lp_num_col == self.solver_num_col && lp_num_row == self.solver_num_row;
         debug_assert!(dimensions_ok);
         if !dimensions_ok {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kError,
-                &format!(
-                    "LP-Solver dimension incompatibility ({}, {}) != ({}, {})\n",
-                    lp_num_col, self.solver_num_col, lp_num_row, self.solver_num_row
-                ),
+                "LP-Solver dimension incompatibility ({}, {}) != ({}, {})\n",
+                lp_num_col, self.solver_num_col, lp_num_row, self.solver_num_row,
             );
             return false;
         }
@@ -2110,13 +2066,11 @@ impl HEkkDual {
         dimensions_ok = lp_num_col == matrix.num_col_ && lp_num_row == matrix.num_row_;
         debug_assert!(dimensions_ok);
         if !dimensions_ok {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kError,
-                &format!(
-                    "LP-Factor dimension incompatibility ({}, {}) != ({}, {})\n",
-                    lp_num_col, matrix.num_col_, lp_num_row, matrix.num_row_
-                ),
+                "LP-Factor dimension incompatibility ({}, {}) != ({}, {})\n",
+                lp_num_col, matrix.num_col_, lp_num_row, matrix.num_row_,
             );
             return false;
         }
@@ -2156,14 +2110,12 @@ impl HEkkDual {
         let exact_value_residual = exact_dual_objective_value - self.objective_bound_;
         let action;
         if exact_dual_objective_value > self.objective_bound_ {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kDetailed,
-                &format!(
-                    "HEkkDual::solvePhase2: {:>12} = Objective > ObjectiveUB = {:>12}\n",
-                    c_format_g(ekk.info_.updated_dual_objective_value, 6),
-                    c_format_g(self.objective_bound_, 6)
-                ),
+                "HEkkDual::solvePhase2: {:>12} = Objective > ObjectiveUB = {:>12}\n",
+                c_format_g(ekk.info_.updated_dual_objective_value, 6),
+                c_format_g(self.objective_bound_, 6),
             );
             action = "Have DualUB bailout";
             if ekk.info_.costs_perturbed || ekk.info_.costs_shifted {
@@ -2186,18 +2138,16 @@ impl HEkkDual {
         } else {
             action = "No   DualUB bailout";
         }
-        highs_log_dev(
+        crate::highs_log_dev!(
             &ekk.options().log_options,
             HighsLogType::kInfo,
-            &format!(
-                "{} on iteration {}: Density {:>11}; Frequency {}: Residual(Perturbed = {}; Exact = {})\n",
-                action,
-                ekk.iteration_count_,
-                c_format_g(use_row_ap_density, 4),
-                check_frequency,
-                c_format_g(perturbed_value_residual, 6),
-                c_format_g(exact_value_residual, 6)
-            ),
+            "{} on iteration {}: Density {:>11}; Frequency {}: Residual(Perturbed = {}; Exact = {})\n",
+            action,
+            ekk.iteration_count_,
+            c_format_g(use_row_ap_density, 4),
+            check_frequency,
+            c_format_g(perturbed_value_residual, 6),
+            c_format_g(exact_value_residual, 6),
         );
         reached_exact_objective_bound
     }
@@ -2232,15 +2182,13 @@ impl HEkkDual {
         let lp = &ekk.lp_;
         let info = &ekk.info_;
         if info.num_dual_infeasibilities > 0 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kInfo,
-                &format!(
-                    "When computing exact dual objective, the unperturbed costs yield num / max / sum dual infeasibilities = {} / {} / {}\n",
-                    info.num_dual_infeasibilities,
-                    c_format_g(info.max_dual_infeasibility, 6),
-                    c_format_g(info.sum_dual_infeasibilities, 6)
-                ),
+                "When computing exact dual objective, the unperturbed costs yield num / max / sum dual infeasibilities = {} / {} / {}\n",
+                info.num_dual_infeasibilities,
+                c_format_g(info.max_dual_infeasibility, 6),
+                c_format_g(info.sum_dual_infeasibilities, 6),
             );
         }
         let mut dual_objective = HighsCDouble::from(sense * lp.offset_);
@@ -2265,16 +2213,14 @@ impl HEkkDual {
             norm_dual += exact_dual.abs();
             norm_delta_dual += residual;
             if residual > 1e10 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "Col {:>4}: ExactDual = {:>11}; WorkDual = {:>11}; Residual = {:>11}\n",
-                        i_col,
-                        c_format_g(exact_dual, 4),
-                        c_format_g(info.workDual_[i_col], 4),
-                        c_format_g(residual, 4)
-                    ),
+                    "Col {:>4}: ExactDual = {:>11}; WorkDual = {:>11}; Residual = {:>11}\n",
+                    i_col,
+                    c_format_g(exact_dual, 4),
+                    c_format_g(info.workDual_[i_col], 4),
+                    c_format_g(residual, 4),
                 );
             }
             dual_objective += active_value * exact_dual;
@@ -2300,31 +2246,27 @@ impl HEkkDual {
             norm_dual += exact_dual.abs();
             norm_delta_dual += residual;
             if residual > 1e10 {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     &ekk.options().log_options,
                     HighsLogType::kWarning,
-                    &format!(
-                        "Row {:>4}: ExactDual = {:>11}; WorkDual = {:>11}; Residual = {:>11}\n",
-                        i_row,
-                        c_format_g(exact_dual, 4),
-                        c_format_g(info.workDual_[iv], 4),
-                        c_format_g(residual, 4)
-                    ),
+                    "Row {:>4}: ExactDual = {:>11}; WorkDual = {:>11}; Residual = {:>11}\n",
+                    i_row,
+                    c_format_g(exact_dual, 4),
+                    c_format_g(info.workDual_[iv], 4),
+                    c_format_g(residual, 4),
                 );
             }
             dual_objective += active_value * exact_dual;
         }
         let relative_delta = norm_delta_dual / f64_max(norm_dual, 1.0);
         if relative_delta > 1e-3 {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 &ekk.options().log_options,
                 HighsLogType::kWarning,
-                &format!(
-                    "||exact dual vector|| = {}; ||delta dual vector|| = {}: ratio = {}\n",
-                    c_format_g(norm_dual, 6),
-                    c_format_g(norm_delta_dual, 6),
-                    c_format_g(relative_delta, 6)
-                ),
+                "||exact dual vector|| = {}; ||delta dual vector|| = {}: ratio = {}\n",
+                c_format_g(norm_dual, 6),
+                c_format_g(norm_delta_dual, 6),
+                c_format_g(relative_delta, 6),
             );
         }
         f64::from(dual_objective)

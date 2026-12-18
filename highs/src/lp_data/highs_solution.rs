@@ -887,75 +887,65 @@ pub fn get_kkt_failures_inner(
 
     if printf_kkt || options.log_dev_level > 0 {
         let lo = &options.log_options;
-        highs_log_dev(
+        crate::highs_log_dev!(
             lo,
             HighsLogType::kInfo,
-            &format!(
-                "getKktFailures:: cost norm = {}; bound norm = {}\n",
-                fg(info.active_cost_norm, 8, 3),
-                fg(info.active_bound_norm, 8, 3)
-            ),
+            "getKktFailures:: cost norm = {}; bound norm = {}\n",
+            fg(info.active_cost_norm, 8, 3),
+            fg(info.active_bound_norm, 8, 3),
         );
         highs_log_dev(
             lo,
             HighsLogType::kInfo,
             "getKktFailures:                      LP  (abs / rel)         Col (abs / rel)         Row (abs / rel)\n",
         );
-        highs_log_dev(
+        crate::highs_log_dev!(
             lo,
             HighsLogType::kInfo,
-            &format!(
-                "getKktFailures: primal infeasibility {} / {}     {} / {}     {} / {}\n",
-                fg(info.max_primal_infeasibility, 8, 3),
-                fg(info.max_relative_primal_infeasibility, 8, 3),
-                fg(max_col_primal_infeasibility, 8, 3),
-                fg(max_relative_col_primal_infeasibility, 8, 3),
-                fg(max_row_primal_infeasibility, 8, 3),
-                fg(max_relative_row_primal_infeasibility, 8, 3)
-            ),
+            "getKktFailures: primal infeasibility {} / {}     {} / {}     {} / {}\n",
+            fg(info.max_primal_infeasibility, 8, 3),
+            fg(info.max_relative_primal_infeasibility, 8, 3),
+            fg(max_col_primal_infeasibility, 8, 3),
+            fg(max_relative_col_primal_infeasibility, 8, 3),
+            fg(max_row_primal_infeasibility, 8, 3),
+            fg(max_relative_row_primal_infeasibility, 8, 3),
         );
         if have_dual_solution {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 lo,
                 HighsLogType::kInfo,
-                &format!(
-                    "getKktFailures:   dual infeasibility {} / {}     {} / {}     {} / {}\n",
-                    fg(info.max_dual_infeasibility, 8, 3),
-                    fg(info.max_relative_dual_infeasibility, 8, 3),
-                    fg(max_col_dual_infeasibility, 8, 3),
-                    fg(max_relative_col_dual_infeasibility, 8, 3),
-                    fg(max_row_dual_infeasibility, 8, 3),
-                    fg(max_relative_row_dual_infeasibility, 8, 3)
-                ),
+                "getKktFailures:   dual infeasibility {} / {}     {} / {}     {} / {}\n",
+                fg(info.max_dual_infeasibility, 8, 3),
+                fg(info.max_relative_dual_infeasibility, 8, 3),
+                fg(max_col_dual_infeasibility, 8, 3),
+                fg(max_relative_col_dual_infeasibility, 8, 3),
+                fg(max_row_dual_infeasibility, 8, 3),
+                fg(max_relative_row_dual_infeasibility, 8, 3),
             );
         }
         if get_residuals {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 lo,
                 HighsLogType::kInfo,
-                &format!(
-                    "getKktFailures: primal residual      {} / {}\n",
-                    fg(info.max_primal_residual_error, 8, 3),
-                    fg(info.max_relative_primal_residual_error, 8, 3)
-                ),
+                "getKktFailures: primal residual      {} / {}\n",
+                fg(info.max_primal_residual_error, 8, 3),
+                fg(info.max_relative_primal_residual_error, 8, 3),
             );
             if have_dual_solution {
-                highs_log_dev(
+                crate::highs_log_dev!(
                     lo,
                     HighsLogType::kInfo,
-                    &format!(
-                        "getKktFailures:   dual residual      {} / {}\n",
-                        fg(info.max_dual_residual_error, 8, 3),
-                        fg(info.max_relative_dual_residual_error, 8, 3)
-                    ),
+                    "getKktFailures:   dual residual      {} / {}\n",
+                    fg(info.max_dual_residual_error, 8, 3),
+                    fg(info.max_relative_dual_residual_error, 8, 3),
                 );
             }
         }
         if !is_qp && have_dual_solution {
-            highs_log_dev(
+            crate::highs_log_dev!(
                 lo,
                 HighsLogType::kInfo,
-                &format!("getKktFailures: objective gap        {}\n", fg(info.primal_dual_objective_error, 8, 3)),
+                "getKktFailures: objective gap        {}\n", fg(info.primal_dual_objective_error, 8, 3),
             );
         }
     }
