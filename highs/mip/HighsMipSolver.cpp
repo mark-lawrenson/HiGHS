@@ -7,6 +7,8 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsMipSolver.h"
 
+#include <atomic>
+
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
 #include "mip/HighsCliqueTable.h"
@@ -658,11 +660,29 @@ restart:
   };
 
   auto prepareNodes = [&](const std::vector<HighsInt>& indices) {
+    // The deterministic default prepares two nodes per worker when the queue
+    // holds enough. Opportunistic search, whose rounds need not wait for the
+    // slowest worker, prepares up to eight, so a worker whose plunges end
+    // early moves on to its next node; a node it does not reach goes back to
+    // the queue.
+    const bool opportunistic = options_mip_->mip_opportunistic_search &&
+                               !options_mip_->mip_search_simulate_concurrency;
+    constexpr size_t kMaxNodesPerWorkerPrepared = 8;
     const HighsInt numNodesPerWorker =
-        indices.size() > 1 &&
-                static_cast<size_t>(mipdata_->nodequeue.numActiveNodes()) >=
-                    2 * indices.size()
-            ? 2
+        !opportunistic
+            ? (indices.size() > 1 &&
+                       static_cast<size_t>(
+                           mipdata_->nodequeue.numActiveNodes()) >=
+                           2 * indices.size()
+                   ? 2
+                   : 1)
+        : indices.size() > 1
+            ? static_cast<HighsInt>(std::max(
+                  size_t{1},
+                  std::min(kMaxNodesPerWorkerPrepared,
+                           static_cast<size_t>(
+                               mipdata_->nodequeue.numActiveNodes()) /
+                               indices.size())))
             : 1;
     for (HighsInt j = 0; j != numNodesPerWorker; j++) {
       for (const HighsInt i : indices) {
@@ -866,11 +886,29 @@ restart:
     return nodeLim != kHighsIInf && worker.search_ptr_->nnodes >= diveNodeLim;
   };
 
+  // Workers that have used up their nodes for the current round. With
+  // opportunistic search, once half of the round's workers (and at least
+  // four) are done, the others stop at their next node or dive instead of
+  // being waited for; their remaining prepared nodes go back to the queue.
+  // When a round ends then depends on timing, so node counts are not
+  // repeatable between runs with several threads.
+  std::atomic<HighsInt> numWorkersDone{0};
+
   auto processNodes = [&](const std::vector<HighsInt>& indices,
                           std::vector<RestartVote>& restarts,
                           std::vector<HighsInt>& stallNodes,
                           const bool skip_separation, const HighsInt nodeLim,
                           const HighsInt plungeLimit, double avgiter) {
+    const HighsInt numWorkersToEndRound =
+        indices.size() > 1 && options_mip_->mip_opportunistic_search &&
+                !options_mip_->mip_search_simulate_concurrency
+            ? std::max(HighsInt{4}, static_cast<HighsInt>(indices.size()) / 2)
+            : kHighsIInf;
+    auto roundOver = [&]() {
+      return numWorkersDone.load(std::memory_order_relaxed) >=
+             numWorkersToEndRound;
+    };
+    numWorkersDone.store(0, std::memory_order_relaxed);
     auto processWorkerNodes = [&](const HighsInt i) {
       HighsMipWorker& worker = mipdata_->workers[i];
       worker.prepNodeIdx = 0;
@@ -892,7 +930,7 @@ restart:
           if (pruneNode(i, stop)) {
             total_nodes_explored++;
             if (worker.early_termination) stop = true;
-            if (stop || total_nodes_explored >= nodeLim) break;
+            if (stop || total_nodes_explored >= nodeLim || roundOver()) break;
             continue;
           }
           if (stop || worker.search_ptr_->checkLimits()) {
@@ -932,7 +970,7 @@ restart:
           nodes_explored +=
               worker.search_ptr_->getLocalNodes() - lastLocalNodeCount;
           lastLocalNodeCount = worker.search_ptr_->getLocalNodes();
-          if (nodes_explored >= plungeLimit) break;
+          if (nodes_explored >= plungeLimit || roundOver()) break;
           if (backtrackPlunge(i)) break;
           if (!mipdata_->parallelLockActive()) {
             worker.search_ptr_->flushStatistics(*this);
@@ -947,7 +985,7 @@ restart:
         assignEarlyTermination(worker);
         if (worker.early_termination) stop = true;
         worker.search_ptr_->stashOpenNodes();
-        if (total_nodes_explored >= nodeLim || stop) {
+        if (total_nodes_explored >= nodeLim || stop || roundOver()) {
           break;
         }
       }
@@ -974,6 +1012,7 @@ restart:
         }
         restarts[i] = checkRestart(worker, 1, currTreeWeight);
       }
+      numWorkersDone.fetch_add(1, std::memory_order_relaxed);
     };
     runTask(processWorkerNodes, tg, true, false, indices);
   };

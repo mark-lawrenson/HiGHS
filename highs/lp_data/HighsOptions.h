@@ -536,6 +536,7 @@ struct HighsOptionsStruct {
   bool mip_root_presolve_only;
   HighsInt mip_lifting_for_probing;
   bool mip_search_simulate_concurrency;
+  bool mip_opportunistic_search;
   bool mip_allow_cut_separation_at_nodes;
 
   // Logging callback identifiers
@@ -714,6 +715,7 @@ struct HighsOptionsStruct {
         mip_root_presolve_only(false),
         mip_lifting_for_probing(-1),
         mip_search_simulate_concurrency(false),
+        mip_opportunistic_search(false),
         // clang-format off
         mip_allow_cut_separation_at_nodes(true) {};
   // clang-format on
@@ -1373,6 +1375,14 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_search_simulate_concurrency",
         "Simulate MIP search concurrency on a single thread", advanced,
         &mip_search_simulate_concurrency, false);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_opportunistic_search",
+        "Let parallel MIP search rounds end when most workers are done instead "
+        "of waiting for the slowest; faster with several threads, but node "
+        "counts and paths are not repeatable between runs",
+        advanced, &mip_opportunistic_search, false);
     records.push_back(record_bool);
 
     record_int = new OptionRecordInt(
