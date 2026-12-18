@@ -488,6 +488,52 @@ TEST_CASE("test-hipo-step-past-boundary", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-augmented-restart", "[highs_hipo]") {
+  // One free column in 28 rows, with redundant equality rows, so the optimal
+  // duals are unbounded. The optimum is x = 3/4 at -12.5, which the stored
+  // duals prove. On reference BLAS the normal equations lost the direction
+  // near the optimum, and a bad step pushed the duals far along their optimal
+  // set. The augmented system stalled at that iterate, and HiPO stopped
+  // without an answer
+  HighsLp lp;
+  lp.num_col_ = 1;
+  lp.num_row_ = 28;
+  lp.offset_ = 4;
+  lp.col_cost_ = {-22};
+  lp.col_lower_ = {-kHighsInf};
+  lp.col_upper_ = {kHighsInf};
+  lp.row_lower_ = {-kHighsInf, 0.5,  0.0,   -1.0,       -kHighsInf, 0.0,
+                   -kHighsInf, -3.0, 0.0,   -1.5,       -0.5,       -6.25,
+                   -1.0,       4.5,  0.75,  -kHighsInf, -kHighsInf, -0.25,
+                   3.0,        1.25, -1.75, 5.25,       -kHighsInf, -3.0,
+                   -kHighsInf, 0.0,  0.25,  -kHighsInf};
+  lp.row_upper_ = {0.25,      3.5,       kHighsInf, kHighsInf, 3.0,       0.0,
+                   -3.0,      2.5,       kHighsInf, 3.5,       kHighsInf, -2.25,
+                   kHighsInf, 4.5,       0.75,      -1.75,     0.5,       0.75,
+                   3.0,       kHighsInf, 0.25,      5.25,      0.0,       1.5,
+                   -3.75,     2.0,       4.25,      2.5};
+  lp.a_matrix_.start_ = {0, 16};
+  lp.a_matrix_.index_ = {0,  1,  6,  8,  9,  11, 13, 14,
+                         15, 17, 18, 19, 20, 21, 24, 26};
+  lp.a_matrix_.value_ = {-1, 4, -6, 4, 2, -5, 6, 1, -3, 1, 4, 5, -1, 7, -5, 3};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  for (const std::string system :
+       {kHighsChooseString, kHipoNormalEqString, kHipoAugmentedString}) {
+    highs.setOptionValue("hipo_system", system);
+    highs.passModel(lp);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::abs(highs.getInfo().objective_function_value + 12.5) < 1e-6);
+    REQUIRE(std::abs(highs.getSolution().col_value[0] - 0.75) < 1e-6);
+  }
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

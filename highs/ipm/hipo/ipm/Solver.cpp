@@ -208,6 +208,8 @@ void Solver::reset() {
   alpha_dual_ = 0.0;
   sigma_ = 0.0;
   regul_ = Regularisation{};
+  augmented_from_iter_ = -1;
+  restarted_on_augmented_ = false;
 
   LS_.reset();
   it_.reset();
@@ -1353,7 +1355,7 @@ shouldTerminate Solver::checkBadIter() {
         terminate = true;
       } else {
         stopAtBestIter(iter_);
-        terminate = true;
+        terminate = getStatus1() != kStatusNoProgress || !restartOnAugmented();
       }
     }
   }
@@ -1727,6 +1729,39 @@ isSuccess Solver::switchToAugmented() {
   it_->largest_dx_x_ = 0;
   it_->largest_dy_y_ = 0;
   info_.error = kOk;
+  augmented_from_iter_ = it_->best_iter;
+  return true;
+}
+
+isSuccess Solver::restartOnAugmented() {
+  // The augmented system continues from the best iterate of the normal
+  // equations, which they may have spoilt before they failed. On an LP whose
+  // optimal duals are unbounded, such as one with redundant equality rows,
+  // a bad direction can push the duals far along that set, where no
+  // factorisation gives a usable direction. If the augmented system stalls
+  // without improving on the iterate it was given, and that iterate is not
+  // acceptable, start it once more from a new starting point of its own. The
+  // best iterate is kept, so stopping later still returns the best seen
+  if (augmented_from_iter_ < 0 || restarted_on_augmented_ ||
+      it_->best_iter != augmented_from_iter_)
+    return false;
+  restarted_on_augmented_ = true;
+  logger_.printInfo(
+      "Restarting on the augmented system from a new starting point\n");
+
+  LS_->clear();
+  if (startingPoint()) return false;
+  it_->best_mu = 0.0;
+  it_->residual1234();
+  it_->computeMu();
+  it_->indicators();
+  it_->bad_iter_ = 0;
+  it_->best_pinf_ = kHighsInf;
+  it_->best_dinf_ = kHighsInf;
+  it_->largest_dx_x_ = 0;
+  it_->largest_dy_y_ = 0;
+  setStatus1(kStatusNotSet);
+  printOutput(true);
   return true;
 }
 

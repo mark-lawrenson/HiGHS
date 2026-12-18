@@ -64,6 +64,12 @@ class Solver {
   // ask one itself
   bool solving_auxiliary_ = false;
 
+  // The best iteration when HiPO left the normal equations for the augmented
+  // system (-1 if it has not), and whether it has since started again from a
+  // new starting point
+  Int augmented_from_iter_ = -1;
+  bool restarted_on_augmented_ = false;
+
  public:
   // ===================================================================================
   // Load an LP or QP:
@@ -339,6 +345,7 @@ class Solver {
   isFailure initialiseLinearSolver();
   isSuccess switchToMultifrontal();
   isSuccess switchToAugmented();
+  isSuccess restartOnAugmented();
 
   void chooseAllowedParallelism(const HighsOptions& highs_options);
 };
