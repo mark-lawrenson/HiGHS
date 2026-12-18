@@ -420,6 +420,49 @@ impl<'a> Solver<'a> {
         self.info_.error = kOk;
         true
     }
+    /// The normal equations square the conditioning of the Newton system,
+    /// and near the optimum of some LPs no factorisation of them gives a
+    /// usable direction, so HiPO stops short of the tolerances. The augmented
+    /// system is better conditioned, so continue on it once FactorHighs has
+    /// failed on the normal equations too. HiPO switches only once, and only
+    /// without crossover: with it, HiGHS cleans up the point with simplex,
+    /// which concludes, and the switch would only cost time.
+    fn switch_to_augmented(&mut self) -> bool {
+        if self.crossover_is_on()
+            || self.ls_.kkt_.nla() != kHipoNormalEqString
+            || self.ls_.solver_type() == kUpLookingType
+            || self.model_.non_separable_qp()
+        {
+            return false;
+        }
+        let ls_ne = std::mem::replace(&mut self.ls_, LinearSolver::new(&self.options_));
+        let nla = std::mem::replace(&mut self.options_.nla, kHipoAugmentedString.to_string());
+        let status = {
+            let LinearSolver { factor_, kkt_, .. } = &mut self.ls_;
+            let Factor::Multifrontal(fh) = factor_ else {
+                unreachable!()
+            };
+            let (model, options, info) = (&self.model_, &mut self.options_, &mut self.info_);
+            fh.with_control(&self.control_, |f| f.setup(kkt_, model, options, info))
+        };
+        if status != 0 {
+            // Keep the normal equations if the augmented system can't be
+            // analysed
+            self.ls_ = ls_ne;
+            self.options_.nla = nla;
+            self.info_.error = kOk;
+            return false;
+        }
+        self.ls_.clear();
+        let it = &mut self.it_;
+        it.bad_iter_ = 0;
+        it.best_pinf_ = f64::INFINITY;
+        it.best_dinf_ = f64::INFINITY;
+        it.largest_dx_x_ = 0.;
+        it.largest_dy_y_ = 0.;
+        self.info_.error = kOk;
+        true
+    }
     fn solve_newton_system(&mut self) -> Option<NewtonDir> {
         loop {
             let mut d = NewtonDir::new(self.m_, self.n_);
@@ -438,7 +481,9 @@ impl<'a> Solver<'a> {
             if self.control_.time_limit_reached() {
                 return None;
             }
-            if !self.switch_to_multifrontal() {
+            // FactorHighs first, then the augmented system if the normal
+            // equations lost the direction with every factorisation
+            if !(self.switch_to_multifrontal() || self.switch_to_augmented()) {
                 if self.info_.error == kErrorNan {
                     // Every linear solver lost the direction, which happens
                     // when the Newton system is close to singular. The best
@@ -721,7 +766,7 @@ impl<'a> Solver<'a> {
                 return true;
             }
             if stagnation {
-                if self.switch_to_multifrontal() {
+                if self.switch_to_multifrontal() || self.switch_to_augmented() {
                     self.it_.reset_best(&mut self.model_, self.iter_);
                     return false;
                 }

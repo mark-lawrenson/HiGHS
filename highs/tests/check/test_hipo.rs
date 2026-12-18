@@ -397,6 +397,28 @@ fn test_hipo_ipx_diverged_feasible() {
 }
 
 #[test]
+fn test_hipo_normaleq_stalls() {
+    // Near the optimum of this LP, of 243.5, the normal equations give no
+    // usable direction with any factorisation, and HiPO stopped at a point that
+    // misses the primal tolerance, with nothing to promote it. The augmented
+    // system finishes the solve
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    for system in [kHighsChooseString, kHipoNormalEqString] {
+        highs.set_option_value("hipo_system", system);
+        highs.read_model(&crate::instance("hipo-normaleq-stalls.mps"));
+        assert!(highs.run() == HighsStatus::kOk);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!((highs.get_objective_value() - 243.5).abs() < 1e-6);
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn test_hipo_freevar() {
     let expected_status = HighsModelStatus::kOptimal;
     let mut highs = Highs::default();
