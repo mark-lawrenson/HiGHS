@@ -16,3 +16,7 @@ overflow-checks = true
 [profile.release]
 opt-level = 3
 debug = "line-tables-only"
+# One unit for the whole program lets LLVM inline across crates and modules, as
+# the C++ build does with -flto. It changes code generation only, not arithmetic.
+lto = "fat"
+codegen-units = 1
