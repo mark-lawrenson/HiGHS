@@ -582,10 +582,12 @@ TEST_CASE("highs-callback-mip-interrupt", "[highs_callback]") {
   highs.resetThreadScheduler(true);
 }
 
-// Central rounding at the root polls the limits in its line search. The
-// callback interrupts there, or sleeps there until the time limit has passed,
-// and the solve must stop at once, before any branching.
-struct RoundingPolls {
+// Feasibility jump, central rounding and the feasibility pump poll the limits
+// at the root. The callback interrupts at the first poll of one, or
+// sleeps there until the time limit has passed, and the solve must stop at
+// once, before any branching.
+struct HeuristicPolls {
+  const char* message;
   bool interrupt;
   double time_limit;
   HighsInt count;
@@ -594,12 +596,13 @@ struct RoundingPolls {
 
 std::function<void(int, const std::string&, const HighsCallbackOutput*,
                    HighsCallbackInput*, void*)>
-    userRoundingCallback = [](int callback_type, const std::string& message,
-                              const HighsCallbackOutput* data_out,
-                              HighsCallbackInput* data_in,
-                              void* user_callback_data) {
-      RoundingPolls& polls = *static_cast<RoundingPolls*>(user_callback_data);
-      if (message == "MIP rounding heuristic") {
+    userHeuristicCallback = [](int callback_type, const std::string& message,
+                               const HighsCallbackOutput* data_out,
+                               HighsCallbackInput* data_in,
+                               void* user_callback_data) {
+      HeuristicPolls& polls =
+          *static_cast<HeuristicPolls*>(user_callback_data);
+      if (message == polls.message) {
         ++polls.count;
         polls.node_count = data_out->mip_node_count;
         if (!polls.interrupt && polls.count == 1)
@@ -610,25 +613,40 @@ std::function<void(int, const std::string&, const HighsCallbackOutput*,
       if (polls.interrupt && polls.count > 0) data_in->user_interrupt = true;
     };
 
-TEST_CASE("highs-callback-mip-rounding-limits", "[highs_callback]") {
-  std::string filename = std::string(HIGHS_DIR) + "/check/instances/egout.mps";
-  for (bool interrupt : {true, false}) {
-    Highs highs;
-    highs.setOptionValue("output_flag", dev_run);
-    RoundingPolls polls{interrupt, 1.0, 0, -1};
-    if (!interrupt) highs.setOptionValue("time_limit", polls.time_limit);
-    highs.setCallback(userRoundingCallback, &polls);
-    highs.startCallback(kCallbackMipInterrupt);
-    highs.readModel(filename);
-    REQUIRE(highs.run() == HighsStatus::kWarning);
-    REQUIRE(highs.getModelStatus() == (interrupt
-                                           ? HighsModelStatus::kInterrupt
-                                           : HighsModelStatus::kTimeLimit));
-    REQUIRE(polls.count == 1);
-    REQUIRE(polls.node_count == 0);
-    REQUIRE(highs.getInfo().mip_node_count == 0);
+TEST_CASE("highs-callback-mip-heuristic-limits", "[highs_callback]") {
+  // The pump runs only while there is no incumbent, so the heuristics that
+  // would find one on flugpl are off for it
+  const std::vector<std::string> earlier_heuristics = {
+      "mip_heuristic_run_feasibility_jump", "mip_heuristic_run_rens",
+      "mip_heuristic_run_rins",             "mip_heuristic_run_root_reduced_cost",
+      "mip_heuristic_run_shifting",         "mip_heuristic_run_zi_round",
+      "mip_find_analytic_centre"};
+  for (const char* message : {"MIP feasibility jump", "MIP rounding heuristic",
+                              "MIP feasibility pump"}) {
+    const bool pump = std::string(message) == "MIP feasibility pump";
+    std::string filename = std::string(HIGHS_DIR) + "/check/instances/" +
+                           (pump ? "flugpl.mps" : "egout.mps");
+    for (bool interrupt : {true, false}) {
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      if (pump)
+        for (const std::string& option : earlier_heuristics)
+          highs.setOptionValue(option, false);
+      HeuristicPolls polls{message, interrupt, 1.0, 0, -1};
+      if (!interrupt) highs.setOptionValue("time_limit", polls.time_limit);
+      highs.setCallback(userHeuristicCallback, &polls);
+      highs.startCallback(kCallbackMipInterrupt);
+      highs.readModel(filename);
+      REQUIRE(highs.run() == HighsStatus::kWarning);
+      REQUIRE(highs.getModelStatus() == (interrupt
+                                             ? HighsModelStatus::kInterrupt
+                                             : HighsModelStatus::kTimeLimit));
+      REQUIRE(polls.count == 1);
+      REQUIRE(polls.node_count == 0);
+      REQUIRE(highs.getInfo().mip_node_count == 0);
 
-    highs.resetThreadScheduler(true);
+      highs.resetThreadScheduler(true);
+    }
   }
 }
 

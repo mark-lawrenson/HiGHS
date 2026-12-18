@@ -35,6 +35,7 @@
 // What the interrupt callback is told when the rounding heuristics poll the
 // limits
 static const char* const kRoundingLimitsMessage = "MIP rounding heuristic";
+static const char* const kPumpLimitsMessage = "MIP feasibility pump";
 
 HighsPrimalHeuristics::HighsPrimalHeuristics(HighsMipSolver& mipsolver)
     : mipsolver(mipsolver),
@@ -1607,6 +1608,7 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
   lprelax.setIterationLimit(5 * mipsolver.mipdata_->avgrootlpiters);
 
   while (!lprelax.getFractionalIntegers().empty()) {
+    if (worker.search_ptr_->checkLimits(0, kPumpLimitsMessage)) return;
     const auto& lpsol = lprelax.getLpSolver().getSolution().col_value;
     roundedsol = lprelax.getLpSolver().getSolution().col_value;
 
@@ -1616,6 +1618,10 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
     HighsDomain localdom = worker.getGlobalDomain();
     for (HighsInt i : mipsolver.mipdata_->integer_cols) {
       assert(mipsolver.isColInteger(i));
+      // As in tryRoundedPoint, poll the limits every 1024 columns
+      if (referencepoint.size() != 0 && (referencepoint.size() & 1023) == 0 &&
+          worker.search_ptr_->checkLimits(0, kPumpLimitsMessage))
+        return;
       double intval = std::floor(roundedsol[i] + randgen.real(0.4, 0.6));
       intval = std::max(intval, localdom.col_lower_[i]);
       intval = std::min(intval, localdom.col_upper_[i]);

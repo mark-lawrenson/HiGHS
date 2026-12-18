@@ -118,8 +118,11 @@ HighsModelStatus HighsMipSolverData::feasibilityJump() {
       objective_function_value =
           model->offset_ + sense_multiplier * status.solutionObjectiveValue;
     }
+    // The effort budget grows with the nonzeros, so a large model can spend
+    // longer than the time limit here
     if (status.effortSinceLastImprovement > kMaxEffortSinceLastImprovement ||
-        status.totalEffort > kMaxTotalEffort) {
+        status.totalEffort > kMaxTotalEffort ||
+        checkLimits(0, "MIP feasibility jump")) {
       return external_feasibilityjump::CallbackControlFlow::Terminate;
     } else {
       return external_feasibilityjump::CallbackControlFlow::Continue;
