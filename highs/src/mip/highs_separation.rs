@@ -320,6 +320,10 @@ impl<'a> SeparationRound<'a> {
         }
         let status = result.finish(self.global, Some(&mut resources));
         updates.upper_limit = resources.updates.upper_limit;
+        // C++ reads mipdata.upper_limit and the worker's limit live, so an
+        // incumbent found by this resolve applies to the rest of the round.
+        self.global_limit = serial.progress.upper_limit;
+        self.upper_limit = worker.upper_limit;
         status
     }
 
