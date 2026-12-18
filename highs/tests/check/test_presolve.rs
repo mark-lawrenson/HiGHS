@@ -2001,3 +2001,20 @@ fn fix_presolve_sense() {
 
     Highs::reset_thread_scheduler(true);
 }
+
+#[test]
+fn col_stuffing_walks_the_row_in_pre_order() {
+    // A sub-MIP of noswot. Column stuffing fixes one of x52 and x56, which have
+    // the same bounds, cost and entries. C++ walks the row in pre-order and
+    // keeps x52; an in-order walk sorts the tie the other way and keeps x56.
+    let mut h = Highs::default();
+    h.set_option_value("output_flag", dev_run);
+    h.set_option_value("threads", 1);
+    assert_eq!(h.read_model(&crate::instance("noswot-submip.mps")), HighsStatus::kOk);
+    assert_eq!(h.presolve(), HighsStatus::kOk);
+    let kept = "x5 x7 x12 x22 x27 x37 x42 x47 x52 x54 x59 x60 x64 x70 x73 x74 x84 x93 x94 \
+                x102 x105 x107 x110 x112 x117 x122";
+    assert_eq!(h.get_presolved_lp().col_names_.join(" "), kept);
+
+    Highs::reset_thread_scheduler(true);
+}

@@ -147,7 +147,8 @@ impl HPresolve<'_> {
         }
 
         // storeRow / getStoredRow: findNonzero below splays the row
-        let stored: Vec<(HighsInt, f64)> = self.get_row_vector(row).map(|nz| (nz.index(), nz.value())).collect();
+        let stored: Vec<(HighsInt, f64)> =
+            self.get_row_positions(row).into_iter().map(|p| (self.a_col[p], self.a_value[p])).collect();
         for (index, value) in stored {
             // skip column index that was passed to this lambda
             if index == col as HighsInt {

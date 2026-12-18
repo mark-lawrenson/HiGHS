@@ -270,13 +270,21 @@ impl HPresolve<'_> {
                     continue;
                 }
                 let scale = row_max[j].0 / row_max[i].0;
-                let parallel = positions.iter().all(|&p| {
+                // C++ looks each column up with findNonzero, which splays row j's tree and
+                // so decides the order of later pre-order walks of row j.
+                let mut parallel = true;
+                for &p in &positions {
                     let c = self.a_col[p];
-                    self.colsize[c as usize] == 1
-                        || candidate.binary_search_by_key(&c, |&q| self.a_col[q]).is_ok_and(|k| {
-                            (self.a_value[candidate[k]] - HighsCDouble::from(scale) * self.a_value[p]).abs() <= small
-                        })
-                });
+                    if self.colsize[c as usize] == 1 {
+                        continue;
+                    }
+                    parallel = self.find_nonzero(j, c).is_some_and(|q| {
+                        (self.a_value[q] - HighsCDouble::from(scale) * self.a_value[p]).abs() <= small
+                    });
+                    if !parallel {
+                        break;
+                    }
+                }
                 if !parallel {
                     continue;
                 }

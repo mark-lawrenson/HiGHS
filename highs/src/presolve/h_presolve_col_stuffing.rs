@@ -26,8 +26,9 @@ impl HPresolve<'_> {
         } else {
             return Result::kOk;
         };
-        let positions = self.get_row_positions(r);
-        let mut candidates = Vec::with_capacity(positions.len());
+        // C++ walks getRowVector (pre-order); the order breaks ties in the sort below.
+        let row: Vec<(usize, f64)> = self.get_row_vector(r).map(|nz| (nz.index() as usize, nz.value())).collect();
+        let mut candidates = Vec::with_capacity(row.len());
         let mut sums;
         let mut finite;
         let mut allow_integer = true;
@@ -37,9 +38,8 @@ impl HPresolve<'_> {
             finite = [true; 2];
             let (mut min_weight, mut max_weight) = (kHighsInf, -kHighsInf);
             let mut num_integer = 0;
-            for &p in &positions {
-                let j = self.a_col[p] as usize;
-                let val = direction * self.a_value[p];
+            for &(j, a) in &row {
+                let val = direction * a;
                 let mut bounds = [lp.col_lower_[j], lp.col_upper_[j]];
                 if val < 0. {
                     bounds.swap(0, 1);
