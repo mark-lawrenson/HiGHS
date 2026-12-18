@@ -566,7 +566,11 @@ impl<'a> Solver<'a> {
             };
             let i = block as usize;
             let temp = mu_full / (z[i] + max_d * dz[i]);
-            ap = ((temp - x[i]) / dx[i]).max(gamma_f * max_p).min(1.);
+            // The target product can be so small that the step it asks for
+            // passes the damped step to the boundary, which keeps every
+            // component positive. Another component that blocks almost as
+            // early then turns negative.
+            ap = ((temp - x[i]) / dx[i]).max(gamma_f * max_p).min(max_p);
         }
         let mut ad = 1.;
         if max_d < 1. {
@@ -577,7 +581,7 @@ impl<'a> Solver<'a> {
             };
             let i = block as usize;
             let temp = mu_full / (x[i] + max_p * dx[i]);
-            ad = ((temp - z[i]) / dz[i]).max(gamma_f * max_d).min(1.);
+            ad = ((temp - z[i]) / dz[i]).max(gamma_f * max_d).min(max_d);
         }
         self.alpha_primal_ = ap.min(1. - 1e-4);
         self.alpha_dual_ = ad.min(1. - 1e-4);
