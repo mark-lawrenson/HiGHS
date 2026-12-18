@@ -461,6 +461,13 @@ void HighsMipSolverData::startAnalyticCenterComputation(
     }
     const HighsInt profiling_clock =
         use_hipo ? kSubSolverHipoAc : kSubSolverIpxAc;
+    // The task may start long after it was spawned, so give the IPM only the
+    // time the MIP has left when it does
+    ipm.setOptionValue(
+        "time_limit",
+        std::max(ipm.getRunTime() + mipsolver.options_mip_->time_limit -
+                     mipsolver.timer_.read(),
+                 0.0));
     if (mipsolver.profiling_) mipsolver.profiling_->start(profiling_clock);
     ipm.optimizeLp();
     if (mipsolver.profiling_) mipsolver.profiling_->stop(profiling_clock);
@@ -475,7 +482,11 @@ void HighsMipSolverData::startAnalyticCenterComputation(
       ipm.setOptionValue("solver", kIpxString);
       ipm.optimizeLp();
     }
-    if (HighsInt(sol.size()) != mipsolver.numCol()) return;
+    // A point the time limit cut short, in the IPM or in its centring, is no
+    // analytic centre, so none is stored
+    if (HighsInt(sol.size()) != mipsolver.numCol() ||
+        mipsolver.timer_.read() >= mipsolver.options_mip_->time_limit)
+      return;
     analyticCenterStatus = ipm.getModelStatus();
     // The model status only indicates that the LP is solved, which is
     // true for any feasible point since the costs are zero. Fixing
