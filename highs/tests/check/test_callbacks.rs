@@ -260,42 +260,67 @@ fn highs_callback_mip_interrupt() {
     assert_eq!(h.profiling_.record[0].num_call[kSubSolverMip as usize], 2);
     Highs::reset_thread_scheduler(true);
 }
-// Central rounding at the root polls the limits in its line search. The
-// callback interrupts there, or sleeps there until the time limit has passed,
-// and the solve must stop at once, before any branching.
+// Feasibility jump, central rounding and the feasibility pump poll the limits
+// at the root. The callback interrupts at the first poll of one, or sleeps
+// there until the time limit has passed, and the solve must stop at once,
+// before any branching.
 #[test]
-fn highs_callback_mip_rounding_limits() {
-    for interrupt in [true, false] {
-        let time_limit = 1.0;
-        // (count of rounding polls, node count at the last one)
-        let polls = Arc::new(Mutex::new((0 as HighsInt, -1i64)));
-        let seen = polls.clone();
-        let mut h = quiet();
-        if !interrupt {
-            h.set_option_value("time_limit", time_limit);
+fn highs_callback_mip_heuristic_limits() {
+    // The pump runs only while there is no incumbent, so the heuristics that
+    // would find one on flugpl are off for it
+    let earlier_heuristics = [
+        "mip_heuristic_run_feasibility_jump",
+        "mip_heuristic_run_rens",
+        "mip_heuristic_run_rins",
+        "mip_heuristic_run_root_reduced_cost",
+        "mip_heuristic_run_shifting",
+        "mip_heuristic_run_zi_round",
+        "mip_find_analytic_centre",
+    ];
+    for target in ["MIP feasibility jump", "MIP rounding heuristic", "MIP feasibility pump"] {
+        // Feasibility jump does not run with a 64-bit HighsInt
+        if cfg!(feature = "highsint64") && target == "MIP feasibility jump" {
+            continue;
         }
-        h.set_callback(move |_, message, out, input| {
-            let mut polls = seen.lock().unwrap();
-            if message == "MIP rounding heuristic" {
-                polls.0 += 1;
-                polls.1 = out.mip_node_count;
-                if !interrupt && polls.0 == 1 {
-                    std::thread::sleep(std::time::Duration::from_secs_f64(time_limit - out.running_time + 0.05));
+        let pump = target == "MIP feasibility pump";
+        let filename = crate::instance(if pump { "flugpl.mps" } else { "egout.mps" });
+        for interrupt in [true, false] {
+            let time_limit = 1.0;
+            // (count of polls by the target heuristic, node count at the last one)
+            let polls = Arc::new(Mutex::new((0 as HighsInt, -1i64)));
+            let seen = polls.clone();
+            let mut h = quiet();
+            if pump {
+                for option in earlier_heuristics {
+                    h.set_option_value(option, false);
                 }
             }
-            // Once asked to stop, it says so at every later poll too
-            if interrupt && polls.0 > 0 {
-                input.user_interrupt = true;
+            if !interrupt {
+                h.set_option_value("time_limit", time_limit);
             }
-        });
-        h.start_callback(kCallbackMipInterrupt);
-        h.read_model(&crate::instance("egout.mps"));
-        assert_eq!(h.run(), kWarning);
-        let expected = if interrupt { HighsModelStatus::kInterrupt } else { HighsModelStatus::kTimeLimit };
-        assert_eq!(*h.get_model_status(), expected);
-        assert_eq!(*polls.lock().unwrap(), (1, 0));
-        assert_eq!(h.get_info().mip_node_count, 0);
-        Highs::reset_thread_scheduler(true);
+            h.set_callback(move |_, message, out, input| {
+                let mut polls = seen.lock().unwrap();
+                if message == target {
+                    polls.0 += 1;
+                    polls.1 = out.mip_node_count;
+                    if !interrupt && polls.0 == 1 {
+                        std::thread::sleep(std::time::Duration::from_secs_f64(time_limit - out.running_time + 0.05));
+                    }
+                }
+                // Once asked to stop, it says so at every later poll too
+                if interrupt && polls.0 > 0 {
+                    input.user_interrupt = true;
+                }
+            });
+            h.start_callback(kCallbackMipInterrupt);
+            h.read_model(&filename);
+            assert_eq!(h.run(), kWarning, "{target} interrupt={interrupt}");
+            let expected = if interrupt { HighsModelStatus::kInterrupt } else { HighsModelStatus::kTimeLimit };
+            assert_eq!(*h.get_model_status(), expected, "{target} interrupt={interrupt}");
+            assert_eq!(*polls.lock().unwrap(), (1, 0), "{target} interrupt={interrupt}");
+            assert_eq!(h.get_info().mip_node_count, 0);
+            Highs::reset_thread_scheduler(true);
+        }
     }
 }
 #[test]

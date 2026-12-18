@@ -131,6 +131,7 @@ struct HeuristicNeighbourhood {
 /// What the interrupt callback is told when the rounding heuristics poll the
 /// limits.
 const ROUNDING_LIMITS_MESSAGE: &str = "MIP rounding heuristic";
+const PUMP_LIMITS_MESSAGE: &str = "MIP feasibility pump";
 
 impl HeuristicNeighbourhood {
     fn new(integral_cols: &[HighsInt], dom: &HighsDomain) -> Self {
@@ -1108,6 +1109,9 @@ impl HighsPrimalHeuristics {
         lprelax.set_iteration_limit((5.0 * mipdata.avgrootlpiters) as HighsInt);
 
         while !lprelax.get_fractional_integers().is_empty() {
+            if worker.state.search().check_limits_message(worker, 0, PUMP_LIMITS_MESSAGE) {
+                return;
+            }
             // The C++ holds a reference; the solution does not change until
             // the resolve at the end of the iteration, after its last use.
             let lpsol: Vec<f64> = lprelax.get_lp_solver().get_solution().col_value.clone();
@@ -1118,6 +1122,13 @@ impl HighsPrimalHeuristics {
             let mut localdom = HighsDomain::clone_boxed(worker.global, worker.locked_pools());
             for &i in mipdata.integer_cols {
                 debug_assert!(mipsolver.is_col_integer(i));
+                // As in try_rounded_point, poll the limits every 1024 columns
+                if !referencepoint.is_empty()
+                    && (referencepoint.len() & 1023) == 0
+                    && worker.state.search().check_limits_message(worker, 0, PUMP_LIMITS_MESSAGE)
+                {
+                    return;
+                }
                 let iu = i as usize;
                 let mut intval = (roundedsol[iu] + randgen!().real(0.4, 0.6)).floor();
                 intval = max_f(intval, localdom.col_lower_[iu]);

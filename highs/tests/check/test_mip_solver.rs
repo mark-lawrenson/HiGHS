@@ -34,9 +34,9 @@ fn scaled_mip_certifies_bounds_and_stops_in_original_units() {
     use HighsModelStatus::{kObjectiveTarget, kOptimal, kSolutionLimit};
     use HighsStatus::{kError, kOk, kWarning};
 
-    // With 32-bit HighsInt, Feasibility Jump finds the optimum as the first solution.
-    // C++ skips it with HIGHSINT64 (HighsFeasibilityJump.cpp:18), so the limit stops the run.
-    let first = if cfg!(feature = "highsint64") { (kWarning, kSolutionLimit) } else { (kOk, kOptimal) };
+    // With presolve, root rounding finds the first solution and the solution limit
+    // stops the run at it, as in C++ d1febfb56 (Feasibility Jump checks the limits).
+    let first = (kWarning, kSolutionLimit);
     for (presolve, bound_scale, max_sols, target, gap, status, model_status) in [
         ("choose", 0, 1, INF, 0., first.0, first.1),
         ("off", 0, 1, INF, 0., kWarning, kSolutionLimit),

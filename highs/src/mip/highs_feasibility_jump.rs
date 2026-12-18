@@ -128,14 +128,18 @@ impl HighsMipSolverData {
         // which may replace col_value
         let initial = col_value.clone();
         let offset = model.offset_;
+        let limits = self.search_inputs();
         let mut fj_control_callback = |status: FJStatus| -> CallbackControlFlow {
             if let Some(solution) = status.solution {
                 found_integer_feasible_solution = true;
                 col_value = solution[..status.num_vars as usize].to_vec();
                 objective_function_value = offset + sense_multiplier * status.solution_objective_value;
             }
+            // The effort budget grows with the nonzeros, so a large model can
+            // spend longer than the time limit here
             if status.effort_since_last_improvement > k_max_effort_since_last_improvement
                 || status.total_effort > k_max_total_effort
+                || limits.check_limits_message(ms, 0, "MIP feasibility jump")
             {
                 CallbackControlFlow::Terminate
             } else {
