@@ -1657,30 +1657,29 @@ impl HighsSparseMatrix {
             if debug_report == kDebugReportAll || debug_report == i_row as HighsInt {
                 self.debug_report_row_price(i_row as HighsInt, multiplier, to_i_el, result);
             }
-            let mut i_el = self.start_[i_row];
+            let start = self.start_[i_row] as usize;
+            let end = (to_i_el as usize).max(start);
+            let (idx, val) = (&self.index_[start..end], &self.value_[start..end]);
             // The C++ pairs the updates within a row in the two lanes of SSE2
             // registers: a row has distinct columns, so each column still sees
             // the same row order and tiny-value test after every add. Each lane
             // computes exactly what the scalar update does, so safe scalar code
-            // taking the entries in pairs gives the same result.
-            while i_el <= to_i_el - 2 {
-                let k = i_el as usize;
-                let a = self.index_[k] as usize;
-                let b = self.index_[k + 1] as usize;
+            // taking the entries in pairs gives the same result. Slicing the row
+            // once leaves only the bounds checks on `result`.
+            let (pair_idx, pair_val) = (idx.chunks_exact(2), val.chunks_exact(2));
+            let (rest_idx, rest_val) = (pair_idx.remainder(), pair_val.remainder());
+            for (i, v) in pair_idx.zip(pair_val) {
+                let (a, b) = (i[0] as usize, i[1] as usize);
                 debug_assert!(a != b);
-                let sum_a = result[a] + multiplier * self.value_[k];
-                let sum_b = result[b] + multiplier * self.value_[k + 1];
+                let sum_a = result[a] + multiplier * v[0];
+                let sum_b = result[b] + multiplier * v[1];
                 result[a] = if sum_a.abs() < kHighsTiny { kHighsZero } else { sum_a };
                 result[b] = if sum_b.abs() < kHighsTiny { kHighsZero } else { sum_b };
-                i_el += 2;
             }
-            while i_el < to_i_el {
-                let k = i_el as usize;
-                let i_col = self.index_[k] as usize;
-                let value0 = result[i_col];
-                let value1 = value0 + multiplier * self.value_[k];
+            for (&i_col, &x) in rest_idx.iter().zip(rest_val) {
+                let i_col = i_col as usize;
+                let value1 = result[i_col] + multiplier * x;
                 result[i_col] = if value1.abs() < kHighsTiny { kHighsZero } else { value1 };
-                i_el += 1;
             }
         }
     }

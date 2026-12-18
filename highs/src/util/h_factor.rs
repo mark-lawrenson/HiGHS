@@ -2412,15 +2412,17 @@ impl HFactor {
             let l_value = &self.l_value;
             // Local accumulation of RHS count
             let mut rhs_count: usize = 0;
-            // Transform
-            for i in 0..self.num_row as usize {
-                let pivot_row = self.l_pivot_index[i] as usize;
+            // Transform: each pivot with the bounds of its column, without a
+            // bounds check per array
+            let n = self.num_row as usize;
+            for (&pivot_row, bounds) in self.l_pivot_index[..n].iter().zip(l_start[..=n].windows(2)) {
+                let pivot_row = pivot_row as usize;
                 let pivot_multiplier = rhs_array[pivot_row];
                 if pivot_multiplier.abs() > kHighsTiny {
                     rhs_index[rhs_count] = pivot_row as HighsInt;
                     rhs_count += 1;
-                    let start = l_start[i] as usize;
-                    let end = l_start[i + 1] as usize;
+                    let start = bounds[0] as usize;
+                    let end = bounds[1] as usize;
                     let (idx, val) = (&l_index[start..end], &l_value[start..end]);
                     for (&j, &x) in idx.iter().zip(val) {
                         rhs_array[j as usize] -= pivot_multiplier * x;
@@ -2485,8 +2487,11 @@ impl HFactor {
             let rhs_array = &mut rhs.array[..];
             // Local accumulation of RHS count
             let mut rhs_count: usize = 0;
+            // One bounds check covers a pivot's reads of both arrays
+            let n = num_row as usize;
+            let (l_pivot_index, lr_start) = (&self.l_pivot_index[..n], &lr_start[..=n]);
             let mut pivot = |i: usize| {
-                let pivot_row = self.l_pivot_index[i] as usize;
+                let pivot_row = l_pivot_index[i] as usize;
                 let pivot_multiplier = rhs_array[pivot_row];
                 if pivot_multiplier.abs() > kHighsTiny {
                     rhs_index[rhs_count] = pivot_row as HighsInt;
@@ -2588,8 +2593,12 @@ impl HFactor {
             // Whether a pivot value is zero is hard to predict, so it only selects
             // what is stored and counted: the code branches only where there are
             // entries to subtract
-            let u_pivot_index = &self.u_pivot_index[..];
-            let u_pivot_value = &self.u_pivot_value[..];
+            //
+            // The per-pivot arrays share one length, so one bounds check covers
+            // all four reads of a pivot. An index out of range still panics.
+            let n = u_pivot_count as usize;
+            let (u_pivot_index, u_pivot_value) = (&self.u_pivot_index[..n], &self.u_pivot_value[..n]);
+            let (u_start, u_end) = (&u_start[..n], &u_end[..n]);
             let unit_end = self.u_unit_end as usize;
             // The quotient, or +0 when the value is zero
             let store_empty = |rhs_array: &mut [f64], rhs_index: &mut [HighsInt], rhs_count: &mut usize, row: usize, value: f64, quotient: f64| {
@@ -2719,11 +2728,16 @@ impl HFactor {
             let rhs_index = &mut rhs.index[..];
             let rhs_array = &mut rhs.array[..];
             let mut rhs_count: usize = 0;
+            // The per-pivot arrays share one length, so one bounds check covers
+            // all four reads of a pivot. An index out of range still panics.
+            let np = u_pivot_count as usize;
+            let (u_pivot_index, u_pivot_value) = (&self.u_pivot_index[..np], &self.u_pivot_value[..np]);
+            let (ur_start, ur_end) = (&ur_start[..np], &ur_end[..np]);
             let mut pivot = |i_logic: usize| {
-                let pivot_row = self.u_pivot_index[i_logic] as usize;
+                let pivot_row = u_pivot_index[i_logic] as usize;
                 let mut pivot_multiplier = rhs_array[pivot_row];
                 if pivot_multiplier.abs() > kHighsTiny {
-                    pivot_multiplier /= self.u_pivot_value[i_logic];
+                    pivot_multiplier /= u_pivot_value[i_logic];
                     rhs_index[rhs_count] = pivot_row as HighsInt;
                     rhs_count += 1;
                     rhs_array[pivot_row] = pivot_multiplier;
@@ -2747,7 +2761,7 @@ impl HFactor {
             for p in 0..n {
                 let i_logic = if reaching { reached[p] as usize } else { p };
                 // Skip void (only the full scan can meet one)
-                if !reaching && self.u_pivot_index[i_logic] == -1 {
+                if !reaching && u_pivot_index[i_logic] == -1 {
                     continue;
                 }
                 pivot(i_logic);
