@@ -138,6 +138,11 @@ pub struct Solver<'a> {
     /// Whether this solver answers a question about another LP, and must not
     /// ask one itself
     pub solving_auxiliary_: bool,
+    /// The best iteration when HiPO left the normal equations for the
+    /// augmented system (-1 if it has not), and whether it has since started
+    /// again from a new starting point
+    augmented_from_iter_: Int,
+    restarted_on_augmented_: bool,
 }
 impl<'a> Solver<'a> {
     pub fn new(lp: &'a HighsLp, h: &'a HighsOptions, model: Model, control: Control<'a>) -> Self {
@@ -194,6 +199,8 @@ impl<'a> Solver<'a> {
             status_phase1: kStatusNotSet,
             status_phase2: kStatusNotSet,
             solving_auxiliary_: false,
+            augmented_from_iter_: -1,
+            restarted_on_augmented_: false,
         }
     }
     fn choose_allowed_parallelism(o: &mut Options, h: &HighsOptions) {
@@ -461,6 +468,38 @@ impl<'a> Solver<'a> {
         it.largest_dx_x_ = 0.;
         it.largest_dy_y_ = 0.;
         self.info_.error = kOk;
+        self.augmented_from_iter_ = self.it_.best_iter;
+        true
+    }
+    /// The augmented system continues from the best iterate of the normal
+    /// equations, which they may have spoilt before they failed. On an LP
+    /// whose optimal duals are unbounded, such as one with redundant equality
+    /// rows, a bad direction can push the duals far along that set, where no
+    /// factorisation gives a usable direction. If the augmented system stalls
+    /// without improving on the iterate it was given, and that iterate is not
+    /// acceptable, start it once more from a new starting point of its own.
+    /// The best iterate is kept, so stopping later still returns the best seen
+    fn restart_on_augmented(&mut self) -> bool {
+        if self.augmented_from_iter_ < 0
+            || self.restarted_on_augmented_
+            || self.it_.best_iter != self.augmented_from_iter_
+        {
+            return false;
+        }
+        self.restarted_on_augmented_ = true;
+        self.ls_.clear();
+        if self.starting_point() {
+            return false;
+        }
+        self.it_.best_mu = 0.;
+        self.update_indicators();
+        let it = &mut self.it_;
+        it.bad_iter_ = 0;
+        it.best_pinf_ = f64::INFINITY;
+        it.best_dinf_ = f64::INFINITY;
+        it.largest_dx_x_ = 0.;
+        it.largest_dy_y_ = 0.;
+        self.status_phase1 = kStatusNotSet;
         true
     }
     fn solve_newton_system(&mut self) -> Option<NewtonDir> {
@@ -778,6 +817,7 @@ impl<'a> Solver<'a> {
                     self.set_status(kStatusPrimalInfeasible);
                 } else {
                     self.stop_at_best_iter(self.iter_);
+                    return self.status_phase1 != kStatusNoProgress || !self.restart_on_augmented();
                 }
                 return true;
             }

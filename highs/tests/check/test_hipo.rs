@@ -479,6 +479,52 @@ fn test_hipo_step_past_boundary() {
 }
 
 #[test]
+fn test_hipo_augmented_restart() {
+    // One free column in 28 rows, with redundant equality rows, so the optimal
+    // duals are unbounded. The optimum is x = 3/4 at -12.5, which the stored
+    // duals prove. On reference BLAS the normal equations lost the direction
+    // near the optimum, and a bad step pushed the duals far along their optimal
+    // set. The augmented system stalled at that iterate, and HiPO stopped
+    // without an answer
+    let inf = kHighsInf;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 1;
+    lp.num_row_ = 28;
+    lp.offset_ = 4.0;
+    lp.col_cost_ = vec![-22.0];
+    lp.col_lower_ = vec![-inf];
+    lp.col_upper_ = vec![inf];
+    lp.row_lower_ = vec![
+        -inf, 0.5, 0.0, -1.0, -inf, 0.0, -inf, -3.0, 0.0, -1.5, -0.5, -6.25, -1.0, 4.5, 0.75,
+        -inf, -inf, -0.25, 3.0, 1.25, -1.75, 5.25, -inf, -3.0, -inf, 0.0, 0.25, -inf,
+    ];
+    lp.row_upper_ = vec![
+        0.25, 3.5, inf, inf, 3.0, 0.0, -3.0, 2.5, inf, 3.5, inf, -2.25, inf, 4.5, 0.75, -1.75,
+        0.5, 0.75, 3.0, inf, 0.25, 5.25, 0.0, 1.5, -3.75, 2.0, 4.25, 2.5,
+    ];
+    lp.a_matrix_.start_ = vec![0, 16];
+    lp.a_matrix_.index_ = vec![0, 1, 6, 8, 9, 11, 13, 14, 15, 17, 18, 19, 20, 21, 24, 26];
+    lp.a_matrix_.value_ = vec![
+        -1.0, 4.0, -6.0, 4.0, 2.0, -5.0, 6.0, 1.0, -3.0, 1.0, 4.0, 5.0, -1.0, 7.0, -5.0, 3.0,
+    ];
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    for system in [kHighsChooseString, kHipoNormalEqString, kHipoAugmentedString] {
+        highs.set_option_value("hipo_system", system);
+        highs.pass_model(lp.clone());
+        assert!(highs.run() == HighsStatus::kOk);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!((highs.get_info().objective_function_value + 12.5).abs() < 1e-6);
+        assert!((highs.get_solution().col_value[0] - 0.75).abs() < 1e-6);
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn test_hipo_freevar() {
     let expected_status = HighsModelStatus::kOptimal;
     let mut highs = Highs::default();
