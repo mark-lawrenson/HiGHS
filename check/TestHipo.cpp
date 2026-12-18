@@ -451,6 +451,43 @@ TEST_CASE("test-hipo-blown-direction-step", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-step-past-boundary", "[highs_hipo]") {
+  // Maximise x subject to -x <= -5 and x >= 5: unbounded. The column and the
+  // slack of the row reach their dual bound at almost the same step, and
+  // Mehrotra's heuristic asked for a dual step a little past the damped step
+  // to the boundary. The slack's dual turned negative and HiPO stopped with
+  // an error
+  HighsLp lp;
+  lp.num_col_ = 1;
+  lp.num_row_ = 1;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {1};
+  lp.col_lower_ = {5};
+  lp.col_upper_ = {kHighsInf};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {-5};
+  lp.a_matrix_.start_ = {0, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {-1};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.setOptionValue("allow_unbounded_or_infeasible", true);
+  for (const std::string system :
+       {kHipoNormalEqString, kHipoAugmentedString}) {
+    highs.setOptionValue("hipo_system", system);
+    highs.passModel(lp);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    const HighsModelStatus status = highs.getModelStatus();
+    REQUIRE((status == HighsModelStatus::kUnbounded ||
+             status == HighsModelStatus::kUnboundedOrInfeasible));
+  }
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

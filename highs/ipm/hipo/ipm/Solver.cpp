@@ -799,7 +799,10 @@ void Solver::stepSizes() {
       alpha_p = (temp - xu[block_p]) / dxu[block_p];
     }
     alpha_p = std::max(alpha_p, gamma_f * max_p);
-    alpha_p = std::min(alpha_p, 1.0);
+    // The target product can be so small that the step it asks for passes
+    // the damped step to the boundary, which keeps every component positive.
+    // Another component that blocks almost as early then turns negative.
+    alpha_p = std::min(alpha_p, max_p);
     assert(block_p >= 0);
   }
 
@@ -817,7 +820,7 @@ void Solver::stepSizes() {
       alpha_d = (temp - zu[block_d]) / dzu[block_d];
     }
     alpha_d = std::max(alpha_d, gamma_f * max_d);
-    alpha_d = std::min(alpha_d, 1.0);
+    alpha_d = std::min(alpha_d, max_d);
     assert(block_d >= 0);
   }
 
