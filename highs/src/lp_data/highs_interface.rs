@@ -925,6 +925,10 @@ impl Highs {
                     "Normalized MIP user scaling overflows the objective offset, target, or absolute gap\n");
                 return HighsStatus::kError;
             }
+            if o != requested {
+                highs_log_user(&self.options_.log_options, HighsLogType::kInfo, &format!(
+                    "MIP: user_objective_scale {requested} raised to {o}, since MIP presolve and search use absolute tolerances on costs\n"));
+            }
             data.user_objective_scale = o as HighsInt;
             if o == 0 && b == 0 {
                 return HighsStatus::kOk;

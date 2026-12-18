@@ -48,10 +48,14 @@ fn scaled_mip_certifies_bounds_and_stops_in_original_units() {
         for (name, value) in [
             ("presolve", presolve),
             ("threads", "1"),
-            ("output_flag", "false"),
+            ("log_to_console", "false"),
         ] {
             assert_eq!(h.set_option_value(name, value), kOk);
         }
+        let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = log.clone();
+        assert_eq!(h.set_callback(move |_, message, _, _| sink.lock().unwrap().push_str(message)), kOk);
+        assert_eq!(h.start_callback(kCallbackLogging), kOk);
         assert_eq!(h.add_col(1., 0., 1024., 0, &[], &[]), kOk);
         for col in 1..=5 {
             assert_eq!(h.add_col(64., 0., 1., 0, &[], &[]), kOk);
@@ -79,6 +83,12 @@ fn scaled_mip_certifies_bounds_and_stops_in_original_units() {
 
         assert_eq!(h.run(), status);
         assert_eq!(*h.get_model_status(), model_status);
+        // The clamp is reported, and the scaling advice is for the requested costs, as in C++.
+        let text = std::mem::take(&mut *log.lock().unwrap());
+        assert!(text.contains("MIP: user_objective_scale -24 raised to 0,"), "{text}");
+        assert!(text.contains("User-scaled problem has some excessively small costs"), "{text}");
+        let advice = text.contains("Consider setting the user_objective_scale option to -19");
+        assert_eq!(advice, bound_scale == 0, "{text}");
         // No more than two bits can be one, and x <= 1024. Setting the
         // nonadjacent b and e gives 1024 + 128 + 17 = 1169.
         let (obj, bound) = (h.get_objective_value(), h.get_info().mip_dual_bound);

@@ -1187,11 +1187,22 @@ impl Highs {
         }
         // Ensure that the LP is column-wise
         self.model_.lp_.a_matrix_.ensure_colwise();
-        crate::lp_data::highs_solve::assess_excessive_objective_bound_scaling(
-            &self.options_,
-            &self.model_,
-            &mut user_scale_data,
-        );
+        let mut requested = HighsUserScaleData { user_objective_scale: self.options_.user_objective_scale, ..user_scale_data };
+        let mip = self.model_.is_mip() && !self.model_.is_qp() && !self.options_.solve_relaxation;
+        if !mip || requested.user_objective_scale == user_scale_data.user_objective_scale {
+            crate::lp_data::highs_solve::assess_excessive_objective_bound_scaling(&self.options_, &self.model_, &mut user_scale_data);
+        } else {
+            // user_scale raised the MIP objective exponent. Assess the costs the
+            // user asked for, so the advice is what C++ gives.
+            let mut model = self.model_.clone();
+            let mut raise = HighsUserScaleData {
+                user_objective_scale: requested.user_objective_scale - user_scale_data.user_objective_scale,
+                user_bound_scale: 0,
+                ..user_scale_data
+            };
+            crate::lp_data::highs_lp_utils::user_scale_lp(&mut model.lp_, &mut raise, true);
+            crate::lp_data::highs_solve::assess_excessive_objective_bound_scaling(&self.options_, &model, &mut requested);
+        }
         // Check the model is valid
         status = self.model_.assess(&self.options_);
         if status != HighsStatus::kOk {

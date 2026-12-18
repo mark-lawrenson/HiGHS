@@ -63,6 +63,11 @@ requested exponents `o` (objective) and `b` (bounds), it uses
 `2**effective_o`; integer costs and the objective offset use `2**(effective_o+b)`.
 This stops objective downscaling from making unchanged absolute tolerances more
 aggressive than in an unscaled solve. The bound scale itself stays as requested.
+When this raises the requested exponent, the log says so in one line. The cost
+and bound assessment, with its "excessively small costs" warning and suggested
+exponent, is computed on the costs as requested, so it gives the advice C++ gives.
+On a model whose requested costs fall below the MIP's absolute tolerances, C++
+treats them as zero and can stop at a worse point; Rust solves the original costs.
 
 Set `objective_target` and `mip_abs_gap` in original objective units. The solver
 converts them for the search and restores the options on return. The reported
