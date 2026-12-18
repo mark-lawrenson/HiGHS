@@ -430,6 +430,27 @@ TEST_CASE("test-hipo-normaleq-stalls", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-blown-direction-step", "[highs_hipo]") {
+  // Near the optimum of this LP, of 32.125, one direction blew up and HiPO
+  // took almost no step along it. The next, good step looked tiny next to
+  // that direction, so HiPO called it stagnation and stopped short of the
+  // primal tolerance, with no answer. Seen with 64-bit HighsInt on reference
+  // BLAS
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.setOptionValue("hipo_system", kHipoAugmentedString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-blown-direction-step.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getObjectiveValue() - 32.125) < 1e-6);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

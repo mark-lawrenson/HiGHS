@@ -173,7 +173,8 @@ struct Iterate {
   void saveBest(double feas_tol, double opt_tol, Int iter);
   bool resetBest(Int iter);
 
-  bool stagnation(std::stringstream& log_stream);
+  bool stagnation(std::stringstream& log_stream, double alpha_primal,
+                  double alpha_dual);
 
   void getReg(LinearSolver& LS, const std::string& nla);
 

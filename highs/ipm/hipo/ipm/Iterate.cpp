@@ -791,23 +791,27 @@ bool Iterate::resetBest(Int iter) {
   return true;
 }
 
-bool Iterate::stagnation(std::stringstream& log_stream) {
+bool Iterate::stagnation(std::stringstream& log_stream, double alpha_primal,
+                         double alpha_dual) {
   // too many iterations in a row with small stepsize
   bool stagnation = (bad_iter_ >= kMaxBadIter);
 
   // the next tests are aimed at problems where things are going
   // catastrophically bad, which may continue iterating forever otherwise.
 
-  // dx / x or dy / y becoming way too small
+  // dx / x or dy / y becoming way too small. Measure the step that was
+  // taken, alpha * dx / x: a direction that blew up and was cut to a step of
+  // almost nothing moved the iterate by almost nothing, and must not set the
+  // scale that a good later step is judged against
   const double thresh_dxy_xy = 1e-30;
 
   std::vector<double> temp = delta.x;
   vectorDivide(temp, x);
-  const double dx_x_max = infNorm(temp);
+  const double dx_x_max = alpha_primal * infNorm(temp);
 
   temp = delta.y;
   vectorDivide(temp, y);
-  const double dy_y_max = infNorm(temp);
+  const double dy_y_max = alpha_dual * infNorm(temp);
 
   largest_dx_x_ = std::max(largest_dx_x_, dx_x_max);
   largest_dy_y_ = std::max(largest_dy_y_, dy_y_max);
