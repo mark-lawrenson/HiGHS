@@ -1247,11 +1247,17 @@ impl HighsSearch {
 
     /// `checkLimits(nodeOffset = 0)`.
     pub fn check_limits(&self, worker: &ActiveWorker<'_>, node_offset: i64) -> bool {
+        self.check_limits_message(worker, node_offset, "MIP check limits")
+    }
+
+    /// `checkLimits(nodeOffset, message)`: `message` is what the interrupt
+    /// callback is told.
+    pub fn check_limits_message(&self, worker: &ActiveWorker<'_>, node_offset: i64, message: &str) -> bool {
         if worker.state.lp_stop.is_some() { return true; }
         if worker.context.parallel() {
             return self.check_local_limits(worker);
         }
-        worker.mipdata().check_limits(worker.context.serial(), node_offset)
+        worker.mipdata().check_limits_message(worker.context.serial(), node_offset, message)
     }
 
     pub fn check_local_limits(&self, worker: &ActiveWorker<'_>) -> bool {

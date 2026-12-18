@@ -127,6 +127,11 @@ struct HeuristicNeighbourhood {
     num_total: HighsInt,
 }
 
+
+/// What the interrupt callback is told when the rounding heuristics poll the
+/// limits.
+const ROUNDING_LIMITS_MESSAGE: &str = "MIP rounding heuristic";
+
 impl HeuristicNeighbourhood {
     fn new(integral_cols: &[HighsInt], dom: &HighsDomain) -> Self {
         let start = dom.get_domain_change_stack().len();
@@ -1227,6 +1232,11 @@ impl HighsPrimalHeuristics {
 
         let numintcols = self.intcols.len();
         for i in 0..numintcols {
+            // Fixing and propagating each column of a large model can take
+            // longer than the time limit, so poll the limits every 1024 columns
+            if i != 0 && (i & 1023) == 0 && worker.state.search().check_limits_message(worker, 0, ROUNDING_LIMITS_MESSAGE) {
+                return false;
+            }
             let col = self.intcols[i];
             let c = col as usize;
             let mut intval = point[c];
@@ -1295,6 +1305,9 @@ impl HighsPrimalHeuristics {
         debug_assert!(point2.len() as HighsInt == mipsolver.num_col());
 
         while alpha < 1.0 {
+            if worker.state.search().check_limits_message(worker, 0, ROUNDING_LIMITS_MESSAGE) {
+                return false;
+            }
             let mut nextalpha = 1.0;
             let mut reachedpoint2 = true;
             for i in 0..numintcols {

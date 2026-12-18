@@ -731,6 +731,8 @@ impl HighsMipSolverData {
     fn start_analytic_center_computation(&self, ms: &HighsMipSolver, task_group: &TaskGroup<'static>) -> mpsc::Receiver<AnalyticCenter> {
         let mut lpmodel = ms.model().clone();
         let mut profile = ms.profiling().expect("MIP profile").for_worker(ms.submip);
+        let timer = ms.timer_.clone();
+        let time_limit = ms.options().time_limit;
         let (send, result) = mpsc::channel();
         task_group.spawn(move || {
             let thread = crate::parallel::highs_parallel::thread_num() as usize;
@@ -752,6 +754,9 @@ impl HighsMipSolverData {
             lpmodel.integrality_.clear();
             ipm.pass_model(lpmodel);
             let profiling_clock = if use_hipo { kSubSolverHipoAc } else { kSubSolverIpxAc };
+            // The task may start long after it was spawned, so give the IPM
+            // only the time the MIP has left when it does
+            ipm.set_option_value("time_limit", (ipm.get_run_time() + time_limit - timer.read(0)).max(0.0));
             profile.start(profiling_clock as HighsInt, false);
             ipm.optimize_lp_with_profile(&mut profile);
             profile.stop(profiling_clock as HighsInt);
@@ -764,7 +769,9 @@ impl HighsMipSolverData {
             } else {
                 HighsModelStatus::kUnknown
             };
-            let point = ipm.get_solution().col_value.clone();
+            // A point the time limit cut short, in the IPM or in its centring,
+            // is no analytic centre, so none is stored
+            let point = if timer.read(0) >= time_limit { Vec::new() } else { ipm.get_solution().col_value.clone() };
             drop(ipm);
             let _ = send.send(AnalyticCenter { status, point, thread, profile });
         });
@@ -2786,6 +2793,12 @@ impl HighsMipSolverData {
 
 impl SearchInputs<'_> {
     pub fn check_limits(&self, ms: &HighsMipSolver, node_offset: i64) -> bool {
+        self.check_limits_message(ms, node_offset, "MIP check limits")
+    }
+
+    /// `checkLimits(nodeOffset, message)`: `message` is what the interrupt
+    /// callback is told.
+    pub fn check_limits_message(&self, ms: &HighsMipSolver, node_offset: i64, message: &str) -> bool {
         let options = ms.options();
         let log = &options.log_options;
 
@@ -2801,7 +2814,7 @@ impl SearchInputs<'_> {
 
         // Possible user interrupt
         if !ms.submip && !self.parallel && let Some(mut cb) = ms.callback.event(kCallbackMipInterrupt) {
-            if self.progress.interrupt_from_callback_with_data(ms, &mut cb, kCallbackMipInterrupt, ms.solution_objective(), "MIP check limits") {
+            if self.progress.interrupt_from_callback_with_data(ms, &mut cb, kCallbackMipInterrupt, ms.solution_objective(), message) {
                 if ms.modelstatus_.get() == HighsModelStatus::kNotset {
                     highs_log_dev(log, HighsLogType::kInfo, "User interrupt\n");
                     ms.modelstatus_.set(HighsModelStatus::kInterrupt);
