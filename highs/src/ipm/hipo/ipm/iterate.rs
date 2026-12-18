@@ -533,13 +533,17 @@ impl Iterate {
         self.indicators(m);
         true
     }
-    pub fn stagnation(&mut self) -> bool {
+    pub fn stagnation(&mut self, alpha_primal: f64, alpha_dual: f64) -> bool {
+        // dx / x or dy / y becoming way too small. Measure the step that was
+        // taken, alpha * dx / x: a direction that blew up and was cut to a
+        // step of almost nothing moved the iterate by almost nothing, and must
+        // not set the scale that a good later step is judged against
         let mut dx = self.delta.x.clone();
         vector_divide(&mut dx, &self.point.x);
-        let dx = inf_norm(&dx);
+        let dx = alpha_primal * inf_norm(&dx);
         let mut dy = self.delta.y.clone();
         vector_divide(&mut dy, &self.point.y);
-        let dy = inf_norm(&dy);
+        let dy = alpha_dual * inf_norm(&dy);
         self.largest_dx_x_ = self.largest_dx_x_.max(dx);
         self.largest_dy_y_ = self.largest_dy_y_.max(dy);
         if self.pinf > 0. {

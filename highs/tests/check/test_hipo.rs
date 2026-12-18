@@ -419,6 +419,27 @@ fn test_hipo_normaleq_stalls() {
 }
 
 #[test]
+fn test_hipo_blown_direction_step() {
+    // Near the optimum of this LP, of 32.125, one direction blew up and HiPO
+    // took almost no step along it. The next, good step looked tiny next to
+    // that direction, so HiPO called it stagnation and stopped short of the
+    // primal tolerance, with no answer. Seen with 64-bit HighsInt on reference
+    // BLAS
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    highs.set_option_value("hipo_system", kHipoAugmentedString);
+    highs.read_model(&crate::instance("hipo-blown-direction-step.mps"));
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_objective_value() - 32.125).abs() < 1e-6);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn test_hipo_freevar() {
     let expected_status = HighsModelStatus::kOptimal;
     let mut highs = Highs::default();

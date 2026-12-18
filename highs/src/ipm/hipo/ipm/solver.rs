@@ -727,7 +727,7 @@ impl<'a> Solver<'a> {
     }
     fn check_bad_iter(&mut self) -> bool {
         let it = &mut self.it_;
-        let stagnation = self.iter_ > 0 && it.stagnation();
+        let stagnation = self.iter_ > 0 && it.stagnation(self.alpha_primal_, self.alpha_dual_);
         let large = it.best_mu > 0. && it.mu > it.best_mu * kDivergeTol;
         let infeasible = self.iter_ > 5
             && (it.pobj < -(it.dobj.abs() * kDivergeTol * kDivergeTol).max(1.)
