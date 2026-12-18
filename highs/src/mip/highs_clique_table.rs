@@ -1090,9 +1090,12 @@ impl HighsCliqueTable {
             return;
         }
 
-        let numcliquesvar = self.numcliquesvar.clone();
+        // extend_clique borrows self mutably, so take the counts of this
+        // call's variables (it does not change them) instead of the whole table.
+        let numcliquesvar: std::collections::HashMap<HighsInt, HighsInt> =
+            clq_vars.iter().map(|v| (v.index(), self.numcliquesvar[v.index() as usize])).collect();
         let mut candidate_order =
-            |a: &CliqueVar, b: &CliqueVar| numcliquesvar[a.index() as usize] > numcliquesvar[b.index() as usize];
+            |a: &CliqueVar, b: &CliqueVar| numcliquesvar[&a.index()] > numcliquesvar[&b.index()];
 
         let mut neighbourhood_inds: Vec<HighsInt> = Vec::with_capacity(clq_vars.len());
 
