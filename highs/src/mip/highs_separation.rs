@@ -499,7 +499,7 @@ impl<'a> SeparationRound<'a> {
             ncuts += state.cutset.num_cuts();
             lp.add_cuts(&mut state.cutset);
             *status = self.resolve(mipsolver, local.as_deref_mut(), worker);
-            if *status == Status::kError { return ncuts; }
+            // As in C++, the cuts age even when the resolve failed
             let lp = &mut *self.lp;
             let propdomain = local.unwrap_or(self.global);
             round_view!(mipsolver, self, mipsolver);

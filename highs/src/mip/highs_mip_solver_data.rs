@@ -2155,10 +2155,9 @@ impl HighsMipSolverData {
         self.progress.total_lp_iterations += iters;
         self.sepa_lp_iterations += iters;
 
-        if *status == LpStatus::kError {
-            ms.modelstatus_.set(self.get_lp().failure_status());
-            return true;
-        }
+        // As in C++, an LP error in the round does not stop the root:
+        // evaluate_root_lp resolves the LP if the domain changed and stops
+        // only on a limit
         *status = self.evaluate_root_lp(ms);
         if Self::root_stopped(ms, *status) { return true; }
 
@@ -2407,6 +2406,7 @@ impl HighsMipSolverData {
             let restart_allowed = ms.options().mip_allow_restart && ms.options().presolve != kHighsOffString;
             if restart_allowed && self.percentage_inactive_integers() >= 10.0 {
                 tg.cancel();
+                highs_log_user(&ms.options().log_options, HighsLogType::kInfo, &format!("\n{:.1}% inactive integer columns, restarting\n", self.percentage_inactive_integers()));
                 tg.task_wait();
                 self.perform_restart(ms);
                 self.num_restarts_root += 1;
@@ -2558,6 +2558,7 @@ impl HighsMipSolverData {
                     let rate = self.percentage_inactive_integers();
                     if rate >= 2.5 || (rate > 0.0 && self.num_restarts == 0) {
                         tg.cancel();
+                        highs_log_user(&ms.options().log_options, HighsLogType::kInfo, &format!("\n{:.1}% inactive integer columns, restarting\n", rate));
                         if stall != -1 { max_rounds = max_rounds.min(rounds); }
                         tg.task_wait();
                         self.perform_restart(ms);

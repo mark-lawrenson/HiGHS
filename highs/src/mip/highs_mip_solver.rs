@@ -1625,7 +1625,7 @@ impl RunState {
         // Remove all cuts from non-global pool for copied LP
         let mut copy = Box::new(HighsLpRelaxation::clone_from_other(md.get_lp())?);
         copy.remove_worker_rows(ms, || md.search_inputs());
-        if copy.get_status() == LpStatus::kError { return Err(copy.failure_status()); }
+        if copy.get_status() == LpStatus::kError && copy.failure_status() != HighsModelStatus::kSolveError { return Err(copy.failure_status()); }
         md.lps.push(copy);
         for i in 0..num_new_workers {
             if i != 0 {
@@ -2011,7 +2011,7 @@ impl NodeBatch<'_> {
         let (lp, mut active) = node.search(solver, worker);
         let worker = &mut active;
         let lpst = lp.get_status();
-        if lpst == LpStatus::kError {
+        if lpst == LpStatus::kError && lp.failure_status() != HighsModelStatus::kSolveError {
             worker.state.lp_stop = Some(lp.failure_status());
             *stop = true;
             return;
@@ -2023,7 +2023,7 @@ impl NodeBatch<'_> {
             *stop = true;
             return;
         }
-        if lpst != LpStatus::kNotSet {
+        if lpst != LpStatus::kError && lpst != LpStatus::kNotSet {
             lp.store_basis();
         }
 

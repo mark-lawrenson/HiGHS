@@ -678,7 +678,10 @@ impl HighsLpRelaxation {
     pub(super) fn failure_status(&self) -> HighsModelStatus {
         use HighsModelStatus::*;
         match *self.lpsolver.get_model_status() {
-            limit @ (kTimeLimit | kIterationLimit | kInterrupt | kHighsInterrupt | kMemoryLimit | kSolutionLimit) => limit,
+            // The LP's time limit is what remains of the MIP's, and an
+            // interrupt is the user's. As in C++, an LP that stops at its own
+            // iteration or memory limit is an LP error the search goes on from.
+            limit @ (kTimeLimit | kInterrupt | kHighsInterrupt) => limit,
             _ => kSolveError,
         }
     }

@@ -698,7 +698,10 @@ impl HighsSearch {
             };
             let status = result_lp.finish_worker(worker);
             self.lpiterations += lp.get_num_lp_iterations() - oldnumiters;
-            if status == Status::kError {
+            // As in C++, a node LP that fails without hitting a limit stays
+            // open: branch() finds no candidate and resolves the node with a
+            // fresh LP
+            if status == Status::kError && lp.failure_status() != HighsModelStatus::kSolveError {
                 if use_worker && self.heuristic_costs.is_none() {
                     worker.state.lp_stop = Some(lp.failure_status());
                 }
@@ -862,7 +865,7 @@ impl HighsSearch {
             let mut down_node_lb = self.get_current_lower_bound();
             let mut up_node_lb = self.get_current_lower_bound();
             let branchcand = self.select_branching_candidate(worker, lp, sbmaxiters, &mut down_node_lb, &mut up_node_lb);
-            if lp.get_status() == Status::kError {
+            if lp.get_status() == Status::kError && lp.failure_status() != HighsModelStatus::kSolveError {
                 if self.heuristic_costs.is_none() {
                     worker.state.lp_stop = Some(lp.failure_status());
                 }
@@ -968,7 +971,7 @@ impl HighsSearch {
         let top = self.nodestack.len() - 1;
         debug_assert!(self.nodestack[top].opensubtrees == 2 || self.nodestack[top].opensubtrees == 0);
 
-        if lp.get_status() == Status::kError || self.nodestack[top].opensubtrees != 2 || result == NodeResult::kSubOptimal {
+        if self.nodestack[top].opensubtrees != 2 || result == NodeResult::kSubOptimal {
             return result;
         }
 
