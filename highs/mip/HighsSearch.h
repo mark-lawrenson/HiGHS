@@ -269,7 +269,8 @@ class HighsSearch {
 
   const HighsNodeQueue& getNodeQueue() const;
 
-  bool checkLimits(int64_t nodeOffset = 0) const;
+  bool checkLimits(int64_t nodeOffset = 0,
+                   const char* message = "MIP check limits") const;
 
   bool checkLocalLimits() const;
 

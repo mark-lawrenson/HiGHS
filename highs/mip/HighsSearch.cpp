@@ -1874,11 +1874,12 @@ const HighsNodeQueue& HighsSearch::getNodeQueue() const {
   return mipsolver.mipdata_->nodequeue;
 }
 
-bool HighsSearch::checkLimits(int64_t nodeOffset) const {
+bool HighsSearch::checkLimits(int64_t nodeOffset,
+                              const char* message) const {
   if (mipsolver.mipdata_->parallelLockActive()) {
     return checkLocalLimits();
   };
-  return mipsolver.mipdata_->checkLimits(nodeOffset);
+  return mipsolver.mipdata_->checkLimits(nodeOffset, message);
 }
 
 bool HighsSearch::checkLocalLimits() const {

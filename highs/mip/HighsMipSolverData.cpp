@@ -2759,7 +2759,8 @@ restart:
   clockOff(profiling);
 }
 
-bool HighsMipSolverData::checkLimits(int64_t nodeOffset) const {
+bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
+                                     const char* message) const {
   const HighsOptions& options = *mipsolver.options_mip_;
 
   // This MIP instance may have been terminated
@@ -2774,8 +2775,7 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset) const {
       mipsolver.callback_->user_callback) {
     mipsolver.callback_->clearHighsCallbackOutput();
     if (interruptFromCallbackWithData(kCallbackMipInterrupt,
-                                      mipsolver.solution_objective_,
-                                      "MIP check limits")) {
+                                      mipsolver.solution_objective_, message)) {
       if (mipsolver.modelstatus_ == HighsModelStatus::kNotset) {
         highsLogDev(options.log_options, HighsLogType::kInfo,
                     "User interrupt\n");

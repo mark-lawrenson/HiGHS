@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #include "HCheckConfig.h"
 #include "Highs.h"
@@ -578,6 +580,56 @@ TEST_CASE("highs-callback-mip-interrupt", "[highs_callback]") {
   REQUIRE(highs.getInfo().objective_function_value > egout_optimal_objective);
 
   highs.resetThreadScheduler(true);
+}
+
+// Central rounding at the root polls the limits in its line search. The
+// callback interrupts there, or sleeps there until the time limit has passed,
+// and the solve must stop at once, before any branching.
+struct RoundingPolls {
+  bool interrupt;
+  double time_limit;
+  HighsInt count;
+  int64_t node_count;
+};
+
+std::function<void(int, const std::string&, const HighsCallbackOutput*,
+                   HighsCallbackInput*, void*)>
+    userRoundingCallback = [](int callback_type, const std::string& message,
+                              const HighsCallbackOutput* data_out,
+                              HighsCallbackInput* data_in,
+                              void* user_callback_data) {
+      RoundingPolls& polls = *static_cast<RoundingPolls*>(user_callback_data);
+      if (message == "MIP rounding heuristic") {
+        ++polls.count;
+        polls.node_count = data_out->mip_node_count;
+        if (!polls.interrupt && polls.count == 1)
+          std::this_thread::sleep_for(std::chrono::duration<double>(
+              polls.time_limit - data_out->running_time + 0.05));
+      }
+      // Once asked to stop, it says so at every later poll too
+      if (polls.interrupt && polls.count > 0) data_in->user_interrupt = true;
+    };
+
+TEST_CASE("highs-callback-mip-rounding-limits", "[highs_callback]") {
+  std::string filename = std::string(HIGHS_DIR) + "/check/instances/egout.mps";
+  for (bool interrupt : {true, false}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    RoundingPolls polls{interrupt, 1.0, 0, -1};
+    if (!interrupt) highs.setOptionValue("time_limit", polls.time_limit);
+    highs.setCallback(userRoundingCallback, &polls);
+    highs.startCallback(kCallbackMipInterrupt);
+    highs.readModel(filename);
+    REQUIRE(highs.run() == HighsStatus::kWarning);
+    REQUIRE(highs.getModelStatus() == (interrupt
+                                           ? HighsModelStatus::kInterrupt
+                                           : HighsModelStatus::kTimeLimit));
+    REQUIRE(polls.count == 1);
+    REQUIRE(polls.node_count == 0);
+    REQUIRE(highs.getInfo().mip_node_count == 0);
+
+    highs.resetThreadScheduler(true);
+  }
 }
 
 TEST_CASE("highs-callback-mip-improving", "[highs_callback]") {

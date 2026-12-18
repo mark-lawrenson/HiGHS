@@ -32,6 +32,10 @@
 #define FP_32BIT_VOLATILE
 #endif
 
+// What the interrupt callback is told when the rounding heuristics poll the
+// limits
+static const char* const kRoundingLimitsMessage = "MIP rounding heuristic";
+
 HighsPrimalHeuristics::HighsPrimalHeuristics(HighsMipSolver& mipsolver)
     : mipsolver(mipsolver),
       successObservations(0.0),
@@ -968,6 +972,11 @@ bool HighsPrimalHeuristics::tryRoundedPoint(HighsMipWorker& worker,
 
   HighsInt numintcols = intcols.size();
   for (HighsInt i = 0; i != numintcols; ++i) {
+    // Fixing and propagating each column of a large model can take longer
+    // than the time limit, so poll the limits every 1024 columns
+    if (i != 0 && (i & 1023) == 0 &&
+        worker.search_ptr_->checkLimits(0, kRoundingLimitsMessage))
+      return false;
     HighsInt col = intcols[i];
     double intval = point[col];
     double rounded;
@@ -1064,6 +1073,8 @@ bool HighsPrimalHeuristics::linesearchRounding(
   assert(int(point2.size()) == mipsolver.numCol());
 
   while (alpha < 1.0) {
+    if (worker.search_ptr_->checkLimits(0, kRoundingLimitsMessage))
+      return false;
     double nextalpha = 1.0;
     bool reachedpoint2 = true;
     // printf("trying alpha = %g\n", alpha);

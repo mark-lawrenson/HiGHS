@@ -248,7 +248,8 @@ struct HighsMipSolverData {
     rowvals = ARvalue_.data() + start;
   }
 
-  bool checkLimits(int64_t nodeOffset = 0) const;
+  bool checkLimits(int64_t nodeOffset = 0,
+                   const char* message = "MIP check limits") const;
   void limitsToBounds(double& dual_bound, double& primal_bound,
                       double& mip_rel_gap) const;
   void updateLowerBound(double new_lower_bound,
