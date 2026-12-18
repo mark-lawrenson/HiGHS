@@ -1,5 +1,6 @@
 //! Port of `mip/HighsMipSolver.h` and `mip/HighsMipSolver.cpp`.
 use crate::io::highs_io::HighsLogOptions;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::lp_data::h_const::{HighsModelStatus, HighsPresolveStatus, HighsVarType, kHighsInf, kHighsOffString, kNoThreadInstance};
 use crate::lp_data::h_struct::{HighsBasis, HighsObjectiveSolution, HighsProfiling};
 use crate::lp_data::highs_callback::HighsCallback;
@@ -624,7 +625,7 @@ impl HighsMipSolver {
                     let node = md.nodequeue.pop_best_bound_node();
                     md.workers[0].prepared_nodes.push(node);
                 } else {
-                    st.prepare_nodes(md, &search_indices);
+                    st.prepare_nodes(md, &search_indices, opportunistic(self.options()));
                 }
 
                 if node_lim != st.max_nodes_per_worker_lim {
@@ -1454,6 +1455,28 @@ pub fn get_gap_string(gap_: f64, primal_bound_: f64, options_mip_: &HighsOptions
 
 /// `std::min` on doubles: `(b < a) ? b : a`.
 #[inline]
+/// `mip_opportunistic_search`, which `mip_search_simulate_concurrency` overrides.
+fn opportunistic(options: &HighsOptions) -> bool {
+    options.mip_opportunistic_search && !options.mip_search_simulate_concurrency
+}
+
+/// Workers that have used up their nodes for the current round. With
+/// opportunistic search, once half of the round's workers (and at least four)
+/// are done, the others stop at their next node or dive instead of being
+/// waited for; their remaining prepared nodes go back to the queue. When a
+/// round ends then depends on timing, so node counts are not repeatable
+/// between runs with several threads.
+struct RoundEnd {
+    done: AtomicUsize,
+    workers_to_end: usize,
+}
+
+impl RoundEnd {
+    fn over(&self) -> bool {
+        self.done.load(Ordering::Relaxed) >= self.workers_to_end
+    }
+}
+
 fn min_f(a: f64, b: f64) -> f64 {
     if b < a { b } else { a }
 }
@@ -1928,9 +1951,23 @@ impl RunState {
         }
     }
 
-    fn prepare_nodes(&mut self, md: &mut HighsMipSolverData, indices: &[HighsInt]) {
-        let num_nodes_per_worker =
-            if indices.len() > 1 && md.nodequeue.num_active_nodes() as usize >= 2 * indices.len() { 2 } else { 1 };
+    fn prepare_nodes(&mut self, md: &mut HighsMipSolverData, indices: &[HighsInt], opportunistic: bool) {
+        // The deterministic default prepares two nodes per worker when the queue
+        // holds enough. Opportunistic search, whose rounds need not wait for the
+        // slowest worker, prepares up to eight, so a worker whose plunges end
+        // early moves on to its next node; a node it does not reach goes back to
+        // the queue.
+        const MAX_NODES_PER_WORKER_PREPARED: usize = 8;
+        let active_nodes = md.nodequeue.num_active_nodes() as usize;
+        let num_nodes_per_worker = if indices.len() <= 1 {
+            1
+        } else if opportunistic {
+            (active_nodes / indices.len()).min(MAX_NODES_PER_WORKER_PREPARED).max(1)
+        } else if active_nodes >= 2 * indices.len() {
+            2
+        } else {
+            1
+        };
         for j in 0..num_nodes_per_worker {
             for &i in indices {
                 if (indices.len() == 1 && self.num_queue_leaves - self.last_lb_leave >= 10)
@@ -2169,6 +2206,7 @@ impl NodeBatch<'_> {
         plunge_limit: HighsInt,
         iterlimit: HighsInt,
         full_batch: bool,
+        round_end: &RoundEnd,
     ) -> HighsInt {
         let mut stalls = 0;
         worker.prep_node_idx = 0;
@@ -2196,7 +2234,7 @@ impl NodeBatch<'_> {
                     if worker.early_termination {
                         stop = true;
                     }
-                    if stop || total_nodes_explored >= node_lim as i64 {
+                    if stop || total_nodes_explored >= node_lim as i64 || round_end.over() {
                         break;
                     }
                     continue;
@@ -2250,7 +2288,7 @@ impl NodeBatch<'_> {
 
                 nodes_explored += local_nodes - last_local_node_count;
                 last_local_node_count = local_nodes;
-                if nodes_explored >= plunge_limit as i64 {
+                if nodes_explored >= plunge_limit as i64 || round_end.over() {
                     break;
                 }
                 if self.backtrack_plunge(worker, lp) {
@@ -2273,7 +2311,7 @@ impl NodeBatch<'_> {
                 stop = true;
             }
             worker.with_search(|search, worker| search.stash_open_nodes(worker, lp));
-            if total_nodes_explored >= node_lim as i64 || stop {
+            if total_nodes_explored >= node_lim as i64 || stop || round_end.over() {
                 break;
             }
         }
@@ -2288,6 +2326,7 @@ impl NodeBatch<'_> {
         }
         worker.prepared_nodes.clear();
         worker.prep_node_idx = 0;
+        round_end.done.fetch_add(1, Ordering::Relaxed);
         stalls
     }
 }
@@ -2334,10 +2373,13 @@ impl RunState {
         let iterlimit = ((10.0 * max_f(avgiter, md.avgrootlpiters)) as HighsInt)
             .max(10000).max(((3 * md.firstrootlpiters) / 2) as HighsInt);
         let full_batch = node_lim == self.max_nodes_per_worker_lim;
+        let workers_to_end = if active > 1 && opportunistic(ms.options()) { (active / 2).max(4) } else { usize::MAX };
+        let round_end = RoundEnd { done: AtomicUsize::new(0), workers_to_end };
+        let round_end = &round_end;
         if !md.has_multiple_workers() {
             debug_assert_eq!(active, 1);
             let (mut round, worker, mut batch) = SeparationRound::serial(ms, md, false);
-            stall_nodes[0] += batch.process_worker_nodes(RoundSolver::Serial(ms), &mut round, worker, skip_separation, node_lim, plunge_limit, iterlimit, full_batch);
+            stall_nodes[0] += batch.process_worker_nodes(RoundSolver::Serial(ms), &mut round, worker, skip_separation, node_lim, plunge_limit, iterlimit, full_batch, round_end);
             restarts[0] = self.worker_vote(ms, md, &md.workers[0], node_lim);
             return;
         }
@@ -2349,7 +2391,7 @@ impl RunState {
         // worker and one result slot until the group joins.
         let jobs = SeparationRound::parallel_workers(ms, md, active).zip(&mut results)
             .map(|((worker, mut round, mut batch, inputs), (profile, result))| move || {
-                let stalls = batch.process_worker_nodes(RoundSolver::Parallel(&inputs, profile), &mut round, worker, skip_separation, node_lim, plunge_limit, iterlimit, full_batch);
+                let stalls = batch.process_worker_nodes(RoundSolver::Parallel(&inputs, profile), &mut round, worker, skip_separation, node_lim, plunge_limit, iterlimit, full_batch, round_end);
                 *result = Some((stalls, highs_parallel::thread_num() as usize));
             });
         if active > 1 && !ms.options().mip_search_simulate_concurrency {

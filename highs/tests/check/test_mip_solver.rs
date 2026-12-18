@@ -1959,6 +1959,29 @@ fn parallel_mip_determinism() {
 }
 
 #[test]
+fn opportunistic_search_keeps_the_optimum_and_yields_to_simulation() {
+    let run = |opportunistic: bool, simulate: bool| {
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        highs::parallel::highs_parallel::initialize_scheduler(8);
+        for (name, value) in [("threads", "8"), ("parallel", kHighsOnString), ("mip_rel_gap", "0")] {
+            assert_eq!(highs.set_option_value(name, value), HighsStatus::kOk);
+        }
+        assert_eq!(highs.set_option_value("mip_opportunistic_search", opportunistic), HighsStatus::kOk);
+        assert_eq!(highs.set_option_value("mip_search_simulate_concurrency", simulate), HighsStatus::kOk);
+        highs.read_model(&crate::instance("bell5.mps"));
+        solve(&mut highs, kHighsOffString, HighsModelStatus::kOptimal, 8966406.491519, -1.0);
+        (highs.get_info().mip_node_count, highs.get_info().simplex_iteration_count)
+    };
+    // With eight workers a round may end before the slowest; nodes it did not
+    // reach must go back to the queue, or the optimum can be lost.
+    run(true, false);
+    // Simulated concurrency overrides the option, so the search is unchanged.
+    assert_eq!(run(true, true), run(false, true));
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn issue_2957() {
     let mut lp = HighsLp::default();
     lp.num_col_ = 2;

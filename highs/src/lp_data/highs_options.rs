@@ -433,6 +433,7 @@ pub struct HighsOptions {
     pub mip_root_presolve_only: bool,
     pub mip_lifting_for_probing: HighsInt,
     pub mip_search_simulate_concurrency: bool,
+    pub mip_opportunistic_search: bool,
     pub mip_allow_cut_separation_at_nodes: bool,
     pub log_options: HighsLogOptions,
     pub records: Arc<Vec<OptionRecord>>,
@@ -610,6 +611,7 @@ impl HighsOptions {
             mip_root_presolve_only: false,
             mip_lifting_for_probing: -1,
             mip_search_simulate_concurrency: false,
+            mip_opportunistic_search: false,
             mip_allow_cut_separation_at_nodes: true,
             log_options: HighsLogOptions::default(),
             records: Arc::new(Vec::new()),
@@ -720,6 +722,7 @@ pub fn init_records() -> Vec<OptionRecord> {
     records.push(OptionRecord::String(OptionRecordString::new(kMipIpmSolverString, "MIP IPM solver: \"choose\", \"ipx\" or \"hipo\"", false, |o| &o.mip_ipm_solver, |o| &mut o.mip_ipm_solver, kHighsChooseString.to_string())));
     records.push(OptionRecord::Double(OptionRecordDouble::new("ipm_optimality_tolerance", "IPM optimality tolerance", false, |o| &o.ipm_optimality_tolerance, |o| &mut o.ipm_optimality_tolerance, (kMinimumIpmTolerance) as f64, (kDefaultIpmTolerance) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_search_simulate_concurrency", "Simulate MIP search concurrency on a single thread", false, |o| &o.mip_search_simulate_concurrency, |o| &mut o.mip_search_simulate_concurrency, false)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_opportunistic_search", "Let parallel MIP search rounds end when most workers are done instead of waiting for the slowest; faster with several threads, but node counts and paths are not repeatable between runs", false, |o| &o.mip_opportunistic_search, |o| &mut o.mip_opportunistic_search, false)));
     records.push(OptionRecord::Int(OptionRecordInt::new("ipm_iteration_limit", "Iteration limit for IPM solver", false, |o| &o.ipm_iteration_limit, |o| &mut o.ipm_iteration_limit, (0) as HighsInt, (kHighsIInf) as HighsInt, (kHighsIInf) as HighsInt)));
     records.push(OptionRecord::String(OptionRecordString::new(kHipoSystemString, "HiPO Newton system: \"choose\", \"augmented\" or \"normaleq\"", false, |o| &o.hipo_system, |o| &mut o.hipo_system, kHighsChooseString.to_string())));
     records.push(OptionRecord::String(OptionRecordString::new(kHipoParallelString, "HiPO parallelism: \"tree\", \"node\", \"both\" or \"choose\"", false, |o| &o.hipo_parallel_type, |o| &mut o.hipo_parallel_type, kHighsChooseString.to_string())));
