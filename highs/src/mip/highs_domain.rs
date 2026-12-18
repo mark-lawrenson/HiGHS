@@ -29,11 +29,42 @@ use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_rb_tree::{RbTree, RbTreeLinks};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
 // A pool delivers events in registration order. Only a domain owns its inbox;
 // neither dropping it nor copying it requires access to the pool itself.
-type Inbox<T> = Mutex<Vec<T>>;
+//
+// A domain flushes its inboxes at every propagation step, and almost always
+// finds them empty. `pending` changes only under the lock, so a domain reads
+// it without locking and locks only an inbox that has events: two atomic
+// read-modify-writes per inbox per step were 5% of a node-heavy solve.
+struct Inbox<T> {
+    pending: AtomicBool,
+    events: Mutex<Vec<T>>,
+}
+
+impl<T> Inbox<T> {
+    fn new() -> Self {
+        Inbox { pending: AtomicBool::new(false), events: Mutex::new(Vec::new()) }
+    }
+
+    fn push(&self, event: T) {
+        let mut events = self.events.lock().unwrap();
+        events.push(event);
+        self.pending.store(true, Ordering::Release);
+    }
+
+    /// The events delivered so far, or `None` without locking when there are none.
+    fn take(&self) -> Option<MutexGuard<'_, Vec<T>>> {
+        if !self.pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let events = self.events.lock().unwrap();
+        self.pending.store(false, Ordering::Relaxed);
+        Some(events)
+    }
+}
 
 pub(super) struct Registrations<T>(Mutex<Vec<Weak<Inbox<T>>>>);
 
@@ -43,7 +74,7 @@ impl<T: Clone> Registrations<T> {
     }
 
     fn subscribe(self: &Arc<Self>, register: bool) -> Subscription<T> {
-        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let inbox = Arc::new(Inbox::new());
         if register {
             self.0.lock().unwrap().push(Arc::downgrade(&inbox));
         }
@@ -52,7 +83,7 @@ impl<T: Clone> Registrations<T> {
 
     pub(super) fn notify(&self, event: T) {
         for inbox in self.0.lock().unwrap().iter().filter_map(Weak::upgrade) {
-            inbox.lock().unwrap().push(event.clone());
+            inbox.push(event.clone());
         }
     }
 
@@ -1655,8 +1686,7 @@ impl HighsDomain {
     // before either can change. An index can be deleted and reused in one batch.
     fn flush_pool_events(&self) {
         for prop in &self.cutpoolpropagation {
-            let mut events = prop.events.inbox.lock().unwrap();
-            if !events.is_empty() {
+            if let Some(mut events) = prop.events.inbox.take() {
                 let mut activity = prop.activity.lock().unwrap();
                 for event in events.drain(..) {
                     match event {
@@ -1669,8 +1699,7 @@ impl HighsDomain {
             }
         }
         for prop in &self.conflict_pool_propagation {
-            let mut events = prop.events.inbox.lock().unwrap();
-            if !events.is_empty() {
+            if let Some(mut events) = prop.events.inbox.take() {
                 let mut watches = prop.watches.lock().unwrap();
                 for event in events.drain(..) {
                     match event {
@@ -2953,9 +2982,7 @@ impl HighsDomain {
                         break;
                     }
                     std::mem::swap(&mut propagateinds, &mut watches.propagate_conflict_inds_);
-                    for &conflict in &propagateinds {
-                        d.propagate_conflict(ctx, conflict_pool, conflict);
-                    }
+                    d.propagate_conflicts(ctx, conflict_pool, &propagateinds);
                     propagateinds.clear();
                 }
             }
@@ -3549,26 +3576,47 @@ impl ConflictWatches {
 }
 
 impl HighsDomain {
-    fn propagate_conflict(&mut self, ctx: Propagation<'_>, index: usize, conflict: HighsInt) {
-        self.flush_pool_events();
-        let prop = &self.conflict_pool_propagation[index];
-        let reason = Reason::cut((self.cutpoolpropagation.len() + index) as HighsInt, conflict);
-        // A bound change can immediately revisit these watches. Release both
-        // borrows before applying the action.
-        let action = {
-            let rows = prop.rows.read().unwrap();
-            let mut watches = prop.watches.lock().unwrap();
-            watches.propagate_conflict(self, &rows, conflict)
-        };
-        match action {
-            ConflictAction::None => return,
-            ConflictAction::Infeasible => {
-                HighsDebugSol.node_pruned(self, kHighsInf);
-                self.mark_infeasible(reason);
+    /// `propagateConflict` for each of `conflicts` in turn.
+    ///
+    /// Most conflicts change no bound. The pool's rows and the watches stay
+    /// locked across a run of those, and are released, as for every single
+    /// conflict before, only to apply a change or to deliver pool events.
+    fn propagate_conflicts(&mut self, ctx: Propagation<'_>, index: usize, conflicts: &[HighsInt]) {
+        let mut next = 0;
+        while next < conflicts.len() {
+            self.flush_pool_events();
+            let prop = &self.conflict_pool_propagation[index];
+            // A bound change can immediately revisit these watches. Release both
+            // borrows before applying the action.
+            let (conflict, action) = {
+                let rows = prop.rows.read().unwrap();
+                let mut watches = prop.watches.lock().unwrap();
+                loop {
+                    let conflict = conflicts[next];
+                    next += 1;
+                    let action = watches.propagate_conflict(self, &rows, conflict);
+                    if !matches!(action, ConflictAction::None) || next == conflicts.len() || self.has_pool_events() {
+                        break (conflict, action);
+                    }
+                }
+            };
+            let reason = Reason::cut((self.cutpoolpropagation.len() + index) as HighsInt, conflict);
+            match action {
+                ConflictAction::None => continue,
+                ConflictAction::Infeasible => {
+                    HighsDebugSol.node_pruned(self, kHighsInf);
+                    self.mark_infeasible(reason);
+                }
+                ConflictAction::Change(change) => self.change_bound(ctx, change, reason),
             }
-            ConflictAction::Change(change) => self.change_bound(ctx, change, reason),
+            ConflictRows::request_age_reset(&self.conflict_pool_propagation[index].rows, conflict);
         }
-        ConflictRows::request_age_reset(&self.conflict_pool_propagation[index].rows, conflict);
+    }
+
+    /// Whether a pool has delivered events that `flush_pool_events` has not taken.
+    fn has_pool_events(&self) -> bool {
+        self.cutpoolpropagation.iter().any(|p| p.events.inbox.pending.load(Ordering::Acquire))
+            || self.conflict_pool_propagation.iter().any(|p| p.events.inbox.pending.load(Ordering::Acquire))
     }
 }
 
