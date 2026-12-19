@@ -1430,6 +1430,11 @@ class Highs {
   const HighsSimplexStats& getSimplexStats() const {
     return ekk_instance_.getSimplexStats();
   }
+  // Synthetic ticks of simplex work, as simplex_work_limit counts them
+  double getSimplexWork() const {
+    return ekk_instance_.cumulative_synthetic_tick_ +
+           ekk_instance_.total_synthetic_tick_;
+  }
   void reportSimplexStats(FILE* file) const {
     ekk_instance_.reportSimplexStats(file);
   }

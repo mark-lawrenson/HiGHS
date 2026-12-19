@@ -150,6 +150,7 @@ void HEkk::clearEkkData() {
 
   this->build_synthetic_tick_ = 0.0;
   this->total_synthetic_tick_ = 0.0;
+  this->cumulative_synthetic_tick_ = 0.0;
 
   // Clear values used for debugging
   this->debug_solve_call_num_ = 0;
@@ -2356,6 +2357,8 @@ void HEkk::updateDualDevexWeights(const HVector* column,
 
 void HEkk::resetSyntheticClock() {
   this->build_synthetic_tick_ = this->simplex_nla_.build_synthetic_tick_;
+  this->cumulative_synthetic_tick_ +=
+      this->total_synthetic_tick_ + this->build_synthetic_tick_;
   this->total_synthetic_tick_ = 0;
 }
 
@@ -3583,6 +3586,13 @@ bool HEkk::bailout() {
     solve_bailout_ = true;
     model_status_ = HighsModelStatus::kTimeLimit;
   } else if (iteration_count_ >= options_->simplex_iteration_limit) {
+    solve_bailout_ = true;
+    model_status_ = HighsModelStatus::kIterationLimit;
+  } else if (options_->simplex_work_limit < kHighsInf &&
+             cumulative_synthetic_tick_ + total_synthetic_tick_ >=
+                 options_->simplex_work_limit) {
+    // A budget in synthetic ticks, which are counts, so the stop is
+    // deterministic. It is reported as an iteration limit
     solve_bailout_ = true;
     model_status_ = HighsModelStatus::kIterationLimit;
   } else if (callback_->user_callback &&

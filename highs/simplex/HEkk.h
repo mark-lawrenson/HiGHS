@@ -56,6 +56,7 @@ class HEkk {
         edge_weight_error_(0.0),
         build_synthetic_tick_(0.0),
         total_synthetic_tick_(0.0),
+        cumulative_synthetic_tick_(0.0),
         debug_solve_call_num_(0),
         debug_basis_id_(0),
         time_report_(false),
@@ -266,6 +267,9 @@ class HEkk {
 
   double build_synthetic_tick_;
   double total_synthetic_tick_;
+  // Synthetic ticks of every INVERT and UPDATE since the iteration count
+  // was zeroed, for simplex_work_limit
+  double cumulative_synthetic_tick_;
   HighsInt debug_solve_call_num_;
   HighsInt debug_basis_id_;
   bool time_report_;

@@ -381,6 +381,7 @@ struct HighsOptionsStruct {
   HighsInt simplex_dual_edge_weight_strategy;
   HighsInt simplex_primal_edge_weight_strategy;
   HighsInt simplex_iteration_limit;
+  double simplex_work_limit;
   HighsInt simplex_update_limit;
   HighsInt simplex_min_concurrency;
   HighsInt simplex_max_concurrency;
@@ -581,6 +582,7 @@ struct HighsOptionsStruct {
         simplex_dual_edge_weight_strategy(0),
         simplex_primal_edge_weight_strategy(0),
         simplex_iteration_limit(0),
+        simplex_work_limit(kHighsInf),
         simplex_update_limit(0),
         simplex_min_concurrency(0),
         simplex_max_concurrency(0),
@@ -993,6 +995,14 @@ class HighsOptions : public HighsOptionsStruct {
         "subproblems in the MIP solver",
         advanced, &simplex_iteration_limit, 0, kHighsIInf, kHighsIInf);
     records.push_back(record_int);
+
+    record_double = new OptionRecordDouble(
+        "simplex_work_limit",
+        "Limit on simplex work in synthetic ticks, a deterministic count of "
+        "INVERT and UPDATE work; reaching it is reported as an iteration "
+        "limit",
+        advanced, &simplex_work_limit, 0, kHighsInf, kHighsInf);
+    records.push_back(record_double);
 
     record_int = new OptionRecordInt(
         "simplex_update_limit",
