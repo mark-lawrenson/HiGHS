@@ -3049,3 +3049,33 @@ TEST_CASE("strengthen-coefs-fractional-bound", "[highs_test_mip_solver]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 239.25) < 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("implied-bound-cut-infinite-bound", "[highs_test_mip_solver]") {
+  // probing finds that a free integer column, which propagation at the root
+  // has narrowed to [0, 1], implies an upper bound on a continuous column that
+  // has no upper bound. the implied bound cut built from this takes the
+  // infinite bound as its big-M and has an infinite coefficient; it used to
+  // make the root LP infeasible, so that HiGHS declared this feasible model
+  // infeasible, or optimal at 817.5. it is a reduced version of a model of
+  // mip-torture (wrong-false-infeasible-db242d40)
+  const std::string model_file =
+      std::string(HIGHS_DIR) +
+      "/check/instances/implied-bound-cut-infinite-bound.mps";
+  Highs h;
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  for (HighsInt seed : {0, 1, 3, 4, 7, 8}) {
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    h.setOptionValue("mip_rel_gap", 0);
+    h.setOptionValue("mip_abs_gap", 0);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("random_seed", seed);
+    h.clearSolver();
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 6305.0 / 6) <
+            1e-6);
+  }
+  h.resetThreadScheduler(true);
+}

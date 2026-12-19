@@ -863,8 +863,17 @@ void HighsImplications::separateImpliedBounds(
               implic.lb = std::ceil(implic.lb - feastol);
               implic.ub = std::floor(implic.ub + feastol);
             }
+            // Each cut below takes the global bound of implCol as its big-M,
+            // so it exists only where that bound is finite. At an infinite
+            // bound the coefficient of col is infinite, the row is no
+            // inequality at all, and an LP that holds it can be infeasible.
+            const bool finiteUpper =
+                globaldom.col_upper_[implCol] != kHighsInf;
+            const bool finiteLower =
+                globaldom.col_lower_[implCol] != -kHighsInf;
             if (val == 1) {
-              if (implic.ub + feastol < globaldom.col_upper_[implCol]) {
+              if (finiteUpper &&
+                  implic.ub + feastol < globaldom.col_upper_[implCol]) {
                 vals[0] = 1.0;
                 inds[0] = implCol;
                 vals[1] = globaldom.col_upper_[implCol] - implic.ub;
@@ -872,7 +881,8 @@ void HighsImplications::separateImpliedBounds(
                 rhs = globaldom.col_upper_[implCol];
                 tryAddCut(implCol);
               }
-              if (implic.lb - feastol > globaldom.col_lower_[implCol]) {
+              if (finiteLower &&
+                  implic.lb - feastol > globaldom.col_lower_[implCol]) {
                 vals[0] = -1.0;
                 inds[0] = implCol;
                 vals[1] = implic.lb - globaldom.col_lower_[implCol];
@@ -881,7 +891,8 @@ void HighsImplications::separateImpliedBounds(
                 tryAddCut(implCol);
               }
             } else {
-              if (implic.ub + feastol < globaldom.col_upper_[implCol]) {
+              if (finiteUpper &&
+                  implic.ub + feastol < globaldom.col_upper_[implCol]) {
                 vals[0] = 1.0;
                 inds[0] = implCol;
                 vals[1] = implic.ub - globaldom.col_upper_[implCol];
@@ -889,7 +900,8 @@ void HighsImplications::separateImpliedBounds(
                 rhs = implic.ub;
                 tryAddCut(implCol);
               }
-              if (implic.lb - feastol > globaldom.col_lower_[implCol]) {
+              if (finiteLower &&
+                  implic.lb - feastol > globaldom.col_lower_[implCol]) {
                 vals[0] = -1.0;
                 inds[0] = implCol;
                 vals[1] = globaldom.col_lower_[implCol] - implic.lb;
