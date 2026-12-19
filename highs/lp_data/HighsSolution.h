@@ -126,6 +126,8 @@ bool computeDualObjectiveValue(const double* gradient, const HighsLp& lp,
 
 double computeObjectiveValue(const HighsLp& lp, const HighsSolution& solution);
 
+double maxScaledViolation(const HighsLp& lp, const std::vector<double>& x);
+
 void refineBasis(const HighsLp& lp, const HighsSolution& solution,
                  HighsBasis& basis);
 

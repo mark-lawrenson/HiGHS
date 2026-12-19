@@ -2363,6 +2363,28 @@ bool Highs::lpCleanupOriginal(OptimizeModelContext& context,
       highsLogUser(log_options, HighsLogType::kInfo,
                    "Required %d simplex iterations after postsolve\n",
                    int(lp_state.postsolve_iteration_count));
+  } else if (!basis_.valid && model_status_ == HighsModelStatus::kOptimal &&
+             model_presolve_status_ == HighsPresolveStatus::kReduced &&
+             useHipo(options_, kSolverString, incumbent_lp) &&
+             maxScaledViolation(incumbent_lp, solution_.col_value) >
+                 options_.primal_feasibility_tolerance) {
+    // HiPO holds each row of the presolved LP to its own size, but presolve
+    // can make a row larger, as when it substitutes a column out of it, and
+    // postsolve then leaves a violation of that size in a smaller row of the
+    // incumbent LP. Without a basis there is nothing to hot-start, so solve
+    // the incumbent LP with HiPO, which holds its rows to their own sizes
+    highsLogUser(log_options, HighsLogType::kInfo,
+                 "Solution after postsolve violates the LP by %g relative to "
+                 "its rows, so solve the original LP\n",
+                 maxScaledViolation(incumbent_lp, solution_.col_value));
+    call_status = lpTimedSolve(context, incumbent_lp,
+                               "Solving the original LP after postsolve",
+                               lp_state.solve_original_lp_time);
+    this->run_data_.postsolve_time += lp_state.solve_original_lp_time;
+    context.status = HighsStatus::kOk;
+    context.status = interpretCallStatus(log_options, call_status,
+                                         context.status, "callSolveLp");
+    if (context.status == HighsStatus::kError) return true;
   }
   // Final chance to resolve model_status_ ==
   // HighsModelStatus::kUnknown after solver that doesn't yield a

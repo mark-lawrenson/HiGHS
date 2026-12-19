@@ -8,6 +8,7 @@
 #include "HighsExternalApi.h"
 #include "catch.hpp"
 #include "io/Filereader.h"
+#include "lp_data/HighsSolution.h"
 #include "ipm/hipo/factorhighs/DenseFact.h"
 #include "ipm/hipo/factorhighs/FactorHighs.h"
 #include "ipm/hipo/factorhighs/FactorHighs_c_api.h"
@@ -15,7 +16,6 @@
 #include "ipm/hipo/ipm/Solver.h"
 #include "ipm/hipo/ipm/Status.h"
 #include "lp_data/HighsCallback.h"
-#include "lp_data/HighsSolution.h"
 #include "parallel/HighsParallel.h"
 #include "util/stringutil.h"
 
@@ -646,6 +646,31 @@ TEST_CASE("test-hipo-augmented-restart-progress", "[highs_hipo]") {
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(std::abs(highs.getInfo().objective_function_value + 37) < 1e-6);
   REQUIRE(std::abs(highs.getSolution().col_value[0] - 8.75) < 1e-6);
+  highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("test-hipo-presolve-row-scale", "[highs_hipo]") {
+  // Ten columns and 35 rows, a maximisation with an optimum of -3563/8.
+  // Presolve substitutes a column out of the ranged row c60199, whose side
+  // grows from -1.80 to 64.4. HiPO met that row to 3e-8 of its new size,
+  // and postsolve left the original row violated by 1.97e-6, 1.1e-6 of its
+  // size, with status Optimal on every BLAS
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsChooseString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-presolve-row-scale.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getObjectiveValue() + 445.375) < 1e-6 * 445.375);
+  double primal_feasibility_tolerance;
+  highs.getOptionValue("primal_feasibility_tolerance",
+                       primal_feasibility_tolerance);
+  REQUIRE(maxScaledViolation(highs.getLp(), highs.getSolution().col_value) <=
+          primal_feasibility_tolerance);
   highs.resetThreadScheduler(true);
 }
 
