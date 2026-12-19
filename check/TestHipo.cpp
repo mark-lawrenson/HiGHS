@@ -451,6 +451,63 @@ TEST_CASE("test-hipo-blown-direction-step", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-blown-direction-restarts", "[highs_hipo]") {
+  // In each of these LPs a direction blows up, to dx/x of 1e73 or more, and
+  // HiPO's step along it damages the iterate. The next direction looks tiny
+  // next to it, which HiPO takes as stagnation: it switches the linear solver
+  // and goes back to its best iterate, and then solves the LP. Judged by the
+  // step taken instead, HiPO went on from the damaged iterate and stopped
+  // with no answer, called the LP unbounded, or returned a point that misses
+  // a row by 1.6e-4. All three were seen in static builds on reference BLAS,
+  // the last also on OpenBLAS; the path depends on the build
+  struct Case {
+    std::string model;
+    std::string system;
+    std::string presolve;
+    double optimum;
+  };
+  const std::vector<Case> cases = {
+      {"hipo-blown-direction-stall", kHipoNormalEqString, kHighsOffString,
+       -57},
+      {"hipo-blown-direction-unbounded", kHighsChooseString, kHighsOffString,
+       -155},
+      {"hipo-blown-direction-infeasible-point", kHighsChooseString,
+       kHighsChooseString, -89.125}};
+  const double feas_tol = 1e-6;
+  for (const Case& c : cases) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("solver", kHipoString);
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("presolve", c.presolve);
+    highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+    highs.setOptionValue("hipo_system", c.system);
+    highs.readModel(std::string(HIGHS_DIR) + "/check/instances/" + c.model +
+                    ".mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::abs(highs.getObjectiveValue() - c.optimum) < 1e-6);
+
+    // The point must satisfy every row and bound of the model as read
+    const HighsLp& lp = highs.getLp();
+    const std::vector<double>& x = highs.getSolution().col_value;
+    HighsSparseMatrix a = lp.a_matrix_;
+    a.ensureColwise();
+    std::vector<double> activity(lp.num_row_, 0.0);
+    for (HighsInt j = 0; j < lp.num_col_; ++j) {
+      REQUIRE(x[j] >= lp.col_lower_[j] - feas_tol);
+      REQUIRE(x[j] <= lp.col_upper_[j] + feas_tol);
+      for (HighsInt k = a.start_[j]; k < a.start_[j + 1]; ++k)
+        activity[a.index_[k]] += a.value_[k] * x[j];
+    }
+    for (HighsInt i = 0; i < lp.num_row_; ++i) {
+      REQUIRE(activity[i] >= lp.row_lower_[i] - feas_tol);
+      REQUIRE(activity[i] <= lp.row_upper_[i] + feas_tol);
+    }
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("test-hipo-step-past-boundary", "[highs_hipo]") {
   // Maximise x subject to -x <= -5 and x >= 5: unbounded. The column and the
   // slack of the row reach their dual bound at almost the same step, and

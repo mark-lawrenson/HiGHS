@@ -328,8 +328,12 @@ shouldTerminate Solver::prepareIter() {
 
   it_->saveBest(options_.feasibility_tol, options_.optimality_tol, iter_);
   if (checkIterate()) return true;
-  if (checkBadIter()) return true;
+  // An iterate that passes the optimality check is the answer, even when the
+  // step that reached it looks like stagnation. Judged the other way round,
+  // HiPO stops as stagnated at an optimal iterate and falls back to its best
+  // earlier one, which may fail the check
   if (checkTermination()) return true;
+  if (checkBadIter()) return true;
   if (checkInterrupt()) return true;
 
   ++iter_;
@@ -1283,7 +1287,7 @@ shouldTerminate Solver::checkIterate() {
 
 shouldTerminate Solver::checkStagnation() {
   std::stringstream log_stream;
-  bool stagnation = it_->stagnation(log_stream, alpha_primal_, alpha_dual_);
+  bool stagnation = it_->stagnation(log_stream);
   logger_.printInfo(log_stream.str().c_str());
   return stagnation;
 }
