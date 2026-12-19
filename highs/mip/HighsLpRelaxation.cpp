@@ -1128,6 +1128,88 @@ void HighsLpRelaxation::setObjectiveLimit(double objlim) {
   lpsolver.setOptionValue("objective_bound", objlim + offset);
 }
 
+// Sets up ipm to solve the LP of lpsolver with IPM and crossover, as after
+// simplex has reached an iteration limit, and for the hand-off of the
+// first root LP (see mip_root_lp_handoff). Returns whether it uses HiPO
+bool HighsLpRelaxation::setupIpm(Highs& ipm, const bool root_handoff,
+                                 const HighsInt simplex_iteration_count) {
+  ipm.setProfiling(mipsolver.profiling_);
+  ipm.setOptionValue("output_flag", false);
+  // check if only root presolve is allowed
+  const bool use_presolve = !mipsolver.options_mip_->mip_root_presolve_only;
+  const std::string presolve =
+      use_presolve ? kHighsChooseString : kHighsOffString;
+  ipm.setOptionValue("presolve", presolve);
+  // Determine the solver
+  const std::string mip_ipm_solver = mipsolver.options_mip_->mip_ipm_solver;
+  // Currently use HiPO by default and take action on failure
+  // here. Later pass mip_ipm_solver and take action on failure in
+  // solveLp
+  bool use_hipo =
+      /*
+#ifdef HIPO
+      // Later use HiPO by default
+      mip_ipm_solver == kHighsChooseString ||
+#endif
+      */
+      mip_ipm_solver == kHipoString ||
+      // The hand-off of the first root LP uses HiPO by default: on the
+      // energy MIPs that reach the budget it beat IPX on 9 of 10
+      (root_handoff && mip_ipm_solver == kHighsChooseString);
+  // Later still, pass mip_ipm_solver and take action on failure in
+  // solveLp
+  const std::string ipm_solver = use_hipo ? kHipoString : kIpxString;
+  ipm.setOptionValue("solver", ipm_solver);
+  ipm.setOptionValue("ipm_iteration_limit", kMipIpmIterationLimit);
+  ipm.passModel(lpsolver.getLp());
+  // todo @ Julian : If you remove this you can see the looping on
+  // istanbul-no-cutoff
+  if (!root_handoff)
+    ipm.setOptionValue("simplex_iteration_limit", simplex_iteration_count);
+  // The hand-off of the first root LP is the one IPM solve here that
+  // can be long, so it gets the time the MIP has left
+  if (root_handoff)
+    ipm.setOptionValue(
+        "time_limit",
+        std::max(ipm.getRunTime() + mipsolver.options_mip_->time_limit -
+                     mipsolver.timer_.read(),
+                 0.0));
+  return use_hipo;
+}
+
+// Solves the LP set up by setupIpm. A stop requested through stop_ipm
+// interrupts IPM and skips the IPX fallback
+void HighsLpRelaxation::optimizeIpm(Highs& ipm, const bool use_hipo,
+                                    const std::atomic<bool>* stop_ipm) {
+  const bool ipm_logging = false;
+  if (ipm_logging) {
+    std::string presolve;
+    ipm.getOptionValue("presolve", presolve);
+    printf(
+        "HighsLpRelaxation::run After lpsolver reached iteration limit, "
+        "solving with IPM, using presolve = %s\n",
+        presolve.c_str());
+    bool output_flag;
+    ipm.getOptionValue("output_flag", output_flag);
+    assert(output_flag == false);
+    (void)output_flag;
+    ipm.setOptionValue("output_flag", !mipsolver.submip);
+  }
+  mipsolver.profiling_->solveCall("LP3", mipsolver.submip);
+  ipm.optimizeLp();
+  if (ipm_logging) ipm.setOptionValue("output_flag", false);
+  if (use_hipo && !ipm.getBasis().valid && !(stop_ipm && *stop_ipm)) {
+    // HiPO has failed to get a solution, so try IPX
+    highsLogDev(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+                "HighsLpRelaxation::run HiPO has failed to get a valid "
+                "basis: status = %s Try IPX\n",
+                ipm.modelStatusToString(ipm.getModelStatus()).c_str());
+    ipm.setOptionValue("solver", kIpxString);
+    mipsolver.profiling_->solveCall("LP4", mipsolver.submip);
+    ipm.optimizeLp();
+  }
+}
+
 HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
   const HighsInfo& info = lpsolver.getInfo();
   const double this_time_limit =
@@ -1186,6 +1268,52 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
               : kHighsIInf);
     } else {
       use_solver = kSimplexString;
+    }
+  }
+  // The first root LP of the MIP, without a basis and without an iteration
+  // limit of its own, gets a simplex budget of mip_root_lp_handoff_work
+  // synthetic ticks. If simplex reaches it, the iteration limit case below
+  // solves the LP with IPM and crossover. The budget is a count, so the
+  // choice is deterministic
+  const HighsInt simplex_iteration_limit =
+      lpsolver.getOptions().simplex_iteration_limit;
+  const bool root_handoff =
+      use_solver == kSimplexString && !valid_basis && !solved_first_lp &&
+      !mipsolver.submip && !retrying_after_error && resolve_on_error &&
+      mipsolver.mipdata_->numRestarts == 0 &&
+      mipsolver.options_mip_->mip_root_lp_handoff &&
+      mipsolver.options_mip_->mip_lp_solver == kHighsChooseString &&
+      simplex_iteration_limit == kHighsIInf &&
+      lpsolver.getOptions().simplex_strategy != kSimplexStrategyPrimal;
+  const double handoff_work = mipsolver.options_mip_->mip_root_lp_handoff_work;
+  // With more than one thread, IPM starts at once on a copy of the LP and
+  // runs beside simplex. The budget still decides which answer is used, so
+  // the result is that of the serial hand-off. A small LP finishes inside
+  // the budget, and starting and stopping IPM beside it costs more than the
+  // LP, so it is started only for LPs of kHandoffConcurrentNz nonzeros or
+  // more. This changes only when IPM runs, not which answer is used
+  const HighsInt kHandoffConcurrentNz = 10000;
+  std::unique_ptr<Highs> handoff_ipm;
+  std::atomic<bool> stop_ipm{false};
+  highs::parallel::TaskGroup handoff_group;
+  if (root_handoff) {
+    lpsolver.setOptionValue("simplex_work_limit", handoff_work);
+    if (highs::parallel::num_threads() > 1 &&
+        lpsolver.getLp().a_matrix_.numNz() >= kHandoffConcurrentNz) {
+      handoff_ipm.reset(new Highs);
+      const bool use_hipo = setupIpm(*handoff_ipm, true, 0);
+      handoff_ipm->setCallback(
+          [](int, const std::string&, const HighsCallbackOutput*,
+             HighsCallbackInput* data_in, void* data) {
+            if (*static_cast<std::atomic<bool>*>(data))
+              data_in->user_interrupt = true;
+          },
+          &stop_ipm);
+      handoff_ipm->startCallback(kCallbackIpmInterrupt);
+      Highs* ipm = handoff_ipm.get();
+      handoff_group.spawn([this, ipm, use_hipo, &stop_ipm]() {
+        optimizeIpm(*ipm, use_hipo, &stop_ipm);
+      });
     }
   }
   HighsStatus callstatus;
@@ -1247,6 +1375,29 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
     mipsolver.profiling_->solveCall("LP2", mipsolver.submip);
     callstatus = lpsolver.optimizeLp();
   }
+  if (root_handoff) {
+    // No later solve of this LP, at a node or after a restart, may inherit
+    // the budget
+    lpsolver.setOptionValue("simplex_work_limit", kHighsInf);
+    // Simplex finished inside its budget or failed: the concurrent IPM is
+    // not used
+    if (handoff_ipm &&
+        (callstatus == HighsStatus::kError ||
+         lpsolver.getModelStatus() != HighsModelStatus::kIterationLimit)) {
+      stop_ipm = true;
+      handoff_group.taskWait();
+      handoff_ipm.reset();
+    }
+    highsLogDev(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+                "Root LP hand-off: %d rows, %d columns, %d nonzeros, "
+                "work limit %.4g, work %.4g, %d iterations, status %s, "
+                "%.2fs\n",
+                int(lpsolver.getLp().num_row_), int(lpsolver.getLp().num_col_),
+                int(lpsolver.getLp().a_matrix_.numNz()), handoff_work,
+                lpsolver.getSimplexWork(), int(info.simplex_iteration_count),
+                lpsolver.modelStatusToString(lpsolver.getModelStatus()).c_str(),
+                mipsolver.timer_.read());
+  }
   if (use_choose)
     highsLogDev(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
                 "HighsLpRelaxation::run Solver selection: %d IPM and %d "
@@ -1276,6 +1427,10 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
     if (use_choose)
       itercount += std::max(HighsInt{0}, info.ipm_iteration_count) +
                    std::max(HighsInt{0}, info.crossover_iteration_count);
+    // After a hand-off, the root LP's count is that of the whole solve:
+    // the budget, IPM and crossover, as if one solver had done it
+    itercount += handoff_iters;
+    handoff_iters = 0;
     numlpiters += itercount;
   }
 
@@ -1409,68 +1564,32 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
       return Status::kError;
     case HighsModelStatus::kIterationLimit: {
       if (!mipsolver.submip && resolve_on_error) {
-        // Highs instantiation
-        Highs ipm;
-        ipm.setProfiling(mipsolver.profiling_);
-        ipm.setOptionValue("output_flag", false);
-        // check if only root presolve is allowed
-        const bool use_presolve =
-            !mipsolver.options_mip_->mip_root_presolve_only;
-        const std::string presolve =
-            use_presolve ? kHighsChooseString : kHighsOffString;
-        ipm.setOptionValue("presolve", presolve);
-        // Determine the solver
-        const std::string mip_ipm_solver =
-            mipsolver.options_mip_->mip_ipm_solver;
-        // Currently use HiPO by default and take action on failure
-        // here. Later pass mip_ipm_solver and take action on failure in
-        // solveLp
-        bool use_hipo =
-            /*
-      #ifdef HIPO
-            // Later use HiPO by default
-            mip_ipm_solver == kHighsChooseString ||
-      #endif
-            */
-            mip_ipm_solver == kHipoString;
-        // Later still, pass mip_ipm_solver and take action on failure in
-        // solveLp
-        const std::string ipm_solver = use_hipo ? kHipoString : kIpxString;
-        ipm.setOptionValue("solver", ipm_solver);
-        ipm.setOptionValue("ipm_iteration_limit", kMipIpmIterationLimit);
-        ipm.passModel(lpsolver.getLp());
-        // todo @ Julian : If you remove this you can see the looping on
-        // istanbul-no-cutoff
-        ipm.setOptionValue("simplex_iteration_limit",
-                           info.simplex_iteration_count);
-        const bool ipm_logging = false;
-        if (ipm_logging) {
-          std::string presolve;
-          ipm.getOptionValue("presolve", presolve);
-          printf(
-              "HighsLpRelaxation::run After lpsolver reached iteration limit, "
-              "solving with IPM, using presolve = %s\n",
-              presolve.c_str());
-          bool output_flag;
-          ipm.getOptionValue("output_flag", output_flag);
-          assert(output_flag == false);
-          (void)output_flag;
-          ipm.setOptionValue("output_flag", !mipsolver.submip);
-        }
-        mipsolver.profiling_->solveCall("LP3", mipsolver.submip);
-        ipm.optimizeLp();
-        if (ipm_logging) ipm.setOptionValue("output_flag", false);
-        if (use_hipo && !ipm.getBasis().valid) {
-          // HiPO has failed to get a solution, so try IPX
+        Highs local_ipm;
+        if (!handoff_ipm)
+          optimizeIpm(local_ipm, setupIpm(local_ipm, root_handoff,
+                                          info.simplex_iteration_count));
+        // A concurrent hand-off has solved the same LP with the same
+        // options, so the result does not depend on the thread count
+        if (handoff_ipm) handoff_group.taskWait();
+        Highs& ipm = handoff_ipm ? *handoff_ipm : local_ipm;
+        if (root_handoff)
           highsLogDev(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
-                      "HighsLpRelaxation::run HiPO has failed to get a valid "
-                      "basis: status = %s Try IPX\n",
-                      ipm.modelStatusToString(ipm.getModelStatus()).c_str());
-          ipm.setOptionValue("solver", kIpxString);
-          mipsolver.profiling_->solveCall("LP4", mipsolver.submip);
-          ipm.optimizeLp();
+                      "Root LP hand-off: IPM %s, %d IPM and %d crossover "
+                      "iterations, basis %s, %.2fs\n",
+                      ipm.modelStatusToString(ipm.getModelStatus()).c_str(),
+                      int(ipm.getInfo().ipm_iteration_count),
+                      int(ipm.getInfo().crossover_iteration_count),
+                      ipm.getBasis().valid ? "valid" : "invalid",
+                      mipsolver.timer_.read());
+        if (root_handoff) {
+          numlpiters -= itercount;
+          handoff_iters =
+              itercount +
+              std::max(HighsInt{0}, ipm.getInfo().ipm_iteration_count) +
+              std::max(HighsInt{0}, ipm.getInfo().crossover_iteration_count);
         }
         lpsolver.setBasis(ipm.getBasis(), "HighsLpRelaxation::run IPM basis");
+        handoff_ipm.reset();
         return run(false);
       }
 

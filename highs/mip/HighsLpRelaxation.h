@@ -8,6 +8,7 @@
 #ifndef HIGHS_LP_RELAXATION_H_
 #define HIGHS_LP_RELAXATION_H_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -96,6 +97,9 @@ class HighsLpRelaxation {
   // Whether run() is retrying after an error, when selection mustn't
   // choose IPM again
   bool retrying_after_error = false;
+  // Iterations of a root LP hand-off, added to the count of the solve that
+  // follows it
+  HighsInt handoff_iters = 0;
   HighsMipWorker* worker_;
 
   void storeDualInfProof();
@@ -381,6 +385,11 @@ class HighsLpRelaxation {
   Status resolveLp(HighsDomain* domain = nullptr);
 
   Status run(bool resolve_on_error = true);
+
+  bool setupIpm(Highs& ipm, const bool root_handoff,
+                const HighsInt simplex_iteration_count);
+  void optimizeIpm(Highs& ipm, const bool use_hipo,
+                   const std::atomic<bool>* stop_ipm = nullptr);
 
   Highs& getLpSolver() { return lpsolver; }
   const Highs& getLpSolver() const { return lpsolver; }

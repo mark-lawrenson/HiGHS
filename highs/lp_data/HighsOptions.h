@@ -535,6 +535,8 @@ struct HighsOptionsStruct {
   bool mip_improving_solution_report_sparse;
   std::string mip_improving_solution_file;
   bool mip_root_presolve_only;
+  bool mip_root_lp_handoff;
+  double mip_root_lp_handoff_work;
   HighsInt mip_lifting_for_probing;
   bool mip_search_simulate_concurrency;
   bool mip_opportunistic_search;
@@ -728,6 +730,8 @@ struct HighsOptionsStruct {
         mip_improving_solution_report_sparse(false),
         mip_improving_solution_file(""),
         mip_root_presolve_only(false),
+        mip_root_lp_handoff(true),
+        mip_root_lp_handoff_work(1.25e10),
         mip_lifting_for_probing(-1),
         mip_search_simulate_concurrency(false),
         mip_opportunistic_search(false),
@@ -1252,6 +1256,22 @@ class HighsOptions : public HighsOptionsStruct {
         "Whether MIP presolve is only applied at the root node", advanced,
         &mip_root_presolve_only, false);
     records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_root_lp_handoff",
+        "Whether the first root LP of a MIP, solved without a basis, moves "
+        "from simplex to IPM with crossover when it reaches "
+        "mip_root_lp_handoff_work",
+        advanced, &mip_root_lp_handoff, true);
+    records.push_back(record_bool);
+
+    record_double = new OptionRecordDouble(
+        "mip_root_lp_handoff_work",
+        "Simplex work, in synthetic ticks (see simplex_work_limit), the first "
+        "root LP of a MIP may take before it moves to IPM with crossover: "
+        "see mip_root_lp_handoff",
+        advanced, &mip_root_lp_handoff_work, 0, 1.25e10, kHighsInf);
+    records.push_back(record_double);
 
     record_int = new OptionRecordInt(
         "mip_lifting_for_probing", "Level of lifting for probing that is used",
