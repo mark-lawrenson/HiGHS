@@ -613,6 +613,42 @@ TEST_CASE("test-hipo-augmented-restart", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-augmented-restart-progress", "[highs_hipo]") {
+  // A feasibility LP: no costs, and one column in [5, 10] that consistent
+  // equality rows fix at 11/2. On reference BLAS the normal equations break
+  // down and the augmented system stalls where they left it, with the dual
+  // gap at 2.6e-7. Its best iterate beat the one it was given only by
+  // rounding, which kept HiPO from starting the augmented system afresh, and
+  // it stopped without an answer. Upstream called the LP infeasible
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  for (const std::string system : {kHighsChooseString, kHipoNormalEqString}) {
+    highs.setOptionValue("hipo_system", system);
+    highs.readModel(std::string(HIGHS_DIR) +
+                    "/check/instances/hipo-augmented-restart-progress.mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::abs(highs.getInfo().objective_function_value) < 1e-6);
+    REQUIRE(std::abs(highs.getSolution().col_value[0] - 5.5) < 1e-6);
+  }
+  // Three columns and 34 rows with an optimum of -37 at (35/4, 5/4, -19/8).
+  // On reference BLAS the augmented system stalled where the normal
+  // equations left it, and HiPO stopped without an answer for the same
+  // reason. Upstream called the LP infeasible or unbounded
+  highs.setOptionValue("hipo_system", kHighsChooseString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-augmented-restart-stall.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getInfo().objective_function_value + 37) < 1e-6);
+  REQUIRE(std::abs(highs.getSolution().col_value[0] - 8.75) < 1e-6);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;

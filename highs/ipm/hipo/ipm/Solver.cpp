@@ -208,7 +208,7 @@ void Solver::reset() {
   alpha_dual_ = 0.0;
   sigma_ = 0.0;
   regul_ = Regularisation{};
-  augmented_from_iter_ = -1;
+  augmented_from_violation_ = -1;
   restarted_on_augmented_ = false;
 
   LS_.reset();
@@ -1731,7 +1731,7 @@ isSuccess Solver::switchToAugmented() {
   LS_->clear();
   it_->resetStagnation();
   info_.error = kOk;
-  augmented_from_iter_ = it_->best_iter;
+  augmented_from_violation_ = it_->best_violation;
   return true;
 }
 
@@ -1743,9 +1743,11 @@ isSuccess Solver::restartOnAugmented() {
   // factorisation gives a usable direction. If the augmented system stalls
   // without improving on the iterate it was given, and that iterate is not
   // acceptable, start it once more from a new starting point of its own. The
-  // best iterate is kept, so stopping later still returns the best seen
-  if (augmented_from_iter_ < 0 || restarted_on_augmented_ ||
-      it_->best_iter != augmented_from_iter_)
+  // best iterate is kept, so stopping later still returns the best seen. An
+  // iterate that improves on the one it was given only by rounding is no
+  // improvement: the augmented system has to at least halve its violation
+  if (augmented_from_violation_ < 0 || restarted_on_augmented_ ||
+      it_->best_violation <= 0.5 * augmented_from_violation_)
     return false;
   restarted_on_augmented_ = true;
   logger_.printInfo(
