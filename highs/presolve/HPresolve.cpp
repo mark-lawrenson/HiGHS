@@ -3423,6 +3423,42 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
       HPRESOLVE_CHECKED_CALL(checkRowRedundant(row));
       if (rowDeleted[row]) return Result::kOk;
 
+      // Strengthening the coefficient of an integer column is valid only at
+      // integral bounds of the column: it uses that a column below its upper
+      // bound is at least one below it. An implied bound of an integer column
+      // that is within the feasibility tolerance of its column bound is not
+      // rounded into the column bound, so round it here, both in the bound on
+      // the activity of the row and where the side of the row is shifted.
+      auto integralImplBounds = [&](HighsInt col, double& lower,
+                                    double& upper) {
+        lower = impliedRowBounds.getImplVarLower(row, col);
+        upper = impliedRowBounds.getImplVarUpper(row, col);
+        if (model->integrality_[col] == HighsVarType::kContinuous) return;
+        lower = std::ceil(lower - primal_feastol);
+        upper = std::floor(upper + primal_feastol);
+      };
+
+      // the bound on the activity of the row (direction = 1: upper, -1:
+      // lower) from the rounded bounds of its integer columns
+      auto integralActivityBound = [&](HighsInt direction) {
+        double sum = direction > 0 ? impliedRowBounds.getSumUpper(row)
+                                   : impliedRowBounds.getSumLower(row);
+        HighsCDouble bound = sum;
+        if (direction * sum == kHighsInf) return bound;
+        for (HighsInt rowiter : rowpositions) {
+          HighsInt col = Acol[rowiter];
+          double val = Avalue[rowiter];
+          double lower, upper;
+          integralImplBounds(col, lower, upper);
+          double delta =
+              direction * val > 0
+                  ? upper - impliedRowBounds.getImplVarUpper(row, col)
+                  : lower - impliedRowBounds.getImplVarLower(row, col);
+          if (delta != 0) bound += static_cast<HighsCDouble>(val) * delta;
+        }
+        return bound;
+      };
+
       auto strengthenCoefs = [&](HighsCDouble& rhs, HighsInt direction,
                                  HighsCDouble maxAbsCoefValue) {
         // iterate over non-zero positions instead of iterating over the
@@ -3438,12 +3474,12 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           HighsInt col = Acol[rowiter];
           double val = direction * Avalue[rowiter];
 
-          // get lower and upper bounds
-          double col_lower = impliedRowBounds.getImplVarLower(row, col);
-          double col_upper = impliedRowBounds.getImplVarUpper(row, col);
-
           // skip continuous variables
           if (model->integrality_[col] == HighsVarType::kContinuous) continue;
+
+          // get lower and upper bounds
+          double col_lower, col_upper;
+          integralImplBounds(col, col_lower, col_upper);
 
           if (val > maxAbsCoefValue + primal_feastol) {
             assert(col_upper != kHighsInf);
@@ -3465,24 +3501,22 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
 
       if (model->row_lower_[row] == -kHighsInf) {
         // <= constraint: try to strengthen coefficients
-        double impliedRowUpper = impliedRowBounds.getSumUpper(row);
+        HighsCDouble impliedRowUpper = integralActivityBound(HighsInt{1});
         if (impliedRowUpper != kHighsInf) {
           HighsCDouble rhs = model->row_upper_[row];
           strengthenCoefs(rhs, HighsInt{1},
-                          static_cast<HighsCDouble>(impliedRowUpper) -
-                              model->row_upper_[row]);
+                          impliedRowUpper - model->row_upper_[row]);
           changeRowUpper(row, static_cast<double>(rhs));
         }
       }
 
       if (model->row_upper_[row] == kHighsInf) {
         // >= constraint: try to strengthen coefficients
-        double impliedRowLower = impliedRowBounds.getSumLower(row);
+        HighsCDouble impliedRowLower = integralActivityBound(HighsInt{-1});
         if (impliedRowLower != -kHighsInf) {
           HighsCDouble rhs = model->row_lower_[row];
           strengthenCoefs(rhs, HighsInt{-1},
-                          model->row_lower_[row] -
-                              static_cast<HighsCDouble>(impliedRowLower));
+                          model->row_lower_[row] - impliedRowLower);
           changeRowLower(row, static_cast<double>(rhs));
         }
       }

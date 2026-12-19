@@ -3029,3 +3029,23 @@ TEST_CASE("clique-fixed-to-one", "[highs_test_mip_solver]") {
           1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("strengthen-coefs-fractional-bound", "[highs_test_mip_solver]") {
+  // the integer column s48270 in [1, 2] has an implied lower bound of
+  // 1.00000075, within the feasibility tolerance of its column bound. presolve
+  // strengthened the coefficients of t12882 >= -80 with that bound, which is
+  // valid only at integral bounds, cut off the optimum, where s48270 = 2, and
+  // declared this model infeasible. it is what the restart of HiGHS was left
+  // with on a model of mip-torture (wrong-false-optimal-96ad1462); its optimum
+  // without presolve is 239.25
+  const std::string model_file =
+      std::string(HIGHS_DIR) +
+      "/check/instances/strengthen-coefs-fractional-bound.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 239.25) < 1e-6);
+  h.resetThreadScheduler(true);
+}
