@@ -3533,3 +3533,21 @@ fn clique_fixed_to_one() {
     assert!((h.get_info().objective_function_value - 9581.0 / 96.0).abs() < 1e-6);
     Highs::reset_thread_scheduler(true);
 }
+
+#[test]
+fn strengthen_coefs_fractional_bound() {
+    // The integer column s48270 in [1, 2] has an implied lower bound of
+    // 1.00000075, within the feasibility tolerance of its column bound.
+    // Presolve strengthened the coefficients of t12882 >= -80 with that bound,
+    // which is valid only at integral bounds, cut off the optimum, where
+    // s48270 = 2, and declared this model infeasible. It is what the restart
+    // of HiGHS was left with on a model of mip-torture
+    // (wrong-false-optimal-96ad1462); its optimum without presolve is 239.25.
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", DEV_RUN);
+    assert_eq!(h.read_model(&crate::instance("strengthen-coefs-fractional-bound.mps")), HighsStatus::kOk);
+    assert_eq!(h.run(), HighsStatus::kOk);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+    assert!((h.get_info().objective_function_value - 239.25).abs() < 1e-6);
+    Highs::reset_thread_scheduler(true);
+}

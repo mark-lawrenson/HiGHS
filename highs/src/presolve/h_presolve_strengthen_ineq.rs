@@ -208,23 +208,54 @@ impl HPresolve<'_> {
             self.stop_rule(kPresolveRuleRedundantRow as HighsInt, on);
             return self.check_limits(stack);
         }
+        // Strengthening the coefficient of an integer column is valid only at
+        // integral bounds of the column: it uses that a column below its upper
+        // bound is at least one below it. An implied bound of an integer column
+        // that is within the feasibility tolerance of its column bound is not
+        // rounded into the column bound, so round it here, both in the bound on
+        // the activity of the row and where the side of the row is shifted.
+        let impl_bounds = |s: &Self, col: HighsInt| {
+            let (lower, upper) = (
+                s.implied_row_bounds.get_impl_var_lower(row, s.var_bounds(col)),
+                s.implied_row_bounds.get_impl_var_upper(row, s.var_bounds(col)),
+            );
+            if s.model().integrality_[col as usize] == HighsVarType::kContinuous {
+                return (lower, upper, lower, upper);
+            }
+            (lower, upper, (lower - s.primal_feastol).ceil(), (upper + s.primal_feastol).floor())
+        };
+        // the bound on the activity of the row (dir = 1: upper, -1: lower)
+        // from the rounded bounds of its integer columns
+        let activity_bound = |s: &Self, dir: f64, sum: f64| {
+            let mut bound = HighsCDouble::from(sum);
+            for &p in &positions {
+                let val = s.a_value[p];
+                let (lower, upper, int_lower, int_upper) = impl_bounds(s, s.a_col[p]);
+                let delta = if dir * val > 0. { int_upper - upper } else { int_lower - lower };
+                if delta != 0. {
+                    bound += HighsCDouble::from(val) * delta;
+                }
+            }
+            bound
+        };
         let (dir, mut rhs, max) = if lower == -kHighsInf && hi.is_finite() {
-            (1., HighsCDouble::from(upper), HighsCDouble::from(hi) - upper)
+            (1., HighsCDouble::from(upper), activity_bound(self, 1., hi) - upper)
         } else if upper == kHighsInf && lo.is_finite() {
-            (-1., HighsCDouble::from(lower), lower - HighsCDouble::from(lo))
+            (-1., HighsCDouble::from(lower), lower - activity_bound(self, -1., lo))
         } else {
             return Result::kOk;
         };
-        for p in positions {
+        for &p in &positions {
             let col = self.a_col[p];
             let v = dir * self.a_value[p];
             if self.model().integrality_[col as usize] == HighsVarType::kContinuous {
                 continue;
             }
+            let (_, _, int_lower, int_upper) = impl_bounds(self, col);
             let (delta, bound) = if v > max + self.primal_feastol {
-                (dir * (max - v), self.implied_row_bounds.get_impl_var_upper(row, self.var_bounds(col)))
+                (dir * (max - v), int_upper)
             } else if v < -max - self.primal_feastol {
-                (-dir * (max + v), self.implied_row_bounds.get_impl_var_lower(row, self.var_bounds(col)))
+                (-dir * (max + v), int_lower)
             } else {
                 continue;
             };
