@@ -19,6 +19,8 @@ void SimplexIterate::clear() {
   this->basis_.clear();
   this->invert_.clear();
   this->dual_edge_weight_.clear();
+  this->update_count_ = 0;
+  this->has_fresh_invert_ = false;
 }
 
 void HSimplexNla::putInvert() {

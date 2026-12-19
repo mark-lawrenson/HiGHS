@@ -112,6 +112,31 @@ TEST_CASE("Factor-put-get-iterate", "[highs_test_factor]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("Factor-put-get-iterate-updates", "[highs_test_factor]") {
+  // An iterate stored part way through a solve holds a factor with
+  // updates; getIterate must restore their count with it (checked by the
+  // assertions in HEkk::getIterate and HEkk::updateFactor in debug builds)
+  Highs highs;
+  if (!dev_run) highs.setOptionValue("output_flag", false);
+  highs.readModel(std::string(HIGHS_DIR) + "/check/instances/adlittle.mps");
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  highs.setOptionValue("simplex_iteration_limit", 20);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kIterationLimit);
+  REQUIRE(highs.putIterate() == HighsStatus::kOk);
+  highs.setOptionValue("simplex_iteration_limit", kHighsIInf);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  const double objective = highs.getInfo().objective_function_value;
+  REQUIRE(highs.getIterate() == HighsStatus::kOk);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value - objective) <=
+          1e-8 * std::max(1.0, std::fabs(objective)));
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("Factor-get-set-invert", "[highs_test_factor]") {
   std::string filename;
   const bool avgas = false;  // true;//

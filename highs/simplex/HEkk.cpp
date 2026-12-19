@@ -3208,6 +3208,11 @@ void HEkk::updateFactor(HVector* column, HVector* row_ep, HighsInt* iRow,
                         HighsInt* hint) {
   analysis_.simplexTimerStart(UpdateFactorClock);
   simplex_nla_.update(column, row_ep, iRow, hint);
+  // The factor records one update per call (updatePivots has counted it),
+  // except that the multiple-iteration dual passes several at once
+  assert(info_.simplex_strategy == kSimplexStrategyDualMulti ||
+         simplex_nla_.factor_.numUpdate() < 0 ||
+         simplex_nla_.factor_.numUpdate() == info_.update_count);
   // Now have a representation of B^{-1}, but it is not fresh
   status_.has_invert = true;
   if (info_.update_count >= info_.update_limit)
@@ -3958,6 +3963,8 @@ void HEkk::putIterate() {
   SimplexIterate& iterate = this->simplex_nla_.simplex_iterate_;
   this->simplex_nla_.putInvert();
   iterate.basis_ = this->basis_;
+  iterate.update_count_ = this->info_.update_count;
+  iterate.has_fresh_invert_ = this->status_.has_fresh_invert;
   if (this->status_.has_dual_steepest_edge_weights) {
     // Copy the dual edge weights
     iterate.dual_edge_weight_ = this->dual_edge_weight_;
@@ -3972,12 +3979,20 @@ HighsStatus HEkk::getIterate() {
   if (!iterate.valid_) return HighsStatus::kError;
   this->simplex_nla_.getInvert();
   this->basis_ = iterate.basis_;
+  // The weights were stored only when they were valid
   if (iterate.dual_edge_weight_.size()) {
     this->dual_edge_weight_ = iterate.dual_edge_weight_;
+    this->status_.has_dual_steepest_edge_weights = true;
   } else {
     this->status_.has_dual_steepest_edge_weights = false;
   }
+  // The restored factor has the updates it had when it was stored
+  this->info_.update_count = iterate.update_count_;
+  this->status_.has_fresh_invert = iterate.has_fresh_invert_;
+  this->status_.has_basis = true;
   this->status_.has_invert = true;
+  assert(this->simplex_nla_.factor_.numUpdate() < 0 ||
+         this->simplex_nla_.factor_.numUpdate() == this->info_.update_count);
   return HighsStatus::kOk;
 }
 

@@ -358,6 +358,16 @@ class HFactor {
    */
   void appendBtranInputs(std::vector<char>& bytes) const;
 
+  /**
+   * @brief Number of updates since the last build, or -1 when the update
+   * method does not record one entry per update
+   */
+  HighsInt numUpdate() const {
+    return update_method == kUpdateMethodFt || update_method == kUpdateMethodPf
+               ? HighsInt(pf_pivot_index.size())
+               : -1;
+  }
+
   // private:
   // Problem size, coefficient matrix and update method
   HighsInt num_row;

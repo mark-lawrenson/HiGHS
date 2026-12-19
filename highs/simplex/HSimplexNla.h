@@ -42,6 +42,9 @@ struct SimplexIterate {
   SimplexBasis basis_;
   InvertibleRepresentation invert_;
   std::vector<double> dual_edge_weight_;
+  // Updates in invert_ since it was built, and whether it was fresh
+  HighsInt update_count_ = 0;
+  bool has_fresh_invert_ = false;
   void clear();
 };
 
