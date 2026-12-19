@@ -6200,6 +6200,40 @@ impl Highs {
                     ),
                 );
             }
+        } else if !self.basis_.valid
+            && self.model_status_ == HighsModelStatus::kOptimal
+            && self.model_presolve_status_ == HighsPresolveStatus::kReduced
+            && crate::lp_data::highs_solve::use_hipo(&self.options_, kSolverString, &self.model_.lp_, false)
+            && crate::lp_data::highs_solution::max_scaled_violation(&self.model_.lp_, &self.solution_.col_value)
+                > self.options_.primal_feasibility_tolerance
+        {
+            // HiPO holds each row of the presolved LP to its own size, but presolve
+            // can make a row larger, as when it substitutes a column out of it, and
+            // postsolve then leaves a violation of that size in a smaller row of the
+            // incumbent LP. Without a basis there is nothing to hot-start, so solve
+            // the incumbent LP with HiPO, which holds its rows to their own sizes
+            highs_log_user(
+                &self.options_.log_options,
+                HighsLogType::kInfo,
+                &format!(
+                    "Solution after postsolve violates the LP by {} relative to its rows, so solve the original LP\n",
+                    c_format_g(crate::lp_data::highs_solution::max_scaled_violation(
+                        &self.model_.lp_,
+                        &self.solution_.col_value
+                    ), 6)
+                ),
+            );
+            let mut time = context.lp_state.solve_original_lp_time;
+            let call_status =
+                self.lp_timed_solve(context, LpTarget::Original, "Solving the original LP after postsolve", &mut time);
+            context.lp_state.solve_original_lp_time = time;
+            self.run_data_.postsolve_time += time;
+            context.status = HighsStatus::kOk;
+            context.status =
+                interpret_call_status(&self.options_.log_options, call_status, context.status, "callSolveLp");
+            if context.status == HighsStatus::kError {
+                return true;
+            }
         }
         false
     }

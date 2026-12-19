@@ -2060,3 +2060,37 @@ pub fn ipx_basic_solution_to_highs_basic_solution(
     basis.useful = true;
     HighsStatus::kOk
 }
+
+/// The largest violation of a bound of the LP by the point x, each relative to
+/// the size of what it bounds: max(1, |bound|, largest |a_ij x_j|) for the
+/// activity of a row, and max(1, |bound|) for a column.
+pub fn max_scaled_violation(lp: &crate::lp_data::highs_lp::HighsLp, x: &[f64]) -> f64 {
+    let violation = |value: f64, lower: f64, upper: f64, size: f64| {
+        if value < lower {
+            (lower - value) / size.max_cpp(lower.abs())
+        } else if value > upper {
+            (value - upper) / size.max_cpp(upper.abs())
+        } else {
+            0.0
+        }
+    };
+    let mut a = lp.a_matrix_.clone();
+    a.ensure_colwise();
+    let (num_row, num_col) = (lp.num_row_ as usize, lp.num_col_ as usize);
+    let mut activity = vec![0.0; num_row];
+    let mut size: Vec<f64> = vec![1.0; num_row];
+    let mut worst: f64 = 0.0;
+    for j in 0..num_col {
+        worst = worst.max_cpp(violation(x[j], lp.col_lower_[j], lp.col_upper_[j], 1.0));
+        for el in a.start_[j] as usize..a.start_[j + 1] as usize {
+            let term = a.value_[el] * x[j];
+            let i = a.index_[el] as usize;
+            activity[i] += term;
+            size[i] = size[i].max_cpp(term.abs());
+        }
+    }
+    for i in 0..num_row {
+        worst = worst.max_cpp(violation(activity[i], lp.row_lower_[i], lp.row_upper_[i], size[i]));
+    }
+    worst
+}

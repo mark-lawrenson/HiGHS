@@ -632,6 +632,32 @@ fn test_hipo_augmented_restart_progress() {
 }
 
 #[test]
+fn test_hipo_presolve_row_scale() {
+    // Ten columns and 35 rows, a maximisation with an optimum of -3563/8.
+    // Presolve substitutes a column out of the ranged row c60199, whose side
+    // grows from -1.80 to 64.4. HiPO met that row to 3e-8 of its new size,
+    // and postsolve left the original row violated by 1.97e-6, 1.1e-6 of its
+    // size, with status Optimal on every BLAS
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsChooseString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    highs.read_model(&crate::instance("hipo-presolve-row-scale.mps"));
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_info().objective_function_value + 445.375).abs() < 1e-6 * 445.375);
+    let mut primal_feasibility_tolerance = 0.0;
+    highs.get_option_value("primal_feasibility_tolerance", &mut primal_feasibility_tolerance);
+    assert!(
+        highs::lp_data::highs_solution::max_scaled_violation(highs.get_lp(), &highs.get_solution().col_value)
+            <= primal_feasibility_tolerance
+    );
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn test_hipo_ipx_gap_stall() {
     // Four columns and 20 rows, a maximisation with an optimum of 2789/8 at
     // (4, -9/4, 0, -41/8). On reference BLAS HiPO hands crossover a feasible

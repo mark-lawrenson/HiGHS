@@ -16,43 +16,9 @@ use crate::lp_data::{
     h_const::{hipo::ParallelTechnique::*, *},
     highs_lp::HighsLp,
     highs_options::*,
-    highs_solution::lp_no_basis_kkt_check,
+    highs_solution::{lp_no_basis_kkt_check, max_scaled_violation},
 };
 use crate::parallel::{highs_parallel::num_threads, highs_task_executor::HighsTaskExecutor};
-
-/// The largest violation of a bound of the LP by the point x, each relative to
-/// the size of what it bounds: max(1, |bound|, largest |a_ij x_j|) for the
-/// activity of a row, and max(1, |bound|) for a column.
-fn max_scaled_violation(lp: &HighsLp, x: &[f64]) -> f64 {
-    let violation = |value: f64, lower: f64, upper: f64, size: f64| {
-        if value < lower {
-            (lower - value) / max_cpp(size, lower.abs())
-        } else if value > upper {
-            (value - upper) / max_cpp(size, upper.abs())
-        } else {
-            0.0
-        }
-    };
-    let mut a = lp.a_matrix_.clone();
-    a.ensure_colwise();
-    let (num_row, num_col) = (lp.num_row_ as usize, lp.num_col_ as usize);
-    let mut activity = vec![0.0; num_row];
-    let mut size = vec![1.0; num_row];
-    let mut worst = 0.0;
-    for j in 0..num_col {
-        worst = max_cpp(worst, violation(x[j], lp.col_lower_[j], lp.col_upper_[j], 1.0));
-        for el in a.start_[j] as usize..a.start_[j + 1] as usize {
-            let term = a.value_[el] * x[j];
-            let i = a.index_[el] as usize;
-            activity[i] += term;
-            size[i] = max_cpp(size[i], term.abs());
-        }
-    }
-    for i in 0..num_row {
-        worst = max_cpp(worst, violation(activity[i], lp.row_lower_[i], lp.row_upper_[i], size[i]));
-    }
-    worst
-}
 
 /// std::max of C++: the first argument unless the second is larger, so a NaN
 /// first argument is kept.

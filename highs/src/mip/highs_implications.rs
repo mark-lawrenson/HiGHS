@@ -1236,8 +1236,14 @@ impl HighsImplications {
                         implic.lb = (implic.lb - feastol).ceil();
                         implic.ub = (implic.ub + feastol).floor();
                     }
+                    // Each cut below takes the global bound of implCol as its big-M,
+                    // so it exists only where that bound is finite. At an infinite
+                    // bound the coefficient of col is infinite, the row is no
+                    // inequality at all, and an LP that holds it can be infeasible.
+                    let finite_upper = globaldom.col_upper_[ic] != kHighsInf;
+                    let finite_lower = globaldom.col_lower_[ic] != -kHighsInf;
                     if val == 1 {
-                        if implic.ub + feastol < globaldom.col_upper_[ic] {
+                        if finite_upper && implic.ub + feastol < globaldom.col_upper_[ic] {
                             vals[0] = 1.0;
                             inds[0] = impl_col;
                             vals[1] = globaldom.col_upper_[ic] - implic.ub;
@@ -1245,7 +1251,7 @@ impl HighsImplications {
                             rhs = globaldom.col_upper_[ic];
                             try_add_cut(impl_col, &mut inds, &mut vals, rhs);
                         }
-                        if implic.lb - feastol > globaldom.col_lower_[ic] {
+                        if finite_lower && implic.lb - feastol > globaldom.col_lower_[ic] {
                             vals[0] = -1.0;
                             inds[0] = impl_col;
                             vals[1] = implic.lb - globaldom.col_lower_[ic];
@@ -1254,7 +1260,7 @@ impl HighsImplications {
                             try_add_cut(impl_col, &mut inds, &mut vals, rhs);
                         }
                     } else {
-                        if implic.ub + feastol < globaldom.col_upper_[ic] {
+                        if finite_upper && implic.ub + feastol < globaldom.col_upper_[ic] {
                             vals[0] = 1.0;
                             inds[0] = impl_col;
                             vals[1] = implic.ub - globaldom.col_upper_[ic];
@@ -1262,7 +1268,7 @@ impl HighsImplications {
                             rhs = implic.ub;
                             try_add_cut(impl_col, &mut inds, &mut vals, rhs);
                         }
-                        if implic.lb - feastol > globaldom.col_lower_[ic] {
+                        if finite_lower && implic.lb - feastol > globaldom.col_lower_[ic] {
                             vals[0] = -1.0;
                             inds[0] = impl_col;
                             vals[1] = globaldom.col_lower_[ic] - implic.lb;
