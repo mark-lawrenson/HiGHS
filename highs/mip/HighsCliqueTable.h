@@ -138,6 +138,36 @@ class HighsCliqueTable {
   std::vector<uint32_t> cliquehits;
   std::vector<HighsInt> cliquehitinds;
 
+  // Merging a clique extends it by literals that share a clique with each of
+  // its members. After a merge no unfixed literal outside the clique does,
+  // and one can only start to do so by gaining a neighbour, since merging
+  // adds no edges and fixing or deleting columns only removes them. So a
+  // later merge of a clique with the same members needs to consider only the
+  // literals that may have gained a neighbour since. edgeEpoch counts
+  // events, literalEdgeEpoch is the event at which a literal last may have
+  // gained a neighbour, and cliqueMaximalEpoch the event at which the clique
+  // in a slot was left by a merge (0 if not, or if the slot changed since).
+  int64_t edgeEpoch;
+  std::vector<int64_t> literalEdgeEpoch;
+  std::vector<int64_t> cliqueMaximalEpoch;
+  // set while adding a clique whose literals already share cliques pairwise
+  bool addingKnownEdges;
+  // the last slot recorded by recordMaximal for each set of members, by a
+  // hash of the set, since a clique is often removed and added again with the
+  // same members; the members are compared before the record is used
+  HighsHashTable<uint64_t, HighsInt> maximalCliques;
+  std::vector<HighsBool> memberMark;
+  void markNewEdges(HighsInt cliqueid);
+  uint64_t memberSetHash(HighsInt cliqueid) const;
+  void recordMaximal(HighsInt cliqueid, int64_t epoch);
+  // the event recorded for the members of the clique in the slot, 0 if none
+  int64_t maximalEpoch(HighsInt cliqueid);
+  // whether the clique last recorded for the hash of the given literals is
+  // in the table and contains each unfixed one of them, which then occur once
+  bool recordedCliqueContains(const HighsDomain& globaldom,
+                              const CliqueVar* cliquevars,
+                              HighsInt numcliquevars);
+
   // HighsHashTable<std::pair<CliqueVar, CliqueVar>> invertedEdgeCache;
 
   HighsRandom randgen;
@@ -165,7 +195,8 @@ class HighsCliqueTable {
   void cliqueSubsumption(
       const std::vector<CliqueVar>& clique, bool& redundant,
       HighsInt& dominatingOrigin,
-      const std::function<void(HighsInt)>& removeCliqueCallback);
+      const std::function<void(HighsInt)>& removeCliqueCallback,
+      HighsInt* identicalClique = nullptr);
 
   void collectCliques(const std::vector<CliqueVar>& clique);
 
@@ -253,11 +284,14 @@ class HighsCliqueTable {
     minEntriesForParallelism = kHighsIInf;
     inPresolveProbing = false;
     allowParallel = true;
+    edgeEpoch = 0;
+    addingKnownEdges = false;
   }
 
   void resize(size_t ncols) {
     invertedHashList.resize(2 * ncols);
     invertedHashListSizeTwo.resize(2 * ncols);
+    literalEdgeEpoch.resize(2 * ncols, 0);
     numcliquesvar.resize(2 * ncols, 0);
     clqVarPos.resize(2 * ncols, -1);
     colsubstituted.resize(ncols);
@@ -287,8 +321,9 @@ class HighsCliqueTable {
 
   bool processNewEdge(HighsDomain& globaldom, CliqueVar v1, CliqueVar v2);
 
-  void doAddClique(const CliqueVar* cliquevars, HighsInt numcliquevars,
-                   bool equality = false, HighsInt origin = kHighsIInf);
+  // returns the id of the added clique, or -1 if none was added
+  HighsInt doAddClique(const CliqueVar* cliquevars, HighsInt numcliquevars,
+                       bool equality = false, HighsInt origin = kHighsIInf);
 
   void addClique(const HighsMipSolver& mipsolver, CliqueVar* cliquevars,
                  HighsInt numcliquevars, bool equality = false,
@@ -414,8 +449,18 @@ class HighsCliqueTable {
 
   void runCliqueMerging(HighsDomain& globaldomain);
 
+  // maximal: on entry an event at which no unfixed literal outside the
+  // clique shared a clique with all its members (as returned by
+  // maximalEpoch), or 0; on return such an event for the merged clique if
+  // the merge left it with all its members and the extension, or 0
   void runCliqueMerging(HighsDomain& globaldomain,
-                        std::vector<CliqueVar>& clique, bool equation = false);
+                        std::vector<CliqueVar>& clique, bool equation,
+                        int64_t& maximal);
+  void runCliqueMerging(HighsDomain& globaldomain,
+                        std::vector<CliqueVar>& clique, bool equation = false) {
+    int64_t maximal = 0;
+    runCliqueMerging(globaldomain, clique, equation, maximal);
+  }
 
   void rebuild(HighsInt ncols,
                const presolve::HighsPostsolveStack& postSolveStack,

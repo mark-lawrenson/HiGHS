@@ -82,10 +82,87 @@ void HighsCliqueTable::unlink(HighsInt pos, HighsInt cliqueid) {
     invertedHashList[cliqueentries[pos].index()].erase(cliqueid);
 }
 
+void HighsCliqueTable::markNewEdges(HighsInt cliqueid) {
+  cliqueMaximalEpoch[cliqueid] = 0;
+  if (addingKnownEdges) return;
+  const int64_t epoch = ++edgeEpoch;
+  for (HighsInt i = cliques[cliqueid].start; i != cliques[cliqueid].end; ++i)
+    literalEdgeEpoch[cliqueentries[i].index()] = epoch;
+}
+
+// a hash of a set of literals that does not depend on their order: the sum
+// of a mix of each index
+static uint64_t literalSetHash(const HighsCliqueTable::CliqueVar* vars,
+                               HighsInt numvars) {
+  uint64_t hash = 0;
+  for (HighsInt i = 0; i != numvars; ++i) {
+    uint64_t x = static_cast<uint64_t>(vars[i].index()) + 0x9e3779b97f4a7c15u;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebu;
+    hash += x ^ (x >> 31);
+  }
+  return hash;
+}
+
+uint64_t HighsCliqueTable::memberSetHash(HighsInt cliqueid) const {
+  return literalSetHash(&cliqueentries[cliques[cliqueid].start],
+                        cliques[cliqueid].end - cliques[cliqueid].start);
+}
+
+void HighsCliqueTable::recordMaximal(HighsInt cliqueid, int64_t epoch) {
+  cliqueMaximalEpoch[cliqueid] = epoch;
+  maximalCliques[memberSetHash(cliqueid)] = cliqueid;
+}
+
+bool HighsCliqueTable::recordedCliqueContains(const HighsDomain& globaldom,
+                                              const CliqueVar* cliquevars,
+                                              HighsInt numcliquevars) {
+  const HighsInt* other =
+      maximalCliques.find(literalSetHash(cliquevars, numcliquevars));
+  if (other == nullptr || cliques[*other].start == -1) return false;
+  memberMark.resize(invertedHashList.size());
+  for (HighsInt i = cliques[*other].start; i != cliques[*other].end; ++i)
+    memberMark[cliqueentries[i].index()] = true;
+  // each unfixed entry must be a member, and no entry may occur twice
+  bool contained = true;
+  for (HighsInt i = 0; i != numcliquevars && contained; ++i) {
+    if (globaldom.isFixed(cliquevars[i].col)) continue;
+    contained = memberMark[cliquevars[i].index()];
+    memberMark[cliquevars[i].index()] = false;
+  }
+  for (HighsInt i = cliques[*other].start; i != cliques[*other].end; ++i)
+    memberMark[cliqueentries[i].index()] = false;
+  return contained;
+}
+
+int64_t HighsCliqueTable::maximalEpoch(HighsInt cliqueid) {
+  if (cliqueMaximalEpoch[cliqueid] != 0) return cliqueMaximalEpoch[cliqueid];
+  // look for another slot with the same members and a record
+  const HighsInt* other = maximalCliques.find(memberSetHash(cliqueid));
+  if (other == nullptr || *other == cliqueid || cliques[*other].start == -1 ||
+      cliqueMaximalEpoch[*other] == 0 ||
+      cliques[*other].end - cliques[*other].start !=
+          cliques[cliqueid].end - cliques[cliqueid].start)
+    return 0;
+  memberMark.resize(invertedHashList.size());
+  for (HighsInt i = cliques[*other].start; i != cliques[*other].end; ++i)
+    memberMark[cliqueentries[i].index()] = true;
+  bool sameMembers = true;
+  for (HighsInt i = cliques[cliqueid].start;
+       i != cliques[cliqueid].end && sameMembers; ++i)
+    sameMembers = memberMark[cliqueentries[i].index()];
+  for (HighsInt i = cliques[*other].start; i != cliques[*other].end; ++i)
+    memberMark[cliqueentries[i].index()] = false;
+  return sameMembers ? cliqueMaximalEpoch[*other] : 0;
+}
+
 void HighsCliqueTable::link(HighsInt pos, HighsInt cliqueid) {
   assert(pos >= 0);
   assert(!colDeleted[cliqueentries[pos].col]);
   ++numcliquesvar[cliqueentries[pos].index()];
+  cliqueMaximalEpoch[cliqueid] = 0;
+  if (!addingKnownEdges)
+    literalEdgeEpoch[cliqueentries[pos].index()] = ++edgeEpoch;
 
   HighsInt cliquelen = cliques[cliqueid].end - cliques[cliqueid].start;
   if (cliquelen == 2)
@@ -171,7 +248,8 @@ HighsInt HighsCliqueTable::runCliqueSubsumption(
 void HighsCliqueTable::cliqueSubsumption(
     const std::vector<CliqueVar>& clique, bool& redundant,
     HighsInt& dominatingOrigin,
-    const std::function<void(HighsInt)>& removeCliqueCallback) {
+    const std::function<void(HighsInt)>& removeCliqueCallback,
+    HighsInt* identicalClique) {
   // collect indices of cliques that contain variables from the
   // provided vector
   collectCliques(clique);
@@ -179,6 +257,7 @@ void HighsCliqueTable::cliqueSubsumption(
   // initialise
   redundant = false;
   dominatingOrigin = kHighsIInf;
+  if (identicalClique != nullptr) *identicalClique = -1;
 
   for (HighsInt cliqueid : cliquehitinds) {
     // remember hits and zero out vector
@@ -188,6 +267,9 @@ void HighsCliqueTable::cliqueSubsumption(
     if (hits == static_cast<HighsInt>(clique.size())) {
       // clique is redundant
       redundant = true;
+      if (identicalClique != nullptr &&
+          cliques[cliqueid].end - cliques[cliqueid].start == hits)
+        *identicalClique = cliqueid;
       if (cliques[cliqueid].origin != kHighsIInf &&
           cliques[cliqueid].origin != -1)
         dominatingOrigin = cliques[cliqueid].origin;
@@ -371,15 +453,16 @@ static void printClique(
 }
 #endif
 
-void HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
-                                   HighsInt numcliquevars, bool equality,
-                                   HighsInt origin) {
+HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
+                                       HighsInt numcliquevars, bool equality,
+                                       HighsInt origin) {
   HighsInt cliqueid;
 
   if (freeslots.empty()) {
     cliqueid = cliques.size();
     cliques.emplace_back();
     sizeTwoLinks.push_back(SizeTwoLinks{-1, -1});
+    cliqueMaximalEpoch.push_back(0);
   } else {
     cliqueid = freeslots.back();
     freeslots.pop_back();
@@ -473,7 +556,7 @@ void HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
           cliques[cliqueid].start = -1;
           cliques[cliqueid].end = -1;
           freeslots.push_back(cliqueid);
-          return;
+          return -1;
         case 1:
           // size 1 clique is redundant, so unlink the single linked entry
           // and mark it as deleted
@@ -481,7 +564,7 @@ void HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
           cliques[cliqueid].start = -1;
           cliques[cliqueid].end = -1;
           freeslots.push_back(cliqueid);
-          return;
+          return -1;
         case 2:
           // due to substitutions the clique became smaller and is now of size
           // two as a result we need to link it to the size two cliqueset
@@ -508,6 +591,8 @@ void HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
   HighsInt cliqueLen = cliques[cliqueid].end - cliques[cliqueid].start;
   numEntries += cliqueLen;
   addSizeTwoClique(cliqueid);
+  markNewEdges(cliqueid);
+  return cliqueid;
 }
 struct ThreadNeighbourhoodQueryData {
   int64_t numQueries;
@@ -750,6 +835,7 @@ void HighsCliqueTable::replaceLiteral(const CliqueVar substitutedVar,
   substList.for_each([&](HighsInt cliqueid, HighsInt location) {
     replaceList.insert(cliqueid, location);
     cliqueentries[location] = replacementVar;
+    markNewEdges(cliqueid);
   });
 
   substList.clear();
@@ -769,6 +855,7 @@ void HighsCliqueTable::replaceLiteral(const CliqueVar substitutedVar,
     removeSizeTwoClique(cliqueid);
     cliqueentries[pos] = replacementVar;
     addSizeTwoClique(cliqueid);
+    markNewEdges(cliqueid);
   });
 
   substListSizeTwo.clear();
@@ -820,6 +907,17 @@ void HighsCliqueTable::addClique(const HighsMipSolver& mipsolver,
     if (fixOthersIfOneIsSet()) return !globaldom.infeasible();
 
     if (numcliquevars > maxNumCliqueVars) return false;
+
+    // every pair of unfixed entries shares a clique if a clique in the table
+    // contains them all (as when a row is extracted again), and then the
+    // checks below change nothing but the count of queries, one per pair
+    if (recordedCliqueContains(globaldom, cliquevars, numcliquevars)) {
+      int64_t numUnfixed = 0;
+      for (HighsInt i = 0; i != numcliquevars; ++i)
+        numUnfixed += !globaldom.isFixed(cliquevars[i].col);
+      numNeighbourhoodQueries += numUnfixed * (numUnfixed - 1) / 2;
+      return false;
+    }
 
     // todo, sort new clique to allow log n lookup of membership in size by
     // binary search
@@ -955,10 +1053,15 @@ void HighsCliqueTable::addClique(const HighsMipSolver& mipsolver,
   CliqueVar* unfixedend =
       std::remove_if(cliquevars, cliquevars + numcliquevars,
                      [&](CliqueVar v) { return globaldom.isFixed(v.col); });
+  // the checks above looked at every pair of unfixed entries unless the
+  // clique was too large
+  const bool knownEdges = !hasNewEdge && numcliquevars <= maxNumCliqueVars;
   numcliquevars = unfixedend - cliquevars;
   if (numcliquevars < 2) return;
 
+  addingKnownEdges = knownEdges;
   doAddClique(cliquevars, numcliquevars, equality, origin);
+  addingKnownEdges = false;
   processInfeasibleVertices(globaldom);
 }
 
@@ -982,6 +1085,7 @@ void HighsCliqueTable::removeClique(HighsInt cliqueid, bool recordDeletedRow) {
 
   cliques[cliqueid].start = -1;
   cliques[cliqueid].end = -1;
+  cliqueMaximalEpoch[cliqueid] = 0;
   numEntries -= len;
 }
 
@@ -2225,7 +2329,7 @@ HighsInt HighsCliqueTable::getNumImplications(HighsInt col, bool val) const {
 
 void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain,
                                         std::vector<CliqueVar>& clique,
-                                        bool equation) {
+                                        bool equation, int64_t& maximal) {
   CliqueVar extensionstart;
   HighsInt numcliques = kHighsIInf;
   iscandidate.resize(invertedHashList.size());
@@ -2245,19 +2349,25 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain,
 
   if (numcliques == kHighsIInf) {
     clique.clear();
+    maximal = 0;
     return;
   }
 
   for (HighsInt i = 0; i != initialCliqueSize; ++i)
     iscandidate[clique[i].index()] = true;
 
+  // if the clique was maximal at event maximal, only literals that may have
+  // gained a neighbour since can extend it (see cliqueMaximalEpoch)
+  const int64_t maximalBefore = maximal;
   auto addCands = [&](HighsInt cliqueid) {
     HighsInt start = cliques[cliqueid].start;
     HighsInt end = cliques[cliqueid].end;
 
     for (HighsInt i = start; i != end; ++i) {
       if (iscandidate[cliqueentries[i].index()] ||
-          globaldomain.isFixed(cliqueentries[i].col))
+          globaldomain.isFixed(cliqueentries[i].col) ||
+          (maximalBefore != 0 &&
+           literalEdgeEpoch[cliqueentries[i].index()] <= maximalBefore))
         continue;
 
       iscandidate[cliqueentries[i].index()] = true;
@@ -2303,11 +2413,16 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain,
       clique.erase(clique.begin() + newSize, clique.end());
     }
   }
+  // the extension is maximal: a candidate it leaves out does not share a
+  // clique with one of its literals. nothing done below adds an edge
+  const int64_t mergeEpoch = ++edgeEpoch;
+  const size_t mergedSize = clique.size();
 
   if (equation) {
     for (HighsInt i = initialCliqueSize;
          i < static_cast<HighsInt>(clique.size()); ++i)
       vertexInfeasible(globaldomain, clique[i].col, clique[i].val);
+    maximal = 0;
   } else {
     runCliqueSubsumption(globaldomain, clique);
 
@@ -2319,6 +2434,7 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain,
                                   }),
                    clique.end());
     }
+    maximal = clique.size() == mergedSize ? mergeEpoch : 0;
   }
 
   processInfeasibleVertices(globaldomain);
@@ -2356,16 +2472,21 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
       }
     }
 
+    // if the clique was maximal at some event, only literals that may have
+    // gained a neighbour since can extend it (see cliqueMaximalEpoch)
+    const int64_t maximalBefore = maximalEpoch(k);
+
     for (HighsInt i = 0; i != numclqvars; ++i)
       iscandidate[clqvars[i].index()] = true;
-
     auto addCands = [&](HighsInt cliqueid) {
       HighsInt start = cliques[cliqueid].start;
       HighsInt end = cliques[cliqueid].end;
 
       for (HighsInt i = start; i != end; ++i) {
         if (iscandidate[cliqueentries[i].index()] ||
-            globaldomain.isFixed(cliqueentries[i].col))
+            globaldomain.isFixed(cliqueentries[i].col) ||
+            (maximalBefore != 0 &&
+             literalEdgeEpoch[cliqueentries[i].index()] <= maximalBefore))
           continue;
 
         iscandidate[cliqueentries[i].index()] = true;
@@ -2392,6 +2513,7 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
       extensionvars.erase(extensionvars.begin() + newSize, extensionvars.end());
     }
 
+    const size_t numCandidates = extensionvars.size();
     if (!extensionvars.empty()) {
       // todo, shuffle extension vars?
       randgen.shuffle(extensionvars.data(),
@@ -2410,10 +2532,16 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
                             extensionvars.end());
       }
     }
+    // the extension is maximal: a candidate it leaves out does not share a
+    // clique with one of its literals. nothing done below adds an edge
+    const int64_t mergeEpoch = ++edgeEpoch;
 
     if (cliques[k].equality) {
       for (CliqueVar v : extensionvars)
         vertexInfeasible(globaldomain, v.col, v.val);
+      // the extension is fixed, so the clique is maximal if it took every
+      // candidate
+      if (extensionvars.size() == numCandidates) recordMaximal(k, mergeEpoch);
     } else {
       HighsInt originrow = cliques[k].origin;
       cliques[k].origin = kHighsIInf;
@@ -2435,8 +2563,13 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
       // check extension
       bool redundant;
       HighsInt dominatingOrigin;
+      HighsInt identicalClique;
       cliqueSubsumption(extensionvars, redundant, dominatingOrigin,
-                        removeCliques);
+                        removeCliques, &identicalClique);
+      // a clique with the same members is maximal too
+      if (identicalClique != -1 && numExtensions == 0 &&
+          static_cast<HighsInt>(extensionvars.size()) == numclqvars)
+        recordMaximal(identicalClique, mergeEpoch);
 
       if (!redundant) {
         for (size_t i = 0; i < numExtensions; ++i)
@@ -2449,10 +2582,20 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
                            }),
             extensionvars.end());
 
-        if (extensionvars.size() > 1)
-          doAddClique(extensionvars.data(),
-                      static_cast<HighsInt>(extensionvars.size()), false,
-                      originrow);
+        if (extensionvars.size() > 1) {
+          // the members of the merged clique share cliques pairwise
+          addingKnownEdges = true;
+          HighsInt newid = doAddClique(
+              extensionvars.data(), static_cast<HighsInt>(extensionvars.size()),
+              false, originrow);
+          addingKnownEdges = false;
+          if (newid != -1 &&
+              cliques[newid].end - cliques[newid].start ==
+                  numclqvars + static_cast<HighsInt>(numExtensions) &&
+              std::equal(extensionvars.begin(), extensionvars.end(),
+                         cliqueentries.begin() + cliques[newid].start))
+            recordMaximal(newid, mergeEpoch);
+        }
       } else {
         // the extended clique is redundant, check if the row can be removed
         if (dominatingOrigin != kHighsIInf)
@@ -2487,12 +2630,23 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
       extensionvars.insert(extensionvars.end(),
                            cliqueentries.begin() + cliques[k].start,
                            cliqueentries.begin() + cliques[k].end);
+      int64_t maximal = maximalEpoch(k);
       removeClique(k);
-      runCliqueMerging(globaldomain, extensionvars);
+      runCliqueMerging(globaldomain, extensionvars, false, maximal);
 
-      if (extensionvars.size() > 1)
-        doAddClique(extensionvars.data(),
-                    static_cast<HighsInt>(extensionvars.size()));
+      if (extensionvars.size() > 1) {
+        // the members of the merged clique share cliques pairwise
+        addingKnownEdges = true;
+        HighsInt newid = doAddClique(
+            extensionvars.data(), static_cast<HighsInt>(extensionvars.size()));
+        addingKnownEdges = false;
+        if (maximal != 0 && newid != -1 &&
+            cliques[newid].end - cliques[newid].start ==
+                static_cast<HighsInt>(extensionvars.size()) &&
+            std::equal(extensionvars.begin(), extensionvars.end(),
+                       cliqueentries.begin() + cliques[newid].start))
+          recordMaximal(newid, maximal);
+      }
     }
   }
 }
@@ -2505,6 +2659,17 @@ void HighsCliqueTable::rebuild(
   HighsCliqueTable newCliqueTable(ncols);
   newCliqueTable.setinPresolveProbingFlag(inPresolveProbing);
   newCliqueTable.setMinEntriesForParallelism(minEntriesForParallelism);
+  // the new table has a subset of the edges of this one, so the literals keep
+  // their epochs and the cliques that keep all members their searches
+  newCliqueTable.edgeEpoch = edgeEpoch;
+  for (size_t col = 0; col != orig2reducedcol.size(); ++col) {
+    HighsInt newcol = orig2reducedcol[col];
+    if (newcol < 0 || newcol >= ncols) continue;
+    newCliqueTable.literalEdgeEpoch[2 * newcol] = literalEdgeEpoch[2 * col];
+    newCliqueTable.literalEdgeEpoch[2 * newcol + 1] =
+        literalEdgeEpoch[2 * col + 1];
+  }
+  newCliqueTable.addingKnownEdges = true;
   for (size_t i = 0; i != cliques.size(); ++i) {
     if (cliques[i].start == -1) continue;
     const HighsInt numActive = cliques[i].numActive();
@@ -2530,10 +2695,17 @@ void HighsCliqueTable::rebuild(
     if (numvars <= 1) continue;
 
     HighsInt origin = cliques[i].origin != kHighsIInf ? -1 : kHighsIInf;
-    newCliqueTable.doAddClique(&cliqueentries[cliques[i].start], numvars,
-                               numvars == numActive && cliques[i].equality,
-                               origin);
+    HighsInt newid = newCliqueTable.doAddClique(
+        &cliqueentries[cliques[i].start], numvars,
+        numvars == numActive && cliques[i].equality, origin);
+    if (cliqueMaximalEpoch[i] != 0 && newid != -1 &&
+        numvars == cliques[i].end - cliques[i].start &&
+        newCliqueTable.cliques[newid].end -
+                newCliqueTable.cliques[newid].start ==
+            numvars)
+      newCliqueTable.recordMaximal(newid, cliqueMaximalEpoch[i]);
   }
+  newCliqueTable.addingKnownEdges = false;
 
   newCliqueTable.setAllowParallel(allowParallel);
   *this = std::move(newCliqueTable);
