@@ -55,6 +55,39 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
       }
     }
 
+    // the residual activities checked below exclude one binary column, so
+    // they are least restrictive for its largest positive (upper side) and
+    // most negative (lower side) coefficient. skip the row if even those
+    // cannot make it redundant, by a margin far above the rounding error of
+    // the residuals
+    if (rhsFinite || lhsFinite) {
+      auto isBinary = [&](HighsInt j) {
+        return model->integrality_[j] == HighsVarType::kInteger &&
+               model->col_lower_[j] == 0.0 && model->col_upper_[j] == 1.0;
+      };
+      double maxCoef = 0.0;
+      double minCoef = 0.0;
+      for (const auto& rowNz : getRowVector(row)) {
+        if (rowNz.index() == col || !isBinary(rowNz.index())) continue;
+        maxCoef = std::max(maxCoef, rowNz.value());
+        minCoef = std::min(minCoef, rowNz.value());
+      }
+      auto upperSideKept = [&]() {
+        if (impliedRowBounds.getNumInfSumUpperOrig(row) > 0) return true;
+        const double maxAct = impliedRowBounds.getSumUpperOrig(row);
+        return maxAct - maxCoef > model->row_upper_[row] + primal_feastol +
+                                      1e-9 * (1.0 + std::abs(maxAct) + maxCoef);
+      };
+      auto lowerSideKept = [&]() {
+        if (impliedRowBounds.getNumInfSumLowerOrig(row) > 0) return true;
+        const double minAct = impliedRowBounds.getSumLowerOrig(row);
+        return minAct - minCoef < model->row_lower_[row] - primal_feastol -
+                                      1e-9 * (1.0 + std::abs(minAct) - minCoef);
+      };
+      if ((rhsFinite && upperSideKept()) || (lhsFinite && lowerSideKept()))
+        return Result::kOk;
+    }
+
     // use storeRow and getStoredRow since getRowVector's rowroot[row] would be
     // overwritten by subsequent findNonZero calls, which would produce
     // undefined behavior
