@@ -451,6 +451,28 @@ TEST_CASE("test-hipo-blown-direction-step", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-blown-direction-no-switch", "[highs_hipo]") {
+  // Near the optimum of this LP, of 2279/8, already on the augmented system
+  // and FactorHighs, a direction blows up to dx/x of 1.7e119 and HiPO takes
+  // almost no step along it. The next step is good, but its direction looks
+  // tiny next to the blown one. With nothing left to switch to, HiPO stopped
+  // as stagnated, fell back to an earlier iterate that fails the KKT check,
+  // and ended with no answer. Seen on reference BLAS at 32 and 64 bits
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.setOptionValue("hipo_system", kHipoAugmentedString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-blown-direction-no-switch.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getObjectiveValue() - 284.875) < 1e-6);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-blown-direction-restarts", "[highs_hipo]") {
   // In each of these LPs a direction blows up, to dx/x of 1e73 or more, and
   // HiPO's step along it damages the iterate. The next direction looks tiny

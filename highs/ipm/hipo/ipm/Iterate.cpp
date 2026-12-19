@@ -791,9 +791,21 @@ bool Iterate::resetBest(Int iter) {
   return true;
 }
 
-bool Iterate::stagnation(std::stringstream& log_stream) {
+void Iterate::resetStagnation() {
+  bad_iter_ = 0;
+  best_pinf_ = kHighsInf;
+  best_dinf_ = kHighsInf;
+  largest_dx_x_ = 0;
+  largest_dy_y_ = 0;
+  largest_step_dx_x_ = 0;
+  largest_step_dy_y_ = 0;
+}
+
+bool Iterate::stagnation(std::stringstream& log_stream, double alpha_primal,
+                         double alpha_dual) {
   // too many iterations in a row with small stepsize
   bool stagnation = (bad_iter_ >= kMaxBadIter);
+  only_direction_stagnated_ = false;
 
   // the next tests are aimed at problems where things are going
   // catastrophically bad, which may continue iterating forever otherwise.
@@ -812,8 +824,21 @@ bool Iterate::stagnation(std::stringstream& log_stream) {
   largest_dx_x_ = std::max(largest_dx_x_, dx_x_max);
   largest_dy_y_ = std::max(largest_dy_y_, dy_y_max);
 
+  // A direction that blew up and was cut to a step of almost nothing makes
+  // the next, good direction look tiny. Judged by the step taken, it does
+  // not. The direction decides whether HiPO switches its linear solver; the
+  // step decides whether it may carry on when there is nothing to switch to
+  const double step_dx_x_max = alpha_primal * dx_x_max;
+  const double step_dy_y_max = alpha_dual * dy_y_max;
+  largest_step_dx_x_ = std::max(largest_step_dx_x_, step_dx_x_max);
+  largest_step_dy_y_ = std::max(largest_step_dy_y_, step_dy_y_max);
+  const bool step_stagnated =
+      step_dx_x_max < largest_step_dx_x_ * thresh_dxy_xy ||
+      step_dy_y_max < largest_step_dy_y_ * thresh_dxy_xy;
+
   if (dx_x_max < largest_dx_x_ * thresh_dxy_xy ||
       dy_y_max < largest_dy_y_ * thresh_dxy_xy) {
+    only_direction_stagnated_ = !stagnation && !step_stagnated;
     stagnation = true;
     log_stream << "Bad direction ratios, dx_x " << sci(dx_x_max, 0, 1)
                << " (max " << sci(largest_dx_x_, 0, 1) << "), dy_y "
@@ -830,6 +855,7 @@ bool Iterate::stagnation(std::stringstream& log_stream) {
   if (pinf > thresh_inf_to_best * best_pinf_ ||
       dinf > thresh_inf_to_best * best_dinf_) {
     stagnation = true;
+    only_direction_stagnated_ = false;
     log_stream << "Bad infeasibility, pinf " << sci(pinf, 0, 1) << " (best "
                << sci(best_pinf_, 0, 1) << "), dinf " << sci(dinf, 0, 1)
                << " (best " << sci(best_dinf_, 0, 1) << ")\n";

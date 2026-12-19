@@ -1287,7 +1287,7 @@ shouldTerminate Solver::checkIterate() {
 
 shouldTerminate Solver::checkStagnation() {
   std::stringstream log_stream;
-  bool stagnation = it_->stagnation(log_stream);
+  bool stagnation = it_->stagnation(log_stream, alpha_primal_, alpha_dual_);
   logger_.printInfo(log_stream.str().c_str());
   return stagnation;
 }
@@ -1357,6 +1357,12 @@ shouldTerminate Solver::checkBadIter() {
         logger_.print("=== Primal infeasible\n");
         setStatus(kStatusPrimalInfeasible);
         terminate = true;
+      } else if (it_->only_direction_stagnated_ && !mu_is_large &&
+                 !clearly_infeasible) {
+        // Nothing is left to switch to, and only the direction looked tiny,
+        // next to one that blew up: the step taken is fine, so go on from
+        // here rather than fall back to an earlier iterate
+        logger_.printInfo("Continuing: the step taken is not stagnating\n");
       } else {
         stopAtBestIter(iter_);
         terminate = getStatus1() != kStatusNoProgress || !restartOnAugmented();
@@ -1686,11 +1692,7 @@ isSuccess Solver::switchToMultifrontal() {
       info_.error = kErrorFailedAllocation;
     } else {
       LS_->clear();
-      it_->bad_iter_ = 0;
-      it_->best_pinf_ = kHighsInf;
-      it_->best_dinf_ = kHighsInf;
-      it_->largest_dx_x_ = 0;
-      it_->largest_dy_y_ = 0;
+      it_->resetStagnation();
       info_.error = kOk;
       switch_successful = true;
     }
@@ -1727,11 +1729,7 @@ isSuccess Solver::switchToAugmented() {
     return false;
   }
   LS_->clear();
-  it_->bad_iter_ = 0;
-  it_->best_pinf_ = kHighsInf;
-  it_->best_dinf_ = kHighsInf;
-  it_->largest_dx_x_ = 0;
-  it_->largest_dy_y_ = 0;
+  it_->resetStagnation();
   info_.error = kOk;
   augmented_from_iter_ = it_->best_iter;
   return true;
@@ -1759,11 +1757,7 @@ isSuccess Solver::restartOnAugmented() {
   it_->residual1234();
   it_->computeMu();
   it_->indicators();
-  it_->bad_iter_ = 0;
-  it_->best_pinf_ = kHighsInf;
-  it_->best_dinf_ = kHighsInf;
-  it_->largest_dx_x_ = 0;
-  it_->largest_dy_y_ = 0;
+  it_->resetStagnation();
   setStatus1(kStatusNotSet);
   printOutput(true);
   return true;
