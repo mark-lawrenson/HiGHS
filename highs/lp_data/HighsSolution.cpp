@@ -265,8 +265,39 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
   // Pass twice through this loop, once to determine the bound and
   // cost norms, and once to use them to assess relative
   // infeasibilities and residual errors
+  //
+  // Without residuals, the second pass changes nothing for a variable
+  // with no primal, semi or dual infeasibility, so the first pass
+  // lists the others and the second pass visits only those, in the
+  // same order
+  const bool second_pass_listed = !get_residuals;
+  std::vector<HighsInt> infeasible_var;
+  // The maxima so far are those of the columns once the second pass
+  // reaches a row, or ends
+  auto splitColRowMaxima = [&]() {
+    max_col_primal_infeasibility = max_primal_infeasibility;
+    max_col_dual_infeasibility = max_dual_infeasibility;
+
+    max_relative_col_primal_infeasibility = max_relative_primal_infeasibility;
+    max_relative_col_dual_infeasibility = max_relative_dual_infeasibility;
+
+    max_primal_infeasibility = 0;
+    max_dual_infeasibility = 0;
+
+    max_relative_primal_infeasibility = 0;
+    max_relative_dual_infeasibility = 0;
+  };
   for (HighsInt pass = 0; pass < 2; pass++) {
-    for (HighsInt iVar = 0; iVar < lp.num_col_ + lp.num_row_; iVar++) {
+    const bool listed = pass == 1 && second_pass_listed;
+    const HighsInt num_visit = listed ? (HighsInt)infeasible_var.size()
+                                      : lp.num_col_ + lp.num_row_;
+    bool col_row_split = false;
+    for (HighsInt kVar = 0; kVar < num_visit; kVar++) {
+      const HighsInt iVar = listed ? infeasible_var[kVar] : kVar;
+      if (pass == 1 && !col_row_split && iVar >= lp.num_col_) {
+        splitColRowMaxima();
+        col_row_split = true;
+      }
       const bool is_col = iVar < lp.num_col_;
       if (is_col) {
         HighsInt iCol = iVar;
@@ -320,6 +351,10 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
           primal_infeasibility, dual_infeasibility, semi_infeasibility,
           at_status, mid_status);
       if (pass == 0) {
+        if (second_pass_listed &&
+            (primal_infeasibility > 0 || semi_infeasibility > 0 ||
+             (have_dual_solution && dual_infeasibility > 0)))
+          infeasible_var.push_back(iVar);
         // If the primal value is close to a bound then include the bound
         // in the active bound norm
         if (at_status == kHighsSolutionLo) {
@@ -444,21 +479,8 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
             max_relative_dual_residual_error = relative_dual_residual_error;
         }
       }
-      if (pass == 1 && iVar == lp.num_col_ - 1) {
-        max_col_primal_infeasibility = max_primal_infeasibility;
-        max_col_dual_infeasibility = max_dual_infeasibility;
-
-        max_relative_col_primal_infeasibility =
-            max_relative_primal_infeasibility;
-        max_relative_col_dual_infeasibility = max_relative_dual_infeasibility;
-
-        max_primal_infeasibility = 0;
-        max_dual_infeasibility = 0;
-
-        max_relative_primal_infeasibility = 0;
-        max_relative_dual_infeasibility = 0;
-      }
     }
+    if (pass == 1 && !col_row_split) splitColRowMaxima();
   }
 
   double max_row_primal_infeasibility = max_primal_infeasibility;
