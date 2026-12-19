@@ -770,7 +770,7 @@ impl<'a> Solver<'a> {
     }
     fn check_bad_iter(&mut self) -> bool {
         let it = &mut self.it_;
-        let stagnation = self.iter_ > 0 && it.stagnation(self.alpha_primal_, self.alpha_dual_);
+        let stagnation = self.iter_ > 0 && it.stagnation();
         let large = it.best_mu > 0. && it.mu > it.best_mu * kDivergeTol;
         let infeasible = self.iter_ > 5
             && (it.pobj < -(it.dobj.abs() * kDivergeTol * kDivergeTol).max(1.)
@@ -1020,9 +1020,13 @@ impl<'a> Solver<'a> {
             self.options_.optimality_tol,
             self.iter_,
         );
+        // An iterate that passes the optimality check is the answer, even when
+        // the step that reached it looks like stagnation. Judged the other way
+        // round, HiPO stops as stagnated at an optimal iterate and falls back to
+        // its best earlier one, which may fail the check
         if self.check_iterate()
-            || self.check_bad_iter()
             || self.check_termination()
+            || self.check_bad_iter()
             || self.check_interrupt()
         {
             return true;
