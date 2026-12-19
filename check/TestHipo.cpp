@@ -649,6 +649,27 @@ TEST_CASE("test-hipo-augmented-restart-progress", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-ipx-gap-stall", "[highs_hipo]") {
+  // Four columns and 20 rows, a maximisation with an optimum of 2789/8 at
+  // (4, -9/4, 0, -41/8). On reference BLAS HiPO hands crossover a feasible
+  // point whose gap IPX cannot close: complementarity is zero and the gap is
+  // a dual residual within the tolerance that its steps leave as it is. No
+  // stall was counted, and IPX repeated the iterate until the time limit
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOnString);
+  highs.setOptionValue("time_limit", 10.0);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-ipx-gap-stall.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getInfo().objective_function_value - 348.625) < 1e-6);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-freevar", "[highs_hipo]") {
   const HighsModelStatus expected_status = HighsModelStatus::kOptimal;
   Highs highs;
