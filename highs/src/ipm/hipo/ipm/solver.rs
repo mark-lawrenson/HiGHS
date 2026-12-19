@@ -141,7 +141,7 @@ pub struct Solver<'a> {
     /// The best iteration when HiPO left the normal equations for the
     /// augmented system (-1 if it has not), and whether it has since started
     /// again from a new starting point
-    augmented_from_iter_: Int,
+    augmented_from_violation_: f64,
     restarted_on_augmented_: bool,
 }
 impl<'a> Solver<'a> {
@@ -199,7 +199,7 @@ impl<'a> Solver<'a> {
             status_phase1: kStatusNotSet,
             status_phase2: kStatusNotSet,
             solving_auxiliary_: false,
-            augmented_from_iter_: -1,
+            augmented_from_violation_: -1.,
             restarted_on_augmented_: false,
         }
     }
@@ -418,12 +418,7 @@ impl<'a> Solver<'a> {
         }
         self.ls_.factor_ = Factor::Multifrontal(Box::new(FactorHighsSolver::new(&self.options_)));
         self.ls_.clear();
-        let it = &mut self.it_;
-        it.bad_iter_ = 0;
-        it.best_pinf_ = f64::INFINITY;
-        it.best_dinf_ = f64::INFINITY;
-        it.largest_dx_x_ = 0.;
-        it.largest_dy_y_ = 0.;
+        self.it_.reset_stagnation();
         self.info_.error = kOk;
         true
     }
@@ -461,14 +456,9 @@ impl<'a> Solver<'a> {
             return false;
         }
         self.ls_.clear();
-        let it = &mut self.it_;
-        it.bad_iter_ = 0;
-        it.best_pinf_ = f64::INFINITY;
-        it.best_dinf_ = f64::INFINITY;
-        it.largest_dx_x_ = 0.;
-        it.largest_dy_y_ = 0.;
+        self.it_.reset_stagnation();
         self.info_.error = kOk;
-        self.augmented_from_iter_ = self.it_.best_iter;
+        self.augmented_from_violation_ = self.it_.best_violation;
         true
     }
     /// The augmented system continues from the best iterate of the normal
@@ -478,11 +468,14 @@ impl<'a> Solver<'a> {
     /// factorisation gives a usable direction. If the augmented system stalls
     /// without improving on the iterate it was given, and that iterate is not
     /// acceptable, start it once more from a new starting point of its own.
-    /// The best iterate is kept, so stopping later still returns the best seen
+    /// The best iterate is kept, so stopping later still returns the best
+    /// seen. An iterate that improves on the one it was given only by rounding
+    /// is no improvement: the augmented system has to at least halve its
+    /// violation
     fn restart_on_augmented(&mut self) -> bool {
-        if self.augmented_from_iter_ < 0
+        if self.augmented_from_violation_ < 0.
             || self.restarted_on_augmented_
-            || self.it_.best_iter != self.augmented_from_iter_
+            || self.it_.best_violation <= 0.5 * self.augmented_from_violation_
         {
             return false;
         }
@@ -493,12 +486,7 @@ impl<'a> Solver<'a> {
         }
         self.it_.best_mu = 0.;
         self.update_indicators();
-        let it = &mut self.it_;
-        it.bad_iter_ = 0;
-        it.best_pinf_ = f64::INFINITY;
-        it.best_dinf_ = f64::INFINITY;
-        it.largest_dx_x_ = 0.;
-        it.largest_dy_y_ = 0.;
+        self.it_.reset_stagnation();
         self.status_phase1 = kStatusNotSet;
         true
     }
@@ -770,7 +758,7 @@ impl<'a> Solver<'a> {
     }
     fn check_bad_iter(&mut self) -> bool {
         let it = &mut self.it_;
-        let stagnation = self.iter_ > 0 && it.stagnation();
+        let stagnation = self.iter_ > 0 && it.stagnation(self.alpha_primal_, self.alpha_dual_);
         let large = it.best_mu > 0. && it.mu > it.best_mu * kDivergeTol;
         let infeasible = self.iter_ > 5
             && (it.pobj < -(it.dobj.abs() * kDivergeTol * kDivergeTol).max(1.)
@@ -815,6 +803,12 @@ impl<'a> Solver<'a> {
                 }
                 if self.certify_primal_infeasible() {
                     self.set_status(kStatusPrimalInfeasible);
+                } else if self.it_.only_direction_stagnated_ && !large && !infeasible {
+                    // Nothing is left to switch to, and only the direction
+                    // looked tiny, next to one that blew up: the step taken is
+                    // fine, so go on from here rather than fall back to an
+                    // earlier iterate
+                    return false;
                 } else {
                     self.stop_at_best_iter(self.iter_);
                     return self.status_phase1 != kStatusNoProgress || !self.restart_on_augmented();

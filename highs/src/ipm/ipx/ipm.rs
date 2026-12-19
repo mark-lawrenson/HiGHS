@@ -251,6 +251,7 @@ impl IPM<'_> {
             }
             let (p, d) = step_sizes(pt, &step, None, false);
             let (pr, dr, gap) = (pt.presidual(), pt.dresidual(), pt.complementarity());
+            let obj_gap = (pt.pobjective_after_postproc() - pt.dobjective_after_postproc()).abs();
             step.update(pt, p, d);
             let tol = pt.feasibility_tol();
             let stalled_p = p >= 0.9
@@ -260,7 +261,17 @@ impl IPM<'_> {
                 && pt.dresidual() > 0.9 * dr
                 && pt.dresidual() > tol * (1. + pt.model().norm_c());
             let stalled_gap = p.min(d) >= 0.9 && pt.complementarity() > 0.9 * gap;
-            if p.min(d) < 0.05 || stalled_p || stalled_d || stalled_gap {
+            // A feasible iterate that is not yet optimal goes on only to close
+            // the objective gap, and that gap can stay when complementarity is
+            // already zero, from a dual residual within the tolerance that the
+            // Newton steps do not reduce. If a long step does not reduce the
+            // gap, the iterate has stagnated, though no residual above the
+            // tolerance counts it, and it would repeat until the time limit.
+            let stalled_obj_gap = p.max(d) >= 0.9
+                && pt.feasible()
+                && !pt.optimal()
+                && (pt.pobjective_after_postproc() - pt.dobjective_after_postproc()).abs() > 0.9 * obj_gap;
+            if p.min(d) < 0.05 || stalled_p || stalled_d || stalled_gap || stalled_obj_gap {
                 bad += 1;
             } else {
                 bad = 0;

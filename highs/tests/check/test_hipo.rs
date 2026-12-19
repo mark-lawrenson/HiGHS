@@ -440,6 +440,28 @@ fn test_hipo_blown_direction_step() {
 }
 
 #[test]
+fn test_hipo_blown_direction_no_switch() {
+    // Near the optimum of this LP, of 2279/8, already on the augmented system
+    // and FactorHighs, a direction blows up to dx/x of 1.7e119 and HiPO takes
+    // almost no step along it. The next step is good, but its direction looks
+    // tiny next to the blown one. With nothing left to switch to, HiPO stopped
+    // as stagnated, fell back to an earlier iterate that fails the KKT check,
+    // and ended with no answer. Seen on reference BLAS at 32 and 64 bits
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    highs.set_option_value("hipo_system", kHipoAugmentedString);
+    highs.read_model(&crate::instance("hipo-blown-direction-no-switch.mps"));
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_objective_value() - 284.875).abs() < 1e-6);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn test_hipo_blown_direction_restarts() {
     // In each of these LPs a direction blows up, to dx/x of 1e73 or more, and
     // HiPO's step along it damages the iterate. The next direction looks tiny
@@ -571,6 +593,62 @@ fn test_hipo_augmented_restart() {
         assert!((highs.get_info().objective_function_value + 12.5).abs() < 1e-6);
         assert!((highs.get_solution().col_value[0] - 0.75).abs() < 1e-6);
     }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_augmented_restart_progress() {
+    // A feasibility LP: no costs, and one column in [5, 10] that consistent
+    // equality rows fix at 11/2. On reference BLAS the normal equations break
+    // down and the augmented system stalls where they left it, with the dual
+    // gap at 2.6e-7. Its best iterate beat the one it was given only by
+    // rounding, which kept HiPO from starting the augmented system afresh, and
+    // it stopped without an answer. Upstream called the LP infeasible
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    for system in [kHighsChooseString, kHipoNormalEqString] {
+        highs.set_option_value("hipo_system", system);
+        highs.read_model(&crate::instance("hipo-augmented-restart-progress.mps"));
+        assert!(highs.run() == HighsStatus::kOk);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!(highs.get_info().objective_function_value.abs() < 1e-6);
+        assert!((highs.get_solution().col_value[0] - 5.5).abs() < 1e-6);
+    }
+    // Three columns and 34 rows with an optimum of -37 at (35/4, 5/4, -19/8).
+    // On reference BLAS the augmented system stalled where the normal
+    // equations left it, and HiPO stopped without an answer for the same
+    // reason. Upstream called the LP infeasible or unbounded
+    highs.set_option_value("hipo_system", kHighsChooseString);
+    highs.read_model(&crate::instance("hipo-augmented-restart-stall.mps"));
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_info().objective_function_value + 37.).abs() < 1e-6);
+    assert!((highs.get_solution().col_value[0] - 8.75).abs() < 1e-6);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_ipx_gap_stall() {
+    // Four columns and 20 rows, a maximisation with an optimum of 2789/8 at
+    // (4, -9/4, 0, -41/8). On reference BLAS HiPO hands crossover a feasible
+    // point whose gap IPX cannot close: complementarity is zero and the gap is
+    // a dual residual within the tolerance that its steps leave as it is. No
+    // stall was counted, and IPX repeated the iterate until the time limit
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOnString);
+    highs.set_option_value("time_limit", 10.0);
+    highs.read_model(&crate::instance("hipo-ipx-gap-stall.mps"));
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_info().objective_function_value - 348.625).abs() < 1e-6);
     Highs::reset_thread_scheduler(true);
 }
 

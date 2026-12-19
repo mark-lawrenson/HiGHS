@@ -88,6 +88,12 @@ pub struct Iterate {
     pub bad_iter_: Int,
     pub largest_dx_x_: f64,
     pub largest_dy_y_: f64,
+    // the same, measured on the step taken, alpha * dx / x and alpha * dy / y,
+    // and whether the last stagnation was only a direction that looked tiny
+    // next to the largest one while the step taken did not
+    pub largest_step_dx_x_: f64,
+    pub largest_step_dy_y_: f64,
+    pub only_direction_stagnated_: bool,
     pub best_pinf_: f64,
     pub best_dinf_: f64,
     pub best_violation: f64,
@@ -533,8 +539,21 @@ impl Iterate {
         self.indicators(m);
         true
     }
-    pub fn stagnation(&mut self) -> bool {
+    pub fn reset_stagnation(&mut self) {
+        self.bad_iter_ = 0;
+        self.best_pinf_ = f64::INFINITY;
+        self.best_dinf_ = f64::INFINITY;
+        self.largest_dx_x_ = 0.;
+        self.largest_dy_y_ = 0.;
+        self.largest_step_dx_x_ = 0.;
+        self.largest_step_dy_y_ = 0.;
+    }
+    pub fn stagnation(&mut self, alpha_primal: f64, alpha_dual: f64) -> bool {
+        // too many iterations in a row with small stepsize
+        let mut stagnation = self.bad_iter_ >= kMaxBadIter;
+        self.only_direction_stagnated_ = false;
         // dx / x or dy / y becoming way too small
+        let thresh = 1e-30;
         let mut dx = self.delta.x.clone();
         vector_divide(&mut dx, &self.point.x);
         let dx = inf_norm(&dx);
@@ -543,16 +562,30 @@ impl Iterate {
         let dy = inf_norm(&dy);
         self.largest_dx_x_ = self.largest_dx_x_.max(dx);
         self.largest_dy_y_ = self.largest_dy_y_.max(dy);
+        // A direction that blew up and was cut to a step of almost nothing
+        // makes the next, good direction look tiny. Judged by the step taken,
+        // it does not. The direction decides whether HiPO switches its linear
+        // solver; the step decides whether it may carry on when there is
+        // nothing to switch to
+        let (step_dx, step_dy) = (alpha_primal * dx, alpha_dual * dy);
+        self.largest_step_dx_x_ = self.largest_step_dx_x_.max(step_dx);
+        self.largest_step_dy_y_ = self.largest_step_dy_y_.max(step_dy);
+        let step_stagnated = step_dx < self.largest_step_dx_x_ * thresh || step_dy < self.largest_step_dy_y_ * thresh;
+        if dx < self.largest_dx_x_ * thresh || dy < self.largest_dy_y_ * thresh {
+            self.only_direction_stagnated_ = !stagnation && !step_stagnated;
+            stagnation = true;
+        }
+        // infeasibilities jumping back up
         if self.pinf > 0. {
             self.best_pinf_ = self.best_pinf_.min(self.pinf);
         }
         if self.dinf > 0. {
             self.best_dinf_ = self.best_dinf_.min(self.dinf);
         }
-        self.bad_iter_ >= kMaxBadIter
-            || dx < self.largest_dx_x_ * 1e-30
-            || dy < self.largest_dy_y_ * 1e-30
-            || self.pinf > 1e12 * self.best_pinf_
-            || self.dinf > 1e12 * self.best_dinf_
+        if self.pinf > 1e12 * self.best_pinf_ || self.dinf > 1e12 * self.best_dinf_ {
+            stagnation = true;
+            self.only_direction_stagnated_ = false;
+        }
+        stagnation
     }
 }
