@@ -28,6 +28,8 @@ class HighsLpAggregator {
   const HighsLpRelaxation& lprelaxation;
 
   HighsSparseVectorSum vectorsum;
+  /// scratch for the columns an added row touches first
+  std::vector<HighsInt> touched;
 
  public:
   HighsLpAggregator(const HighsLpRelaxation& lprelaxation);

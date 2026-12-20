@@ -23,15 +23,15 @@ void HighsLpAggregator::addRow(HighsInt row, double weight) {
   const HighsInt* inds;
   lprelaxation.getRow(row, len, inds, vals);
 
-  // Record first touches in row order without branching on each column.
-  // Leave one scratch slot even when every index is already in the sum.
-  auto& nz = vectorsum.nonzeroinds;
-  size_t count = nz.size();
-  nz.resize(std::min(count + size_t(len), vectorsum.values.size() + 1));
+  // Record first touches in row order without branching on each column, in
+  // scratch, and append them to the nonzeros afterwards.
+  if (touched.size() < size_t(len)) touched.resize(len);
+  HighsInt* first = touched.data();
+  size_t count = 0;
   for (HighsInt i = 0; i != len; ++i) {
     const HighsInt col = inds[i];
     HighsCDouble& sum = vectorsum.values[col];
-    nz[count] = col;
+    first[count] = col;
     count += (sum == 0.0);
     // An untouched sum has both parts zero, so adding the first term is
     // equivalent to assigning it.
@@ -39,7 +39,8 @@ void HighsLpAggregator::addRow(HighsInt row, double weight) {
     // Keep cancellations marked, as in HighsSparseVectorSum::add.
     if (sum == 0.0) sum = (std::numeric_limits<double>::min)();
   }
-  nz.resize(count);
+  vectorsum.nonzeroinds.insert(vectorsum.nonzeroinds.end(), first,
+                               first + count);
 
   vectorsum.add(lprelaxation.getLp().num_col_ + row, -weight);
 }
