@@ -6,6 +6,7 @@
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <climits>
 #include <cmath>
@@ -104,6 +105,9 @@ struct LhsModification {
   double coeff;
   double oldLhs;
   double newLhs;
+  // The constraint's score at oldLhs and newLhs, the same for every variable.
+  double oldScore;
+  double newScore;
 };
 
 // Stores the MIP problem, an incumbent assignment, and the set of constraints
@@ -279,6 +283,7 @@ class Problem {
 
       // Now, report the changes in LHS for other variables.
       dt += constraints[cstrCoeff.idx].coeffs.size();
+      double oldScore = constraints[cstrCoeff.idx].score(oldLhs);
       for (auto& varCoeff : constraints[cstrCoeff.idx].coeffs) {
         if (varCoeff.idx != varIdx) {
           LhsModification m;
@@ -287,6 +292,8 @@ class Problem {
           m.coeff = varCoeff.coeff;
           m.oldLhs = oldLhs;
           m.newLhs = newLhs;
+          m.oldScore = oldScore;
+          m.newScore = newCost;
           f(m);
         }
       }
@@ -300,11 +307,9 @@ static void modifyMove(LhsModification mod, Problem& problem, Move& move) {
   Constraint& c = problem.constraints[mod.constraintIdx];
   auto incumbent = problem.incumbentAssignment[mod.varIdx];
   double oldModifiedLhs = mod.oldLhs + mod.coeff * (move.value - incumbent);
-  double oldScoreTerm =
-      c.weight * (c.score(oldModifiedLhs) - c.score(mod.oldLhs));
+  double oldScoreTerm = c.weight * (c.score(oldModifiedLhs) - mod.oldScore);
   double newModifiedLhs = mod.newLhs + mod.coeff * (move.value - incumbent);
-  double newScoreTerm =
-      c.weight * (c.score(newModifiedLhs) - c.score(mod.newLhs));
+  double newScoreTerm = c.weight * (c.score(newModifiedLhs) - mod.newScore);
   move.score += newScoreTerm - oldScoreTerm;
 }
 
@@ -340,21 +345,16 @@ class JumpMove {
     for (auto& cell : problem.vars[varIdx].coeffs) {
       auto& constraint = problem.constraints[cell.idx];
 
-      std::vector<std::pair<double, double>> constraintBounds;
-      if (constraint.sense == RowType::Lte)
-        constraintBounds.emplace_back(-std::numeric_limits<double>::infinity(),
-                                      constraint.rhs);
-      else if (constraint.sense == RowType::Gte)
-        constraintBounds.emplace_back(constraint.rhs,
-                                      std::numeric_limits<double>::infinity());
-      else {
-        constraintBounds.emplace_back(-std::numeric_limits<double>::infinity(),
-                                      constraint.rhs);
-        constraintBounds.emplace_back(constraint.rhs,
-                                      std::numeric_limits<double>::infinity());
-      }
+      const double inf = std::numeric_limits<double>::infinity();
+      std::array<std::pair<double, double>, 2> constraintBounds;
+      size_t numConstraintBounds = 0;
+      if (constraint.sense != RowType::Gte)
+        constraintBounds[numConstraintBounds++] = {-inf, constraint.rhs};
+      if (constraint.sense != RowType::Lte)
+        constraintBounds[numConstraintBounds++] = {constraint.rhs, inf};
 
-      for (auto& bound : constraintBounds) {
+      for (size_t b = 0; b < numConstraintBounds; ++b) {
+        const auto& bound = constraintBounds[b];
         double residualIncumbent =
             constraint.incumbentLhs - cell.coeff * varIncumbentValue;
 
