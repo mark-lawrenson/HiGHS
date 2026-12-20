@@ -8,6 +8,7 @@
 #include "mip/HighsLpRelaxation.h"
 
 #include <algorithm>
+#include <atomic>
 
 #include "lp_data/HighsSolve.h"  // For useIpm()
 #include "mip/HighsCutPool.h"
@@ -24,6 +25,9 @@
 // Cap on IPM iterations in MIP LP solves. Of 1309 IPM solves on the benchmark
 // sets, 3 needed more than this
 const HighsInt kMipIpmIterationLimit = 200;
+
+// Ids of LP rows, unique in the process
+static std::atomic<uint64_t> nextLpRowId{0};
 
 void HighsLpRelaxation::setProfiling(HighsProfiling* profiling) {
   assert(profiling);
@@ -232,8 +236,9 @@ void HighsLpRelaxation::loadModel() {
   lpmodel.offset_ = 0;
   lprows.clear();
   lprows.reserve(lpmodel.num_row_);
+  const uint64_t firstId = nextLpRowId.fetch_add(lpmodel.num_row_);
   for (HighsInt i = 0; i != lpmodel.num_row_; ++i) {
-    lprows.push_back(LpRow::model(i));
+    lprows.push_back(LpRow::model(i, firstId + i));
     lprows.back().integral = lprows.back().isIntegral(mipsolver);
     lprows.back().maxAbsVal = lprows.back().getMaxAbsVal(mipsolver);
   }
@@ -508,8 +513,10 @@ void HighsLpRelaxation::addCuts(HighsCutSet& cutset) {
     basischeckpoint.reset();
 
     lprows.reserve(lprows.size() + numcuts);
+    const uint64_t firstId = nextLpRowId.fetch_add(numcuts);
     for (HighsInt i = 0; i != numcuts; ++i) {
-      lprows.push_back(LpRow::cut(cutset.cutindices[i], cutset.cutpools[i]));
+      lprows.push_back(LpRow::cut(cutset.cutindices[i], cutset.cutpools[i],
+                                  firstId + i));
       lprows.back().integral = lprows.back().isIntegral(mipsolver);
       lprows.back().maxAbsVal = lprows.back().getMaxAbsVal(mipsolver);
     }
@@ -1108,6 +1115,17 @@ bool HighsLpRelaxation::computeDualInfProof(const HighsDomain& globaldomain,
   vals = dualproofvals;
   rhs = dualproofrhs;
   return true;
+}
+
+void HighsLpRelaxation::storeBasis() {
+  if (currentbasisstored || !lpsolver.getBasis().valid) return;
+  std::shared_ptr<Checkpoint> checkpoint(new Checkpoint(),
+                                         CheckpointDeleter());
+  static_cast<HighsBasis&>(*checkpoint) = lpsolver.getBasis();
+  checkpoint->rowIds.reserve(lprows.size());
+  for (const LpRow& row : lprows) checkpoint->rowIds.push_back(row.id);
+  basischeckpoint = std::move(checkpoint);
+  currentbasisstored = true;
 }
 
 void HighsLpRelaxation::recoverBasis() {

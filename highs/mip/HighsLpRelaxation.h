@@ -48,6 +48,9 @@ class HighsLpRelaxation {
     // which ask for them once per row and aggregation
     bool integral;
     double maxAbsVal;
+    // Unique to the row's content in this process, kept by copies of the
+    // LP: a cut slot of the pool can be reused for another cut
+    uint64_t id;
 
     void get(const HighsMipSolver& mipsolver, HighsInt& len,
              const HighsInt*& inds, const double*& vals) const;
@@ -58,11 +61,11 @@ class HighsLpRelaxation {
 
     double getMaxAbsVal(const HighsMipSolver& mipsolver) const;
 
-    static LpRow cut(HighsInt index, HighsInt cutpoolindex) {
-      return LpRow{kCutPool, index, 0, cutpoolindex, false, 0.0};
+    static LpRow cut(HighsInt index, HighsInt cutpoolindex, uint64_t id) {
+      return LpRow{kCutPool, index, 0, cutpoolindex, false, 0.0, id};
     }
-    static LpRow model(HighsInt index) {
-      return LpRow{kModel, index, 0, -1, false, 0.0};
+    static LpRow model(HighsInt index, uint64_t id) {
+      return LpRow{kModel, index, 0, -1, false, 0.0, id};
     }
   };
 
@@ -82,6 +85,15 @@ class HighsLpRelaxation {
   double dualproofrhs;
   bool hasdualproof;
   double objective;
+  // A basis stored by storeBasis with the ids of the rows it was taken
+  // on. Search keeps checkpoints as HighsBasis, so recoverBasis knows its
+  // own by their deleter
+  struct Checkpoint : HighsBasis {
+    std::vector<uint64_t> rowIds;
+  };
+  struct CheckpointDeleter {
+    void operator()(Checkpoint* checkpoint) const { delete checkpoint; }
+  };
   std::shared_ptr<const HighsBasis> basischeckpoint;
   bool currentbasisstored;
   int64_t numlpiters;
@@ -318,12 +330,7 @@ class HighsLpRelaxation {
 
   void setObjectiveLimit(double objlim = kHighsInf);
 
-  void storeBasis() {
-    if (!currentbasisstored && lpsolver.getBasis().valid) {
-      basischeckpoint = std::make_shared<HighsBasis>(lpsolver.getBasis());
-      currentbasisstored = true;
-    }
-  }
+  void storeBasis();
 
   std::shared_ptr<const HighsBasis> getStoredBasis() const {
     return basischeckpoint;
