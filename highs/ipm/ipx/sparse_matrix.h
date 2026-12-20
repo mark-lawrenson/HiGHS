@@ -165,9 +165,8 @@ void AddNormalProduct(const SparseMatrix& A, const double* D, const Vector& rhs,
 // @uplo: must have *uplo == 'u' or *uplo == 'U' if A is upper triangular;
 //        otherwise A is lower triangular.
 // @unitdiag: nonzero if A has a unit diagonal that is not stored.
-// Returns the # nonzeros in the solution.
-Int TriangularSolve(const SparseMatrix& A, Vector& x, char trans,
-                    const char* uplo, int unitdiag);
+void TriangularSolve(const SparseMatrix& A, Vector& x, char trans,
+                     const char* uplo, int unitdiag);
 
 // Solves (L*U) x = x.
 // L unit lower triangular, stored without diagonal.

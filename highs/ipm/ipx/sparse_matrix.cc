@@ -220,83 +220,93 @@ void AddNormalProduct(const SparseMatrix& A, const double* D, const Vector& rhs,
     }
 }
 
-Int TriangularSolve(const SparseMatrix& A, Vector& x, char trans,
-                    const char* uplo, int unitdiag) {
+namespace {
+
+// The four triangular solves, with the unit diagonal known at compile time so
+// that the column loops test nothing that is fixed for the whole solve.
+template <bool kUnitDiag>
+void TriangularSolveImpl(const SparseMatrix& A, Vector& x, bool trans,
+                         bool upper) {
     const Int ncol = A.cols();
     const Int* Ap = A.colptr();
     const Int* Ai = A.rowidx();
     const double* Ax = A.values();
-    Int nz = 0;
-    if (trans == 't' || trans == 'T') {
-        if (*uplo == 'u' || *uplo == 'U') {
+    double* px = std::begin(x);
+    if (trans) {
+        if (upper) {
             // transposed solve with upper triangular matrix
             for (Int i = 0; i < ncol; i++) {
                 Int begin = Ap[i];
-                Int end = Ap[i+1] - (unitdiag ? 0 : 1);
+                Int end = Ap[i+1] - (kUnitDiag ? 0 : 1);
                 double d = 0.0;
                 for (Int p = begin; p < end; p++)
-                    d += x[Ai[p]] * Ax[p];
-                x[i] -= d;
-                if (!unitdiag) {
+                    d += px[Ai[p]] * Ax[p];
+                px[i] -= d;
+                if (!kUnitDiag) {
                     assert(Ai[end] == i);
-                    x[i] /= Ax[end];
+                    px[i] /= Ax[end];
                 }
-                if (x[i] != 0.0)
-                    nz++;
             }
         } else {
             // transposed solve with lower triangular matrix
             for (Int i = ncol-1; i >= 0; i--) {
-                Int begin = Ap[i] + (unitdiag ? 0 : 1);
+                Int begin = Ap[i] + (kUnitDiag ? 0 : 1);
                 Int end = Ap[i+1];
                 double d = 0.0;
                 for (Int p = begin; p < end; p++)
-                    d += x[Ai[p]] * Ax[p];
-                x[i] -= d;
-                if (!unitdiag) {
+                    d += px[Ai[p]] * Ax[p];
+                px[i] -= d;
+                if (!kUnitDiag) {
                     assert(Ai[begin-1] == i);
-                    x[i] /= Ax[begin-1];
+                    px[i] /= Ax[begin-1];
                 }
-                if (x[i] != 0.0)
-                    nz++;
             }
         }
     } else {
-        if (*uplo == 'u' || *uplo == 'U') {
+        if (upper) {
             // forward solve with upper triangular matrix
             for (Int j = ncol-1; j >= 0; j--) {
                 Int begin = Ap[j];
-                Int end = Ap[j+1] - (unitdiag ? 0 : 1);
-                if (!unitdiag) {
+                Int end = Ap[j+1] - (kUnitDiag ? 0 : 1);
+                if (!kUnitDiag) {
                     assert(Ai[end] == j);
-                    x[j] /= Ax[end];
+                    px[j] /= Ax[end];
                 }
-                double temp = x[j];
+                double temp = px[j];
                 if (temp != 0.0) {
                     for (Int p = begin; p < end; p++)
-                        x[Ai[p]] -= Ax[p] * temp;
-                    nz++;
+                        px[Ai[p]] -= Ax[p] * temp;
                 }
             }
         } else {
             // forward solve with lower triangular matrix
             for (Int j = 0; j < ncol; j++) {
-                Int begin = Ap[j] + (unitdiag ? 0 : 1);
+                Int begin = Ap[j] + (kUnitDiag ? 0 : 1);
                 Int end = Ap[j+1];
-                if (!unitdiag) {
+                if (!kUnitDiag) {
                     assert(Ai[begin-1] == j);
-                    x[j] /= Ax[begin-1];
+                    px[j] /= Ax[begin-1];
                 }
-                double temp = x[j];
+                double temp = px[j];
                 if (temp != 0.0) {
                     for (Int p = begin; p < end; p++)
-                        x[Ai[p]] -= Ax[p] * temp;
-                    nz++;
+                        px[Ai[p]] -= Ax[p] * temp;
                 }
             }
         }
     }
-    return nz;
+}
+
+}  // namespace
+
+void TriangularSolve(const SparseMatrix& A, Vector& x, char trans,
+                     const char* uplo, int unitdiag) {
+    const bool transposed = trans == 't' || trans == 'T';
+    const bool upper = *uplo == 'u' || *uplo == 'U';
+    if (unitdiag)
+        TriangularSolveImpl<true>(A, x, transposed, upper);
+    else
+        TriangularSolveImpl<false>(A, x, transposed, upper);
 }
 
 void ForwardSolve(const SparseMatrix& L, const SparseMatrix& U, Vector& x) {
