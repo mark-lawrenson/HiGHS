@@ -287,22 +287,30 @@ class HEkk {
   HVector compute_primal_col_;
   HVector compute_dual_col_;
   HVector compute_dual_row_;
-  // Counts changes to the factor, so that computeDual() can tell that it
-  // solves with the factor of its last call
+  // Counts changes to the factor, so that computePrimal() and
+  // computeDual() can tell that they solve with the factor of their last
+  // call
   uint64_t factor_version_ = 0;
-  // computeDual() keeps the basic costs it solved for, what its btran
-  // and price subtracted from the costs, and what decided their result
-  struct DualReuse {
-    bool in_solve = false;
+  // Within one solve, computePrimal() and computeDual() keep what decided
+  // the result of their solve with the factor, and the result
+  struct SolveReuse {
     bool valid = false;
     uint64_t factor_version = 0;
-    HighsInt num_col = 0;
-    bool btran_l_sparse = false;
-    bool btran_u_sparse = false;
+    bool l_sparse = false;
+    bool u_sparse = false;
     double local_density = 0;
     std::vector<double> rhs;
-    std::vector<double> price;
-  } dual_reuse_;
+    std::vector<HighsInt> rhs_index;
+    std::vector<HighsInt> basic_index;
+    std::vector<double> result;
+  };
+  bool reuse_in_solve_ = false;
+  SolveReuse primal_reuse_;
+  SolveReuse dual_reuse_;
+  bool sameSolve(const SolveReuse& reuse, const HVector& rhs,
+                 const bool l_sparse, const bool u_sparse) const;
+  void recordSolve(SolveReuse& reuse, const HVector& rhs, const bool l_sparse,
+                   const bool u_sparse);
   HVector factor_btran_rhs_{};
   HVector factor_ftran_rhs_{};
   HEkkDualWorkspace dual_workspace_;
