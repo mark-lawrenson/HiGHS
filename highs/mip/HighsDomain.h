@@ -261,7 +261,13 @@ class HighsDomain {
       operator size_t() const { return 2 * row + isRhs; }
     };
 
+    // Per row side: 1 when recorded as redundant, 2 when it removes no lock
+    // that propagate() counts (every column of it has a coefficient or cost
+    // of the wrong sign), 0 otherwise. A side is not checked when its flag
+    // has a bit of skipMask_: while probing that includes the sides that
+    // remove no lock, as recording them would change nothing.
     std::vector<HighsBool> redundantRowFlags_;
+    HighsBool skipMask_ = 1;
     std::vector<RowSide> redundantRowInds_;
     HighsInt previousRedundantRowSize = 0;
     HighsInt numGlobalRedundantRows_ = 0;
@@ -300,7 +306,10 @@ class HighsDomain {
     std::vector<HighsBool> candidateColFixedFlags_;
     std::vector<HighsInt> globalCandidateFixedCols_;
 
-    void setEnabled(const bool val) { enabled_ = val; }
+    void setEnabled(const bool val) {
+      enabled_ = val;
+      skipMask_ = val ? 3 : 1;
+    }
 
     bool isEnabled() const { return enabled_; }
 
@@ -348,9 +357,10 @@ class HighsDomain {
 
     void endProbing() {
       setEnabled(false);
+      // sides recorded while probing remove a lock, so their flag was 0
       for (HighsInt i = numGlobalRedundantRows_;
            i < static_cast<HighsInt>(redundantRowInds_.size()); ++i) {
-        redundantRowFlags_[redundantRowInds_[i]] = false;
+        redundantRowFlags_[redundantRowInds_[i]] = 0;
       }
       redundantRowInds_.resize(numGlobalRedundantRows_);
       fixedZeroCostColumns_.clear();
@@ -376,14 +386,16 @@ class HighsDomain {
     // updates.
     void updateRhsRedundant(HighsInt row) {
       RowSide idx{row, true};
-      if (domain->activitymaxinf_[row] != 0 || redundantRowFlags_[idx] ||
+      if (domain->activitymaxinf_[row] != 0 ||
+          (redundantRowFlags_[idx] & skipMask_) ||
           mipsolver->model_->row_upper_[row] == kHighsInf)
         return;
       if (domain->isRowUpperRedundant(row)) addRedundantRow(idx);
     }
     void updateLhsRedundant(HighsInt row) {
       RowSide idx{row, false};
-      if (domain->activitymininf_[row] != 0 || redundantRowFlags_[idx] ||
+      if (domain->activitymininf_[row] != 0 ||
+          (redundantRowFlags_[idx] & skipMask_) ||
           mipsolver->model_->row_lower_[row] == -kHighsInf)
         return;
       if (domain->isRowLowerRedundant(row)) addRedundantRow(idx);

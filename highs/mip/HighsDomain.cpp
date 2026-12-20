@@ -659,7 +659,7 @@ void HighsDomain::CutpoolPropagation::updateActivityUbChange(
 
 void HighsDomain::DualFixProbingPropagation::recomputeLocks() {
   mipsolver = domain->mipsolver;
-  redundantRowFlags_.assign(2 * mipsolver->numRow(), false);
+  redundantRowFlags_.assign(2 * mipsolver->numRow(), 0);
   redundantRowInds_.clear();
   redundantRowInds_.reserve(2 * mipsolver->numRow());
   zeroCostDirections_.assign(mipsolver->numCol(), FixUndecided);
@@ -698,6 +698,26 @@ void HighsDomain::DualFixProbingPropagation::recomputeLocks() {
       if ((val > 0 && lhs != -kHighsInf) || (val < 0 && rhs != kHighsInf))
         colLowerLocksOriginal_[col]++;
     }
+  }
+
+  // A redundant side reduces the lower lock of a column with cost >= 0 when
+  // its coefficient is positive on the left side (negative on the right),
+  // and the upper lock of a column with cost <= 0 otherwise; see propagate().
+  for (HighsInt row = 0; row != mipsolver->numRow(); row++) {
+    bool reducesLock[2] = {false, false};
+    for (HighsInt i = mipsolver->mipdata_->ARstart_[row];
+         i != mipsolver->mipdata_->ARstart_[row + 1]; ++i) {
+      const double val = mipsolver->mipdata_->ARvalue_[i];
+      if (val == 0.0) continue;
+      const double cost =
+          mipsolver->model_->col_cost_[mipsolver->mipdata_->ARindex_[i]];
+      for (const bool isRhs : {false, true}) {
+        const bool reducesLowerLock = (val > 0) != isRhs;
+        if (reducesLowerLock ? cost >= 0 : cost <= 0) reducesLock[isRhs] = true;
+      }
+    }
+    for (const bool isRhs : {false, true})
+      if (!reducesLock[isRhs]) redundantRowFlags_[RowSide{row, isRhs}] = 2;
   }
 
   // Check for any pre-redundant rows
