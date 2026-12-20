@@ -392,25 +392,6 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
   return ekk_instance_.returnFromSolve(HighsStatus::kOk);
 }
 
-// A vector kept from the last solve of the same dimension is left as
-// setupFresh would leave it: its values are zeroed and its scalars reset.
-// Its marks in cwork are clear already, since every solve that sets them
-// clears them, and iwork, the indices and the packed data beyond their
-// counts are never read before they are written
-static void resetForSolve(HVector& vector, const HighsInt dim) {
-  const size_t size = dim;
-  if (vector.size == dim && vector.array.size() == size &&
-      vector.index.size() == size && vector.packIndex.size() == size &&
-      vector.packValue.size() == size && vector.cwork.size() == size + 6400 &&
-      vector.iwork.size() == size * 4) {
-    std::fill(vector.array.begin(), vector.array.end(), 0.0);
-    vector.clearScalars();
-    vector.packCount = 0;
-  } else {
-    vector.setupFresh(dim);
-  }
-}
-
 void HEkkDual::initialiseInstance() {
   // Called in constructor for HEkkDual class
   // Copy size, matrix and simplex NLA
@@ -434,11 +415,11 @@ void HEkkDual::initialiseInstance() {
   baseValue = ekk_instance_.info_.baseValue_.data();
 
   // Setup local vectors
-  resetForSolve(col_DSE, solver_num_row);
-  resetForSolve(col_BFRT, solver_num_row);
-  resetForSolve(col_aq, solver_num_row);
-  resetForSolve(row_ep, solver_num_row);
-  resetForSolve(row_ap, solver_num_col);
+  HEkk::resetBuffer(col_DSE, solver_num_row);
+  HEkk::resetBuffer(col_BFRT, solver_num_row);
+  HEkk::resetBuffer(col_aq, solver_num_row);
+  HEkk::resetBuffer(row_ep, solver_num_row);
+  HEkk::resetBuffer(row_ap, solver_num_col);
 
   // Setup other buffers
   dualRow.setup();
@@ -2836,11 +2817,12 @@ bool HEkkDual::reachedExactObjectiveBound() {
       ekk_instance_.info_.updated_dual_objective_value;
   const double perturbed_value_residual =
       perturbed_dual_objective_value - objective_bound_;
-  HVector dual_col;
-  HVector dual_row;
   // Compute the exact dual objective, using dual values corresponding
   // to negated costs if maximizing, so it's consistent with the
-  // objective bound, which has been negated if maximizing
+  // objective bound, which has been negated if maximizing. The buffers of
+  // HEkk::computeDual() hold nothing between its calls
+  HVector& dual_col = ekk_instance_.compute_dual_col_;
+  HVector& dual_row = ekk_instance_.compute_dual_row_;
   const double exact_dual_objective_value =
       computeExactDualObjectiveValue(dual_col, dual_row);
   const double exact_value_residual =
@@ -2899,8 +2881,7 @@ double HEkkDual::computeExactDualObjectiveValue(HVector& dual_col,
   // from the dual for minimization
   const HighsInt sense = lp.sense_ == ObjSense::kMinimize ? 1 : -1;
   // Create a local buffer for the pi vector
-  dual_col.setup(lp.num_row_);
-  dual_col.clear();
+  HEkk::resetBuffer(dual_col, lp.num_row_);
   for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) {
     HighsInt iVar = basis.basicIndex_[iRow];
     if (iVar < lp.num_col_) {
@@ -2913,8 +2894,7 @@ double HEkkDual::computeExactDualObjectiveValue(HVector& dual_col,
   }
   // Create a local buffer for the dual vector
   const HighsInt numTot = lp.num_col_ + lp.num_row_;
-  dual_row.setup(lp.num_col_);
-  dual_row.clear();
+  HEkk::resetBuffer(dual_row, lp.num_col_);
   if (dual_col.count) {
     const bool quad_precision = false;
     const double expected_density = 1;

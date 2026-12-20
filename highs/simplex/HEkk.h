@@ -120,6 +120,9 @@ class HEkk {
   void deleteRows(const HighsIndexCollection& index_collection);
   void unscaleSimplex(const HighsLp& incumbent_lp);
   double factorSolveError();
+  // Leaves a buffer as setupFresh(dim) would in everything that is read
+  // before it is written, keeping its storage
+  static void resetBuffer(HVector& vector, const HighsInt dim);
 
   bool proofOfPrimalInfeasibility();
   bool proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,

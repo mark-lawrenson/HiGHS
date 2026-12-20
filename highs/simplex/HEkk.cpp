@@ -3055,8 +3055,28 @@ void HEkk::fullPrice(const HVector& full_col, HVector& full_row) {
 }
 
 // Set up the buffer only if its dimension has changed
+// Every solve with the factor clears the marks it sets in cwork, so they
+// stay clear. iwork, the indices and the packed data beyond their counts
+// are never read before they are written. So only the values need zeroing
+void HEkk::resetBuffer(HVector& vector, const HighsInt dim) {
+  const size_t size = dim;
+  if (vector.size == dim && vector.array.size() == size)
+    std::fill(vector.array.begin(), vector.array.end(), 0.0);
+  else
+    vector.array.assign(size, 0.0);
+  vector.size = dim;
+  vector.index.resize(size);
+  vector.packIndex.resize(size);
+  vector.packValue.resize(size);
+  vector.cwork.resize(size + 6400, false);
+  vector.iwork.resize(size * 4);
+  vector.clearScalars();
+  vector.packCount = 0;
+}
+
 static void setupBufferForDim(HVector& buffer, const HighsInt dim) {
-  if (buffer.array.size() != static_cast<size_t>(dim)) buffer.setup(dim);
+  if (buffer.array.size() != static_cast<size_t>(dim))
+    HEkk::resetBuffer(buffer, dim);
 }
 
 bool HEkk::sameSolve(const SolveReuse& reuse, const HVector& rhs,
@@ -4099,7 +4119,7 @@ double HEkk::factorSolveError() {
       rhs->clear();
       rhs->packCount = 0;
     } else {
-      rhs->setupFresh(num_row);
+      resetBuffer(*rhs, num_row);
     }
   }
 
