@@ -254,23 +254,25 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
                                                double& upNodeLb) {
   assert(!lp->getFractionalIntegers().empty());
 
-  std::vector<double> upscore;
-  std::vector<double> downscore;
-  std::vector<HighsBool> upscorereliable;
-  std::vector<HighsBool> downscorereliable;
-  std::vector<double> upbound;
-  std::vector<double> downbound;
+  std::vector<double>& upscore = sbBuffers.upscore;
+  std::vector<double>& downscore = sbBuffers.downscore;
+  std::vector<HighsBool>& upscorereliable = sbBuffers.upscorereliable;
+  std::vector<HighsBool>& downscorereliable = sbBuffers.downscorereliable;
+  std::vector<double>& upbound = sbBuffers.upbound;
+  std::vector<double>& downbound = sbBuffers.downbound;
 
   HighsInt numfrac = lp->getFractionalIntegers().size();
   const auto& fracints = lp->getFractionalIntegers();
+  const double feastol = getFeasTol();
+  const HighsNodeQueue& nodequeue = getNodeQueue();
 
-  upscore.resize(numfrac, kHighsInf);
-  downscore.resize(numfrac, kHighsInf);
-  upbound.resize(numfrac, getCurrentLowerBound());
-  downbound.resize(numfrac, getCurrentLowerBound());
+  upscore.assign(numfrac, kHighsInf);
+  downscore.assign(numfrac, kHighsInf);
+  upbound.assign(numfrac, getCurrentLowerBound());
+  downbound.assign(numfrac, getCurrentLowerBound());
 
-  upscorereliable.resize(numfrac, false);
-  downscorereliable.resize(numfrac, false);
+  upscorereliable.assign(numfrac, false);
+  downscorereliable.assign(numfrac, false);
 
   // initialize up and down scores of variables that have a
   // reliable pseudocost so that they do not get evaluated
@@ -279,7 +281,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
     double fracval = fracints[k].second;
 
     const double lower_residual =
-        (fracval - localdom.col_lower_[col]) - getFeasTol();
+        (fracval - localdom.col_lower_[col]) - feastol;
     const bool lower_ok = lower_residual > 0;
     if (!lower_ok)
       highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kError,
@@ -287,11 +289,11 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
                    "<= %g = %g + %g = "
                    "localdom.col_lower_[col] + getFeasTol(): "
                    "Residual %g\n",
-                   fracval, localdom.col_lower_[col] + getFeasTol(),
-                   localdom.col_lower_[col], getFeasTol(), lower_residual);
+                   fracval, localdom.col_lower_[col] + feastol,
+                   localdom.col_lower_[col], feastol, lower_residual);
 
     const double upper_residual =
-        (localdom.col_upper_[col] - fracval) - getFeasTol();
+        (localdom.col_upper_[col] - fracval) - feastol;
     const bool upper_ok = upper_residual > 0;
     if (!upper_ok)
       highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kError,
@@ -299,8 +301,8 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
                    ">= %g = %g - %g = "
                    "localdom.col_upper_[col] - getFeasTol(): "
                    "Residual %g\n",
-                   fracval, localdom.col_upper_[col] - getFeasTol(),
-                   localdom.col_upper_[col], getFeasTol(), upper_residual);
+                   fracval, localdom.col_upper_[col] - feastol,
+                   localdom.col_upper_[col], feastol, upper_residual);
 
     assert(lower_residual > -1e-12 && upper_residual > -1e-12);
 
@@ -327,19 +329,19 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
     }
   }
 
-  std::vector<HighsInt> evalqueue;
+  std::vector<HighsInt>& evalqueue = sbBuffers.evalqueue;
   evalqueue.resize(numfrac);
   std::iota(evalqueue.begin(), evalqueue.end(), 0);
 
   auto numNodesUp = [&](HighsInt k) {
-    return getNodeQueue().numNodesUp(fracints[k].first);
+    return nodequeue.numNodesUp(fracints[k].first);
   };
 
   auto numNodesDown = [&](HighsInt k) {
-    return getNodeQueue().numNodesDown(fracints[k].first);
+    return nodequeue.numNodesDown(fracints[k].first);
   };
 
-  double minScore = getFeasTol();
+  double minScore = feastol;
 
   auto selectBestScore = [&](bool finalSelection) {
     HighsInt best = -1;
@@ -379,7 +381,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       if (upnodes != 0 || downnodes != 0)
         nodes =
             (downnodes / (double)(numnodes)) * (upnodes / (double)(numnodes));
-      if (score > bestscore || (score > bestscore - getFeasTol() &&
+      if (score > bestscore || (score > bestscore - feastol &&
                                 std::make_pair(nodes, numnodes) >
                                     std::make_pair(bestnodes, bestnumnodes))) {
         bestscore = score;
@@ -425,9 +427,8 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
         double otherfracval = fracints[k].second;
         double otherdownval = std::floor(fracints[k].second);
         double otherupval = std::ceil(fracints[k].second);
-        if (sol[fracints[k].first] <= otherdownval + getFeasTol()) {
-          if (localdom.col_upper_[fracints[k].first] >
-              otherdownval + getFeasTol()) {
+        if (sol[fracints[k].first] <= otherdownval + feastol) {
+          if (localdom.col_upper_[fracints[k].first] > otherdownval + feastol) {
             localdom.changeBound(HighsBoundType::kUpper, fracints[k].first,
                                  otherdownval);
             if (localdom.infeasible()) {
@@ -452,13 +453,13 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
             for (HighsInt j = domchgStackSize + 1; j < newStackSize; ++j) {
               if (domchgstack[j].boundtype == HighsBoundType::kLower) {
                 if (domchgstack[j].boundval >
-                    sol[domchgstack[j].column] + getFeasTol()) {
+                    sol[domchgstack[j].column] + feastol) {
                   solutionValid = false;
                   break;
                 }
               } else {
                 if (domchgstack[j].boundval <
-                    sol[domchgstack[j].column] - getFeasTol()) {
+                    sol[domchgstack[j].column] - feastol) {
                   solutionValid = false;
                   break;
                 }
@@ -470,16 +471,15 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
             if (!solutionValid) continue;
           }
 
-          if (objdelta <= getFeasTol()) {
+          if (objdelta <= feastol) {
             pseudocost.addObservation(fracints[k].first,
                                       otherdownval - otherfracval, objdelta);
             markBranchingVarDownReliableAtNode(fracints[k].first);
           }
 
           downscore[k] = std::min(downscore[k], objdelta);
-        } else if (sol[fracints[k].first] >= otherupval - getFeasTol()) {
-          if (localdom.col_lower_[fracints[k].first] <
-              otherupval - getFeasTol()) {
+        } else if (sol[fracints[k].first] >= otherupval - feastol) {
+          if (localdom.col_lower_[fracints[k].first] < otherupval - feastol) {
             localdom.changeBound(HighsBoundType::kLower, fracints[k].first,
                                  otherupval);
 
@@ -505,13 +505,13 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
             for (HighsInt j = domchgStackSize + 1; j < newStackSize; ++j) {
               if (domchgstack[j].boundtype == HighsBoundType::kLower) {
                 if (domchgstack[j].boundval >
-                    sol[domchgstack[j].column] + getFeasTol()) {
+                    sol[domchgstack[j].column] + feastol) {
                   solutionValid = false;
                   break;
                 }
               } else {
                 if (domchgstack[j].boundval <
-                    sol[domchgstack[j].column] - getFeasTol()) {
+                    sol[domchgstack[j].column] - feastol) {
                   solutionValid = false;
                   break;
                 }
@@ -524,7 +524,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
             if (!solutionValid) continue;
           }
 
-          if (objdelta <= getFeasTol()) {
+          if (objdelta <= feastol) {
             pseudocost.addObservation(fracints[k].first,
                                       otherupval - otherfracval, objdelta);
             markBranchingVarUpReliableAtNode(fracints[k].first);

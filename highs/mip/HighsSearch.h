@@ -119,6 +119,16 @@ class HighsSearch {
 
   std::vector<double> subrootsol;
   std::vector<NodeData> nodestack;
+  // buffers of selectBranchingCandidate, kept to reuse their memory
+  struct {
+    std::vector<double> upscore;
+    std::vector<double> downscore;
+    std::vector<HighsBool> upscorereliable;
+    std::vector<HighsBool> downscorereliable;
+    std::vector<double> upbound;
+    std::vector<double> downbound;
+    std::vector<HighsInt> evalqueue;
+  } sbBuffers;
   StabilizerOrbitWorkspace stabilizerOrbitWorkspace;
   HighsHashTable<HighsInt, int> reliableatnode;
 
