@@ -10,6 +10,20 @@
 #include <algorithm>
 #include <cstring>
 
+// direction * bound * coefficient with direction = +1 or -1. For a nonzero
+// bound, direction * HighsCDouble(bound) is exactly {direction * bound, +0}:
+// the error term of the product with +1 or -1 and the low part times the
+// direction cancel to +0. Starting from that value saves one double-double
+// product and gives the same bits. A zero bound keeps the full expression, so
+// that no sign of zero changes, and so does a bound of 2^995 or more, whose
+// split in the product overflows.
+static HighsCDouble directedTerm(HighsInt direction, double bound,
+                                 double coefficient) {
+  if (bound == 0.0 || !(std::abs(bound) < 0x1p995))
+    return direction * static_cast<HighsCDouble>(bound) * coefficient;
+  return static_cast<HighsCDouble>(direction * bound) * coefficient;
+}
+
 void HighsLinearSumBounds::add(HighsInt sum, HighsInt var, double coefficient) {
   addOrRemove(sum, var, coefficient, HighsInt{1});
 }
@@ -48,8 +62,7 @@ void HighsLinearSumBounds::updatePair(HighsInt& numInfsOrig,
     update(numInfsOrig, activityOrig, direction, bound, coefficient);
     update(numInfs, activity, direction, implBound, coefficient);
   } else if (std::abs(bound) != kHighsInf) {
-    const HighsCDouble term =
-        direction * static_cast<HighsCDouble>(bound) * coefficient;
+    const HighsCDouble term = directedTerm(direction, bound, coefficient);
     activityOrig += term;
     activity += term;
   } else {
@@ -228,7 +241,7 @@ void HighsLinearSumBounds::update(HighsInt& numInfs, HighsCDouble& activity,
                                   HighsInt direction, double bound,
                                   double coefficient) const {
   if (std::abs(bound) != kHighsInf)
-    activity += direction * static_cast<HighsCDouble>(bound) * coefficient;
+    activity += directedTerm(direction, bound, coefficient);
   else
     numInfs += direction;
 }
