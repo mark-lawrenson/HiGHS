@@ -101,6 +101,38 @@ static HighsInt reachedPivots(const HighsInt num_row, const HighsInt* h_lookup,
   return tail;
 }
 
+// The number of leading pivots of L without entries. L is triangular, so
+// only a pivot with entries writes to the row of a later pivot in ftranL,
+// or of an earlier one in btranL: neither solve writes to the rows of these
+// pivots, which end it with the values they had on entry.
+static HighsInt numEmptyLeadingL(const HighsInt num_row,
+                                 const HighsInt* l_start) {
+  return std::upper_bound(l_start + 1, l_start + num_row + 1, 0) -
+         (l_start + 1);
+}
+
+// Writes to found, in increasing order, the positions below num_empty of
+// the pivots of the nonzeros of rhs and returns their number, or -1 if
+// scanning those num_empty pivots costs less or rhs has no index.
+static HighsInt emptyLeadingNonzeros(const HighsInt num_empty,
+                                     const HighsInt* h_lookup,
+                                     HVector& rhs) {
+  if (rhs.count < 0 || rhs.count * 16 > num_empty) return -1;
+  HighsBool* mark = rhs.cwork.data();
+  HighsInt* found = rhs.iwork.data();
+  HighsInt num_found = 0;
+  for (HighsInt i = 0; i < rhs.count; i++) {
+    const HighsInt iRow = rhs.index[i];
+    const HighsInt i_pivot = h_lookup[iRow];
+    if (i_pivot >= num_empty || mark[iRow]) continue;
+    mark[iRow] = true;
+    found[num_found++] = i_pivot;
+  }
+  for (HighsInt i = 0; i < rhs.count; i++) mark[rhs.index[i]] = false;
+  std::sort(found, found + num_found);
+  return num_found;
+}
+
 static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
                        const HighsInt* h_pivot_index,
                        const double* h_pivot_value, const HighsInt* h_start,
@@ -1815,8 +1847,25 @@ void HFactor::ftranL(HVector& rhs, const double expected_density,
     const double* l_value = this->l_value.data();
     // Local accumulation of RHS count
     HighsInt rhs_count = 0;
+    // The leading pivots without entries keep their input values, so visit
+    // just those with input nonzeros if they are few
+    const HighsInt num_empty = numEmptyLeadingL(num_row, l_start);
+    const HighsInt num_found =
+        emptyLeadingNonzeros(num_empty, l_pivot_lookup.data(), rhs);
+    HighsInt i_start = 0;
+    if (num_found >= 0) {
+      const HighsInt* found = rhs.iwork.data();
+      for (HighsInt k = 0; k < num_found; k++) {
+        const HighsInt pivotRow = l_pivot_index[found[k]];
+        if (fabs(rhs_array[pivotRow]) > kHighsTiny)
+          rhs_index[rhs_count++] = pivotRow;
+        else
+          rhs_array[pivotRow] = 0;
+      }
+      i_start = num_empty;
+    }
     // Transform
-    for (HighsInt i = 0; i < num_row; i++) {
+    for (HighsInt i = i_start; i < num_row; i++) {
       HighsInt pivotRow = l_pivot_index[i];
       const double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
@@ -1888,7 +1937,19 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
       const HighsInt* reached = &rhs.iwork[num_row];
       for (HighsInt i = num_reached - 1; i >= 0; i--) pivot(reached[i]);
     } else {
-      for (HighsInt i = num_row - 1; i >= 0; i--) pivot(i);
+      // The leading pivots without entries keep their input values, so
+      // visit just those with input nonzeros if they are few
+      const HighsInt num_empty =
+          numEmptyLeadingL(num_row, this->l_start.data());
+      const HighsInt num_found =
+          emptyLeadingNonzeros(num_empty, l_pivot_lookup.data(), rhs);
+      if (num_found >= 0) {
+        for (HighsInt i = num_row - 1; i >= num_empty; i--) pivot(i);
+        const HighsInt* found = rhs.iwork.data();
+        for (HighsInt k = num_found - 1; k >= 0; k--) pivot(found[k]);
+      } else {
+        for (HighsInt i = num_row - 1; i >= 0; i--) pivot(i);
+      }
     }
     // Save the count
     rhs.count = rhs_count;
