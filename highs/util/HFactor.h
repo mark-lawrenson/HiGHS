@@ -16,6 +16,11 @@
 #include <memory>
 #include <vector>
 
+#if defined(__SSE2__) && !defined(HIGHSINT64) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <emmintrin.h>
+#endif
+
 #include "io/HighsIO.h"
 #include "lp_data/HConst.h"
 #include "lp_data/HighsAnalysis.h"
@@ -584,15 +589,32 @@ class HFactor {
     mc_min_pivot[iCol] = max(max_value * pivot_threshold, pivot_tolerance);
   }
 
-  // The position of target in index[k, end), where it is known to be
+  // The position of target in index[k, end), where it is known to be:
+  // the first if it repeats
   static HighsInt findIndex(const HighsInt* index, HighsInt k,
                             const HighsInt end, const HighsInt target) {
-    // Compare eight entries at a time, which compilers vectorize
+#if defined(__SSE2__) && !defined(HIGHSINT64) && \
+    (defined(__GNUC__) || defined(__clang__))
+    // Compare eight entries at a time, four to a register: compilers
+    // leave the scalar form below unvectorized
+    const __m128i key = _mm_set1_epi32(target);
+    for (; k + 8 <= end; k += 8) {
+      const __m128i lo = _mm_loadu_si128((const __m128i*)(index + k));
+      const __m128i hi = _mm_loadu_si128((const __m128i*)(index + k + 4));
+      const unsigned hits =
+          unsigned(_mm_movemask_epi8(_mm_cmpeq_epi32(lo, key))) |
+          unsigned(_mm_movemask_epi8(_mm_cmpeq_epi32(hi, key))) << 16;
+      // Four mask bits per entry
+      if (hits) return k + __builtin_ctz(hits) / 4;
+    }
+#else
+    // Compare eight entries at a time
     for (; k + 8 <= end; k += 8) {
       HighsInt hits = 0;
       for (HighsInt u = 0; u < 8; u++) hits |= index[k + u] == target;
       if (hits) break;
     }
+#endif
     while (index[k] != target) k++;
     return k;
   }
