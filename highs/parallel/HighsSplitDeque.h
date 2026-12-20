@@ -148,6 +148,8 @@ class HighsSplitDeque {
     }
 
     void publishWork(HighsSplitDeque* localDeque) {
+      // Pairs with the fence in waitForNewTask
+      std::atomic_thread_fence(std::memory_order_seq_cst);
       HighsSplitDeque* sleeper = popSleeper(localDeque);
       while (sleeper) {
         uint32_t t = localDeque->selfStealAndGetTail();
@@ -178,8 +180,52 @@ class HighsSplitDeque {
       }
     }
 
+    // Takes the worker off the sleeper stack if it is still on top, so that
+    // no publishWork can hand it a task; false if it was popped (a task is
+    // being injected) or another sleeper lies above it.
+    bool tryPopSelf(HighsSplitDeque* deque) {
+      uint64_t stackState = sleeperStack.load(std::memory_order_acquire);
+      if ((stackState & kIndexMask) !=
+          uint64_t(deque->workerBunkData.ownerId + 1))
+        return false;
+      HighsSplitDeque* newHead =
+          deque->workerBunkData.nextSleeper.load(std::memory_order_relaxed);
+      int newHeadId =
+          newHead != nullptr ? newHead->workerBunkData.ownerId + 1 : 0;
+      uint64_t newStackState = (stackState >> kAbaTagShift) + 1;
+      newStackState = (newStackState << kAbaTagShift) | uint64_t(newHeadId);
+      return sleeperStack.compare_exchange_strong(stackState, newStackState,
+                                                  std::memory_order_acquire,
+                                                  std::memory_order_relaxed);
+    }
+
     HighsTask* waitForNewTask(HighsSplitDeque* localDeque) {
-      pushSleeper(localDeque);
+      // publishWork hands tasks only to registered sleepers, so a task that
+      // became stealable before this worker registered would wait for the
+      // owner's sync(), and an owner that waits on the task's progress
+      // instead would wait forever. So after registering, the worker looks
+      // for a stealable task once more. The seq_cst fences here and in
+      // publishWork pair up: either the publisher finds this sleeper, or
+      // this worker sees the task. If it sees one and is still on top of
+      // the sleeper stack, it takes itself off (so no publisher can inject a
+      // task into it) and steals. A worker that cannot take itself off was
+      // popped by a publisher whose task is on its way, or lies under a
+      // later sleeper that makes the same check.
+      while (true) {
+        pushSleeper(localDeque);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!localDeque->anyStealable()) break;
+        if (!tryPopSelf(localDeque)) break;
+        const int numWorkers = localDeque->ownerData.numWorkers;
+        const int self = localDeque->ownerData.ownerId;
+        for (int i = 1; i < numWorkers; ++i) {
+          HighsTask* t =
+              localDeque->ownerData.workers[(self + i) % numWorkers]
+                  ->stealWithRetryLoop();
+          if (t) return t;
+        }
+        std::this_thread::yield();
+      }
       localDeque->stealerData.semaphore.acquire();
 
       TSAN_ANNOTATE_HAPPENS_AFTER(&localDeque->stealerData.injectedTask);
@@ -237,10 +283,9 @@ class HighsSplitDeque {
 
     stealerData.ts.fetch_xor(xorMask, std::memory_order_release);
     ownerData.splitCopy = newSplit;
-    if (splitRq)
-      splitRequest.store(false, std::memory_order_relaxed);
-    else
-      ownerData.workerBunk->publishWork(this);
+    // The worker that asked for the split may have gone to sleep since
+    if (splitRq) splitRequest.store(false, std::memory_order_relaxed);
+    ownerData.workerBunk->publishWork(this);
   }
 
   bool shrinkShared() {
@@ -339,10 +384,8 @@ class HighsSplitDeque {
       if (splitRequest.load(std::memory_order_relaxed))
         splitRequest.store(false, std::memory_order_relaxed);
 
-      int haveJobs = ownerData.workerBunk->haveJobs.fetch_add(
-          1, std::memory_order_release);
-      if (haveJobs < ownerData.numWorkers - 1)
-        ownerData.workerBunk->publishWork(this);
+      ownerData.workerBunk->haveJobs.fetch_add(1, std::memory_order_release);
+      ownerData.workerBunk->publishWork(this);
     } else
       growShared();
   }
@@ -464,6 +507,18 @@ class HighsSplitDeque {
                            std::memory_order_relaxed);
 
     return t;
+  }
+
+  // Whether some other worker's deque holds a task that can be stolen now
+  bool anyStealable() const {
+    for (int i = 0; i < ownerData.numWorkers; ++i) {
+      if (i == ownerData.ownerId) continue;
+      const HighsSplitDeque* d = ownerData.workers[i].get();
+      if (d->stealerData.allStolen.load(std::memory_order_relaxed)) continue;
+      const uint64_t ts = d->stealerData.ts.load(std::memory_order_relaxed);
+      if (tail(ts) < split(ts)) return true;
+    }
+    return false;
   }
 
   HighsTask* randomSteal() {
