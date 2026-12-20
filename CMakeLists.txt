@@ -115,6 +115,15 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(${HIGHS_FLOATING_POINT_OPTIONS})
 endif()
 
+# With -fPIC, GCC assumes that any function with external linkage may be
+# replaced at load time, so it does not inline it even within its own file.
+# HiGHS never replaces its own functions that way, and Clang already assumes
+# so. The flag changes only which calls are inlined, not the arithmetic.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:C,CXX>:-fno-semantic-interposition>")
+endif()
+
 # MSVC
 # set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
