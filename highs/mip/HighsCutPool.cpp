@@ -607,6 +607,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     rownormalization_.resize(rowindex + 1);
     maxabscoef_.resize(rowindex + 1);
     rowintegral.resize(rowindex + 1);
+    ids_.resize(rowindex + 1);
   }
 
   // set the right hand side and reset the age
@@ -614,6 +615,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   ages_[rowindex] = std::max(HighsInt{0}, agelim_ - 5);
   ++ageDistribution[ages_[rowindex]];
   rowintegral[rowindex] = integral;
+  ids_[rowindex] = HighsLpRelaxation::takeRowIds(1);
   numLps_[rowindex] = 0;
   ageResetWhileLocked_[rowindex].store(0, std::memory_order_relaxed);
   hasSynced_[rowindex] = false;
