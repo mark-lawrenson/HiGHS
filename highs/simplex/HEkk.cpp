@@ -2206,6 +2206,22 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
   HighsInt result_count = row_ep.count;
   if (result_count <= row_ep.size * 0.1) {
     weight = row_ep.norm2();
+  } else if (info_.row_ep_density < kDseWeightScanDensity) {
+    // A zero adds +0 to the sum, so summing the squares of just the
+    // nonzeros, listed in increasing order, gives the same weight as the
+    // pass below, with a chain of additions as long as the nonzeros and
+    // the same count. The array is then cleared, entry by entry when
+    // under a third of it is nonzero
+    row_ep.reIndex();
+    weight = row_ep.norm2();
+    result_count = row_ep.count;
+    if (result_count * 3 < row_ep.size) {
+      for (HighsInt i = 0; i < result_count; i++)
+        row_ep.array[row_ep.index[i]] = 0;
+    } else {
+      std::fill_n(row_ep.array.data(), row_ep.size, 0.0);
+    }
+    row_ep.count = 0;
   } else {
     double* array = row_ep.array.data();
     const HighsInt size = row_ep.size;

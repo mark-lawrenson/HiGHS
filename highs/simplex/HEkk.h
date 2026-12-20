@@ -356,6 +356,9 @@ class HEkk {
   HighsInt computeFactor();
   void computeDualSteepestEdgeWeights(const bool initial = false);
   double computeDualSteepestEdgeWeight(const HighsInt iRow, HVector& row_ep);
+  // Below this expected density, a dense steepest edge weight is summed
+  // over a list of its nonzeros rather than over the whole array
+  static constexpr double kDseWeightScanDensity = 0.5;
   void updateDualSteepestEdgeWeights(const HighsInt row_out,
                                      const HighsInt variable_in,
                                      const HVector* column,
