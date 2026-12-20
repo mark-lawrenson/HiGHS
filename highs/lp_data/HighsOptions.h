@@ -537,6 +537,7 @@ struct HighsOptionsStruct {
   bool mip_root_presolve_only;
   HighsInt mip_lifting_for_probing;
   bool mip_search_simulate_concurrency;
+  bool mip_warm_install;
   bool mip_opportunistic_search;
   HighsInt mip_search_prepared_nodes;
   bool mip_allow_cut_separation_at_nodes;
@@ -731,6 +732,7 @@ struct HighsOptionsStruct {
         mip_root_presolve_only(false),
         mip_lifting_for_probing(-1),
         mip_search_simulate_concurrency(false),
+        mip_warm_install(false),
         mip_opportunistic_search(false),
         mip_search_prepared_nodes(8),
         // clang-format off
@@ -1501,6 +1503,13 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_search_simulate_concurrency",
         "Simulate MIP search concurrency on a single thread", advanced,
         &mip_search_simulate_concurrency, false);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_warm_install",
+        "Start the LP of a node taken from the queue from the basis of its "
+        "parent, with the parent's cut rows the basis needs",
+        advanced, &mip_warm_install, false);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(

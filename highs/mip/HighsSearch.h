@@ -221,6 +221,12 @@ class HighsSearch {
 
   void stashOpenNodes();
 
+  // mip_warm_install: the basis stashOpenNodes took off the stack
+  std::shared_ptr<const HighsBasis> stashedBasis;
+  // mip_warm_install: the last basis stashed and its copy with its rows
+  std::shared_ptr<const HighsBasis> carrySource;
+  std::shared_ptr<const HighsBasis> carried;
+
   void stashCurrentNode();
 
   void flushStatistics(HighsMipSolver& mipsolver);

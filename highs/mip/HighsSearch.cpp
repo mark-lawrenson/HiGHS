@@ -730,10 +730,26 @@ void HighsSearch::stashNodeToProcessed(double lb, double estimate,
                                        HighsInt depth) {
   std::vector<HighsInt> branchPositions;
   auto domchgStack = localdom.getReducedDomainChangeStack(branchPositions);
+  // mip_warm_install: the basis nearest up the stack
+  std::shared_ptr<const HighsBasis> warmBasis;
+  if (mipsolver.options_mip_->mip_warm_install) {
+    for (auto it = nodestack.rbegin(); it != nodestack.rend(); ++it)
+      if (it->nodeBasis) {
+        warmBasis = it->nodeBasis;
+        break;
+      }
+    if (!warmBasis) warmBasis = stashedBasis;
+    // the nodes of one stash share the copy with their basis's rows
+    if (warmBasis != carrySource) {
+      carrySource = warmBasis;
+      carried = lp->carryRows(warmBasis);
+    }
+    warmBasis = carried;
+  }
   mipworker.processedNodes.emplace_back(
       std::piecewise_construct,
       std::forward_as_tuple(std::move(domchgStack), std::move(branchPositions),
-                            lb, estimate, depth),
+                            lb, estimate, depth, std::move(warmBasis)),
       std::forward_as_tuple(countTreeWeight));
 }
 
@@ -771,6 +787,9 @@ void HighsSearch::stashOpenNodes() {
     }
   }
 
+  // the nodes stashed below still start from the basis moved out above
+  if (mipsolver.options_mip_->mip_warm_install) stashedBasis = basis;
+
   if (nodestack.back().opensubtrees == 0) backtrack(false);
 
   while (!nodestack.empty()) {
@@ -796,6 +815,7 @@ void HighsSearch::stashOpenNodes() {
     backtrack(false);
   }
 
+  stashedBasis = nullptr;
   lp->flushDomain(localdom);
   if (basis) {
     if ((HighsInt)basis->row_status.size() == lp->numRows())
@@ -879,6 +899,7 @@ void HighsSearch::installNode(HighsNodeQueue::OpenNode&& node) {
       globalSymmetriesValid ? mipsolver.mipdata_->globalOrbits : nullptr);
   subrootsol.clear();
   depthoffset = node.depth - 1;
+  if (node.warmBasis) lp->warmInstall(node.warmBasis);
 }
 
 HighsSearch::NodeResult HighsSearch::evaluateNode() {

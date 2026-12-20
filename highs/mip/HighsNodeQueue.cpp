@@ -362,7 +362,8 @@ double HighsNodeQueue::performBounding(double upper_limit) {
 double HighsNodeQueue::emplaceNode(std::vector<HighsDomainChange>&& domchgs,
                                    std::vector<HighsInt>&& branchPositions,
                                    double lower_bound, double estimate,
-                                   HighsInt depth) {
+                                   HighsInt depth,
+                                   std::shared_ptr<const HighsBasis> warmBasis) {
   int64_t pos;
 
   assert(estimate != kHighsInf);
@@ -370,12 +371,12 @@ double HighsNodeQueue::emplaceNode(std::vector<HighsDomainChange>&& domchgs,
   if (freeslots.empty()) {
     pos = nodes.size();
     nodes.emplace_back(std::move(domchgs), std::move(branchPositions),
-                       lower_bound, estimate, depth);
+                       lower_bound, estimate, depth, std::move(warmBasis));
   } else {
     pos = freeslots.top();
     freeslots.pop();
     nodes[pos] = OpenNode(std::move(domchgs), std::move(branchPositions),
-                          lower_bound, estimate, depth);
+                          lower_bound, estimate, depth, std::move(warmBasis));
   }
 
   assert(nodes[pos].lower_bound == lower_bound);

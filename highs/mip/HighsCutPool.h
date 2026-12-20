@@ -66,6 +66,11 @@ class HighsCutPool {
   // Id of the cut in a slot, from HighsLpRelaxation::takeRowIds: an LP row
   // added from the slot carries it, and a reused slot gets a new one
   std::vector<uint64_t> ids_;
+  // With mip_warm_install, in the global pool: the slot holding the cut of
+  // an id, which is the slot's own id or that of a worker pool's cut synced
+  // into it, with the slot's id when the entry was made to detect reuse
+  HighsHashTable<uint64_t, std::pair<HighsInt, uint64_t>> slotOfId_;
+  std::vector<std::vector<uint64_t>> aliases_;
   std::unordered_multimap<uint64_t, HighsInt> hashToCutMap;
   std::vector<HighsDomain::CutpoolPropagation*> propagationDomains;
   std::set<std::pair<HighsInt, HighsInt>> propRows;
@@ -105,8 +110,22 @@ class HighsCutPool {
 
   uint64_t getCutId(HighsInt cut) const { return ids_[cut]; }
 
+  // Whether the slot holds the cut with this id
+  bool holdsCut(HighsInt cut, uint64_t id) const {
+    return cut < (HighsInt)ids_.size() && ids_[cut] == id &&
+           rhs_[cut] != kHighsInf;
+  }
+
+  // With mip_warm_install, in the global pool: the slot holding the cut with
+  // this id, its own or a worker pool's synced into it, or -1
+  HighsInt findCut(uint64_t id) const;
+
+  // Book a cut added to an LP outside separate()
+  void cutAddedToLp(HighsInt cut, bool thread_safe);
+
   bool isDuplicate(uint64_t hash, double norm, const HighsInt* Rindex,
-                   const double* Rvalue, HighsInt Rlen, double rhs);
+                   const double* Rvalue, HighsInt Rlen, double rhs,
+                   HighsInt* duplicate = nullptr);
 
   void resetAge(HighsInt cut, bool thread_safe = false) {
     if (ages_[cut] > 0) {
@@ -181,7 +200,8 @@ class HighsCutPool {
   HighsInt addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
                   double* Rvalue, HighsInt Rlen, double rhs,
                   bool integral = false, bool propagate = true,
-                  bool extractCliques = true, bool isConflict = false);
+                  bool extractCliques = true, bool isConflict = false,
+                  std::pair<HighsInt, HighsInt>* duplicate = nullptr);
 
   HighsInt getRowLength(HighsInt row) const {
     return matrix_.getRowEnd(row) - matrix_.getRowStart(row);
