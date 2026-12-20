@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "lp_data/HConst.h"
+#include "lp_data/HStruct.h"
 #include "mip/HighsDomainChange.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsRbTree.h"
@@ -146,6 +147,8 @@ class HighsNodeQueue {
     double lower_bound;
     double estimate;
     HighsInt depth;
+    // mip_warm_install: the basis the node's LP starts from, null otherwise
+    std::shared_ptr<const HighsBasis> warmBasis;
     highs::RbTreeLinks<int64_t> lowerLinks;
     highs::RbTreeLinks<int64_t> hybridEstimLinks;
 
@@ -161,12 +164,14 @@ class HighsNodeQueue {
 
     OpenNode(std::vector<HighsDomainChange>&& domchgstack,
              std::vector<HighsInt>&& branchings, double lower_bound,
-             double estimate, HighsInt depth)
+             double estimate, HighsInt depth,
+             std::shared_ptr<const HighsBasis> warmBasis = nullptr)
         : domchgstack(std::move(domchgstack)),
           branchings(std::move(branchings)),
           lower_bound(lower_bound),
           estimate(estimate),
           depth(depth),
+          warmBasis(std::move(warmBasis)),
           lowerLinks(),
           hybridEstimLinks() {}
 
@@ -240,7 +245,8 @@ class HighsNodeQueue {
 
   double emplaceNode(std::vector<HighsDomainChange>&& domchgs,
                      std::vector<HighsInt>&& branchings, double lower_bound,
-                     double estimate, HighsInt depth);
+                     double estimate, HighsInt depth,
+                     std::shared_ptr<const HighsBasis> warmBasis = nullptr);
 
   OpenNode&& popBestNode();
 
