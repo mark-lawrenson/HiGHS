@@ -3179,12 +3179,15 @@ void HEkk::computeDual() {
     debugComputeDual(true);
     debugSimplexDualInfeasible("(old duals)", true);
   }
-  // Copy the costs in case the basic costs are all zero
   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
-  for (HighsInt i = 0; i < num_tot; i++)
-    info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
-
-  if (dual_col.count) {
+  double* work_dual = info_.workDual_.data();
+  const double* work_cost = info_.workCost_.data();
+  const double* work_shift = info_.workShift_.data();
+  if (!dual_col.count) {
+    // The duals are the costs when the basic costs are all zero
+    for (HighsInt i = 0; i < num_tot; i++)
+      work_dual[i] = work_cost[i] + work_shift[i];
+  } else {
     // The btran and price give the same result for the same factor,
     // basic costs and matrix. The expected density only chooses
     // between the sparse and hyper-sparse btran, by the thresholds of
@@ -3212,8 +3215,11 @@ void HEkk::computeDual() {
                 reuse.result.begin() + lp_.num_col_);
       reuse.local_density = (double)dual_col.count / num_row;
     }
+    // Each dual is the cost less what the btran and price give, the two
+    // operations of a copy of the costs and a later subtraction
+    const double* result = reuse.result.data();
     for (HighsInt i = 0; i < num_tot; i++)
-      info_.workDual_[i] -= reuse.result[i];
+      work_dual[i] = (work_cost[i] + work_shift[i]) - result[i];
     if (debug_compute_dual) {
       debugComputeDual();
       debugSimplexDualInfeasible("(new duals)", true);
