@@ -15,7 +15,10 @@ HPresolve::Result HPresolve::strengthenInequalities(
     HighsPostsolveStack& postsolve_stack, HighsInt& num_strengthened) {
   std::vector<int8_t> complementation;
   std::vector<HighsCDouble> reducedcost;
+  std::vector<double> sortkey;
   std::vector<HighsCDouble> upper;
+  // upper * reducedcost of each term, recomputed when its reduced cost changes
+  std::vector<HighsCDouble> maxcontribution;
   std::vector<HighsInt> indices;
   std::vector<HighsInt> positions;
   std::vector<HighsInt> stack;
@@ -58,11 +61,13 @@ HPresolve::Result HPresolve::strengthenInequalities(
     complementation.clear();
     reducedcost.clear();
     upper.clear();
+    maxcontribution.clear();
     indices.clear();
     positions.clear();
     complementation.reserve(rowsize[row]);
     reducedcost.reserve(rowsize[row]);
     upper.reserve(rowsize[row]);
+    maxcontribution.reserve(rowsize[row]);
     indices.reserve(rowsize[row]);
     positions.reserve(rowsize[row]);
     stack.reserve(rowsize[row]);
@@ -123,6 +128,7 @@ HPresolve::Result HPresolve::strengthenInequalities(
       reducedcost.push_back(weight);
       complementation.push_back(comp);
       upper.push_back(ub);
+      maxcontribution.push_back(upper.back() * reducedcost.back());
     }
 
     // Check for timeout according to frequency, unless a particularly
@@ -152,9 +158,14 @@ HPresolve::Result HPresolve::strengthenInequalities(
           indices.empty())
         break;
 
+      // sort by reduced cost, then index, both decreasing. HighsCDouble
+      // compares by its value as a double, so convert each once
+      sortkey.resize(reducedcost.size());
+      for (HighsInt i : indices)
+        sortkey[i] = static_cast<double>(reducedcost[i]);
       pdqsort(indices.begin(), indices.end(), [&](HighsInt i1, HighsInt i2) {
-        return std::make_pair(reducedcost[i1], i1) >
-               std::make_pair(reducedcost[i2], i2);
+        return std::make_pair(sortkey[i1], i1) >
+               std::make_pair(sortkey[i2], i2);
       });
 
       HighsCDouble lambda =
@@ -165,13 +176,14 @@ HPresolve::Result HPresolve::strengthenInequalities(
 
       for (size_t i = indices.size(); i > 0; --i) {
         HighsInt index = indices[i - 1];
-        HighsCDouble delta = upper[index] * reducedcost[index];
+        // the same bits as lambda -= maxcontribution[index]
+        const HighsCDouble rest = lambda - maxcontribution[index];
 
         if (upper[index] <= 1000.0 && reducedcost[index] > smallVal &&
-            lambda - delta <= smallVal)
+            rest <= smallVal)
           cover.push_back(index);
         else
-          lambda -= delta;
+          lambda = rest;
       }
 
       if (cover.empty() || lambda <= smallVal) break;
@@ -211,6 +223,7 @@ HPresolve::Result HPresolve::strengthenInequalities(
             smallcontribution += reducedcost[index] * upper[index];
           reducedcost[index] = 0.0;
         }
+        maxcontribution[index] = upper[index] * reducedcost[index];
       }
 
       // terms with non-positive reduced cost contribute nothing
@@ -224,6 +237,7 @@ HPresolve::Result HPresolve::strengthenInequalities(
         indices.push_back(static_cast<HighsInt>(reducedcost.size()));
         reducedcost.push_back(step);
         upper.push_back(slackupper);
+        maxcontribution.push_back(upper.back() * reducedcost.back());
       }
     }
 
