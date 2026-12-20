@@ -51,7 +51,9 @@ class HighsLpRelaxation {
     bool integral;
     double maxAbsVal;
     // Unique to the row's content in this process, kept by copies of the
-    // LP: a cut slot of the pool can be reused for another cut
+    // LP. With mip_warm_install a cut row takes the id of its pool slot, so
+    // every LP that adds the cut gives it the same id; a reused slot gets a
+    // new one
     uint64_t id;
 
     void get(const HighsMipSolver& mipsolver, HighsInt& len,
@@ -92,6 +94,18 @@ class HighsLpRelaxation {
   // own by their deleter
   struct Checkpoint : HighsBasis {
     std::vector<uint64_t> rowIds;
+    // With mip_warm_install: each row's cut pool and slot, or -1 and the
+    // model row
+    std::vector<std::pair<HighsInt, HighsInt>> rowSlots;
+    // Set by carryRows: copies of the nonbasic cut rows, so that a worker
+    // whose pools no longer hold one can add it back. carried[k] is the
+    // copy of row k, or -1
+    std::vector<HighsInt> carried;
+    std::vector<HighsInt> carriedStart;
+    std::vector<HighsInt> carriedIndex;
+    std::vector<double> carriedValue;
+    std::vector<double> carriedRhs;
+    std::vector<uint8_t> carriedIntegral;
   };
   struct CheckpointDeleter {
     void operator()(Checkpoint* checkpoint) const { delete checkpoint; }
@@ -352,6 +366,22 @@ class HighsLpRelaxation {
   // removed row was basic and as many variables are basic as there are rows
   bool mapBasis(const HighsBasis& stored, const std::vector<uint64_t>& storedIds,
                 HighsBasis& out) const;
+
+  // How warmInstall started the LP
+  enum class WarmStart { kCold, kPartial, kFull };
+
+  // mip_warm_install: starts the LP from a basis stored by storeBasis,
+  // adding the nonbasic cut rows of the basis that the LP lacks from the
+  // global pool or this worker's own. kFull when every one could be added,
+  // kPartial when some are gone and the basis left without them is repaired,
+  // kCold (LP unchanged) when the basis is not a stored checkpoint
+  WarmStart warmInstall(const std::shared_ptr<const HighsBasis>& basis);
+
+  // mip_warm_install: a copy of a basis stored by storeBasis, with copies of
+  // its nonbasic cut rows that the pools still hold, for a node stashed to
+  // the queue. Any other basis is returned as it is
+  std::shared_ptr<const HighsBasis> carryRows(
+      const std::shared_ptr<const HighsBasis>& basis) const;
 
   std::shared_ptr<const HighsBasis> getStoredBasis() const {
     return basischeckpoint;

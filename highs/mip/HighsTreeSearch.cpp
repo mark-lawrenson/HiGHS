@@ -841,7 +841,8 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
       HighsNodeQueue::OpenNode& node = node_treeweight_pair.first;
       double tmpTreeWeight = mipdata_->nodequeue.emplaceNode(
           std::move(node.domchgstack), std::move(node.branchings),
-          node.lower_bound, node.estimate, node.depth);
+          node.lower_bound, node.estimate, node.depth,
+          std::move(node.warmBasis));
       if (node_treeweight_pair.second) {
         worker.search_ptr_->treeweight += tmpTreeWeight;
       }

@@ -46,7 +46,7 @@ static void printCut(const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen
 
 bool HighsCutPool::isDuplicate(uint64_t hash, double norm,
                                const HighsInt* Rindex, const double* Rvalue,
-                               HighsInt Rlen, double rhs) {
+                               HighsInt Rlen, double rhs, HighsInt* duplicate) {
   auto range = hashToCutMap.equal_range(hash);
   const double* ARvalue = matrix_.getARvalue();
   const HighsInt* ARindex = matrix_.getARindex();
@@ -71,7 +71,10 @@ bool HighsCutPool::isDuplicate(uint64_t hash, double norm,
       // printCut(Rindex, ARvalue + start, Rlen, rhs_[rowindex]);
       // printf("\n");
 
-      if (parallelism >= 1 - 1e-6) return true;
+      if (parallelism >= 1 - 1e-6) {
+        if (duplicate) *duplicate = rowindex;
+        return true;
+      }
 
       //{
       //  if (ages_[rowindex] >= 0) {
@@ -145,6 +148,24 @@ double HighsCutPool::getParallelism(HighsInt row1, HighsInt row2,
   }
 
   return dotprod * rownormalization_[row1] * pool2.rownormalization_[row2];
+}
+
+HighsInt HighsCutPool::findCut(uint64_t id) const {
+  const std::pair<HighsInt, uint64_t>* slot = slotOfId_.find(id);
+  if (slot == nullptr || !holdsCut(slot->first, slot->second)) return -1;
+  return slot->first;
+}
+
+void HighsCutPool::cutAddedToLp(HighsInt cut, bool thread_safe) {
+  numLps_[cut].fetch_add(1, std::memory_order_relaxed);
+  if (thread_safe || ages_[cut] < 0) return;
+  --ageDistribution[ages_[cut]];
+  ++numLpCuts;
+  if (matrix_.columnsLinked(cut)) {
+    propRows.erase(std::make_pair(ages_[cut], cut));
+    propRows.emplace(-1, cut);
+  }
+  ages_[cut] = -1;
 }
 
 void HighsCutPool::lpCutRemoved(HighsInt cut, bool thread_safe) {
@@ -503,7 +524,8 @@ void HighsCutPool::separateLpCutsAfterRestart(HighsCutSet& cutset) {
 HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
                               double* Rvalue, HighsInt Rlen, double rhs,
                               bool integral, bool propagate,
-                              bool extractCliques, bool isConflict) {
+                              bool extractCliques, bool isConflict,
+                              std::pair<HighsInt, HighsInt>* duplicate) {
   mipsolver.mipdata_->debugSolution.checkCut(Rindex, Rvalue, Rlen, rhs);
 
   sortBuffer.resize(Rlen);
@@ -531,13 +553,18 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
 
   // Warning: This global duplicate check assumes the global pool doesn't
   // have cuts added or deleted during time when local pools can add a cut.
+  HighsInt dupSlot = -1;
   if (this != &mipsolver.mipdata_->getCutPool()) {
-    if (mipsolver.mipdata_->getCutPool().isDuplicate(h, normalization, Rindex,
-                                                     Rvalue, Rlen, rhs)) {
+    if (mipsolver.mipdata_->getCutPool().isDuplicate(
+            h, normalization, Rindex, Rvalue, Rlen, rhs, &dupSlot)) {
+      if (duplicate) *duplicate = std::make_pair(HighsInt{0}, dupSlot);
       return -1;
     }
   }
-  if (isDuplicate(h, normalization, Rindex, Rvalue, Rlen, rhs)) return -1;
+  if (isDuplicate(h, normalization, Rindex, Rvalue, Rlen, rhs, &dupSlot)) {
+    if (duplicate) *duplicate = std::make_pair(index_, dupSlot);
+    return -1;
+  }
 
   // if (Rlen > 0.15 * matrix_.numCols())
   //   printf("cut with len %d not propagated\n", Rlen);
@@ -610,6 +637,16 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     isConflict_.resize(rowindex + 1);
     ids_.resize(rowindex + 1);
   }
+  const bool mapIds = mipsolver.options_mip_->mip_warm_install &&
+                      this == &mipsolver.mipdata_->getCutPool();
+  if (mapIds) {
+    // the slot's earlier cut, if any, can no longer be found by its ids
+    if (rowindex < (HighsInt)aliases_.size()) {
+      slotOfId_.erase(ids_[rowindex]);
+      for (uint64_t id : aliases_[rowindex]) slotOfId_.erase(id);
+      aliases_[rowindex].clear();
+    }
+  }
 
   // set the right hand side and reset the age
   rhs_[rowindex] = rhs;
@@ -618,6 +655,8 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   rowintegral[rowindex] = integral;
   isConflict_[rowindex] = isConflict;
   ids_[rowindex] = HighsLpRelaxation::takeRowIds(1);
+  if (mapIds)
+    slotOfId_.insert(ids_[rowindex], std::make_pair(rowindex, ids_[rowindex]));
   numLps_[rowindex] = 0;
   ageResetWhileLocked_[rowindex].store(0, std::memory_order_relaxed);
   hasSynced_[rowindex] = false;
@@ -659,12 +698,25 @@ void HighsCutPool::syncCutPool(const HighsMipSolver& mipsolver,
       // copy cut into something mutable (addCut reorders so can't take const)
       idxs.assign(Rindex, Rindex + Rlen);
       vals.assign(Rvalue, Rvalue + Rlen);
-      HighsInt cut = syncpool.addCut(mipsolver, idxs.data(), vals.data(), Rlen,
-                                     rhs_[i], rowintegral[i]);
+      std::pair<HighsInt, HighsInt> duplicate(-1, -1);
+      HighsInt synced =
+          syncpool.addCut(mipsolver, idxs.data(), vals.data(), Rlen, rhs_[i],
+                          rowintegral[i], true, true, false, &duplicate);
       // The copy of a conflict cut needs the same slack in propagation. It is
       // marked here and not by addCut, which would also let denser cuts
       // propagate. A cut that syncpool already has keeps its own mark
-      if (cut != -1) syncpool.isConflict_[cut] = isConflict_[i];
+      if (synced != -1)
+        syncpool.isConflict_[synced] = isConflict_[i];
+      else
+        synced = duplicate.second;
+      // a node stashed with this worker's cut finds the global copy by its id
+      if (synced != -1 && mipsolver.options_mip_->mip_warm_install) {
+        if ((HighsInt)syncpool.aliases_.size() <= synced)
+          syncpool.aliases_.resize(synced + 1);
+        syncpool.aliases_[synced].push_back(ids_[i]);
+        syncpool.slotOfId_.insert(ids_[i],
+                                  std::make_pair(synced, syncpool.ids_[synced]));
+      }
       hasSynced_[i] = true;
     }
   }
