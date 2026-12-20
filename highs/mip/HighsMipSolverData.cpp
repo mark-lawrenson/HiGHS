@@ -2137,6 +2137,17 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
       lpWasSolved = true;
 
       if (status == HighsLpRelaxation::Status::kUnbounded) {
+        // A finite global dual bound proves the MIP is not unbounded, and
+        // the root LP only gains bounds and valid cuts, so an unbounded
+        // resolve here is an LP failure: handle it as one, without a model
+        // status
+        if (lower_bound > -kHighsInf) {
+          highsLogDev(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+                      "Root LP resolve unbounded although the dual bound is "
+                      "%g: treated as an LP failure\n",
+                      lower_bound);
+          return HighsLpRelaxation::Status::kError;
+        }
         if (mipsolver.solution_.empty())
           mipsolver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
         else
@@ -2402,7 +2413,10 @@ restart:
   HighsSeparation sepa(worker);
   sepa.setLpRelaxation(&getLp());
 
+  // The rounds measure progress from the first root LP solution, which a failed
+  // first solve can leave without values
   while (getLp().scaledOptimal(status) &&
+         firstlpsol.size() == static_cast<size_t>(mipsolver.numCol()) &&
          !getLp().getFractionalIntegers().empty() &&
          stall < mipsolver.options_mip_->mip_root_sepa_stall_rounds) {
     printDisplayLine();
