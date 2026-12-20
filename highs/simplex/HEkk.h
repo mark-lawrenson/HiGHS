@@ -363,8 +363,11 @@ class HEkk {
   };
   MatrixRecord matrix_record_;
   // computePrimal() and computeDual() keep what decided the result of
-  // their solve with the factor, and the result, from one call to the
-  // next, within a solve and across solves
+  // their solve with the factor from one call to the next, within a
+  // solve and across solves. The result stays in the buffers of the
+  // solve, compute_primal_col_ and compute_dual_col_ with
+  // compute_dual_row_, and each right-hand side is formed in its own
+  // buffer. Whatever else writes to those buffers drops the record
   struct SolveReuse {
     bool valid = false;
     uint64_t factor_version = 0;
@@ -372,17 +375,18 @@ class HEkk {
     bool l_sparse = false;
     bool u_sparse = false;
     double local_density = 0;
-    std::vector<double> rhs;
-    std::vector<HighsInt> rhs_index;
+    HVector rhs{};
     std::vector<HighsInt> basic_index;
-    std::vector<double> result;
   };
+  HVector compute_primal_rhs_{};
+  HVector compute_dual_rhs_{};
   SolveReuse primal_reuse_;
   SolveReuse dual_reuse_;
   bool sameSolve(const SolveReuse& reuse, const HVector& rhs,
                  const bool l_sparse, const bool u_sparse) const;
-  void recordSolve(SolveReuse& reuse, const HVector& rhs, const bool l_sparse,
-                   const bool u_sparse);
+  // Copies rhs into the buffer of the solve and moves it into the record
+  void recordSolve(SolveReuse& reuse, HVector& rhs, HVector& solve,
+                   const bool l_sparse, const bool u_sparse);
   HVector factor_btran_rhs_{};
   HVector factor_ftran_rhs_{};
   // Zeroed between calls to factorSolveError(), which marks and clears

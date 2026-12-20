@@ -3332,29 +3332,60 @@ static void setupBufferForDim(HVector& buffer, const HighsInt dim) {
 bool HEkk::sameSolve(const SolveReuse& reuse, const HVector& rhs,
                      const bool l_sparse, const bool u_sparse) const {
   const HighsInt num_row = lp_.num_row_;
-  return reuse.valid && reuse.factor_version == factor_version_ &&
-         reuse.scale == simplex_nla_.scale_ &&
-         reuse.l_sparse == l_sparse && reuse.u_sparse == u_sparse &&
-         reuse.rhs.size() == static_cast<size_t>(num_row) &&
-         reuse.rhs_index.size() == static_cast<size_t>(rhs.count) &&
-         std::memcmp(reuse.rhs.data(), rhs.array.data(),
-                     num_row * sizeof(double)) == 0 &&
-         std::memcmp(reuse.rhs_index.data(), rhs.index.data(),
-                     rhs.count * sizeof(HighsInt)) == 0 &&
-         std::memcmp(reuse.basic_index.data(), basis_.basicIndex_.data(),
+  const HVector& last = reuse.rhs;
+  if (!(reuse.valid && reuse.factor_version == factor_version_ &&
+        reuse.scale == simplex_nla_.scale_ &&
+        reuse.l_sparse == l_sparse && reuse.u_sparse == u_sparse &&
+        last.size == num_row && last.count == rhs.count &&
+        std::memcmp(last.index.data(), rhs.index.data(),
+                    rhs.count * sizeof(HighsInt)) == 0))
+    return false;
+  // Both are zero away from their indices, so the same indices and the
+  // same values at them make the same right-hand side, bitwise
+  for (HighsInt k = 0; k < rhs.count; k++) {
+    const HighsInt i = rhs.index[k];
+    if (std::memcmp(&last.array[i], &rhs.array[i], sizeof(double)))
+      return false;
+  }
+  return std::memcmp(reuse.basic_index.data(), basis_.basicIndex_.data(),
                      num_row * sizeof(HighsInt)) == 0;
 }
 
-void HEkk::recordSolve(SolveReuse& reuse, const HVector& rhs,
+void HEkk::recordSolve(SolveReuse& reuse, HVector& rhs, HVector& solve,
                        const bool l_sparse, const bool u_sparse) {
   const HighsInt num_row = lp_.num_row_;
+  setupBufferForDim(solve, num_row);
+  // The solve buffer holds the last result. When it and rhs are both
+  // sparse it is cleared and rhs scattered into it, otherwise the whole of
+  // rhs is copied over it
+  const HighsInt sparse_count = num_row / 10;
+  if (rhs.count <= sparse_count && solve.count >= 0 &&
+      solve.count <= sparse_count) {
+    solve.clear();
+    for (HighsInt k = 0; k < rhs.count; k++) {
+      const HighsInt i = rhs.index[k];
+      solve.index[k] = i;
+      solve.array[i] = rhs.array[i];
+    }
+  } else {
+    solve.clearScalars();
+    std::copy(rhs.array.begin(), rhs.array.begin() + num_row,
+              solve.array.begin());
+    std::copy(rhs.index.begin(), rhs.index.begin() + rhs.count,
+              solve.index.begin());
+  }
+  solve.count = rhs.count;
   reuse.valid = true;
   reuse.factor_version = factor_version_;
   reuse.scale = simplex_nla_.scale_;
   reuse.l_sparse = l_sparse;
   reuse.u_sparse = u_sparse;
-  reuse.rhs.assign(rhs.array.begin(), rhs.array.begin() + num_row);
-  reuse.rhs_index.assign(rhs.index.begin(), rhs.index.begin() + rhs.count);
+  // rhs takes the last right-hand side, to be cleared by its indices
+  HVector& last = reuse.rhs;
+  last.array.swap(rhs.array);
+  last.index.swap(rhs.index);
+  std::swap(last.count, rhs.count);
+  std::swap(last.size, rhs.size);
   reuse.basic_index.assign(basis_.basicIndex_.begin(),
                            basis_.basicIndex_.begin() + num_row);
 }
@@ -3363,13 +3394,13 @@ void HEkk::computePrimal() {
   analysis_.simplexTimerStart(ComputePrimalClock);
   const HighsInt num_row = lp_.num_row_;
   const HighsInt num_col = lp_.num_col_;
-  // Buffer for the values of basic variables
-  HVector& primal_col = compute_primal_col_;
-  setupBufferForDim(primal_col, num_row);
-  primal_col.clear();
+  // Buffer for the right-hand side
+  HVector& primal_rhs = compute_primal_rhs_;
+  setupBufferForDim(primal_rhs, num_row);
+  primal_rhs.clear();
   for (HighsInt i = 0; i < num_col + num_row; i++) {
     if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
-      lp_.a_matrix_.collectAj(primal_col, i, info_.workValue_[i]);
+      lp_.a_matrix_.collectAj(primal_rhs, i, info_.workValue_[i]);
     }
   }
   // It's possible that the buffer has no nonzeros, so performing
@@ -3379,22 +3410,22 @@ void HEkk::computePrimal() {
   // The ftran gives the same result for the same factor and RHS. The
   // expected density only chooses between the sparse and hyper-sparse
   // ftran, by the thresholds of HFactor::ftranL and HFactor::ftranU
-  const double* primal_value = primal_col.array.data();
-  if (primal_col.count) {
+  const double* primal_value = primal_rhs.array.data();
+  if (primal_rhs.count) {
     const bool l_sparse = info_.primal_col_density > kHyperFtranL;
     const bool u_sparse = info_.primal_col_density > kHyperFtranU;
     SolveReuse& reuse = primal_reuse_;
-    if (!sameSolve(reuse, primal_col, l_sparse, u_sparse)) {
-      recordSolve(reuse, primal_col, l_sparse, u_sparse);
+    // Buffer for the values of basic variables
+    HVector& primal_col = compute_primal_col_;
+    if (!sameSolve(reuse, primal_rhs, l_sparse, u_sparse)) {
+      recordSolve(reuse, primal_rhs, primal_col, l_sparse, u_sparse);
       simplex_nla_.ftran(primal_col, info_.primal_col_density,
                          analysis_.pointer_serial_factor_clocks);
-      reuse.result.assign(primal_col.array.begin(),
-                          primal_col.array.begin() + num_row);
       reuse.local_density = (double)primal_col.count / num_row;
     }
     updateOperationResultDensity(reuse.local_density,
                                  info_.primal_col_density);
-    primal_value = reuse.result.data();
+    primal_value = primal_col.array.data();
   }
   for (HighsInt i = 0; i < num_row; i++) {
     HighsInt iCol = basis_.basicIndex_[i];
@@ -3412,16 +3443,16 @@ void HEkk::computePrimal() {
 
 void HEkk::computeDual() {
   analysis_.simplexTimerStart(ComputeDualClock);
-  // Buffer for the pi vector
-  HVector& dual_col = compute_dual_col_;
-  setupBufferForDim(dual_col, lp_.num_row_);
-  dual_col.clear();
+  // Buffer for the basic costs
+  HVector& dual_rhs = compute_dual_rhs_;
+  setupBufferForDim(dual_rhs, lp_.num_row_);
+  dual_rhs.clear();
   for (HighsInt iRow = 0; iRow < lp_.num_row_; iRow++) {
     const double value = info_.workCost_[basis_.basicIndex_[iRow]] +
                          info_.workShift_[basis_.basicIndex_[iRow]];
     if (value) {
-      dual_col.index[dual_col.count++] = iRow;
-      dual_col.array[iRow] = value;
+      dual_rhs.index[dual_rhs.count++] = iRow;
+      dual_rhs.array[iRow] = value;
     }
   }
   // If debugging, save the current duals
@@ -3434,7 +3465,7 @@ void HEkk::computeDual() {
   double* work_dual = info_.workDual_.data();
   const double* work_cost = info_.workCost_.data();
   const double* work_shift = info_.workShift_.data();
-  if (!dual_col.count) {
+  if (!dual_rhs.count) {
     // The duals are the costs when the basic costs are all zero
     for (HighsInt i = 0; i < num_tot; i++)
       work_dual[i] = work_cost[i] + work_shift[i];
@@ -3448,29 +3479,30 @@ void HEkk::computeDual() {
     const bool l_sparse = info_.dual_col_density > kHyperBtranL;
     const bool u_sparse = info_.dual_col_density > kHyperBtranU;
     SolveReuse& reuse = dual_reuse_;
-    if (sameSolve(reuse, dual_col, l_sparse, u_sparse) &&
-        reuse.result.size() == static_cast<size_t>(num_tot)) {
+    // Buffers for the pi vector and the values of reduced costs, the
+    // latter cleared by fullPrice()
+    HVector& dual_col = compute_dual_col_;
+    HVector& dual_row = compute_dual_row_;
+    if (sameSolve(reuse, dual_rhs, l_sparse, u_sparse) &&
+        dual_row.array.size() == static_cast<size_t>(lp_.num_col_)) {
       updateOperationResultDensity(reuse.local_density,
                                    info_.dual_col_density);
     } else {
-      recordSolve(reuse, dual_col, l_sparse, u_sparse);
+      recordSolve(reuse, dual_rhs, dual_col, l_sparse, u_sparse);
       fullBtran(dual_col);
-      // Buffer for the values of reduced costs, cleared by fullPrice()
-      HVector& dual_row = compute_dual_row_;
       setupBufferForDim(dual_row, lp_.num_col_);
       fullPrice(dual_col, dual_row);
-      reuse.result.resize(num_tot);
-      std::copy(dual_row.array.begin(), dual_row.array.begin() + lp_.num_col_,
-                reuse.result.begin());
-      std::copy(dual_col.array.begin(), dual_col.array.begin() + num_row,
-                reuse.result.begin() + lp_.num_col_);
       reuse.local_density = (double)dual_col.count / num_row;
     }
     // Each dual is the cost less what the btran and price give, the two
     // operations of a copy of the costs and a later subtraction
-    const double* result = reuse.result.data();
-    for (HighsInt i = 0; i < num_tot; i++)
+    const double* result = dual_row.array.data();
+    for (HighsInt i = 0; i < lp_.num_col_; i++)
       work_dual[i] = (work_cost[i] + work_shift[i]) - result[i];
+    result = dual_col.array.data();
+    for (HighsInt i = lp_.num_col_; i < num_tot; i++)
+      work_dual[i] =
+          (work_cost[i] + work_shift[i]) - result[i - lp_.num_col_];
     if (debug_compute_dual) {
       debugComputeDual();
       debugSimplexDualInfeasible("(new duals)", true);

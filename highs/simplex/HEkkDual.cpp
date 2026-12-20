@@ -2820,7 +2820,8 @@ bool HEkkDual::reachedExactObjectiveBound() {
   // Compute the exact dual objective, using dual values corresponding
   // to negated costs if maximizing, so it's consistent with the
   // objective bound, which has been negated if maximizing. The buffers of
-  // HEkk::computeDual() hold nothing between its calls
+  // HEkk::computeDual() hold its last result, which this drops
+  ekk_instance_.dual_reuse_.valid = false;
   HVector& dual_col = ekk_instance_.compute_dual_col_;
   HVector& dual_row = ekk_instance_.compute_dual_row_;
   const double exact_dual_objective_value =
