@@ -361,7 +361,11 @@ void HighsPrimalHeuristics::rootReducedCost(HighsMipWorker& worker) {
   double lower_bound =
       mipsolver.mipdata_->lower_bound + mipsolver.mipdata_->feastol;
 
+  const double time_limit = mipsolver.options_mip_->time_limit;
   for (const std::pair<double, HighsDomainChange>& domchg : lurkingBounds) {
+    // Each bound propagates and may analyse a conflict, so the loop can run
+    // for minutes on a model with many lurking bounds: stop at the time limit
+    if (time_limit < kHighsInf && mipsolver.timer_.read() >= time_limit) return;
     currCutoff = domchg.first;
 
     if (currCutoff <= lower_bound) break;
