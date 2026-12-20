@@ -51,6 +51,9 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
       lprelaxation.getMipSolver().options_mip_->small_matrix_value;
   const HighsDomain& domain = lprelaxation.getMipSolver().mipdata_->getDomain();
   const HighsInt numCol = lprelaxation.numCols();
+  // termIsZero is false for values above both droptol and the smallest normal
+  // double, so only smaller ones need the call.
+  const double maxZero = std::max(droptol, std::numeric_limits<double>::min());
   vectorsum.cleanup([&](const HighsInt col, const double val) {
     // only drop values for columns and not for slack variables of rows as the
     // former are the only ones which might be subject to numerical error. The
@@ -58,8 +61,9 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
     // (assuming that separators only add each row once). Also all the
     // separators will only allow rows that do have meaningful coefficient
     // contributions with the used weight
-    return col < numCol && termIsZero(val, domain.col_lower_[col],
-                                      domain.col_upper_[col], droptol);
+    return col < numCol && std::abs(val) <= maxZero &&
+           termIsZero(val, domain.col_lower_[col], domain.col_upper_[col],
+                      droptol);
   });
 
   inds = vectorsum.getNonzeros();
