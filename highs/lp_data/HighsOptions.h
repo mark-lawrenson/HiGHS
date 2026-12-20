@@ -540,6 +540,18 @@ struct HighsOptionsStruct {
   bool mip_opportunistic_search;
   bool mip_allow_cut_separation_at_nodes;
   bool mip_separation_by_yield;
+  double mip_root_sepa_rounds_factor;
+  HighsInt mip_root_sepa_stall_rounds;
+  HighsInt mip_node_sepa_max_rounds;
+  double mip_node_sepa_progress_factor;
+  double mip_restart_root_fixing_rate;
+  double mip_restart_end_root_fixing_rate;
+  bool mip_restart_end_root_any_fixing;
+  double mip_restart_tree_size_factor;
+  double mip_restart_tree_gap_reduction;
+  double mip_restart_tree_min_estimates;
+  double mip_restart_tree_growth;
+  HighsInt mip_restart_tree_incumbent_rule;
 
   // Logging callback identifiers
   HighsLogOptions log_options;
@@ -721,7 +733,19 @@ struct HighsOptionsStruct {
         mip_opportunistic_search(false),
         // clang-format off
         mip_allow_cut_separation_at_nodes(true),
-        mip_separation_by_yield(true) {};
+        mip_separation_by_yield(true),
+        mip_root_sepa_rounds_factor(2.0),
+        mip_root_sepa_stall_rounds(3),
+        mip_node_sepa_max_rounds(kHighsIInf),
+        mip_node_sepa_progress_factor(1.01),
+        mip_restart_root_fixing_rate(10.0),
+        mip_restart_end_root_fixing_rate(2.5),
+        mip_restart_end_root_any_fixing(true),
+        mip_restart_tree_size_factor(20.0),
+        mip_restart_tree_gap_reduction(0.05),
+        mip_restart_tree_min_estimates(10.0),
+        mip_restart_tree_growth(1.5),
+        mip_restart_tree_incumbent_rule(0) {};
   // clang-format on
 };
 
@@ -1350,6 +1374,87 @@ class HighsOptions : public HighsOptionsStruct {
         "bounds there (mod-k)",
         advanced, &mip_separation_by_yield, true);
     records.push_back(record_bool);
+
+    record_double = new OptionRecordDouble(
+        "mip_root_sepa_rounds_factor",
+        "Before the first restart, the root runs at most this factor times "
+        "the square root of log2 of the estimated tree size in cut rounds",
+        advanced, &mip_root_sepa_rounds_factor, 0.0, 2.0, kHighsInf);
+    records.push_back(record_double);
+
+    record_int = new OptionRecordInt(
+        "mip_root_sepa_stall_rounds",
+        "Root cut rounds without progress before root separation stops",
+        advanced, &mip_root_sepa_stall_rounds, 1, 3, kHighsIInf);
+    records.push_back(record_int);
+
+    record_int = new OptionRecordInt(
+        "mip_node_sepa_max_rounds", "Maximal number of cut rounds at a node",
+        advanced, &mip_node_sepa_max_rounds, 1, kHighsIInf, kHighsIInf);
+    records.push_back(record_int);
+
+    record_double = new OptionRecordDouble(
+        "mip_node_sepa_progress_factor",
+        "Node separation continues while the bound gain over the node's first "
+        "LP exceeds this factor times that of the previous round",
+        advanced, &mip_node_sepa_progress_factor, 1.0, 1.01, kHighsInf);
+    records.push_back(record_double);
+
+    record_double = new OptionRecordDouble(
+        "mip_restart_root_fixing_rate",
+        "Percentage of inactive integer columns that restarts the root after "
+        "its first LP or during its cut rounds",
+        advanced, &mip_restart_root_fixing_rate, 0.0, 10.0, 100.0);
+    records.push_back(record_double);
+
+    record_double = new OptionRecordDouble(
+        "mip_restart_end_root_fixing_rate",
+        "Percentage of inactive integer columns that restarts at the end of "
+        "the root",
+        advanced, &mip_restart_end_root_fixing_rate, 0.0, 2.5, 100.0);
+    records.push_back(record_double);
+
+    record_bool = new OptionRecordBool(
+        "mip_restart_end_root_any_fixing",
+        "Whether any inactive integer column restarts at the end of the first "
+        "root",
+        advanced, &mip_restart_end_root_any_fixing, true);
+    records.push_back(record_bool);
+
+    record_double = new OptionRecordDouble(
+        "mip_restart_tree_size_factor",
+        "A tree restart needs an estimated tree this many times the nodes "
+        "searched, scaled by the squared share of active integers",
+        advanced, &mip_restart_tree_size_factor, 0.0, 20.0, kHighsInf);
+    records.push_back(record_double);
+
+    record_double = new OptionRecordDouble(
+        "mip_restart_tree_gap_reduction",
+        "A tree restart needs the gap to have shrunk by less than this "
+        "fraction, divided by the squared share of active integers, since the "
+        "last check",
+        advanced, &mip_restart_tree_gap_reduction, 0.0, 0.05, kHighsInf);
+    records.push_back(record_double);
+
+    record_double = new OptionRecordDouble(
+        "mip_restart_tree_min_estimates",
+        "Huge-tree estimates needed before a tree restart, before scaling",
+        advanced, &mip_restart_tree_min_estimates, 0.0, 10.0, kHighsInf);
+    records.push_back(record_double);
+
+    record_double = new OptionRecordDouble(
+        "mip_restart_tree_growth",
+        "Factor by which each tree restart raises the estimates needed for "
+        "the next",
+        advanced, &mip_restart_tree_growth, 1.0, 1.5, kHighsInf);
+    records.push_back(record_double);
+
+    record_int = new OptionRecordInt(
+        "mip_restart_tree_incumbent_rule",
+        "Tree restarts: 0 => with or without an incumbent; 1 => only with an "
+        "incumbent; 2 => only without one",
+        advanced, &mip_restart_tree_incumbent_rule, 0, 0, 2);
+    records.push_back(record_int);
 
     record_double = new OptionRecordDouble(
         "mip_rel_gap",

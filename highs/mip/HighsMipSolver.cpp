@@ -525,7 +525,13 @@ restart:
   auto checkRestart = [&](const HighsMipWorker& worker, HighsInt numWorkerVotes,
                           HighsCDouble currTreeWeight) -> RestartVote {
     int64_t nNodes = worker.search_ptr_->nnodes + mipdata_->num_nodes;
-    if (!submip && nNodes >= nextCheck && options_mip_->mip_allow_restart) {
+    const HighsInt incumbentRule =
+        options_mip_->mip_restart_tree_incumbent_rule;
+    const bool incumbentAllows =
+        incumbentRule == 0 ||
+        (incumbentRule == 1) == (worker.upper_limit != kHighsInf);
+    if (!submip && nNodes >= nextCheck && options_mip_->mip_allow_restart &&
+        incumbentAllows) {
       const HighsInt nTreeRestarts =
           mipdata_->numRestarts - mipdata_->numRestartsRoot;
       const HighsCDouble treeWeight =
@@ -563,8 +569,11 @@ restart:
           gapReduction = oldGap / newGap;
         }
 
-        if (gapReduction < 1.0 + (0.05 / activeIntegerRatio) &&
-            currNodeEstim >= activeIntegerRatio * 20 *
+        if (gapReduction <
+                1.0 + (options_mip_->mip_restart_tree_gap_reduction /
+                       activeIntegerRatio) &&
+            currNodeEstim >= activeIntegerRatio *
+                                 options_mip_->mip_restart_tree_size_factor *
                                  (nNodes - mipdata_->num_nodes_before_run)) {
           hugeTree = true;
         } else {
@@ -576,8 +585,9 @@ restart:
              mipdata_->num_leaves_before_run) /
             1000;
         int64_t minHugeTreeEstim = HighsIntegers::nearestInteger(
-            activeIntegerRatio * (10 + minHugeTreeOffset) *
-            std::pow(1.5, nTreeRestarts));
+            activeIntegerRatio *
+            (options_mip_->mip_restart_tree_min_estimates + minHugeTreeOffset) *
+            std::pow(options_mip_->mip_restart_tree_growth, nTreeRestarts));
 
         doRestart = numHugeTreeEstim + numWorkerVotes >= minHugeTreeEstim;
       }

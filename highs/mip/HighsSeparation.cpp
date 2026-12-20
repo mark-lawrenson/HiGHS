@@ -195,7 +195,9 @@ void HighsSeparation::separate(HighsDomain& propdomain) {
     // double firstobj = lp->getObjective();
     double firstobj = mipsolver.mipdata_->rootlpsolobj;
 
-    while (lp->getObjective() < mipworker_.optimality_limit) {
+    HighsInt nrounds = 0;
+    while (lp->getObjective() < mipworker_.optimality_limit &&
+           nrounds++ < mipsolver.options_mip_->mip_node_sepa_max_rounds) {
       double lastobj = lp->getObjective();
 
       int64_t nlpiters = -lp->getNumLpIterations();
@@ -222,7 +224,8 @@ void HighsSeparation::separate(HighsDomain& propdomain) {
 
       // if the objective improved considerably we continue
       if ((lp->getObjective() - firstobj) <=
-          std::max((lastobj - firstobj), mipsolver.mipdata_->feastol) * 1.01)
+          std::max((lastobj - firstobj), mipsolver.mipdata_->feastol) *
+              mipsolver.options_mip_->mip_node_sepa_progress_factor)
         break;
     }
 

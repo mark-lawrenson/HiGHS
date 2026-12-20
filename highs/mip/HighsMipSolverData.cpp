@@ -2225,7 +2225,9 @@ void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
   HighsInt maxSepaRounds = mipsolver.submip ? 5 : kHighsIInf;
   if (numRestarts == 0)
     maxSepaRounds =
-        std::min(HighsInt(2 * std::sqrt(maxTreeSizeLog2)), maxSepaRounds);
+        std::min(HighsInt(mipsolver.options_mip_->mip_root_sepa_rounds_factor *
+                          std::sqrt(maxTreeSizeLog2)),
+                 maxSepaRounds);
   std::unique_ptr<SymmetryDetectionData> symData;
   highs::parallel::TaskGroup tg;
   HighsProfiling* profiling = mipsolver.profiling_;
@@ -2362,7 +2364,7 @@ restart:
   if (mipsolver.options_mip_->mip_allow_restart &&
       mipsolver.options_mip_->presolve != kHighsOffString) {
     double fixingRate = percentageInactiveIntegers();
-    if (fixingRate >= 10.0) {
+    if (fixingRate >= mipsolver.options_mip_->mip_restart_root_fixing_rate) {
       tg.cancel();
       highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
                    "\n%.1f%% inactive integer columns, restarting\n",
@@ -2401,7 +2403,8 @@ restart:
   sepa.setLpRelaxation(&getLp());
 
   while (getLp().scaledOptimal(status) &&
-         !getLp().getFractionalIntegers().empty() && stall < 3) {
+         !getLp().getFractionalIntegers().empty() &&
+         stall < mipsolver.options_mip_->mip_root_sepa_stall_rounds) {
     printDisplayLine();
 
     if (checkLimits()) {
@@ -2416,7 +2419,7 @@ restart:
     if (!mipsolver.submip &&
         mipsolver.options_mip_->presolve != kHighsOffString) {
       double fixingRate = percentageInactiveIntegers();
-      if (fixingRate >= 10.0) {
+      if (fixingRate >= mipsolver.options_mip_->mip_restart_root_fixing_rate) {
         stall = -1;
         break;
       }
@@ -2728,8 +2731,11 @@ restart:
         profiling->stop(kMipClockFinishAnalyticCentreComputation);
       }
       double fixingRate = percentageInactiveIntegers();
-      if (fixingRate >= 2.5 + 7.5 * mipsolver.submip ||
-          (!mipsolver.submip && fixingRate > 0 && numRestarts == 0)) {
+      if (fixingRate >= mipsolver.options_mip_->mip_restart_end_root_fixing_rate +
+                            7.5 * mipsolver.submip ||
+          (!mipsolver.submip &&
+           mipsolver.options_mip_->mip_restart_end_root_any_fixing &&
+           fixingRate > 0 && numRestarts == 0)) {
         tg.cancel();
         highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
                      "\n%.1f%% inactive integer columns, restarting\n",
