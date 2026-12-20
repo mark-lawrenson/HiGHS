@@ -3965,6 +3965,7 @@ void HEkk::putIterate() {
   iterate.basis_ = this->basis_;
   iterate.update_count_ = this->info_.update_count;
   iterate.has_fresh_invert_ = this->status_.has_fresh_invert;
+  iterate.multi_ = this->info_.simplex_strategy == kSimplexStrategyDualMulti;
   if (this->status_.has_dual_steepest_edge_weights) {
     // Copy the dual edge weights
     iterate.dual_edge_weight_ = this->dual_edge_weight_;
@@ -3991,7 +3992,7 @@ HighsStatus HEkk::getIterate() {
   this->status_.has_fresh_invert = iterate.has_fresh_invert_;
   this->status_.has_basis = true;
   this->status_.has_invert = true;
-  assert(this->simplex_nla_.factor_.numUpdate() < 0 ||
+  assert(iterate.multi_ || this->simplex_nla_.factor_.numUpdate() < 0 ||
          this->simplex_nla_.factor_.numUpdate() == this->info_.update_count);
   return HighsStatus::kOk;
 }

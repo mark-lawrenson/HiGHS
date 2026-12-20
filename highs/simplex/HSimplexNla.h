@@ -45,6 +45,9 @@ struct SimplexIterate {
   // Updates in invert_ since it was built, and whether it was fresh
   HighsInt update_count_ = 0;
   bool has_fresh_invert_ = false;
+  // Stored by the multiple-iteration dual, whose factor records several
+  // updates per counted one
+  bool multi_ = false;
   void clear();
 };
 
