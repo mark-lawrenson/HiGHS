@@ -1381,6 +1381,7 @@ HighsStatus Highs::optimizeModel() {
 
 HighsStatus Highs::optimizeModelTryCatch() {
   this->logHeader();
+  cleared_simplex_work_ = 0.0;
   // Wrap the call to Highs::calledOptimizeModel() in a try-catch
   // block
   //
@@ -2150,6 +2151,8 @@ bool Highs::lpSolveReduced(OptimizeModelContext& context,
       if (lp_state.no_incumbent_lp_solution_or_basis) {
         // Postsolve won't be performed, so clear the HEkk data
         // corresponding to the (strictly reduced) presolved LP here
+        cleared_simplex_work_ += ekk_instance_.cumulative_synthetic_tick_ +
+                                 ekk_instance_.total_synthetic_tick_;
         ekk_instance_.clear();
         setHighsModelStatusAndClearSolutionAndBasis(model_status_);
       }

@@ -1432,7 +1432,7 @@ class Highs {
   }
   // Synthetic ticks of simplex work, as simplex_work_limit counts them
   double getSimplexWork() const {
-    return ekk_instance_.cumulative_synthetic_tick_ +
+    return cleared_simplex_work_ + ekk_instance_.cumulative_synthetic_tick_ +
            ekk_instance_.total_synthetic_tick_;
   }
   void reportSimplexStats(FILE* file) const {
@@ -1692,6 +1692,9 @@ class Highs {
   HighsSparseMatrix standard_form_matrix_;
 
   HEkk ekk_instance_;
+  // Simplex work of this solve held by simplex data that was cleared
+  // before the solve returned, so getSimplexWork() still counts it
+  double cleared_simplex_work_ = 0.0;
 
   HighsPresolveLog presolve_log_;
 
