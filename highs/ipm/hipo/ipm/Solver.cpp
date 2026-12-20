@@ -328,7 +328,12 @@ isFailure Solver::initialise() {
 shouldTerminate Solver::prepareIter() {
   Clock clock;
 
-  it_->saveBest(options_.feasibility_tol, options_.optimality_tol, iter_);
+  // HiPO switches to the augmented system to reach the feasibility
+  // tolerances the normal equations missed. An iterate of it that trades
+  // feasibility for a smaller gap is not that progress, and IPX may not
+  // recover from it where it recovers from the best of the normal equations
+  it_->saveBest(options_.feasibility_tol, options_.optimality_tol, iter_,
+                augmented_from_violation_ >= 0);
   if (checkIterate()) return true;
   // An iterate that passes the optimality check is the answer, even when the
   // step that reached it looks like stagnation. Judged the other way round,
