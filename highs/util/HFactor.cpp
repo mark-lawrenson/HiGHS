@@ -78,7 +78,10 @@ static HighsInt reachedPivots(const HighsInt num_row, const HighsInt* h_lookup,
   HighsInt* queue = rhs.iwork.data();
   HighsInt* reached = &rhs.iwork[num_row];
   HighsInt tail = 0;
-  for (HighsInt i = 0; i < rhs.count && tail <= max_reach; i++) {
+  // More nonzeros than max_reach reach more pivots than that, unless the
+  // index repeats rows, so the search would only fail later
+  if (rhs.count > max_reach) return -1;
+  for (HighsInt i = 0; i < rhs.count; i++) {
     const HighsInt iRow = rhs.index[i];
     if (mark[iRow]) continue;
     mark[iRow] = true;
