@@ -428,7 +428,7 @@ void HighsCliqueTable::cliqueSubsumption(
     HighsInt* identicalClique) {
   // collect indices of cliques that contain variables from the
   // provided vector
-  collectCliques(clique);
+  if (!collectCliquesForSubsumption(clique)) collectCliques(clique);
 
   // initialise
   redundant = false;
@@ -489,6 +489,87 @@ void HighsCliqueTable::collectCliques(const std::vector<CliqueVar>& clique) {
       ++cliquehits[cliqueid];
     });
   }
+}
+
+bool HighsCliqueTable::collectCliquesForSubsumption(
+    const std::vector<CliqueVar>& clique) {
+  // With at least three members no size-two clique holds the set. One is a
+  // subset if its members in the set are its members not fixed to zero; with
+  // none fixed to zero that is both members. collectCliques meets it first
+  // at the member that comes first in the set, after the larger cliques of
+  // that member. So a member's size-two subsets that it meets first are the
+  // cliques on its edges to later members, and edge lookups find them
+  // without walking its cliques. Where they are two or more, their order is
+  // that of the walk
+  const HighsInt numVars = static_cast<HighsInt>(clique.size());
+  if (numVars < 3 || numSizeTwoZeroFixed != 0) return false;
+  if (subsetPos.size() < invertedHashList.size())
+    subsetPos.resize(invertedHashList.size(), -1);
+  HighsInt numSet = 0;
+  for (; numSet != numVars; ++numSet) {
+    HighsInt& pos = subsetPos[clique[numSet].index()];
+    if (pos != -1) break;
+    pos = numSet;
+  }
+  auto unsetPositions = [&]() {
+    for (HighsInt i = 0; i != numSet; ++i) subsetPos[clique[i].index()] = -1;
+  };
+  // collectCliques counts a literal twice if it occurs twice
+  if (numSet != numVars) {
+    unsetPositions();
+    return false;
+  }
+
+  if (cliquehits.size() < cliques.size()) cliquehits.resize(cliques.size());
+
+  auto addSubset = [&](HighsInt cliqueid) {
+    cliquehitinds.push_back(cliqueid);
+    cliquehits[cliqueid] = 2;
+  };
+  for (HighsInt p = 0; p != numVars; ++p) {
+    const CliqueVar v = clique[p];
+    invertedHashList[v.index()].for_each([&](HighsInt cliqueid) {
+      if (cliquehits[cliqueid] == 0) cliquehitinds.push_back(cliqueid);
+      ++cliquehits[cliqueid];
+    });
+
+    const HighsHashTree<HighsInt>& sizeTwo = invertedHashListSizeTwo[v.index()];
+    if (sizeTwo.empty()) continue;
+    const size_t numCollected = cliquehitinds.size();
+    // look up the edges if there are fewer than the cliques of the member
+    bool walk = numcliquesvar[v.index()] <= numVars - p - 1;
+    if (!walk) {
+      for (HighsInt q = p + 1; q != numVars && !walk; ++q) {
+        if (invertedHashListSizeTwo[clique[q].index()].empty()) continue;
+        const HighsInt* first = sizeTwoCliques.find(sortedEdge(v, clique[q]));
+        for (HighsInt c = first ? *first : -1; c != -1;
+             c = sizeTwoLinks[c].next) {
+          if (cliques[c].numZeroFixed != 0) continue;
+          if (cliquehitinds.size() != numCollected) {
+            walk = true;
+            break;
+          }
+          addSubset(c);
+        }
+      }
+      if (walk) {
+        cliquehits[cliquehitinds.back()] = 0;
+        cliquehitinds.resize(numCollected);
+      }
+    }
+    if (walk) {
+      sizeTwo.for_each([&](HighsInt cliqueid) {
+        const HighsInt start = cliques[cliqueid].start;
+        const CliqueVar other = cliqueentries[start] == v
+                                    ? cliqueentries[start + 1]
+                                    : cliqueentries[start];
+        if (subsetPos[other.index()] > p && cliques[cliqueid].numZeroFixed == 0)
+          addSubset(cliqueid);
+      });
+    }
+  }
+  unsetPositions();
+  return true;
 }
 
 void HighsCliqueTable::bronKerboschRecurse(BronKerboschData& data,
@@ -1256,6 +1337,7 @@ void HighsCliqueTable::removeClique(HighsInt cliqueid, bool recordDeletedRow) {
   assert(start != -1);
   HighsInt end = cliques[cliqueid].end;
   HighsInt len = end - start;
+  if (len == 2 && cliques[cliqueid].numZeroFixed != 0) --numSizeTwoZeroFixed;
   removeSizeTwoClique(cliqueid);
 
   for (HighsInt i = start; i != end; ++i) {
@@ -2109,7 +2191,7 @@ void HighsCliqueTable::processInfeasibleVertices(HighsDomain& globaldom) {
         std::move(invertedHashListSizeTwo[v.complement().index()]);
 
     vHashListsSizeTwo.for_each([&](HighsInt cliqueid) {
-      ++cliques[cliqueid].numZeroFixed;
+      if (cliques[cliqueid].numZeroFixed++ == 0) ++numSizeTwoZeroFixed;
       markChangedClique(cliqueid);
       fixLastActiveAndRemove(globaldom, cliqueid);
     });

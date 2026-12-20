@@ -157,6 +157,12 @@ class HighsCliqueTable {
   // same members; the members are compared before the record is used
   HighsHashTable<uint64_t, HighsInt> maximalCliques;
   std::vector<HighsBool> memberMark;
+  // position of each literal in the set collectCliquesForSubsumption
+  // collects for, -1 outside it
+  std::vector<HighsInt> subsetPos;
+  // size-two cliques in the table with a member fixed to zero; fixing one
+  // removes the clique at once, so this is 0 between such fixings
+  HighsInt numSizeTwoZeroFixed;
   void markNewEdges(HighsInt cliqueid);
   uint64_t memberSetHash(HighsInt cliqueid) const;
   void recordMaximal(HighsInt cliqueid, int64_t epoch);
@@ -233,6 +239,10 @@ class HighsCliqueTable {
       HighsInt* identicalClique = nullptr);
 
   void collectCliques(const std::vector<CliqueVar>& clique);
+  // collectCliques for cliqueSubsumption, keeping of the size-two cliques
+  // only those it would find to be subsets of the set, in the same order.
+  // false if it does not apply, leaving nothing collected
+  bool collectCliquesForSubsumption(const std::vector<CliqueVar>& clique);
 
   struct BronKerboschData {
     const std::vector<double>& sol;
@@ -322,6 +332,7 @@ class HighsCliqueTable {
     addingKnownEdges = false;
     setEpoch = 0;
     addingKnownSet = false;
+    numSizeTwoZeroFixed = 0;
   }
 
   void resize(size_t ncols) {
