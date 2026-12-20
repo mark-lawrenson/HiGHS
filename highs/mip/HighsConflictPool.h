@@ -20,6 +20,9 @@ class HighsConflictPool {
   HighsInt agelim_;
   HighsInt softlimit_;
   bool age_lock_;
+  // whether the pool was locked since the last aging, so that a worker may
+  // have buffered an age reset in ageResetWhileLocked_
+  bool locked_since_aging_;
   std::vector<HighsInt> ageDistribution_;
   std::vector<int16_t> ages_;
   std::vector<unsigned> modification_;
@@ -44,6 +47,7 @@ class HighsConflictPool {
       : agelim_(agelim),
         softlimit_(softlimit),
         age_lock_(false),
+        locked_since_aging_(false),
         ageDistribution_(),
         ages_(),
         modification_(),
@@ -121,7 +125,10 @@ class HighsConflictPool {
     return conflictRanges_.size() - deletedConflicts_.size();
   }
 
-  void setAgeLock(const bool ageLock) { age_lock_ = ageLock; }
+  void setAgeLock(const bool ageLock) {
+    age_lock_ = ageLock;
+    if (ageLock) locked_since_aging_ = true;
+  }
 };
 
 #endif

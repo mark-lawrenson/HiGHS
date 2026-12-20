@@ -160,15 +160,21 @@ void HighsConflictPool::performAging(const bool thread_safe) {
     --agelim;
   }
 
+  // Without a lock since the last aging no age reset can be buffered, so
+  // every flag of a live conflict is already clear
+  const bool check_buffered = locked_since_aging_;
+  locked_since_aging_ = false;
   for (HighsInt i = 0; i != conflictMaxIndex; ++i) {
     if (ages_[i] < 0) continue;
-    if (thread_safe &&
-        ageResetWhileLocked_[i].load(std::memory_order_relaxed) == 1)
-      resetAge(i);
+    if (check_buffered) {
+      if (thread_safe &&
+          ageResetWhileLocked_[i].load(std::memory_order_relaxed) == 1)
+        resetAge(i);
+      ageResetWhileLocked_[i].store(0, std::memory_order_relaxed);
+    }
 
     ageDistribution_[ages_[i]] -= 1;
     ages_[i] += 1;
-    ageResetWhileLocked_[i].store(0, std::memory_order_relaxed);
 
     if (ages_[i] > agelim) {
       ages_[i] = -1;
