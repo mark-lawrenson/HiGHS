@@ -1839,6 +1839,8 @@ void HFactor::ftranL(HVector& rhs, const double expected_density,
   double current_density = 1.0 * rhs.count * inv_num_row;
   const bool sparse_solve = rhs.count < 0 || current_density > kHyperCancel ||
                             expected_density > kHyperFtranL;
+  assert(sparse_solve ==
+         !hyperSolve(FactorSolve::kFtranL, rhs.count, expected_density));
   if (sparse_solve) {
     factor_timer.start(FactorFtranLowerSps, factor_timer_clock_pointer);
     // Alias to RHS
@@ -1904,6 +1906,8 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
   const double current_density = 1.0 * rhs.count * inv_num_row;
   const bool sparse_solve = rhs.count < 0 || current_density > kHyperCancel ||
                             expected_density > kHyperBtranL;
+  assert(sparse_solve ==
+         !hyperSolve(FactorSolve::kBtranL, rhs.count, expected_density));
   if (sparse_solve) {
     factor_timer.start(FactorBtranLowerSps, factor_timer_clock_pointer);
     // Alias to RHS
@@ -2004,6 +2008,8 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
   const double current_density = 1.0 * rhs.count * inv_num_row;
   const bool sparse_solve = rhs.count < 0 || current_density > kHyperCancel ||
                             expected_density > kHyperFtranU;
+  assert(sparse_solve ==
+         !hyperSolve(FactorSolve::kFtranU, rhs.count, expected_density));
   if (sparse_solve) {
     const bool report_ftran_upper_sparse =
         false;  // current_density < kHyperCancel;
@@ -2137,6 +2143,8 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
   const double current_density = 1.0 * rhs.count * inv_num_row;
   const bool sparse_solve = rhs.count < 0 || current_density > kHyperCancel ||
                             expected_density > kHyperBtranU;
+  assert(sparse_solve ==
+         !hyperSolve(FactorSolve::kBtranU, rhs.count, expected_density));
   if (sparse_solve) {
     factor_timer.start(FactorBtranUpperSps, factor_timer_clock_pointer);
     // Alias to non constant

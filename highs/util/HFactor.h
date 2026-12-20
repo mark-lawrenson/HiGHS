@@ -24,6 +24,7 @@
 #include "io/HighsIO.h"
 #include "lp_data/HConst.h"
 #include "lp_data/HighsAnalysis.h"
+#include "util/HFactorConst.h"
 #include "util/HVector.h"
 #include "util/HighsSparseMatrix.h"
 
@@ -206,6 +207,24 @@ class HFactor {
    * @return 0 if successful, otherwise rank_deficiency>0
    *
    */
+  /**
+   * @brief Whether a triangular solve of a vector with rhs_count nonzeros
+   * (negative when not indexed) and expected result density takes the
+   * hyper-sparse form. Each solve asserts that its own test agrees, so
+   * callers that must reproduce its choice call this with the count the
+   * solve sees
+   */
+  bool hyperSolve(const FactorSolve solve, const HighsInt rhs_count,
+                  const double expected_density) const {
+    const double expected_limit = solve == FactorSolve::kFtranL   ? kHyperFtranL
+                                  : solve == FactorSolve::kFtranU ? kHyperFtranU
+                                  : solve == FactorSolve::kBtranU ? kHyperBtranU
+                                                                  : kHyperBtranL;
+    const double current_density = 1.0 * rhs_count * inv_num_row;
+    return !(rhs_count < 0 || current_density > kHyperCancel ||
+             expected_density > expected_limit);
+  }
+
   HighsInt build(HighsTimerClock* factor_timer_clock_pointer = NULL);
 
   /**

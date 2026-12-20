@@ -20,6 +20,10 @@ enum UPDATE_METHOD {
   kUpdateMethodApf = 4
 };
 /**
+ * The four triangular solves of FTRAN and BTRAN
+ */
+enum class FactorSolve { kFtranL = 0, kFtranU, kBtranU, kBtranL };
+/**
  * Limits and default value of pivoting threshold
  */
 const double kMinPivotThreshold = 8e-4;
