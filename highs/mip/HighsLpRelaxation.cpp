@@ -855,6 +855,10 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
   vals.clear();
   inds.reserve(lp.num_col_);
   vals.reserve(lp.num_col_);
+  // termIsZero is false for values above both epsilon and the smallest normal
+  // double, so only smaller ones need the call.
+  const double maxZero =
+      std::max(mipsolver.mipdata_->epsilon, std::numeric_limits<double>::min());
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
     HighsInt start = lp.a_matrix_.start_[i];
     HighsInt end = lp.a_matrix_.start_[i + 1];
@@ -870,7 +874,8 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
 
     double val = static_cast<double>(exactVal);
 
-    if (termIsZero(val, globaldomain.col_lower_[i], globaldomain.col_upper_[i],
+    if (std::fabs(val) <= maxZero &&
+        termIsZero(val, globaldomain.col_lower_[i], globaldomain.col_upper_[i],
                    mipsolver.mipdata_->epsilon))
       continue;
 
