@@ -173,6 +173,13 @@ class HighsLinearSumBounds {
   void update(HighsInt& numInf, HighsCDouble& activity, HighsInt direction,
               double bound, double coefficient) const;
 
+  void addOrRemove(HighsInt sum, HighsInt var, double coefficient,
+                   HighsInt direction);
+
+  void updatePair(HighsInt& numInfsOrig, HighsCDouble& activityOrig,
+                  HighsInt& numInfs, HighsCDouble& activity, HighsInt direction,
+                  double bound, double implBound, double coefficient) const;
+
   void update(HighsInt& numInfs, HighsCDouble& activity, double oldBound,
               double newBound, double coefficient) const;
 

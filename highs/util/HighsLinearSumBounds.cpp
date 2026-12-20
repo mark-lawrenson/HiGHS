@@ -8,20 +8,54 @@
 #include "util/HighsLinearSumBounds.h"
 
 #include <algorithm>
+#include <cstring>
 
 void HighsLinearSumBounds::add(HighsInt sum, HighsInt var, double coefficient) {
-  handleVarUpper(sum, coefficient, varUpper[var], HighsInt{1});
-  handleVarLower(sum, coefficient, varLower[var], HighsInt{1});
-  handleImplVarUpper(sum, coefficient, getImplVarUpper(sum, var), HighsInt{1});
-  handleImplVarLower(sum, coefficient, getImplVarLower(sum, var), HighsInt{1});
+  addOrRemove(sum, var, coefficient, HighsInt{1});
 }
 
 void HighsLinearSumBounds::remove(HighsInt sum, HighsInt var,
                                   double coefficient) {
-  handleVarUpper(sum, coefficient, varUpper[var], HighsInt{-1});
-  handleVarLower(sum, coefficient, varLower[var], HighsInt{-1});
-  handleImplVarUpper(sum, coefficient, getImplVarUpper(sum, var), HighsInt{-1});
-  handleImplVarLower(sum, coefficient, getImplVarLower(sum, var), HighsInt{-1});
+  addOrRemove(sum, var, coefficient, HighsInt{-1});
+}
+
+void HighsLinearSumBounds::addOrRemove(HighsInt sum, HighsInt var,
+                                       double coefficient, HighsInt direction) {
+  // each of the four sums gets one term, as from handleVarUpper,
+  // handleVarLower, handleImplVarUpper and handleImplVarLower
+  const bool positive = coefficient > 0;
+  updatePair(positive ? numInfSumUpperOrig[sum] : numInfSumLowerOrig[sum],
+             positive ? sumUpperOrig[sum] : sumLowerOrig[sum],
+             positive ? numInfSumUpper[sum] : numInfSumLower[sum],
+             positive ? sumUpper[sum] : sumLower[sum], direction, varUpper[var],
+             getImplVarUpper(sum, var), coefficient);
+  updatePair(positive ? numInfSumLowerOrig[sum] : numInfSumUpperOrig[sum],
+             positive ? sumLowerOrig[sum] : sumUpperOrig[sum],
+             positive ? numInfSumLower[sum] : numInfSumUpper[sum],
+             positive ? sumLower[sum] : sumUpper[sum], direction, varLower[var],
+             getImplVarLower(sum, var), coefficient);
+}
+
+void HighsLinearSumBounds::updatePair(HighsInt& numInfsOrig,
+                                      HighsCDouble& activityOrig,
+                                      HighsInt& numInfs, HighsCDouble& activity,
+                                      HighsInt direction, double bound,
+                                      double implBound,
+                                      double coefficient) const {
+  // a bound and an implied bound with the same bits give the same term, so
+  // compute it once
+  if (std::memcmp(&bound, &implBound, sizeof(double)) != 0) {
+    update(numInfsOrig, activityOrig, direction, bound, coefficient);
+    update(numInfs, activity, direction, implBound, coefficient);
+  } else if (std::abs(bound) != kHighsInf) {
+    const HighsCDouble term =
+        direction * static_cast<HighsCDouble>(bound) * coefficient;
+    activityOrig += term;
+    activity += term;
+  } else {
+    numInfsOrig += direction;
+    numInfs += direction;
+  }
 }
 
 void HighsLinearSumBounds::updatedVarUpper(HighsInt sum, HighsInt var,
