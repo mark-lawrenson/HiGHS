@@ -194,7 +194,77 @@ static HighsInt scanNonzeros(const double* values, const HighsInt dim,
   if (kReIndexAvx2) return scanNonzerosAvx2(values, dim, indices);
   return scanNonzeros<double>(values, dim, indices);
 }
+
+// The same as the scalar tightScan, eight entries at a time. An entry is
+// kept exactly when !(fabs(value) < kHighsTiny): NaN is, and the others
+// become +0, as the scalar select writes.
+__attribute__((target("avx2,popcnt"))) static HighsInt tightScanAvx2(
+    double* values, const HighsInt dim, HighsInt* indices) {
+  const __m256d tiny = _mm256_set1_pd(kHighsTiny);
+  const __m256d sign = _mm256_set1_pd(-0.0);
+  HighsInt num_nz = 0;
+  HighsInt i = 0;
+  for (; i + 8 <= dim; i += 8) {
+    const __m256d v0 = _mm256_loadu_pd(values + i);
+    const __m256d v1 = _mm256_loadu_pd(values + i + 4);
+    const __m256d keep0 =
+        _mm256_cmp_pd(_mm256_andnot_pd(sign, v0), tiny, _CMP_NLT_UQ);
+    const __m256d keep1 =
+        _mm256_cmp_pd(_mm256_andnot_pd(sign, v1), tiny, _CMP_NLT_UQ);
+    _mm256_storeu_pd(values + i, _mm256_and_pd(v0, keep0));
+    _mm256_storeu_pd(values + i + 4, _mm256_and_pd(v1, keep1));
+    const int mask =
+        _mm256_movemask_pd(keep0) | (_mm256_movemask_pd(keep1) << 4);
+    const __m256i positions = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+        (const __m128i*)&kReIndexTable.positions[mask]));
+    _mm256_storeu_si256((__m256i*)(indices + num_nz),
+                        _mm256_add_epi32(_mm256_set1_epi32(i), positions));
+    num_nz += _mm_popcnt_u32(mask);
+  }
+  for (; i < dim; i++) {
+    const double value = values[i];
+    const bool keep = !(std::fabs(value) < kHighsTiny);
+    values[i] = keep ? value : 0;
+    indices[num_nz] = i;
+    num_nz += keep;
+  }
+  return num_nz;
+}
 #endif
+
+// Zero the values below kHighsTiny in magnitude and write the indices of the
+// others to indices in increasing order, returning their number. Counting
+// and zeroing are separate passes, so the compiler can vectorize the second
+// and neither branches per entry.
+template <typename Real>
+static HighsInt tightScan(Real* values, const HighsInt dim,
+                          HighsInt* indices) {
+  using std::abs;
+  HighsInt num_nz = 0;
+  for (HighsInt i = 0; i < dim; i++) {
+    indices[num_nz] = i;
+    num_nz += !(abs(values[i]) < kHighsTiny);
+  }
+  for (HighsInt i = 0; i < dim; i++) {
+    const Real value = values[i];
+    values[i] = abs(value) < kHighsTiny ? Real{0} : value;
+  }
+  return num_nz;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(HIGHSINT64)
+static HighsInt tightScan(double* values, const HighsInt dim,
+                          HighsInt* indices) {
+  if (kReIndexAvx2) return tightScanAvx2(values, dim, indices);
+  return tightScan<double>(values, dim, indices);
+}
+#endif
+
+template <typename Real>
+void HVectorBase<Real>::tightReIndex() {
+  count = tightScan(array.data(), size, index.data());
+}
 
 template <typename Real>
 void HVectorBase<Real>::reIndex() {

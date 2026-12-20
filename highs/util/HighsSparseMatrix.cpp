@@ -1558,22 +1558,8 @@ void HighsSparseMatrix::priceByRowWithSwitch(
       }
     } else {
       this->priceByRowDenseResult(result.array, column, next_index);
-      // Determine indices of nonzeros in result, counting in a local
-      const HighsInt num_col = this->num_col_;
-      double* result_array = result.array.data();
-      HighsInt* result_index = result.index.data();
-      HighsInt result_count = 0;
-      // Keep an index by counting it. Zero tiny entries separately so
-      // the compiler can vectorize that pass and avoid a branch per column.
-      for (HighsInt iCol = 0; iCol < num_col; iCol++) {
-        result_index[result_count] = iCol;
-        result_count += !(fabs(result_array[iCol]) < kHighsTiny);
-      }
-      for (HighsInt iCol = 0; iCol < num_col; iCol++) {
-        const double value = result_array[iCol];
-        result_array[iCol] = fabs(value) < kHighsTiny ? 0 : value;
-      }
-      result.count = result_count;
+      // Zero tiny values and index the others
+      result.tightReIndex();
     }
   } else {
     if (quad_precision) {

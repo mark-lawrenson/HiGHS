@@ -77,6 +77,12 @@ class HVectorBase {
    */
   void reIndex();
 
+  /**
+   * @brief Zero the values of the whole array below kHighsTiny in
+   * magnitude and index the others, NaN included, in increasing order
+   */
+  void tightReIndex();
+
   bool packFlag = false;       //!< Flag to indicate whether to pack or not
   HighsInt packCount;          //!< Number of nonzeros packed
   vector<HighsInt> packIndex;  //!< Packed indices
