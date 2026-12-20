@@ -69,18 +69,24 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
   // Step 2: Compute hash values for rows and columns excluding singleton
   // columns
+  const size_t numIndices = std::max(rowsize.size(), colsize.size());
+  for (size_t i = sparseMonomials.size(); i < numIndices; ++i)
+    sparseMonomials.push_back(
+        HighsHashHelpers::sparse_monomial(static_cast<HighsInt>(i)));
   for (HighsInt i = 0; i != nnz; ++i) {
     if (Avalue[i] == 0.0) continue;
     assert(!rowDeleted[Arow[i]] && !colDeleted[Acol[i]]);
     if (colsize[Acol[i]] == 1) {
       colHashes[Acol[i]] = Arow[i];
     } else {
-      HighsHashHelpers::sparse_combine(rowHashes[Arow[i]], Acol[i],
-                                       HighsHashHelpers::double_hash_code(
-                                           Avalue[i] / rowMax[Arow[i]].first));
-      HighsHashHelpers::sparse_combine(colHashes[Acol[i]], Arow[i],
-                                       HighsHashHelpers::double_hash_code(
-                                           Avalue[i] / colMax[Acol[i]].first));
+      HighsHashHelpers::sparse_combine_monomial(
+          rowHashes[Arow[i]], sparseMonomials[Acol[i]],
+          HighsHashHelpers::double_hash_code(Avalue[i] /
+                                             rowMax[Arow[i]].first));
+      HighsHashHelpers::sparse_combine_monomial(
+          colHashes[Acol[i]], sparseMonomials[Arow[i]],
+          HighsHashHelpers::double_hash_code(Avalue[i] /
+                                             colMax[Acol[i]].first));
     }
   }
 

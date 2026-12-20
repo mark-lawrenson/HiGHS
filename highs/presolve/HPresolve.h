@@ -130,6 +130,10 @@ class HPresolve {
   // rows
   std::vector<HighsBool> singleEquationChecked;
 
+  // HighsHashHelpers::sparse_monomial of each index, computed once for the
+  // hashes of parallel row and column detection
+  std::vector<std::uint64_t> sparseMonomials;
+
   std::vector<uint16_t> numProbes;
 
   int64_t probingContingent;

@@ -294,16 +294,26 @@ struct HighsHashHelpers {
     // the scheme by using a lower degree polynomial with 64 variables
     // which we evaluate at the random vector of 64.
 
-    // make sure input value is never zero and at most 61bits are used
-    value = ((value << 1) & M61()) | 1;
+    sparse_combine_monomial(hash, sparse_monomial(index), value);
+  }
 
+  /// the monomial of an index in sparse_combine(), which depends on the index
+  /// alone, so that a caller hashing many entries can compute it once
+  static u64 sparse_monomial(HighsInt index) {
     // make sure that the constant has at most 61 bits, as otherwise the modulo
     // algorithm for multiplication mod M61 might not work properly due to
     // overflow
     u64 a = c[index & 63] & M61();
     u64 degree = (static_cast<u64>(index) >> 6) + 1;
+    return modexp_M61(a, degree);
+  }
 
-    hash += multiply_modM61(value, modexp_M61(a, degree));
+  /// sparse_combine() for the entry whose index has the given monomial
+  static void sparse_combine_monomial(u64& hash, u64 monomial, u64 value) {
+    // make sure input value is never zero and at most 61bits are used
+    value = ((value << 1) & M61()) | 1;
+
+    hash += multiply_modM61(value, monomial);
     hash = (hash >> 61) + (hash & M61());
     if (hash >= M61()) hash -= M61();
     assert(hash < M61());
