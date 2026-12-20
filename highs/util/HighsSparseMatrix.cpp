@@ -1115,6 +1115,39 @@ void HighsSparseMatrix::createColwise(const HighsSparseMatrix& matrix) {
   this->num_row_ = num_row;
 }
 
+// y[i] = term(y[i], a_ij, x[j]) over the entries a_ij of the matrix, vector
+// by vector and in the order stored. With gather, y is indexed by vector and
+// x by entry index, otherwise the other way round. Unless x and y may be the
+// same vector, a gathered y[i] is accumulated in a local and a scattered x[j]
+// is read once per vector: each y then sees the same values in the same
+// order as when it is read and written for every entry.
+template <bool kMayAlias, typename Term>
+static void productPlusY(const bool gather, const HighsInt num_vec,
+                         const HighsInt* start, const HighsInt* index,
+                         const double* value, const double* x, double* y,
+                         const Term term) {
+  if (gather) {
+    for (HighsInt iVec = 0; iVec < num_vec; iVec++) {
+      if (kMayAlias) {
+        for (HighsInt iEl = start[iVec]; iEl < start[iVec + 1]; iEl++)
+          y[iVec] = term(y[iVec], value[iEl], x[index[iEl]]);
+      } else {
+        double sum = y[iVec];
+        for (HighsInt iEl = start[iVec]; iEl < start[iVec + 1]; iEl++)
+          sum = term(sum, value[iEl], x[index[iEl]]);
+        y[iVec] = sum;
+      }
+    }
+  } else {
+    for (HighsInt iVec = 0; iVec < num_vec; iVec++) {
+      const double x_vec = x[iVec];
+      for (HighsInt iEl = start[iVec]; iEl < start[iVec + 1]; iEl++)
+        y[index[iEl]] =
+            term(y[index[iEl]], value[iEl], kMayAlias ? x[iVec] : x_vec);
+    }
+  }
+}
+
 void HighsSparseMatrix::alphaProductPlusY(const double alpha,
                                           const std::vector<double>& x,
                                           std::vector<double>& y,
@@ -1123,26 +1156,33 @@ void HighsSparseMatrix::alphaProductPlusY(const double alpha,
          static_cast<size_t>(transpose ? this->num_row_ : this->num_col_));
   assert(y.size() >=
          static_cast<size_t>(transpose ? this->num_col_ : this->num_row_));
-  if (this->isColwise()) {
-    if (transpose) {
-      for (int iCol = 0; iCol < this->num_col_; iCol++)
-        for (int iEl = this->start_[iCol]; iEl < this->start_[iCol + 1]; iEl++)
-          y[iCol] += alpha * this->value_[iEl] * x[this->index_[iEl]];
-    } else {
-      for (int iCol = 0; iCol < this->num_col_; iCol++)
-        for (int iEl = this->start_[iCol]; iEl < this->start_[iCol + 1]; iEl++)
-          y[this->index_[iEl]] += alpha * this->value_[iEl] * x[iCol];
-    }
+  // y is indexed by the vectors of the matrix for the product with its
+  // transpose if they are columns, and for the product itself if rows
+  const bool gather = this->isColwise() == transpose;
+  const HighsInt num_vec = this->isColwise() ? this->num_col_ : this->num_row_;
+  const HighsInt* start = this->start_.data();
+  const HighsInt* index = this->index_.data();
+  const double* value = this->value_.data();
+  if (x.data() == y.data()) {
+    productPlusY<true>(gather, num_vec, start, index, value, x.data(),
+                       y.data(), [alpha](double y_i, double a_ij, double x_j) {
+                         return y_i + alpha * a_ij * x_j;
+                       });
+  } else if (alpha == 1.0) {
+    // (1 * a) * x rounds as a * x
+    productPlusY<false>(
+        gather, num_vec, start, index, value, x.data(), y.data(),
+        [](double y_i, double a_ij, double x_j) { return y_i + a_ij * x_j; });
+  } else if (alpha == -1.0) {
+    // (-1 * a) * x rounds as -(a * x), and adding it is subtracting a * x
+    productPlusY<false>(
+        gather, num_vec, start, index, value, x.data(), y.data(),
+        [](double y_i, double a_ij, double x_j) { return y_i - a_ij * x_j; });
   } else {
-    if (transpose) {
-      for (int iRow = 0; iRow < this->num_row_; iRow++)
-        for (int iEl = this->start_[iRow]; iEl < this->start_[iRow + 1]; iEl++)
-          y[this->index_[iEl]] += alpha * this->value_[iEl] * x[iRow];
-    } else {
-      for (int iRow = 0; iRow < this->num_row_; iRow++)
-        for (int iEl = this->start_[iRow]; iEl < this->start_[iRow + 1]; iEl++)
-          y[iRow] += alpha * this->value_[iEl] * x[this->index_[iEl]];
-    }
+    productPlusY<false>(gather, num_vec, start, index, value, x.data(),
+                        y.data(), [alpha](double y_i, double a_ij, double x_j) {
+                          return y_i + alpha * a_ij * x_j;
+                        });
   }
 }
 
