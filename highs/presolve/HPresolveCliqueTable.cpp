@@ -111,6 +111,7 @@ bool HPresolveCliqueTable::fixCol(HighsInt col, bool val,
       const bool equality = clique.equality;
       const HighsInt origin = clique.origin;
       ++clique.numZeroFixed;
+      table->markChangedClique(cliqueId);
       const HighsInt actualSize = clique.end - clique.start;
       const HighsInt activeSize = clique.numActive();
       if (activeSize <= 1) {
@@ -166,6 +167,7 @@ void HPresolveCliqueTable::eliminateCol(const HighsInt col) {
     Clique& clique = table->cliques[cliqueId];
     if (clique.start == -1) continue;
     ++clique.numZeroFixed;
+    table->markChangedClique(cliqueId);
     clique.origin = -1;
     clique.equality = false;
     const HighsInt actualSize = clique.end - clique.start;

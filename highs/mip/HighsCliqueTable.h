@@ -162,6 +162,40 @@ class HighsCliqueTable {
   void recordMaximal(HighsInt cliqueid, int64_t epoch);
   // the event recorded for the members of the clique in the slot, 0 if none
   int64_t maximalEpoch(HighsInt cliqueid);
+  // Checking a set of literals for subsumption finds the cliques that hold
+  // each unfixed literal of a clique and no other (its subsets) and those
+  // that contain the set. A clique is a subset of a set only if the set
+  // holds all its members of undeleted columns, so a new subset can only
+  // come from a clique added with members no other clique has, or one that
+  // changed its members or fixed one, and each such change marks one of
+  // those members: setEpoch counts changes, and literalSetEpoch holds the
+  // last at each literal by a clique of size two and literalSetEpochLarge by
+  // a larger one. subsetFreeSets holds for sets of literals the
+  // change after which a check last found no subset, and subsetFreeSetIndex
+  // finds them by a hash of the set; members are compared before use.
+  int64_t setEpoch;
+  std::vector<int64_t> literalSetEpoch;
+  std::vector<int64_t> literalSetEpochLarge;
+  struct SubsetFreeSet {
+    int64_t epoch;
+    std::vector<CliqueVar> members;
+  };
+  std::vector<SubsetFreeSet> subsetFreeSets;
+  HighsHashTable<uint64_t, HighsInt> subsetFreeSetIndex;
+  void recordSubsetFree(const std::vector<CliqueVar>& clique, int64_t epoch);
+  // set while adding cliques whose changes are marked by the caller
+  bool addingKnownSet;
+  // marks a clique that has new members or fewer unfixed ones
+  void markChangedClique(HighsInt cliqueid);
+  // whether another clique has the same members and none of them fixed
+  bool hasIdenticalClique(HighsInt cliqueid);
+  // the outcome of cliqueSubsumption for the given set if a recorded check
+  // shows it has no subset in the table, without searching the cliques of
+  // every member: then sets the outputs as cliqueSubsumption would and
+  // returns true
+  bool subsumptionUnchanged(const std::vector<CliqueVar>& clique,
+                            bool& redundant, HighsInt& dominatingOrigin,
+                            HighsInt& identicalClique);
   // whether the clique last recorded for the hash of the given literals is
   // in the table and contains each unfixed one of them, which then occur once
   bool recordedCliqueContains(const HighsDomain& globaldom,
@@ -286,12 +320,16 @@ class HighsCliqueTable {
     allowParallel = true;
     edgeEpoch = 0;
     addingKnownEdges = false;
+    setEpoch = 0;
+    addingKnownSet = false;
   }
 
   void resize(size_t ncols) {
     invertedHashList.resize(2 * ncols);
     invertedHashListSizeTwo.resize(2 * ncols);
     literalEdgeEpoch.resize(2 * ncols, 0);
+    literalSetEpoch.resize(2 * ncols, 0);
+    literalSetEpochLarge.resize(2 * ncols, 0);
     numcliquesvar.resize(2 * ncols, 0);
     clqVarPos.resize(2 * ncols, -1);
     colsubstituted.resize(ncols);

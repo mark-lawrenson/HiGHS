@@ -90,6 +90,182 @@ void HighsCliqueTable::markNewEdges(HighsInt cliqueid) {
     literalEdgeEpoch[cliqueentries[i].index()] = epoch;
 }
 
+void HighsCliqueTable::markChangedClique(HighsInt cliqueid) {
+  // a set holds no literal of a deleted column, so the clique is a subset of
+  // a set only if the set holds each of its members whose column is not
+  // deleted. mark one, in as few cliques as possible
+  HighsInt marked = -1;
+  for (HighsInt i = cliques[cliqueid].start; i != cliques[cliqueid].end; ++i) {
+    const CliqueVar v = cliqueentries[i];
+    if (colDeleted[v.col]) continue;
+    if (marked == -1 || numcliquesvar[v.index()] < numcliquesvar[marked])
+      marked = v.index();
+  }
+  if (marked == -1) return;
+  if (cliques[cliqueid].end - cliques[cliqueid].start == 2)
+    literalSetEpoch[marked] = ++setEpoch;
+  else
+    literalSetEpochLarge[marked] = ++setEpoch;
+}
+
+static uint64_t literalSetHash(const HighsCliqueTable::CliqueVar* vars,
+                               HighsInt numvars);
+
+void HighsCliqueTable::recordSubsetFree(const std::vector<CliqueVar>& clique,
+                                        int64_t epoch) {
+  const uint64_t hash =
+      literalSetHash(clique.data(), static_cast<HighsInt>(clique.size()));
+  const HighsInt* index = subsetFreeSetIndex.find(hash);
+  if (index != nullptr) {
+    // a set with the same hash takes the place of the one recorded
+    subsetFreeSets[*index].epoch = epoch;
+    subsetFreeSets[*index].members = clique;
+    return;
+  }
+  subsetFreeSetIndex.insert(hash, static_cast<HighsInt>(subsetFreeSets.size()));
+  subsetFreeSets.push_back(SubsetFreeSet{epoch, clique});
+}
+
+bool HighsCliqueTable::hasIdenticalClique(HighsInt cliqueid) {
+  const HighsInt start = cliques[cliqueid].start;
+  const HighsInt len = cliques[cliqueid].end - start;
+  if (len == 2) {
+    // cliques on the same edge are linked
+    for (HighsInt other :
+         {sizeTwoLinks[cliqueid].prev, sizeTwoLinks[cliqueid].next})
+      if (other != -1 && cliques[other].numZeroFixed == 0) return true;
+    return false;
+  }
+  CliqueVar fewest = cliqueentries[start];
+  for (HighsInt i = start + 1; i != start + len; ++i)
+    if (numcliquesvar[cliqueentries[i].index()] < numcliquesvar[fewest.index()])
+      fewest = cliqueentries[i];
+  memberMark.resize(invertedHashList.size());
+  for (HighsInt i = start; i != start + len; ++i)
+    memberMark[cliqueentries[i].index()] = true;
+  bool found = invertedHashList[fewest.index()].for_each([&](HighsInt other) {
+    if (other == cliqueid || cliques[other].numZeroFixed != 0 ||
+        cliques[other].end - cliques[other].start != len)
+      return false;
+    for (HighsInt i = cliques[other].start; i != cliques[other].end; ++i)
+      if (!memberMark[cliqueentries[i].index()]) return false;
+    return true;
+  });
+  for (HighsInt i = start; i != start + len; ++i)
+    memberMark[cliqueentries[i].index()] = false;
+  return found;
+}
+
+bool HighsCliqueTable::subsumptionUnchanged(
+    const std::vector<CliqueVar>& clique, bool& redundant,
+    HighsInt& dominatingOrigin, HighsInt& identicalClique) {
+  if (clique.empty()) return false;
+  const HighsInt numVars = static_cast<HighsInt>(clique.size());
+  const HighsInt* index =
+      subsetFreeSetIndex.find(literalSetHash(clique.data(), numVars));
+  if (index == nullptr ||
+      subsetFreeSets[*index].members.size() != clique.size())
+    return false;
+  memberMark.resize(invertedHashList.size());
+  for (CliqueVar v : clique) memberMark[v.index()] = true;
+  auto unmark = [&]() {
+    for (CliqueVar v : clique) memberMark[v.index()] = false;
+  };
+  for (CliqueVar v : subsetFreeSets[*index].members)
+    if (!memberMark[v.index()]) {
+      unmark();
+      return false;
+    }
+  const int64_t recorded = subsetFreeSets[*index].epoch;
+
+  // a subset that is new since the record holds a literal of the set marked
+  // since, so it is among the cliques of those literals. cliqueSubsumption
+  // counts the members of a clique in the set as its hits
+  auto isSubset = [&](HighsInt cliqueid) {
+    const HighsInt start = cliques[cliqueid].start;
+    const HighsInt end = cliques[cliqueid].end;
+    const HighsInt numZeroFixed = cliques[cliqueid].numZeroFixed;
+    HighsInt misses = 0;
+    for (HighsInt i = start; i != end; ++i)
+      if (!memberMark[cliqueentries[i].index()] && ++misses > numZeroFixed)
+        return false;
+    // a subset has as many hits as unfixed members; with as many as the set
+    // has members it contains the set
+    return misses == numZeroFixed && end - start - misses != numVars;
+  };
+  // a clique of size two with both members in the set is a subset unless
+  // it is the set or has a member fixed; those on one edge are linked
+  auto edgeIsSubset = [&](CliqueVar v, CliqueVar w) {
+    if (numVars == 2) return false;
+    const HighsInt* first = sizeTwoCliques.find(sortedEdge(v, w));
+    for (HighsInt c = first ? *first : -1; c != -1; c = sizeTwoLinks[c].next)
+      if (cliques[c].numZeroFixed == 0) return true;
+    return false;
+  };
+  bool newSubset = false;
+  for (CliqueVar v : clique) {
+    if (literalSetEpochLarge[v.index()] > recorded)
+      newSubset = invertedHashList[v.index()].for_each(isSubset);
+    if (!newSubset && literalSetEpoch[v.index()] > recorded) {
+      if (numVars <= numcliquesvar[v.index()]) {
+        for (CliqueVar w : clique)
+          if (!(w == v) && edgeIsSubset(v, w)) {
+            newSubset = true;
+            break;
+          }
+      } else
+        newSubset = invertedHashListSizeTwo[v.index()].for_each(isSubset);
+    }
+    if (newSubset) break;
+  }
+  if (newSubset) {
+    unmark();
+    return false;
+  }
+
+  // every clique that contains the set contains each literal, so search
+  // those of the literal in the fewest cliques
+  CliqueVar fewest = clique[0];
+  for (CliqueVar v : clique)
+    if (numcliquesvar[v.index()] < numcliquesvar[fewest.index()]) fewest = v;
+  redundant = false;
+  dominatingOrigin = kHighsIInf;
+  identicalClique = -1;
+  std::vector<HighsInt> identical;
+  auto checkSuperset = [&](HighsInt cliqueid) {
+    const HighsInt start = cliques[cliqueid].start;
+    const HighsInt end = cliques[cliqueid].end;
+    HighsInt misses = end - start - numVars;
+    if (misses < 0) return;
+    for (HighsInt i = start; i != end; ++i)
+      if (!memberMark[cliqueentries[i].index()] && --misses < 0) return;
+    redundant = true;
+    if (end - start == numVars) identical.push_back(cliqueid);
+    if (cliques[cliqueid].origin != kHighsIInf &&
+        cliques[cliqueid].origin != -1)
+      dominatingOrigin = cliques[cliqueid].origin;
+  };
+  invertedHashList[fewest.index()].for_each(checkSuperset);
+  if (numVars <= 2)
+    invertedHashListSizeTwo[fewest.index()].for_each(checkSuperset);
+  unmark();
+  // cliqueSubsumption reports the last identical clique in the order it
+  // meets the cliques of the first literal
+  if (identical.size() == 1)
+    identicalClique = identical[0];
+  else if (identical.size() > 1) {
+    auto findLast = [&](HighsInt cliqueid) {
+      if (std::find(identical.begin(), identical.end(), cliqueid) !=
+          identical.end())
+        identicalClique = cliqueid;
+    };
+    invertedHashList[clique[0].index()].for_each(findLast);
+    if (numVars <= 2)
+      invertedHashListSizeTwo[clique[0].index()].for_each(findLast);
+  }
+  return true;
+}
+
 // a hash of a set of literals that does not depend on their order: the sum
 // of a mix of each index
 static uint64_t literalSetHash(const HighsCliqueTable::CliqueVar* vars,
@@ -592,6 +768,10 @@ HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
   numEntries += cliqueLen;
   addSizeTwoClique(cliqueid);
   markNewEdges(cliqueid);
+  // a clique with the same members as one in the table gives no set a subset
+  // that it did not have
+  if (!addingKnownSet && !hasIdenticalClique(cliqueid))
+    markChangedClique(cliqueid);
   return cliqueid;
 }
 struct ThreadNeighbourhoodQueryData {
@@ -836,6 +1016,7 @@ void HighsCliqueTable::replaceLiteral(const CliqueVar substitutedVar,
     replaceList.insert(cliqueid, location);
     cliqueentries[location] = replacementVar;
     markNewEdges(cliqueid);
+    markChangedClique(cliqueid);
   });
 
   substList.clear();
@@ -856,6 +1037,7 @@ void HighsCliqueTable::replaceLiteral(const CliqueVar substitutedVar,
     cliqueentries[pos] = replacementVar;
     addSizeTwoClique(cliqueid);
     markNewEdges(cliqueid);
+    markChangedClique(cliqueid);
   });
 
   substListSizeTwo.clear();
@@ -1928,6 +2110,7 @@ void HighsCliqueTable::processInfeasibleVertices(HighsDomain& globaldom) {
 
     vHashListsSizeTwo.for_each([&](HighsInt cliqueid) {
       ++cliques[cliqueid].numZeroFixed;
+      markChangedClique(cliqueid);
       fixLastActiveAndRemove(globaldom, cliqueid);
     });
 
@@ -1937,6 +2120,7 @@ void HighsCliqueTable::processInfeasibleVertices(HighsDomain& globaldom) {
       // assert(cliqueentries[entry.value()].val == 1 - v.val);
 
       cliques[cliqueid].numZeroFixed += 1;
+      markChangedClique(cliqueid);
       if (cliques[cliqueid].numActive() <= 1) {
         fixLastActiveAndRemove(globaldom, cliqueid);
       } else if (!inPresolveProbing &&
@@ -2555,17 +2739,35 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
               extensionvars.begin() + numExtensions, extensionvars.end(),
               [&](CliqueVar clqvar) { return colDeleted[clqvar.col]; }),
           extensionvars.end());
+      // the clique checks its own members, unfixed, if it found no extension
+      const bool ownMembers =
+          numExtensions == 0 && cliques[k].numZeroFixed == 0 &&
+          static_cast<HighsInt>(extensionvars.size()) == numclqvars;
       removeClique(k);
 
       // callback for removing cliques
-      auto removeCliques = [&](HighsInt cliqueid) { removeClique(cliqueid); };
+      bool removedSubset = false;
+      auto removeCliques = [&](HighsInt cliqueid) {
+        removedSubset = true;
+        removeClique(cliqueid);
+      };
 
       // check extension
       bool redundant;
       HighsInt dominatingOrigin;
       HighsInt identicalClique;
-      cliqueSubsumption(extensionvars, redundant, dominatingOrigin,
-                        removeCliques, &identicalClique);
+      bool subsetFree = subsumptionUnchanged(extensionvars, redundant,
+                                             dominatingOrigin, identicalClique);
+      if (!subsetFree) {
+        const size_t numInfeasible = infeasvertexstack.size();
+        cliqueSubsumption(extensionvars, redundant, dominatingOrigin,
+                          removeCliques, &identicalClique);
+        subsetFree =
+            !removedSubset && infeasvertexstack.size() == numInfeasible;
+      }
+      // the set has no subset in the table now
+      const size_t numSetVars = extensionvars.size();
+      if (subsetFree) recordSubsetFree(extensionvars, ++setEpoch);
       // a clique with the same members is maximal too
       if (identicalClique != -1 && numExtensions == 0 &&
           static_cast<HighsInt>(extensionvars.size()) == numclqvars)
@@ -2583,12 +2785,19 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
             extensionvars.end());
 
         if (extensionvars.size() > 1) {
-          // the members of the merged clique share cliques pairwise
+          // the members of the merged clique share cliques pairwise, and a
+          // clique added again as it was changes no set's subsets
           addingKnownEdges = true;
+          addingKnownSet = ownMembers;
           HighsInt newid = doAddClique(
               extensionvars.data(), static_cast<HighsInt>(extensionvars.size()),
               false, originrow);
           addingKnownEdges = false;
+          addingKnownSet = false;
+          if (ownMembers && newid != -1 &&
+              cliques[newid].end - cliques[newid].start !=
+                  static_cast<HighsInt>(numSetVars))
+            markChangedClique(newid);
           if (newid != -1 &&
               cliques[newid].end - cliques[newid].start ==
                   numclqvars + static_cast<HighsInt>(numExtensions) &&
@@ -2669,7 +2878,31 @@ void HighsCliqueTable::rebuild(
     newCliqueTable.literalEdgeEpoch[2 * newcol + 1] =
         literalEdgeEpoch[2 * col + 1];
   }
+  newCliqueTable.setEpoch = setEpoch;
+  for (size_t col = 0; col != orig2reducedcol.size(); ++col) {
+    HighsInt newcol = orig2reducedcol[col];
+    if (newcol < 0 || newcol >= ncols) continue;
+    newCliqueTable.literalSetEpoch[2 * newcol] = literalSetEpoch[2 * col];
+    newCliqueTable.literalSetEpoch[2 * newcol + 1] =
+        literalSetEpoch[2 * col + 1];
+    newCliqueTable.literalSetEpochLarge[2 * newcol] =
+        literalSetEpochLarge[2 * col];
+    newCliqueTable.literalSetEpochLarge[2 * newcol + 1] =
+        literalSetEpochLarge[2 * col + 1];
+  }
+  std::vector<CliqueVar> members;
+  for (const SubsetFreeSet& record : subsetFreeSets) {
+    members.clear();
+    for (CliqueVar v : record.members) {
+      HighsInt newcol = orig2reducedcol[v.col];
+      if (newcol < 0 || newcol >= ncols) break;
+      members.push_back(CliqueVar(newcol, v.val));
+    }
+    if (members.size() == record.members.size())
+      newCliqueTable.recordSubsetFree(members, record.epoch);
+  }
   newCliqueTable.addingKnownEdges = true;
+  newCliqueTable.addingKnownSet = true;
   for (size_t i = 0; i != cliques.size(); ++i) {
     if (cliques[i].start == -1) continue;
     const HighsInt numActive = cliques[i].numActive();
@@ -2704,8 +2937,16 @@ void HighsCliqueTable::rebuild(
                 newCliqueTable.cliques[newid].start ==
             numvars)
       newCliqueTable.recordMaximal(newid, cliqueMaximalEpoch[i]);
+    // a clique that keeps its members and has none fixed changes no subset
+    if (newid != -1 && (cliques[i].numZeroFixed != 0 ||
+                        numvars != cliques[i].end - cliques[i].start ||
+                        newCliqueTable.cliques[newid].end -
+                                newCliqueTable.cliques[newid].start !=
+                            numvars))
+      newCliqueTable.markChangedClique(newid);
   }
   newCliqueTable.addingKnownEdges = false;
+  newCliqueTable.addingKnownSet = false;
 
   newCliqueTable.setAllowParallel(allowParallel);
   *this = std::move(newCliqueTable);
