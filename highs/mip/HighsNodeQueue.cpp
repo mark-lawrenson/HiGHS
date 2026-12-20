@@ -81,8 +81,8 @@ class HighsNodeQueue::NodeHybridEstimRbTree
     return nodeQueue->nodes[node].hybridEstimLinks;
   }
   std::tuple<double, HighsInt, int64_t> getKey(int64_t node) const {
-    constexpr double kLbWeight = 0.5;
-    constexpr double kEstimWeight = 0.5;
+    constexpr double kLbWeight = 0.75;
+    constexpr double kEstimWeight = 0.25;
     return std::make_tuple(kLbWeight * nodeQueue->nodes[node].lower_bound +
                                kEstimWeight * nodeQueue->nodes[node].estimate,
                            -HighsInt(nodeQueue->nodes[node].domchgstack.size()),
