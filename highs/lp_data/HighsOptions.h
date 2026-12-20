@@ -540,6 +540,7 @@ struct HighsOptionsStruct {
   HighsInt mip_lifting_for_probing;
   bool mip_search_simulate_concurrency;
   bool mip_opportunistic_search;
+  HighsInt mip_search_prepared_nodes;
   bool mip_allow_cut_separation_at_nodes;
   bool mip_separation_by_yield;
   double mip_root_sepa_rounds_factor;
@@ -735,6 +736,7 @@ struct HighsOptionsStruct {
         mip_lifting_for_probing(-1),
         mip_search_simulate_concurrency(false),
         mip_opportunistic_search(false),
+        mip_search_prepared_nodes(8),
         // clang-format off
         mip_allow_cut_separation_at_nodes(true),
         mip_separation_by_yield(true),
@@ -1528,6 +1530,15 @@ class HighsOptions : public HighsOptionsStruct {
         "counts and paths are not repeatable between runs",
         advanced, &mip_opportunistic_search, false);
     records.push_back(record_bool);
+
+    record_int = new OptionRecordInt(
+        "mip_search_prepared_nodes",
+        "Most nodes a worker of the deterministic parallel MIP search is given "
+        "at each sync, as the queue allows: one whose plunge ends early takes "
+        "the next instead of waiting, and those it does not reach go back "
+        "(2 reproduces the earlier search)",
+        advanced, &mip_search_prepared_nodes, 1, 8, 8);
+    records.push_back(record_int);
 
     record_int = new OptionRecordInt(
         "ipm_iteration_limit", "Iteration limit for IPM solver", advanced,
