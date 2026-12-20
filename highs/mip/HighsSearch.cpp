@@ -350,6 +350,8 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
     int64_t bestnumnodes = 0;
 
     double oldminscore = minScore;
+    const HighsPseudocost::ScoreDenominators denominators =
+        pseudocost.getScoreDenominators();
     for (HighsInt k : evalqueue) {
       double score;
 
@@ -361,7 +363,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       minScore = std::max(s, minScore);
 
       if (upscore[k] <= oldminscore || downscore[k] <= oldminscore)
-        score = pseudocost.getScore(fracints[k].first,
+        score = pseudocost.getScore(denominators, fracints[k].first,
                                     std::min(upscore[k], oldminscore),
                                     std::min(downscore[k], oldminscore));
       else {
@@ -369,8 +371,8 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
                     ? finalSelection ? pseudocost.getScore(fracints[k].first,
                                                            fracints[k].second)
                                      : kHighsInf
-                    : pseudocost.getScore(fracints[k].first, upscore[k],
-                                          downscore[k]);
+                    : pseudocost.getScore(denominators, fracints[k].first,
+                                          upscore[k], downscore[k]);
       }
 
       assert(score >= 0.0);

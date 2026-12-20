@@ -307,14 +307,35 @@ class HighsPseudocost {
     return conflictscoredown[col] / conflict_weight;
   }
 
-  double getScore(HighsInt col, double upcost, double downcost) const {
+  // The parts of getScore that do not depend on the column, for scoring many
+  // columns against the same statistics.
+  struct ScoreDenominators {
+    double cost;
+    double inferences;
+    double cutoffs;
+    double conflicts;
+  };
+
+  ScoreDenominators getScoreDenominators() const {
+    double avgCutoffs = static_cast<double>(ncutoffstotal) /
+                        std::max(1.0, static_cast<double>(ncutoffstotal) +
+                                          static_cast<double>(nsamplestotal));
+    double conflictScoreAvg =
+        conflict_avg_score /
+        (conflict_weight * static_cast<double>(conflictscoreup.size()));
+    return {std::max(minThreshold, cost_total * cost_total),
+            std::max(minThreshold, inferences_total * inferences_total),
+            std::max(minThreshold, avgCutoffs * avgCutoffs),
+            std::max(minThreshold, conflictScoreAvg * conflictScoreAvg)};
+  }
+
+  double getScore(const ScoreDenominators& denominators, HighsInt col,
+                  double upcost, double downcost) const {
     double costScore = std::max(upcost, minThreshold) *
-                       std::max(downcost, minThreshold) /
-                       std::max(minThreshold, cost_total * cost_total);
-    double inferenceScore =
-        std::max(inferencesup[col], minThreshold) *
-        std::max(inferencesdown[col], minThreshold) /
-        std::max(minThreshold, inferences_total * inferences_total);
+                       std::max(downcost, minThreshold) / denominators.cost;
+    double inferenceScore = std::max(inferencesup[col], minThreshold) *
+                            std::max(inferencesdown[col], minThreshold) /
+                            denominators.inferences;
 
     double cutOffScoreUp =
         ncutoffsup[col] /
@@ -324,29 +345,26 @@ class HighsPseudocost {
         ncutoffsdown[col] /
         std::max(1.0, static_cast<double>(ncutoffsdown[col]) +
                           static_cast<double>(nsamplesdown[col]));
-    double avgCutoffs = static_cast<double>(ncutoffstotal) /
-                        std::max(1.0, static_cast<double>(ncutoffstotal) +
-                                          static_cast<double>(nsamplestotal));
 
     double cutoffScore = std::max(cutOffScoreUp, minThreshold) *
                          std::max(cutOffScoreDown, minThreshold) /
-                         std::max(minThreshold, avgCutoffs * avgCutoffs);
+                         denominators.cutoffs;
 
     double conflictScoreUp = conflictscoreup[col] / conflict_weight;
     double conflictScoreDown = conflictscoredown[col] / conflict_weight;
-    double conflictScoreAvg =
-        conflict_avg_score /
-        (conflict_weight * static_cast<double>(conflictscoreup.size()));
-    double conflictScore =
-        std::max(conflictScoreUp, minThreshold) *
-        std::max(conflictScoreDown, minThreshold) /
-        std::max(minThreshold, conflictScoreAvg * conflictScoreAvg);
+    double conflictScore = std::max(conflictScoreUp, minThreshold) *
+                           std::max(conflictScoreDown, minThreshold) /
+                           denominators.conflicts;
 
     auto mapScore = [](double score) { return 1.0 - 1.0 / (1.0 + score); };
     return mapScore(costScore) / degeneracyFactor +
            degeneracyFactor *
                (1e-2 * mapScore(conflictScore) +
                 1e-4 * (mapScore(cutoffScore) + mapScore(inferenceScore)));
+  }
+
+  double getScore(HighsInt col, double upcost, double downcost) const {
+    return getScore(getScoreDenominators(), col, upcost, downcost);
   }
 
   double getScore(HighsInt col, double frac) const {
