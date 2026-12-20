@@ -4092,8 +4092,16 @@ double HEkk::factorSolveError() {
   const HighsSparseMatrix& ar_matrix = this->ar_matrix_;
   HVector& btran_rhs = factor_btran_rhs_;
   HVector& ftran_rhs = factor_ftran_rhs_;
-  btran_rhs.setupFresh(num_row);
-  ftran_rhs.setupFresh(num_row);
+  // Vectors kept from a call of the same dimension end it with their
+  // indices listing their nonzeros, so clear() zeroes them
+  for (HVector* rhs : {&btran_rhs, &ftran_rhs}) {
+    if (rhs->size == num_row && rhs->array.size() == size_t(num_row)) {
+      rhs->clear();
+      rhs->packCount = 0;
+    } else {
+      rhs->setupFresh(num_row);
+    }
+  }
 
   // Solve for a random solution
   HighsRandom random(1);
@@ -4104,8 +4112,8 @@ double HEkk::factorSolveError() {
   assert(solution_num_nz > 0);
   vector<double> solution_value;
   vector<HighsInt> solution_index;
-  vector<int8_t> solution_nonzero;
-  solution_nonzero.assign(num_row, 0);
+  vector<int8_t>& solution_nonzero = factor_solution_nonzero_;
+  solution_nonzero.resize(num_row, 0);
   for (;;) {
     HighsInt iRow = random.integer(num_row);
     assert(iRow < num_row);
@@ -4119,13 +4127,11 @@ double HEkk::factorSolveError() {
     if ((int)solution_value.size() == solution_num_nz) break;
   }
 
+  for (const HighsInt iRow : solution_index) solution_nonzero[iRow] = 0;
+
   btran_rhs.clear();
-  vector<double> btran_solution;
-  btran_solution.assign(num_row, 0);
-  for (size_t iX = 0; iX < solution_value.size(); iX++)
-    btran_solution[solution_index[iX]] = solution_value[iX];
-  vector<double> btran_scattered_rhs;
-  btran_scattered_rhs.assign(num_col + num_row, 0);
+  vector<double>& btran_scattered_rhs = factor_btran_scattered_rhs_;
+  btran_scattered_rhs.resize(num_col + num_row, 0);
   for (size_t iX = 0; iX < solution_value.size(); iX++) {
     HighsInt iRow = solution_index[iX];
     for (HighsInt iEl = ar_matrix.p_end_[iRow];
@@ -4142,6 +4148,13 @@ double HEkk::factorSolveError() {
     if (btran_scattered_rhs[iCol] == 0) continue;
     btran_rhs.array[iRow] = btran_scattered_rhs[iCol];
     btran_rhs.index[btran_rhs.count++] = iRow;
+  }
+  // Zero the entries that were set
+  for (const HighsInt iRow : solution_index) {
+    for (HighsInt iEl = ar_matrix.p_end_[iRow]; iEl < ar_matrix.start_[iRow + 1];
+         iEl++)
+      btran_scattered_rhs[ar_matrix.index_[iEl]] = 0;
+    btran_scattered_rhs[num_col + iRow] = 0;
   }
 
   const double expected_density = solution_num_nz * info_.col_aq_density;

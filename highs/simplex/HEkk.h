@@ -313,6 +313,10 @@ class HEkk {
                    const bool u_sparse);
   HVector factor_btran_rhs_{};
   HVector factor_ftran_rhs_{};
+  // Zeroed between calls to factorSolveError(), which marks and clears
+  // only the entries it uses
+  std::vector<int8_t> factor_solution_nonzero_;
+  std::vector<double> factor_btran_scattered_rhs_;
   HEkkDualWorkspace dual_workspace_;
 
   HighsSimplexStats simplex_stats_;
