@@ -131,3 +131,39 @@ TEST_CASE("Ekk-excessive-primal-value", "[highs_test_ekk]") {
 
   highs.resetThreadScheduler(true);
 }
+
+TEST_CASE("ekk-scaling-changed-between-solves", "[highs_test_ekk]") {
+  // A change of simplex_scale_strategy writes new scaling factors into the
+  // same LP between solves of one Highs object. Nothing that HEkk keeps
+  // from one solve to the next may survive that: built with
+  // HIGHS_CHECK_SOLVE_REUSE, a kept row-wise matrix that differs from a
+  // fresh one aborts the run
+  const std::string filename =
+      std::string(HIGHS_DIR) + "/check/instances/adlittle.mps";
+  Highs fresh;
+  fresh.setOptionValue("output_flag", dev_run);
+  fresh.setOptionValue("presolve", "off");
+  REQUIRE(fresh.readModel(filename) == HighsStatus::kOk);
+  fresh.setOptionValue("simplex_scale_strategy",
+                       kSimplexScaleStrategyMaxValue);
+  REQUIRE(fresh.run() == HighsStatus::kOk);
+  const double objective = fresh.getInfo().objective_function_value;
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", "off");
+  REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+  highs.setOptionValue("simplex_scale_strategy",
+                       kSimplexScaleStrategyEquilibration);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  // Solved again unchanged, so the row-wise matrix is as built
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  highs.setOptionValue("simplex_scale_strategy",
+                       kSimplexScaleStrategyMaxValue);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value - objective) <=
+          1e-8 * std::max(1.0, std::fabs(objective)));
+
+  highs.resetThreadScheduler(true);
+}

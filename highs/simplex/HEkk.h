@@ -215,6 +215,14 @@ class HEkk {
 
   bool simplex_in_scaled_space_;
   HighsSparseMatrix ar_matrix_;
+  // Whether ar_matrix_ is as initialisePartitionedRowwiseMatrix() built
+  // it, with no basis change since, and what it was built for
+  bool ar_matrix_as_built_ = false;
+  std::vector<int8_t> ar_matrix_nonbasic_flag_;
+  void checkRowwiseMatrixReuse() const;
+  // The scaling that kept solves and the row-wise matrix were made with
+  bool kept_is_scaled_ = false;
+  HighsScale kept_scale_{};
   HighsSparseMatrix scaled_a_matrix_;
   HSimplexNla simplex_nla_;
 
@@ -290,15 +298,17 @@ class HEkk {
   HVector compute_primal_col_;
   HVector compute_dual_col_;
   HVector compute_dual_row_;
-  // Counts changes to the factor, so that computePrimal() and
-  // computeDual() can tell that they solve with the factor of their last
-  // call
+  // Counts changes to the factor and to the matrix or dimensions of the
+  // LP, so that computePrimal() and computeDual() can tell that they solve
+  // with the factor and matrix of their last call
   uint64_t factor_version_ = 0;
-  // Within one solve, computePrimal() and computeDual() keep what decided
-  // the result of their solve with the factor, and the result
+  // computePrimal() and computeDual() keep what decided the result of
+  // their solve with the factor, and the result, from one call to the
+  // next, within a solve and across solves
   struct SolveReuse {
     bool valid = false;
     uint64_t factor_version = 0;
+    const HighsScale* scale = nullptr;
     bool l_sparse = false;
     bool u_sparse = false;
     double local_density = 0;
@@ -307,7 +317,6 @@ class HEkk {
     std::vector<HighsInt> basic_index;
     std::vector<double> result;
   };
-  bool reuse_in_solve_ = false;
   SolveReuse primal_reuse_;
   SolveReuse dual_reuse_;
   bool sameSolve(const SolveReuse& reuse, const HVector& rhs,

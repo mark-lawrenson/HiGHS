@@ -319,6 +319,11 @@ void HEkk::invalidateBasisArtifacts() {
 void HEkk::updateStatus(LpAction action) {
   assert(!this->status_.is_dualized);
   assert(!this->status_.is_permuted);
+  // The solves that computePrimal() and computeDual() keep depend on the
+  // matrix and dimensions of the LP, but not on its costs or bounds,
+  // which reach them only through the right-hand sides they compare
+  if (action != LpAction::kNewCosts && action != LpAction::kNewBounds)
+    factor_version_++;
   switch (action) {
     case LpAction::kScale:
       this->invalidateBasisMatrix();
@@ -386,7 +391,6 @@ void HEkk::updateStatus(LpAction action) {
 void HEkk::setNlaPointersForLpAndScale(const HighsLp& lp) {
   assert(status_.has_nla);
   simplex_nla_.setLpAndScalePointers(&lp);
-  factor_version_++;
 }
 
 void HEkk::setNlaPointersForTrans(const HighsLp& lp) {
@@ -394,7 +398,6 @@ void HEkk::setNlaPointersForTrans(const HighsLp& lp) {
   assert(status_.has_basis);
   simplex_nla_.setLpAndScalePointers(&lp);
   simplex_nla_.basic_index_ = basis_.basicIndex_.data();
-  factor_version_++;
 }
 
 void HEkk::setNlaRefactorInfo() {
@@ -419,8 +422,41 @@ void HEkk::moveLp(HighsLpSolverObject& solver_object) {
   this->lp_ = std::move(incumbent_lp);
   incumbent_lp.is_moved_ = true;
   //
-  // Invalidate the row-wise matrix
-  this->status_.has_ar_matrix = false;
+  // Scaling can change in place between solves (considerScaling writes
+  // new factors into the same HighsScale), with no change of status, so
+  // a solve kept by computePrimal() or computeDual() and the row-wise
+  // matrix are kept only for the scaling they were made with
+  const HighsScale& scale = lp_.scale_;
+  auto same_bits = [](const std::vector<double>& a,
+                      const std::vector<double>& b) {
+    return a.size() == b.size() &&
+           (a.empty() ||
+            std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
+  };
+  if (lp_.is_scaled_ != kept_is_scaled_ ||
+      scale.has_scaling != kept_scale_.has_scaling ||
+      scale.strategy != kept_scale_.strategy ||
+      scale.cost != kept_scale_.cost ||
+      !same_bits(scale.col, kept_scale_.col) ||
+      !same_bits(scale.row, kept_scale_.row)) {
+    factor_version_++;
+    status_.has_ar_matrix = false;
+    kept_is_scaled_ = lp_.is_scaled_;
+    kept_scale_ = scale;
+  }
+  // Keep the row-wise matrix only as it was built, from a matrix that no
+  // change to the LP has replaced since (each such change clears
+  // has_ar_matrix) and the same nonbasic flags. A matrix that basis
+  // changes have updated is partitioned in another order, so it is built
+  // again
+  if (!(status_.has_ar_matrix && ar_matrix_as_built_ &&
+        ar_matrix_.num_col_ == lp_.num_col_ &&
+        ar_matrix_.num_row_ == lp_.num_row_ &&
+        ar_matrix_nonbasic_flag_ == basis_.nonbasicFlag_))
+    this->status_.has_ar_matrix = false;
+#ifdef HIGHS_CHECK_SOLVE_REUSE
+  if (status_.has_ar_matrix) checkRowwiseMatrixReuse();
+#endif
   //
   // The simplex algorithm runs in the same space as the LP that has
   // just been moved in. This is a scaled space if the LP is scaled.
@@ -459,6 +495,7 @@ HighsSparseMatrix* HEkk::getScaledAMatrixPointer() {
 }
 
 HighsStatus HEkk::dualize() {
+  factor_version_++;
   assert(lp_.a_matrix_.isColwise());
   original_num_col_ = lp_.num_col_;
   original_num_row_ = lp_.num_row_;
@@ -766,6 +803,7 @@ HighsStatus HEkk::dualize() {
 
 HighsStatus HEkk::undualize() {
   if (!this->status_.is_dualized) return HighsStatus::kOk;
+  factor_version_++;
   HighsInt dual_num_col = lp_.num_col_;
   HighsInt primal_num_tot = original_num_col_ + original_num_row_;
   // These two aren't used (yet)
@@ -1022,9 +1060,6 @@ HighsStatus HEkk::solve(const bool force_phase2) {
 
   previous_iteration_cycling_detected = -kHighsIInf;
 
-  reuse_in_solve_ = true;
-  primal_reuse_.valid = false;
-  dual_reuse_.valid = false;
   initialiseForSolve();
 
   const HighsDebugStatus simplex_nla_status =
@@ -1521,7 +1556,6 @@ HighsStatus HEkk::initialiseSimplexLpBasisAndFactor(
   //
   // If simplex NLA is not set up, then it will be done if
   //
-  factor_version_++;
   if (this->status_.has_nla) {
     assert(lpFactorRowCompatible());
     this->simplex_nla_.setPointers(
@@ -1537,6 +1571,7 @@ HighsStatus HEkk::initialiseSimplexLpBasisAndFactor(
         this->timer_,                     // timer_,
         &(this->analysis_),               //&analysis_,
         local_scaled_a_matrix, this->info_.factor_pivot_threshold);
+    factor_version_++;
     status_.has_nla = true;
   }
 
@@ -2393,6 +2428,38 @@ void HEkk::initialisePartitionedRowwiseMatrix() {
   assert(ar_matrix_.debugPartitionOk(basis_.nonbasicFlag_.data()));
   analysis_.simplexTimerStop(matrixSetupClock);
   status_.has_ar_matrix = true;
+  ar_matrix_as_built_ = true;
+  ar_matrix_nonbasic_flag_ = basis_.nonbasicFlag_;
+}
+
+// With HIGHS_CHECK_SOLVE_REUSE defined, moveLp() builds the row-wise
+// matrix it keeps again and aborts on a bitwise difference
+void HEkk::checkRowwiseMatrixReuse() const {
+#ifdef HIGHS_CHECK_SOLVE_REUSE
+  static long num_check = 0;
+  static bool registered = false;
+  if (!registered) {
+    registered = true;
+    atexit([] {
+      fprintf(stderr, "ROWWISE_REUSE_CHECK %ld mismatches 0\n", num_check);
+    });
+  }
+  num_check++;
+  HighsSparseMatrix fresh;
+  fresh.createRowwisePartitioned(lp_.a_matrix_, basis_.nonbasicFlag_.data());
+  const bool same =
+      fresh.num_col_ == ar_matrix_.num_col_ &&
+      fresh.num_row_ == ar_matrix_.num_row_ &&
+      fresh.start_ == ar_matrix_.start_ && fresh.p_end_ == ar_matrix_.p_end_ &&
+      fresh.index_ == ar_matrix_.index_ &&
+      fresh.value_.size() == ar_matrix_.value_.size() &&
+      std::memcmp(fresh.value_.data(), ar_matrix_.value_.data(),
+                  fresh.value_.size() * sizeof(double)) == 0;
+  if (!same) {
+    fprintf(stderr, "ROWWISE_REUSE_MISMATCH check %ld\n", num_check);
+    std::abort();
+  }
+#endif
 }
 
 bool HEkk::lpFactorRowCompatible() const {
@@ -3060,10 +3127,36 @@ void HEkk::fullPrice(const HVector& full_col, HVector& full_row) {
 // are never read before they are written. So only the values need zeroing
 void HEkk::resetBuffer(HVector& vector, const HighsInt dim) {
   const size_t size = dim;
-  if (vector.size == dim && vector.array.size() == size)
-    std::fill(vector.array.begin(), vector.array.end(), 0.0);
-  else
+  if (vector.size == dim && vector.array.size() == size) {
+    // A vector whose indices list its nonzeros, as every operation on
+    // one leaves them, is zeroed by them while they are few
+    if (vector.count < 0 || vector.count > dim * 0.3) {
+      std::fill(vector.array.begin(), vector.array.end(), 0.0);
+    } else {
+      for (HighsInt i = 0; i < vector.count; i++)
+        vector.array[vector.index[i]] = 0;
+#ifdef HIGHS_CHECK_SOLVE_REUSE
+      static long num_check = 0;
+      static bool registered = false;
+      if (!registered) {
+        registered = true;
+        atexit([] {
+          fprintf(stderr, "BUFFER_RESET_CHECK %ld mismatches 0\n", num_check);
+        });
+      }
+      num_check++;
+      for (size_t i = 0; i < size; i++) {
+        if (vector.array[i] != 0 || std::signbit(vector.array[i])) {
+          fprintf(stderr, "BUFFER_RESET_MISMATCH check %ld entry %d\n",
+                  num_check, (int)i);
+          std::abort();
+        }
+      }
+#endif
+    }
+  } else {
     vector.array.assign(size, 0.0);
+  }
   vector.size = dim;
   vector.index.resize(size);
   vector.packIndex.resize(size);
@@ -3082,8 +3175,8 @@ static void setupBufferForDim(HVector& buffer, const HighsInt dim) {
 bool HEkk::sameSolve(const SolveReuse& reuse, const HVector& rhs,
                      const bool l_sparse, const bool u_sparse) const {
   const HighsInt num_row = lp_.num_row_;
-  return reuse_in_solve_ && reuse.valid &&
-         reuse.factor_version == factor_version_ &&
+  return reuse.valid && reuse.factor_version == factor_version_ &&
+         reuse.scale == simplex_nla_.scale_ &&
          reuse.l_sparse == l_sparse && reuse.u_sparse == u_sparse &&
          reuse.rhs.size() == static_cast<size_t>(num_row) &&
          reuse.rhs_index.size() == static_cast<size_t>(rhs.count) &&
@@ -3098,8 +3191,9 @@ bool HEkk::sameSolve(const SolveReuse& reuse, const HVector& rhs,
 void HEkk::recordSolve(SolveReuse& reuse, const HVector& rhs,
                        const bool l_sparse, const bool u_sparse) {
   const HighsInt num_row = lp_.num_row_;
-  reuse.valid = reuse_in_solve_;
+  reuse.valid = true;
   reuse.factor_version = factor_version_;
+  reuse.scale = simplex_nla_.scale_;
   reuse.l_sparse = l_sparse;
   reuse.u_sparse = u_sparse;
   reuse.rhs.assign(rhs.array.begin(), rhs.array.begin() + num_row);
@@ -3448,6 +3542,7 @@ void HEkk::updateMatrix(const HighsInt variable_in,
                         const HighsInt variable_out) {
   analysis_.simplexTimerStart(UpdateMatrixClock);
   ar_matrix_.update(variable_in, variable_out, lp_.a_matrix_);
+  ar_matrix_as_built_ = false;
   //  assert(ar_matrix_.debugPartitionOk(basis_.nonbasicFlag_.data()));
   analysis_.simplexTimerStop(UpdateMatrixClock);
 }
@@ -3725,9 +3820,6 @@ bool HEkk::bailout() {
 }
 
 HighsStatus HEkk::returnFromEkkSolve(const HighsStatus return_status) {
-  reuse_in_solve_ = false;
-  primal_reuse_.valid = false;
-  dual_reuse_.valid = false;
   if (analysis_.analyse_simplex_time)
     analysis_.simplexTimerStop(SimplexTotalClock);
   // Restore any modified development or timing settings and analyse
