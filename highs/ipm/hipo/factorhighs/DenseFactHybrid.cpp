@@ -1,3 +1,5 @@
+#include <memory>
+
 #include "CallAndTimeBlas.h"
 #include "DataCollector.h"
 #include "DenseFact.h"
@@ -43,8 +45,9 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
   const Int diag_size = nb * nb;
   const Int full_size = nb * nb;
 
-  // buffer for copy of block column
-  std::vector<double> T(n * nb);
+  // buffer for copy of block column. Each block column copies into it every
+  // entry it later reads, so it is left uninitialised.
+  std::unique_ptr<double[]> T(new double[n * nb]);
 
   // number of rows/columns in the Schur complement
   const Int ns = n - k;
@@ -119,7 +122,7 @@ Int denseFactFH(char format, Int n, Int k, double* A, double* B,
       callAndTime_dtrsm('L', 'U', 'T', 'U', jb, M, 1.0, D, jb, R, jb, data);
 
       // make copy of partially solved columns
-      callAndTime_dcopy(jb * M, R, 1, T.data(), 1, data);
+      callAndTime_dcopy(jb * M, R, 1, T.get(), 1, data);
 
       // solve block R with pivots
       Int step = 1;
@@ -249,7 +252,9 @@ Int denseFactFP2FH(double* A, Int nrow, Int ncol, Int nb, DataCollector& data) {
 
   HIPO_CLOCK_CREATE;
 
-  std::vector<double> buf(nrow * nb);
+  // Each block is copied into buf before it is read, so it is left
+  // uninitialised.
+  std::unique_ptr<double[]> buf(new double[nrow * nb]);
 
   Int64 startAtoBuf = 0;
   Int64 startBuftoA = 0;
@@ -262,7 +267,7 @@ Int denseFactFP2FH(double* A, Int nrow, Int ncol, Int nb, DataCollector& data) {
     const Int row_size = nrow - k * nb;
 
     // Copy block into buf
-    callAndTime_dcopy(row_size * block_size, &A[startAtoBuf], 1, buf.data(), 1,
+    callAndTime_dcopy(row_size * block_size, &A[startAtoBuf], 1, buf.get(), 1,
                       data);
     startAtoBuf += row_size * block_size;
 
