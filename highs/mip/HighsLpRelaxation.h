@@ -44,6 +44,10 @@ class HighsLpRelaxation {
     HighsInt index;
     HighsInt age;
     HighsInt cutpoolindex;
+    // Fixed while the row is in the LP, so kept here for the separators,
+    // which ask for them once per row and aggregation
+    bool integral;
+    double maxAbsVal;
 
     void get(const HighsMipSolver& mipsolver, HighsInt& len,
              const HighsInt*& inds, const double*& vals) const;
@@ -55,9 +59,11 @@ class HighsLpRelaxation {
     double getMaxAbsVal(const HighsMipSolver& mipsolver) const;
 
     static LpRow cut(HighsInt index, HighsInt cutpoolindex) {
-      return LpRow{kCutPool, index, 0, cutpoolindex};
+      return LpRow{kCutPool, index, 0, cutpoolindex, false, 0.0};
     }
-    static LpRow model(HighsInt index) { return LpRow{kModel, index, 0, -1}; }
+    static LpRow model(HighsInt index) {
+      return LpRow{kModel, index, 0, -1, false, 0.0};
+    }
   };
 
   const HighsMipSolver& mipsolver;
@@ -170,7 +176,8 @@ class HighsLpRelaxation {
 
   bool isRowIntegral(HighsInt row) const {
     assert(row < (HighsInt)lprows.size());
-    return lprows[row].isIntegral(mipsolver);
+    assert(lprows[row].integral == lprows[row].isIntegral(mipsolver));
+    return lprows[row].integral;
   }
 
   void setAdjustSymmetricBranchingCol(bool adjustSymBranchingCol) {
@@ -192,16 +199,35 @@ class HighsLpRelaxation {
   }
 
   double getMaxAbsRowVal(HighsInt row) const {
-    return lprows[row].getMaxAbsVal(mipsolver);
+    assert(lprows[row].maxAbsVal == lprows[row].getMaxAbsVal(mipsolver));
+    return lprows[row].maxAbsVal;
   }
 
   const HighsLp& getLp() const { return lpsolver.getLp(); }
 
   const HighsSolution& getSolution() const { return lpsolver.getSolution(); }
 
-  double slackUpper(HighsInt row, const HighsDomain& globaldom) const;
+  // A cut's slack is bounded above by its right-hand side, and below by
+  // its minimal activity; a model row's by its sides, or its activity
+  // bounds where a side is infinite
+  double slackUpper(HighsInt row, const HighsDomain& globaldom) const {
+    const double rowupper = rowUpper(row);
+    if (rowupper != kHighsInf || lprows[row].origin == LpRow::kCutPool)
+      return rowupper;
+    return maxRowActivity(row, globaldom);
+  }
 
-  double slackLower(HighsInt row, const HighsDomain& globaldom) const;
+  double slackLower(HighsInt row, const HighsDomain& globaldom) const {
+    if (lprows[row].origin == LpRow::kModel) {
+      const double rowlower = rowLower(row);
+      if (rowlower != -kHighsInf) return rowlower;
+    }
+    return minRowActivity(row, globaldom);
+  }
+
+  double minRowActivity(HighsInt row, const HighsDomain& globaldom) const;
+
+  double maxRowActivity(HighsInt row, const HighsDomain& globaldom) const;
 
   double rowLower(HighsInt row) const {
     return lpsolver.getLp().row_lower_[row];

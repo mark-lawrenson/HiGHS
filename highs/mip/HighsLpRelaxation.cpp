@@ -143,36 +143,19 @@ double HighsLpRelaxation::LpRow::getMaxAbsVal(
   return 0.0;
 }
 
-double HighsLpRelaxation::slackLower(HighsInt row,
-                                     const HighsDomain& globaldom) const {
-  switch (lprows[row].origin) {
-    case LpRow::kCutPool:
-      return globaldom.getMinCutActivity(
-          mipsolver.mipdata_->cutpools[lprows[row].cutpoolindex],
-          lprows[row].index);
-    case LpRow::kModel:
-      double rowlower = rowLower(row);
-      if (rowlower != -kHighsInf) return rowlower;
-      return globaldom.getMinActivity(lprows[row].index);
-  };
-
-  assert(false);
-  return -kHighsInf;
+double HighsLpRelaxation::minRowActivity(HighsInt row,
+                                         const HighsDomain& globaldom) const {
+  if (lprows[row].origin == LpRow::kCutPool)
+    return globaldom.getMinCutActivity(
+        mipsolver.mipdata_->cutpools[lprows[row].cutpoolindex],
+        lprows[row].index);
+  return globaldom.getMinActivity(lprows[row].index);
 }
 
-double HighsLpRelaxation::slackUpper(HighsInt row,
-                                     const HighsDomain& globaldom) const {
-  double rowupper = rowUpper(row);
-  switch (lprows[row].origin) {
-    case LpRow::kCutPool:
-      return rowupper;
-    case LpRow::kModel:
-      if (rowupper != kHighsInf) return rowupper;
-      return globaldom.getMaxActivity(lprows[row].index);
-  };
-
-  assert(false);
-  return kHighsInf;
+double HighsLpRelaxation::maxRowActivity(HighsInt row,
+                                         const HighsDomain& globaldom) const {
+  assert(lprows[row].origin == LpRow::kModel);
+  return globaldom.getMaxActivity(lprows[row].index);
 }
 
 // Used when creating the instance of HighsMipSolverData in
@@ -247,8 +230,11 @@ void HighsLpRelaxation::loadModel() {
   lpmodel.offset_ = 0;
   lprows.clear();
   lprows.reserve(lpmodel.num_row_);
-  for (HighsInt i = 0; i != lpmodel.num_row_; ++i)
+  for (HighsInt i = 0; i != lpmodel.num_row_; ++i) {
     lprows.push_back(LpRow::model(i));
+    lprows.back().integral = lprows.back().isIntegral(mipsolver);
+    lprows.back().maxAbsVal = lprows.back().getMaxAbsVal(mipsolver);
+  }
   lpmodel.integrality_.clear();
   HighsInt num_col = lpmodel.num_col_;
   lpsolver.clearSolver();
@@ -520,8 +506,11 @@ void HighsLpRelaxation::addCuts(HighsCutSet& cutset) {
     basischeckpoint.reset();
 
     lprows.reserve(lprows.size() + numcuts);
-    for (HighsInt i = 0; i != numcuts; ++i)
+    for (HighsInt i = 0; i != numcuts; ++i) {
       lprows.push_back(LpRow::cut(cutset.cutindices[i], cutset.cutpools[i]));
+      lprows.back().integral = lprows.back().isIntegral(mipsolver);
+      lprows.back().maxAbsVal = lprows.back().getMaxAbsVal(mipsolver);
+    }
 
     bool success =
         lpsolver.addRows(numcuts, cutset.lower_.data(), cutset.upper_.data(),
