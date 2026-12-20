@@ -3968,19 +3968,21 @@ double HPresolve::computeImpliedUpperBound(HighsInt col, HighsInt boundCol,
 
 double HPresolve::computeWorstCaseLowerBound(HighsInt col, HighsInt boundCol,
                                              double boundColValue,
-                                             HighsInt boundColCoeffPattern) {
+                                             HighsInt boundColCoeffPattern,
+                                             double stop) {
   double lowerBound;
   computeColBounds(col, boundCol, boundColValue, boundColCoeffPattern, nullptr,
-                   nullptr, &lowerBound);
+                   nullptr, &lowerBound, nullptr, stop);
   return lowerBound;
 }
 
 double HPresolve::computeWorstCaseUpperBound(HighsInt col, HighsInt boundCol,
                                              double boundColValue,
-                                             HighsInt boundColCoeffPattern) {
+                                             HighsInt boundColCoeffPattern,
+                                             double stop) {
   double upperBound;
   computeColBounds(col, boundCol, boundColValue, boundColCoeffPattern, nullptr,
-                   nullptr, nullptr, &upperBound);
+                   nullptr, nullptr, &upperBound, stop);
   return upperBound;
 }
 
@@ -4486,7 +4488,8 @@ void HPresolve::computeColBounds(HighsInt col, HighsInt boundCol,
                                  HighsInt boundColCoeffPattern,
                                  double* lowerBound, double* upperBound,
                                  double* worstCaseLowerBound,
-                                 double* worstCaseUpperBound) {
+                                 double* worstCaseUpperBound,
+                                 double worstCaseStop) {
   assert(!colDeleted[col]);
   assert(boundCol == -1 || !colDeleted[boundCol]);
   assert(col != boundCol);
@@ -4630,12 +4633,27 @@ void HPresolve::computeColBounds(HighsInt col, HighsInt boundCol,
     }
   };
 
+  // a worst-case bound requested alone only grows (lower) or shrinks
+  // (upper) over the rows, so stop once it is finite on the side of
+  // worstCaseStop (lower) or -worstCaseStop (upper) where the caller stops
+  const bool onlyWorstCaseLower = lowerBound == nullptr &&
+                                  upperBound == nullptr &&
+                                  worstCaseUpperBound == nullptr;
+  const bool onlyWorstCaseUpper = lowerBound == nullptr &&
+                                  upperBound == nullptr &&
+                                  worstCaseLowerBound == nullptr;
+
   // compute bounds
   for (const auto& triplet : nzs) {
     // compute bounds using right-hand side (direction = 1) and left-hand side
     // (direction = -1)
     updateBounds(triplet, model->row_upper_[triplet.row], HighsInt{1});
     updateBounds(triplet, model->row_lower_[triplet.row], HighsInt{-1});
+    if ((onlyWorstCaseLower && *worstCaseLowerBound >= worstCaseStop &&
+         *worstCaseLowerBound != -kHighsInf) ||
+        (onlyWorstCaseUpper && *worstCaseUpperBound <= -worstCaseStop &&
+         *worstCaseUpperBound != kHighsInf))
+      break;
   }
 }
 

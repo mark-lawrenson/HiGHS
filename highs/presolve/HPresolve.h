@@ -407,13 +407,11 @@ class HPresolve {
 
   double problemSizeReduction() const;
 
-  void computeColBounds(HighsInt col, HighsInt boundCol = -1,
-                        double boundColValue = -kHighsInf,
-                        HighsInt boundColCoeffPattern = 0,
-                        double* lowerBound = nullptr,
-                        double* upperBound = nullptr,
-                        double* worstCaseLowerBound = nullptr,
-                        double* worstCaseUpperBound = nullptr);
+  void computeColBounds(
+      HighsInt col, HighsInt boundCol = -1, double boundColValue = -kHighsInf,
+      HighsInt boundColCoeffPattern = 0, double* lowerBound = nullptr,
+      double* upperBound = nullptr, double* worstCaseLowerBound = nullptr,
+      double* worstCaseUpperBound = nullptr, double worstCaseStop = kHighsInf);
 
   template <typename storageFormat>
   HighsCDouble computeDynamism(const HighsMatrixSlice<storageFormat>& vector) {
@@ -520,13 +518,18 @@ class HPresolve {
                                   double boundColValue = kHighsInf,
                                   HighsInt boundColCoeffPattern = 0);
 
+  // the worst-case bounds alone; once the lower bound is at least stop or
+  // the upper bound at most -stop, and not infinite in the direction of
+  // the stop, any such value may be returned
   double computeWorstCaseLowerBound(HighsInt col, HighsInt boundCol = -1,
                                     double boundColValue = kHighsInf,
-                                    HighsInt boundColCoeffPattern = 0);
+                                    HighsInt boundColCoeffPattern = 0,
+                                    double stop = kHighsInf);
 
   double computeWorstCaseUpperBound(HighsInt col, HighsInt boundCol = -1,
                                     double boundColValue = kHighsInf,
-                                    HighsInt boundColCoeffPattern = 0);
+                                    HighsInt boundColCoeffPattern = 0,
+                                    double stop = kHighsInf);
 
   Result checkOriginalModelBounds();
 

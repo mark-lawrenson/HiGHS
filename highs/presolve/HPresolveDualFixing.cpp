@@ -271,9 +271,12 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
     double hugeBound = primal_feastol / kHighsTiny;
 
     // compute worst-case bounds (direction = 1: lower bound,
-    // direction = -1: upper bound)
-    newBound = direction > 0 ? computeWorstCaseLowerBound(col)
-                             : -computeWorstCaseUpperBound(col);
+    // direction = -1: upper bound). once the bound reaches the current one
+    // within the tolerance below, no further row can make it tighter
+    const double stop = direction * currentBound - primal_feastol;
+    newBound = direction > 0
+                   ? computeWorstCaseLowerBound(col, -1, kHighsInf, 0, stop)
+                   : -computeWorstCaseUpperBound(col, -1, kHighsInf, 0, stop);
 
     // return if bound is too large
     if (newBound != -kHighsInf &&
