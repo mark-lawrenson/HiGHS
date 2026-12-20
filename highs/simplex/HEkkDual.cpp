@@ -392,6 +392,25 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
   return ekk_instance_.returnFromSolve(HighsStatus::kOk);
 }
 
+// A vector kept from the last solve of the same dimension is left as
+// setupFresh would leave it: its values are zeroed and its scalars reset.
+// Its marks in cwork are clear already, since every solve that sets them
+// clears them, and iwork, the indices and the packed data beyond their
+// counts are never read before they are written
+static void resetForSolve(HVector& vector, const HighsInt dim) {
+  const size_t size = dim;
+  if (vector.size == dim && vector.array.size() == size &&
+      vector.index.size() == size && vector.packIndex.size() == size &&
+      vector.packValue.size() == size && vector.cwork.size() == size + 6400 &&
+      vector.iwork.size() == size * 4) {
+    std::fill(vector.array.begin(), vector.array.end(), 0.0);
+    vector.clearScalars();
+    vector.packCount = 0;
+  } else {
+    vector.setupFresh(dim);
+  }
+}
+
 void HEkkDual::initialiseInstance() {
   // Called in constructor for HEkkDual class
   // Copy size, matrix and simplex NLA
@@ -415,11 +434,11 @@ void HEkkDual::initialiseInstance() {
   baseValue = ekk_instance_.info_.baseValue_.data();
 
   // Setup local vectors
-  col_DSE.setupFresh(solver_num_row);
-  col_BFRT.setupFresh(solver_num_row);
-  col_aq.setupFresh(solver_num_row);
-  row_ep.setupFresh(solver_num_row);
-  row_ap.setupFresh(solver_num_col);
+  resetForSolve(col_DSE, solver_num_row);
+  resetForSolve(col_BFRT, solver_num_row);
+  resetForSolve(col_aq, solver_num_row);
+  resetForSolve(row_ep, solver_num_row);
+  resetForSolve(row_ap, solver_num_col);
 
   // Setup other buffers
   dualRow.setup();
