@@ -146,6 +146,46 @@ impl HPresolve<'_> {
             }
         }
 
+        // the residual activities checked below exclude one binary column, so
+        // they are least restrictive for its largest positive (upper side) and
+        // most negative (lower side) coefficient. skip the row if even those
+        // cannot make it redundant, by a margin far above the rounding error of
+        // the residuals
+        if rhs_finite || lhs_finite {
+            let lp = self.model();
+            let is_binary =
+                |j: usize| lp.integrality_[j] == HighsVarType::kInteger && lp.col_lower_[j] == 0.0 && lp.col_upper_[j] == 1.0;
+            let mut max_coef = 0.0f64;
+            let mut min_coef = 0.0f64;
+            for nz in self.get_row_vector(row) {
+                let j = nz.index() as usize;
+                if j == col || !is_binary(j) {
+                    continue;
+                }
+                max_coef = max_coef.max(nz.value());
+                min_coef = min_coef.min(nz.value());
+            }
+            let r = row as HighsInt;
+            let bounds = &self.implied_row_bounds;
+            let upper_side_kept = || {
+                if bounds.get_num_inf_sum_upper_orig(r) > 0 {
+                    return true;
+                }
+                let max_act = bounds.get_sum_upper_orig(r, 0.0);
+                max_act - max_coef > lp.row_upper_[row] + self.primal_feastol + 1e-9 * (1.0 + max_act.abs() + max_coef)
+            };
+            let lower_side_kept = || {
+                if bounds.get_num_inf_sum_lower_orig(r) > 0 {
+                    return true;
+                }
+                let min_act = bounds.get_sum_lower_orig(r, 0.0);
+                min_act - min_coef < lp.row_lower_[row] - self.primal_feastol - 1e-9 * (1.0 + min_act.abs() - min_coef)
+            };
+            if (rhs_finite && upper_side_kept()) || (lhs_finite && lower_side_kept()) {
+                return Result::kOk;
+            }
+        }
+
         // storeRow / getStoredRow: findNonzero below splays the row
         let stored: Vec<(HighsInt, f64)> =
             self.get_row_positions(row).into_iter().map(|p| (self.a_col[p], self.a_value[p])).collect();
