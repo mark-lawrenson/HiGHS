@@ -539,6 +539,7 @@ struct HighsOptionsStruct {
   bool mip_search_simulate_concurrency;
   bool mip_opportunistic_search;
   bool mip_allow_cut_separation_at_nodes;
+  bool mip_separation_by_yield;
 
   // Logging callback identifiers
   HighsLogOptions log_options;
@@ -719,7 +720,8 @@ struct HighsOptionsStruct {
         mip_search_simulate_concurrency(false),
         mip_opportunistic_search(false),
         // clang-format off
-        mip_allow_cut_separation_at_nodes(true) {};
+        mip_allow_cut_separation_at_nodes(true),
+        mip_separation_by_yield(true) {};
   // clang-format on
 };
 
@@ -1340,6 +1342,13 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_allow_cut_separation_at_nodes",
         "Whether cut separation at nodes other than the root node is permitted",
         advanced, &mip_allow_cut_separation_at_nodes, true);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_separation_by_yield",
+        "Skip at nodes the cut separators whose cuts do not improve node "
+        "bounds there (mod-k)",
+        advanced, &mip_separation_by_yield, true);
     records.push_back(record_bool);
 
     record_double = new OptionRecordDouble(

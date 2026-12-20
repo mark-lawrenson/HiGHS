@@ -36,6 +36,7 @@ class HighsSeparation {
   HighsInt implBoundClock;
   HighsInt cliqueClock;
   std::vector<std::unique_ptr<HighsSeparator>> separators;
+  HighsSeparator* modkSeparator = nullptr;
   HighsCutSet cutset;
   HighsLpRelaxation* lp;
 };

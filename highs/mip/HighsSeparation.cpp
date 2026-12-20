@@ -39,6 +39,7 @@ HighsSeparation::HighsSeparation(HighsMipWorker& mipworker)
   separators.emplace_back(new HighsTableauSeparator(mipsolver));
   separators.emplace_back(new HighsPathSeparator(mipsolver));
   separators.emplace_back(new HighsModkSeparator(mipsolver));
+  modkSeparator = separators.back().get();
   separators.emplace_back(new HighsMachineSchedSeparator(mipsolver));
 }
 
@@ -139,7 +140,13 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
   }
   HighsLpAggregator lpAggregator(*lp);
 
+  // Mod-k cuts change the bound of a node round almost never once the node
+  // has branching bounds, so at nodes the separator is skipped.
+  const bool atNode = &propdomain != &mipdata.getDomain();
+  const bool skipModkAtNode =
+      atNode && lp->getMipSolver().options_mip_->mip_separation_by_yield;
   for (const std::unique_ptr<HighsSeparator>& separator : separators) {
+    if (skipModkAtNode && separator.get() == modkSeparator) continue;
     separator->run(*lp, lpAggregator, transLp, mipworker_.getCutPool());
     if (mipworker_.getGlobalDomain().infeasible()) {
       status = HighsLpRelaxation::Status::kInfeasible;
