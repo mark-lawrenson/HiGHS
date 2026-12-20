@@ -743,32 +743,6 @@ void HighsDomain::DualFixProbingPropagation::cacheGlobalRedundantRows() {
   globalCandidateFixedCols_.resize(numCandidates);
 }
 
-void HighsDomain::DualFixProbingPropagation::updateRhsRedundant(HighsInt row) {
-  RowSide idx{row, true};
-  if (domain->activitymaxinf_[row] != 0 || redundantRowFlags_[idx] ||
-      mipsolver->model_->row_upper_[row] == kHighsInf)
-    return;
-
-  if (domain->isRowUpperRedundant(row)) {
-    redundantRowInds_.push_back(idx);
-    redundantRowFlags_[idx] = 1;
-    if (!isEnabled()) ++numGlobalRedundantRows_;
-  }
-}
-
-void HighsDomain::DualFixProbingPropagation::updateLhsRedundant(HighsInt row) {
-  RowSide idx{row, false};
-  if (domain->activitymininf_[row] != 0 || redundantRowFlags_[idx] ||
-      mipsolver->model_->row_lower_[row] == -kHighsInf)
-    return;
-
-  if (domain->isRowLowerRedundant(row)) {
-    redundantRowInds_.push_back(idx);
-    redundantRowFlags_[idx] = 1;
-    if (!isEnabled()) ++numGlobalRedundantRows_;
-  }
-}
-
 void HighsDomain::DualFixProbingPropagation::propagate() {
   if (!isActive()) return;
 
@@ -1836,9 +1810,6 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
           mip->row_upper_[row] == kHighsInf)
         updateRedundantRows(row);
 
-      if (trackRedundancy)
-        dualFixProbingPropagation.updateLhsRedundant(row);
-
       if (deltamin <= 0) {
         updateThresholdLbChange(col, newbound, val,
                                 capacityThreshold_[row]);
@@ -1884,9 +1855,6 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
           mip->row_upper_[row] != kHighsInf)
         updateRedundantRows(row);
 
-      if (trackRedundancy)
-        dualFixProbingPropagation.updateRhsRedundant(row);
-
       if (deltamax >= 0) {
         updateThresholdLbChange(col, newbound, val,
                                 capacityThreshold_[row]);
@@ -1906,6 +1874,18 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
           !propagateflags_[row] &&
           mip->row_lower_[row] != -kHighsInf)
         markPropagate(row);
+    }
+  }
+
+  // Rows that the change may have made redundant for dual-fix probing,
+  // checked after the loop so that it carries no inlined check. The
+  // activities they are checked with and the order are the same.
+  if (trackRedundancy) {
+    for (HighsInt i = start; i != end; ++i) {
+      if (Avalue[i] > 0)
+        dualFixProbingPropagation.updateLhsRedundant(Aindex[i]);
+      else
+        dualFixProbingPropagation.updateRhsRedundant(Aindex[i]);
     }
   }
 
@@ -2009,9 +1989,6 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
           mip->row_upper_[row] != kHighsInf)
         updateRedundantRows(row);
 
-      if (trackRedundancy)
-        dualFixProbingPropagation.updateRhsRedundant(row);
-
       if (deltamax >= 0) {
         updateThresholdUbChange(col, newbound, val,
                                 capacityThreshold_[row]);
@@ -2060,9 +2037,6 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
           mip->row_upper_[row] == kHighsInf)
         updateRedundantRows(row);
 
-      if (trackRedundancy)
-        dualFixProbingPropagation.updateLhsRedundant(row);
-
       if (deltamin <= 0) {
         updateThresholdUbChange(col, newbound, val,
                                 capacityThreshold_[row]);
@@ -2085,6 +2059,18 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
         // propagateflags_[row] = 1;
         // propagateinds_.push_back(row);
       }
+    }
+  }
+
+  // Rows that the change may have made redundant for dual-fix probing,
+  // checked after the loop so that it carries no inlined check. The
+  // activities they are checked with and the order are the same.
+  if (trackRedundancy) {
+    for (HighsInt i = start; i != end; ++i) {
+      if (Avalue[i] > 0)
+        dualFixProbingPropagation.updateRhsRedundant(Aindex[i]);
+      else
+        dualFixProbingPropagation.updateLhsRedundant(Aindex[i]);
     }
   }
 

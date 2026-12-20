@@ -371,8 +371,28 @@ class HighsDomain {
 
     void recomputeLocks();
     void cacheGlobalRedundantRows();
-    void updateRhsRedundant(HighsInt row);
-    void updateLhsRedundant(HighsInt row);
+    // Called for every row of a column whose bound tightens while dual-fix
+    // probing is active, so defined here to be inlined into the activity
+    // updates.
+    void updateRhsRedundant(HighsInt row) {
+      RowSide idx{row, true};
+      if (domain->activitymaxinf_[row] != 0 || redundantRowFlags_[idx] ||
+          mipsolver->model_->row_upper_[row] == kHighsInf)
+        return;
+      if (domain->isRowUpperRedundant(row)) addRedundantRow(idx);
+    }
+    void updateLhsRedundant(HighsInt row) {
+      RowSide idx{row, false};
+      if (domain->activitymininf_[row] != 0 || redundantRowFlags_[idx] ||
+          mipsolver->model_->row_lower_[row] == -kHighsInf)
+        return;
+      if (domain->isRowLowerRedundant(row)) addRedundantRow(idx);
+    }
+    void addRedundantRow(RowSide idx) {
+      redundantRowInds_.push_back(idx);
+      redundantRowFlags_[idx] = 1;
+      if (!isEnabled()) ++numGlobalRedundantRows_;
+    }
     void propagate();
     void propagateZeroCosts();
   };
