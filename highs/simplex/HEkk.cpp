@@ -9,6 +9,7 @@
  * @brief
  */
 #include "simplex/HEkk.h"
+#include <cstring>
 
 #include "lp_data/HighsLpSolverObject.h"
 #include "lp_data/HighsLpUtils.h"
@@ -38,6 +39,7 @@ void HEkk::clear() {
   this->clearEkkPointers();
   this->basis_.clear();
   this->simplex_nla_.clear();
+  this->factor_version_++;
   this->clearEkkAllStatus();
   this->clearRayRecords();
 }
@@ -384,6 +386,7 @@ void HEkk::updateStatus(LpAction action) {
 void HEkk::setNlaPointersForLpAndScale(const HighsLp& lp) {
   assert(status_.has_nla);
   simplex_nla_.setLpAndScalePointers(&lp);
+  factor_version_++;
 }
 
 void HEkk::setNlaPointersForTrans(const HighsLp& lp) {
@@ -391,11 +394,13 @@ void HEkk::setNlaPointersForTrans(const HighsLp& lp) {
   assert(status_.has_basis);
   simplex_nla_.setLpAndScalePointers(&lp);
   simplex_nla_.basic_index_ = basis_.basicIndex_.data();
+  factor_version_++;
 }
 
 void HEkk::setNlaRefactorInfo() {
   simplex_nla_.factor_.refactor_info_ = this->hot_start_.refactor_info;
   simplex_nla_.factor_.refactor_info_.use = true;
+  factor_version_++;
 }
 
 void HEkk::btran(HVector& rhs, const double expected_density) {
@@ -1017,6 +1022,8 @@ HighsStatus HEkk::solve(const bool force_phase2) {
 
   previous_iteration_cycling_detected = -kHighsIInf;
 
+  dual_reuse_.in_solve = true;
+  dual_reuse_.valid = false;
   initialiseForSolve();
 
   const HighsDebugStatus simplex_nla_status =
@@ -1286,6 +1293,7 @@ void HEkk::addCols(const HighsLp& lp,
   //  if (valid_simplex_lp)
   //    assert(ekk_instance_.lp_.dimensionsOk("addCols - simplex"));
   if (this->status_.has_nla) this->simplex_nla_.addCols(&lp);
+  factor_version_++;
   this->updateStatus(LpAction::kNewCols);
 }
 
@@ -1304,6 +1312,7 @@ void HEkk::addRows(const HighsLp& lp,
   if (kExtendInvertWhenAddingRows && this->status_.has_nla) {
     this->simplex_nla_.addRows(&lp, basis_.basicIndex_.data(),
                                &scaled_ar_matrix);
+    factor_version_++;
     setNlaPointersForTrans(lp);
     this->debugNlaCheckInvert("HEkk::addRows - on entry",
                               kHighsDebugLevelExpensive + 1);
@@ -1511,6 +1520,7 @@ HighsStatus HEkk::initialiseSimplexLpBasisAndFactor(
   //
   // If simplex NLA is not set up, then it will be done if
   //
+  factor_version_++;
   if (this->status_.has_nla) {
     assert(lpFactorRowCompatible());
     this->simplex_nla_.setPointers(
@@ -1601,6 +1611,7 @@ void HEkk::initialiseEkk() {
   initialiseControl();
   initialiseSimplexLpRandomVectors();
   simplex_nla_.clear();
+  factor_version_++;
   clearBadBasisChange();
   status_.initialised_for_new_lp = true;
 }
@@ -2044,6 +2055,7 @@ HighsInt HEkk::computeFactor() {
   // Perform INVERT
   analysis_.simplexTimerStart(InvertClock);
   const HighsInt rank_deficiency = simplex_nla_.invert();
+  factor_version_++;
   analysis_.simplexTimerStop(InvertClock);
   //
   // Set up hot start information
@@ -3109,15 +3121,46 @@ void HEkk::computeDual() {
     info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
 
   if (dual_col.count) {
-    fullBtran(dual_col);
-    // Buffer for the values of reduced costs, cleared by fullPrice()
-    HVector& dual_row = compute_dual_row_;
-    setupBufferForDim(dual_row, lp_.num_col_);
-    fullPrice(dual_col, dual_row);
-    for (HighsInt i = 0; i < lp_.num_col_; i++)
-      info_.workDual_[i] -= dual_row.array[i];
-    for (HighsInt i = lp_.num_col_; i < num_tot; i++)
-      info_.workDual_[i] -= dual_col.array[i - lp_.num_col_];
+    // The btran and price give the same result for the same factor,
+    // basic costs and matrix. The expected density only chooses
+    // between the sparse and hyper-sparse btran, by the thresholds of
+    // HFactor::btranL and HFactor::btranU. The matrix changes only
+    // between solves, when the record is dropped
+    const HighsInt num_row = lp_.num_row_;
+    const bool btran_l_sparse = info_.dual_col_density > kHyperBtranL;
+    const bool btran_u_sparse = info_.dual_col_density > kHyperBtranU;
+    DualReuse& reuse = dual_reuse_;
+    if (reuse.in_solve && reuse.valid &&
+        reuse.factor_version == factor_version_ &&
+        reuse.num_col == lp_.num_col_ &&
+        reuse.rhs.size() == static_cast<size_t>(num_row) &&
+        reuse.btran_l_sparse == btran_l_sparse &&
+        reuse.btran_u_sparse == btran_u_sparse &&
+        std::memcmp(reuse.rhs.data(), dual_col.array.data(),
+                    num_row * sizeof(double)) == 0) {
+      updateOperationResultDensity(reuse.local_density,
+                                   info_.dual_col_density);
+    } else {
+      reuse.rhs.assign(dual_col.array.begin(), dual_col.array.begin() + num_row);
+      fullBtran(dual_col);
+      // Buffer for the values of reduced costs, cleared by fullPrice()
+      HVector& dual_row = compute_dual_row_;
+      setupBufferForDim(dual_row, lp_.num_col_);
+      fullPrice(dual_col, dual_row);
+      reuse.price.resize(num_tot);
+      std::copy(dual_row.array.begin(), dual_row.array.begin() + lp_.num_col_,
+                reuse.price.begin());
+      std::copy(dual_col.array.begin(), dual_col.array.begin() + num_row,
+                reuse.price.begin() + lp_.num_col_);
+      reuse.local_density = (double)dual_col.count / num_row;
+      reuse.valid = reuse.in_solve;
+      reuse.factor_version = factor_version_;
+      reuse.num_col = lp_.num_col_;
+      reuse.btran_l_sparse = btran_l_sparse;
+      reuse.btran_u_sparse = btran_u_sparse;
+    }
+    for (HighsInt i = 0; i < num_tot; i++)
+      info_.workDual_[i] -= reuse.price[i];
     if (debug_compute_dual) {
       debugComputeDual();
       debugSimplexDualInfeasible("(new duals)", true);
@@ -3185,6 +3228,7 @@ bool HEkk::reinvertOnNumericalTrouble(
                    new_pivot_threshold);
       info_.factor_pivot_threshold = new_pivot_threshold;
       simplex_nla_.setPivotThreshold(new_pivot_threshold);
+      factor_version_++;
     }
   }
   return reinvert;
@@ -3196,6 +3240,7 @@ bool HEkk::reinvertOnNumericalTrouble(
 void HEkk::transformForUpdate(HVector* column, HVector* row_ep,
                               const HighsInt variable_in, HighsInt* row_out) {
   simplex_nla_.transformForUpdate(column, row_ep, variable_in, *row_out);
+  factor_version_++;
 }
 
 void HEkk::flipBound(const HighsInt iCol) {
@@ -3208,6 +3253,7 @@ void HEkk::updateFactor(HVector* column, HVector* row_ep, HighsInt* iRow,
                         HighsInt* hint) {
   analysis_.simplexTimerStart(UpdateFactorClock);
   simplex_nla_.update(column, row_ep, iRow, hint);
+  factor_version_++;
   // The factor records one update per call (updatePivots has counted it),
   // except that the multiple-iteration dual passes several at once
   assert(info_.simplex_strategy == kSimplexStrategyDualMulti ||
@@ -3620,6 +3666,8 @@ bool HEkk::bailout() {
 }
 
 HighsStatus HEkk::returnFromEkkSolve(const HighsStatus return_status) {
+  dual_reuse_.in_solve = false;
+  dual_reuse_.valid = false;
   if (analysis_.analyse_simplex_time)
     analysis_.simplexTimerStop(SimplexTotalClock);
   // Restore any modified development or timing settings and analyse
@@ -3979,6 +4027,7 @@ HighsStatus HEkk::getIterate() {
   SimplexIterate& iterate = this->simplex_nla_.simplex_iterate_;
   if (!iterate.valid_) return HighsStatus::kError;
   this->simplex_nla_.getInvert();
+  this->factor_version_++;
   this->basis_ = iterate.basis_;
   // The weights were stored only when they were valid
   if (iterate.dual_edge_weight_.size()) {
