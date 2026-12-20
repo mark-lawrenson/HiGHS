@@ -428,21 +428,24 @@ void HighsTreeSearch::getSearchIndicesWithNoNodes(
 }
 
 void HighsTreeSearch::prepareNodes(const std::vector<HighsInt>& indices) {
-  // The deterministic default prepares two nodes per worker when the queue
-  // holds enough. Opportunistic search, whose rounds need not wait for the
-  // slowest worker, prepares up to eight, so a worker whose plunges end
-  // early moves on to its next node; a node it does not reach goes back to
-  // the queue.
+  // The deterministic search prepares up to mip_search_prepared_nodes per
+  // worker as the queue holds enough, so that a worker whose plunges end
+  // early moves on instead of waiting at the sync. Opportunistic search,
+  // whose rounds need not wait for the slowest worker, prepares up to
+  // eight. A node a worker does not reach goes back to the queue.
   const bool opportunistic = options_mip_->mip_opportunistic_search &&
                              !options_mip_->mip_search_simulate_concurrency;
   constexpr size_t kMaxNodesPerWorkerPrepared = 8;
   const HighsInt numNodesPerWorker =
       !opportunistic
-          ? (indices.size() > 1 &&
-                     static_cast<size_t>(
-                         mipdata_->nodequeue.numActiveNodes()) >=
-                         2 * indices.size()
-                 ? 2
+          ? (indices.size() > 1
+                 ? static_cast<HighsInt>(std::max(
+                       size_t{1},
+                       std::min(static_cast<size_t>(
+                                    options_mip_->mip_search_prepared_nodes),
+                                static_cast<size_t>(
+                                    mipdata_->nodequeue.numActiveNodes()) /
+                                    indices.size())))
                  : 1)
       : indices.size() > 1
           ? static_cast<HighsInt>(std::max(
