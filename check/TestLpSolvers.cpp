@@ -3,6 +3,7 @@
 #include "HCheckConfig.h"
 #include "Highs.h"
 #include "catch.hpp"
+#include "lp_data/HighsSolution.h"
 
 const bool dev_run = false;
 
@@ -801,4 +802,47 @@ TEST_CASE("primal-cycling-across-phases", "[highs_lp_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
 
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("limit-basic-point-feasibility", "[highs_lp_solver]") {
+  // At a limit the simplex solver reports its basic point. Its row values
+  // say x0 + x1 >= 1 holds, but x gives A*x = 0.99999, as error in the solves
+  // can leave them on a large LP. The point is not primal feasible.
+  HighsOptions options;
+  options.output_flag = dev_run;
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1e4, 1e4};
+  lp.row_lower_ = {1};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, 1};
+  lp.a_matrix_.num_col_ = 2;
+  lp.a_matrix_.num_row_ = 1;
+  HighsBasis basis;
+  basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kLower};
+  basis.row_status = {HighsBasisStatus::kLower};
+  basis.valid = true;
+  HighsSolution solution;
+  solution.col_value = {0.99999, 0};
+  solution.row_value = {1};
+  solution.col_dual = {0, 0};
+  solution.row_dual = {1};
+  solution.value_valid = true;
+  solution.dual_valid = true;
+
+  HighsInfo info;
+  HighsModelStatus model_status = HighsModelStatus::kIterationLimit;
+  lpKktCheck(model_status, info, lp, solution, basis, options, "");
+  REQUIRE(model_status == HighsModelStatus::kIterationLimit);
+  REQUIRE(info.primal_solution_status == kSolutionStatusInfeasible);
+
+  // The same point within the tolerance is feasible
+  solution.col_value = {1 - 1e-8, 0};
+  lpKktCheck(model_status, info, lp, solution, basis, options, "");
+  REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
 }

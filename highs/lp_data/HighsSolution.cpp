@@ -1325,6 +1325,30 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
     } else {
       info.dual_solution_status = kSolutionStatusFeasible;
     }
+    // At a limit the basic point is reported as it stands, judged above by
+    // the row values the solver updated. Error in its solves can leave A*x
+    // violating a row bound by far more than the tolerance, so hold the row
+    // activities recomputed from x to the tolerance as well.
+    const bool at_limit = model_status == HighsModelStatus::kTimeLimit ||
+                          model_status == HighsModelStatus::kIterationLimit ||
+                          model_status == HighsModelStatus::kInterrupt ||
+                          model_status == HighsModelStatus::kObjectiveBound ||
+                          model_status == HighsModelStatus::kObjectiveTarget ||
+                          model_status == HighsModelStatus::kSolutionLimit ||
+                          model_status == HighsModelStatus::kMemoryLimit;
+    if (at_limit && lp.num_row_ > 0) {
+      std::vector<double> activity;
+      lp.a_matrix_.productQuad(activity, solution.col_value);
+      double max_activity_infeasibility = 0;
+      for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++)
+        max_activity_infeasibility =
+            std::max({max_activity_infeasibility,
+                      lp.row_lower_[iRow] - activity[iRow],
+                      activity[iRow] - lp.row_upper_[iRow]});
+      max_primal_tolerance_relative_violation =
+          std::max(max_primal_tolerance_relative_violation,
+                   max_activity_infeasibility / primal_feasibility_tolerance);
+    }
     // Overrule feasibility if large relative tolerance failures have
     // occurred - pretty inconceivable since absolute residuals should
     // be small with a basis
