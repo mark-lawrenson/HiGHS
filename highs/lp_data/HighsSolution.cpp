@@ -1689,26 +1689,36 @@ bool computeDualObjectiveValue(const double* gradient, const HighsLp& lp,
     }
     extended_dual_objective_value += 0.5 * extended_quad_value;
   }
-  double bound = 0;
-  for (HighsInt iVar = 0; iVar < lp.num_col_ + lp.num_row_; iVar++) {
-    const bool is_col = iVar < lp.num_col_;
-    const HighsInt iRow = iVar - lp.num_col_;
-    const double primal =
-        is_col ? solution.col_value[iVar] : solution.row_value[iRow];
-    const double dual =
-        is_col ? solution.col_dual[iVar] : solution.row_dual[iRow];
-    const double lower = is_col ? lp.col_lower_[iVar] : lp.row_lower_[iRow];
-    const double upper = is_col ? lp.col_upper_[iVar] : lp.row_upper_[iRow];
-    if (lower <= -kHighsInf && upper >= kHighsInf) {
-      // Free
-      bound = 1;
-    } else {
-      const double mid = (lower + upper) * 0.5;
-      bound = primal < mid ? lower : upper;
+  // A term with a zero dual and a finite bound adds two zeros, which leave
+  // a sum with a nonzero leading part as it is, bitwise. They can change
+  // only the sign of a sum that is exactly zero, so the sum is taken again
+  // with every term when it is
+  auto addTerms = [&](HighsCDouble sum, const bool skip_zero) {
+    double bound = 0;
+    for (HighsInt iVar = 0; iVar < lp.num_col_ + lp.num_row_; iVar++) {
+      const bool is_col = iVar < lp.num_col_;
+      const HighsInt iRow = iVar - lp.num_col_;
+      const double dual =
+          is_col ? solution.col_dual[iVar] : solution.row_dual[iRow];
+      const double lower = is_col ? lp.col_lower_[iVar] : lp.row_lower_[iRow];
+      const double upper = is_col ? lp.col_upper_[iVar] : lp.row_upper_[iRow];
+      if (lower <= -kHighsInf && upper >= kHighsInf) {
+        // Free
+        bound = 1;
+      } else {
+        const double primal =
+            is_col ? solution.col_value[iVar] : solution.row_value[iRow];
+        const double mid = (lower + upper) * 0.5;
+        bound = primal < mid ? lower : upper;
+      }
+      if (skip_zero && dual == 0 && std::abs(bound) < kHighsInf) continue;
+      sum += HighsCDouble(bound) * dual;
     }
-    extended_dual_objective_value += HighsCDouble(bound) * dual;
-  }
-  dual_objective_value = double(extended_dual_objective_value);
+    return double(sum);
+  };
+  dual_objective_value = addTerms(extended_dual_objective_value, true);
+  if (dual_objective_value == 0)
+    dual_objective_value = addTerms(extended_dual_objective_value, false);
   return true;
 }
 
