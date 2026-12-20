@@ -264,6 +264,12 @@ HPresolve::Result HPresolve::finaliseProbing(
   cliquetable.runCliqueMerging(domain);
   if (domain.infeasible()) return Result::kPrimalInfeasible;
 
+  // Fix both columns of a substitution before editing the model. These
+  // fixings propagate through the domain's original matrix; clique lifting
+  // below changes row sides before that matrix is rebuilt.
+  cliquetable.fixSubstitutedCols(domain);
+  if (domain.infeasible()) return Result::kPrimalInfeasible;
+
   // apply changes from probing
 
   // first delete redundant clique inequalities
@@ -293,9 +299,8 @@ HPresolve::Result HPresolve::finaliseProbing(
   }
   extensionvars.clear();
 
-  // apply substitutions, and fix the other column of each clique-table
-  // substitution with one fixed column, before removing the fixed columns
-  // below, which also removes the columns of substitutions with a fixed column
+  // apply substitutions before removing fixed columns, which also removes
+  // the columns of substitutions with a fixed column
   HPRESOLVE_CHECKED_CALL(applyConflictGraphSubstitutions(
       postsolve_stack, numVarsSubstituted, &domain));
 
@@ -347,13 +352,6 @@ HPresolve::Result HPresolve::applyConflictGraphSubstitutions(
   HighsCliqueTable& cliquetable = mipsolver->mipdata_->cliquetable;
   HighsImplications& implications = mipsolver->mipdata_->implications;
 
-  if (domain != nullptr) {
-    // a fixing of one column of a clique-table substitution fixes the other
-    // one, so that it is not lost when the substitution is skipped (#3740)
-    cliquetable.fixSubstitutedCols(*domain);
-    if (domain->infeasible()) return Result::kPrimalInfeasible;
-  }
-
   for (const auto& substitution : implications.substitutions) {
     // skip substitutions with a deleted column. in finaliseProbing, no column
     // is deleted, since the substitutions are recorded after the last
@@ -388,8 +386,8 @@ HPresolve::Result HPresolve::applyConflictGraphSubstitutions(
     // to an earlier substituted column
     if (colDeleted[subst.substcol] || colDeleted[subst.replace.col]) continue;
     if (domain != nullptr) {
-      // fixSubstitutedCols (above) fixed both columns or none, so no fixing is
-      // lost
+      // finaliseProbing fixed both columns or none before editing the model,
+      // so no fixing is lost
       assert(domain->isFixed(subst.substcol) ==
              domain->isFixed(subst.replace.col));
       // fixed columns are removed after the substitutions

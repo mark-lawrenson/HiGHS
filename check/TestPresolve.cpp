@@ -2542,3 +2542,48 @@ TEST_CASE("fix-presolve-sense", "[highs_test_presolve]") {
 
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("propagate-substitutions-before-clique-lifting",
+          "[highs_test_presolve]") {
+  // Reduced from mip-torture's wrong-false-infeasible-c2d4a351. Enumeration
+  // fixes a column whose clique-table substitute is still unfixed. Clique
+  // lifting then adds a complemented literal and shifts a row side. Propagating
+  // the fixing after that shift uses the old matrix with the new side and
+  // incorrectly declares this feasible MIP infeasible.
+  HighsLp lp;
+  lp.num_col_ = 16;
+  lp.num_row_ = 8;
+  lp.offset_ = 1;
+  lp.col_cost_ = {6, -6, 2, 25, -22, 1, 16, -24,
+                  4, -4, 3, 15, 3, 7, -1, -26};
+  lp.col_lower_ = {0, -1, 0, 0, -1, 0, 0, -1,
+                   0, -3, 0, -1, 0, 0, -2, -3};
+  lp.col_upper_ = {1, 0, 1, 1, 0, 1, 1, 0,
+                   1, 0, 1, 0, 1, 1, 0, 0};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, 0.734375,
+                   0.75, 0.078125, -kHighsInf, -1};
+  lp.row_upper_ = {-2, -52, -0.625, kHighsInf,
+                   kHighsInf, 0.15625, -0.015625, -1};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 9, 11, 12, 14, 15,
+                         16, 17, 18, 20, 21, 22, 23, 24};
+  lp.a_matrix_.index_ = {0, 7, 0, 4, 1, 2, 1, 2, 7, 1, 2, 3,
+                         3, 7, 3, 3, 4, 6, 5, 6, 7, 5, 5, 7};
+  lp.a_matrix_.value_ = {-3.5, 1.75, 8, 0.625, -44, -1.375,
+                         -16, -0.875, -1.25, 80, 0.375, 0.109375,
+                         0.28125, -0.5, -0.078125, 0.296875, -0.625,
+                         -0.25, 0.03125, 0.28125, -2.25, 0.15625,
+                         -0.0625, -0.5};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value == 74);
+  }
+  h.resetThreadScheduler(true);
+}
