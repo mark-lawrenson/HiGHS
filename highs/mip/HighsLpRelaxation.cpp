@@ -30,6 +30,10 @@ const HighsInt kMipIpmIterationLimit = 200;
 // Ids of LP rows, unique in the process
 static std::atomic<uint64_t> nextLpRowId{0};
 
+uint64_t HighsLpRelaxation::takeRowIds(uint64_t n) {
+  return nextLpRowId.fetch_add(n, std::memory_order_relaxed);
+}
+
 void HighsLpRelaxation::setProfiling(HighsProfiling* profiling) {
   assert(profiling);
   lpsolver.setProfiling(profiling);
@@ -237,7 +241,7 @@ void HighsLpRelaxation::loadModel() {
   lpmodel.offset_ = 0;
   lprows.clear();
   lprows.reserve(lpmodel.num_row_);
-  const uint64_t firstId = nextLpRowId.fetch_add(lpmodel.num_row_);
+  const uint64_t firstId = takeRowIds(lpmodel.num_row_);
   for (HighsInt i = 0; i != lpmodel.num_row_; ++i) {
     lprows.push_back(LpRow::model(i, firstId + i));
     lprows.back().integral = lprows.back().isIntegral(mipsolver);
@@ -550,7 +554,7 @@ void HighsLpRelaxation::addCuts(HighsCutSet& cutset) {
     basischeckpoint.reset();
 
     lprows.reserve(lprows.size() + numcuts);
-    const uint64_t firstId = nextLpRowId.fetch_add(numcuts);
+    const uint64_t firstId = takeRowIds(numcuts);
     for (HighsInt i = 0; i != numcuts; ++i) {
       lprows.push_back(LpRow::cut(cutset.cutindices[i], cutset.cutpools[i],
                                   firstId + i));
@@ -1163,6 +1167,45 @@ void HighsLpRelaxation::storeBasis() {
   for (const LpRow& row : lprows) checkpoint->rowIds.push_back(row.id);
   basischeckpoint = std::move(checkpoint);
   currentbasisstored = true;
+}
+
+bool HighsLpRelaxation::mapBasis(const HighsBasis& stored,
+                                 const std::vector<uint64_t>& storedIds,
+                                 HighsBasis& out) const {
+  const HighsInt numCol = lpsolver.getLp().num_col_;
+  const HighsInt numRow = lprows.size();
+  assert(stored.row_status.size() == storedIds.size());
+  out.clear();
+  out.col_status = stored.col_status;
+  out.row_status.assign(numRow, HighsBasisStatus::kBasic);
+  bool clean = (HighsInt)stored.col_status.size() == numCol;
+
+  HighsHashTable<uint64_t, HighsInt> storedRow;
+  for (size_t i = 0; i != storedIds.size(); ++i)
+    storedRow.insert(storedIds[i], (HighsInt)i);
+  std::vector<uint8_t> kept(storedIds.size(), 0);
+  for (HighsInt i = 0; i != numRow; ++i) {
+    const HighsInt* j = storedRow.find(lprows[i].id);
+    if (j == nullptr) continue;
+    out.row_status[i] = stored.row_status[*j];
+    kept[*j] = 1;
+  }
+
+  for (size_t i = 0; i != storedIds.size(); ++i)
+    if (!kept[i] && stored.row_status[i] != HighsBasisStatus::kBasic)
+      clean = false;
+
+  HighsInt numBasic = 0;
+  for (HighsBasisStatus status : out.col_status)
+    numBasic += status == HighsBasisStatus::kBasic;
+  for (HighsBasisStatus status : out.row_status)
+    numBasic += status == HighsBasisStatus::kBasic;
+  clean = clean && numBasic == numRow;
+
+  out.valid = false;
+  out.alien = !clean;
+  out.useful = true;
+  return clean;
 }
 
 void HighsLpRelaxation::recoverBasis() {

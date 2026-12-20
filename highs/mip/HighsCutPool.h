@@ -64,6 +64,9 @@ class HighsCutPool {
   std::vector<double> maxabscoef_;
   std::vector<HighsBool> rowintegral;
   std::vector<HighsBool> isConflict_;  // Was the cut derived from a conflict?
+  // Id of the cut in a slot, from HighsLpRelaxation::takeRowIds: an LP row
+  // added from the slot carries it, and a reused slot gets a new one
+  std::vector<uint64_t> ids_;
   std::unordered_multimap<uint64_t, HighsInt> hashToCutMap;
   std::vector<HighsDomain::CutpoolPropagation*> propagationDomains;
   std::set<std::pair<HighsInt, HighsInt>> propRows;
@@ -100,6 +103,8 @@ class HighsCutPool {
   const HighsDynamicRowMatrix& getMatrix() const { return matrix_; }
 
   const std::vector<double>& getRhs() const { return rhs_; }
+
+  uint64_t getCutId(HighsInt cut) const { return ids_[cut]; }
 
   bool isDuplicate(uint64_t hash, double norm, const HighsInt* Rindex,
                    const double* Rvalue, HighsInt Rlen, double rhs);
