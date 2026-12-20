@@ -29,6 +29,8 @@ class HighsPrimalHeuristics {
   HighsInt numInfeasObservations;
 
   HighsRandom randgen;
+  // In a sub-MIP: a nested RENS or RINS sub-MIP has run and returned
+  bool nestedLnsReturned = false;
 
   bool subMipShouldRetry(HighsMipWorker& worker, const HighsSearch& heur,
                          double fixingrate, double& maxfixingrate,
