@@ -276,30 +276,28 @@ void HighsRedcostFixing::addRootRedcost(const HighsMipSolver& mipsolver,
               mipsolver.mipdata_->lower_bound + mipsolver.mipdata_->feastol)
             continue;
 
+          // Every insertion below erases the earlier entries it dominates, and
+          // the other changes to the map erase a prefix or clear it. So in key
+          // order direction * value strictly increases, and the first entry at
+          // or after the key has the least direction * value of the suffix.
+
           // check if we already have a better lurking bound stored
-          bool useful = true;
           auto pos = lurkingBounds.lower_bound(requiredCutoffBound);
-          for (auto it = pos; it != lurkingBounds.end(); ++it) {
-            useful =
-                direction * it->second >= direction * (lurkingBound + step);
-            if (!useful) break;
-          }
-          if (!useful) continue;
+          if (pos != lurkingBounds.end() &&
+              direction * pos->second < direction * (lurkingBound + step))
+            continue;
 
           // we have no better lurking bound stored; store this lurking bound
-          // and check if it dominates one that is already stored
+          // and erase the stored ones it dominates, which come just before it
           auto it = lurkingBounds.emplace_hint(
               pos, requiredCutoffBound, static_cast<HighsInt>(lurkingBound));
 
-          auto i = lurkingBounds.begin();
-          while (i != it) {
-            if (direction * i->second >= direction * lurkingBound) {
-              auto del = i++;
-              lurkingBounds.erase(del);
-            } else {
-              ++i;
-            }
-          }
+          auto first = it;
+          while (first != lurkingBounds.begin() &&
+                 direction * std::prev(first)->second >=
+                     direction * lurkingBound)
+            --first;
+          lurkingBounds.erase(first, it);
         }
       };
 
