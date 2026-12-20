@@ -2626,6 +2626,7 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain,
 
 void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
   std::vector<CliqueVar> extensionvars;
+  std::vector<CliqueVar> memberOrder;
   iscandidate.resize(invertedHashList.size());
   std::vector<HighsInt> neighbourhoodInds;
   neighbourhoodInds.reserve(invertedHashList.size());
@@ -2688,14 +2689,26 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
       iscandidate[clqvars[i].index()] = false;
     for (CliqueVar v : extensionvars) iscandidate[v.index()] = false;
 
-    for (HighsInt i = 0; i != numclqvars && !extensionvars.empty(); ++i) {
-      if (clqvars[i] == extensionstart) continue;
+    // keep the candidates that share a clique with every member. each step
+    // keeps them in order, so the order of the members does not change the
+    // result; those in few cliques, with few neighbours, go first
+    if (!extensionvars.empty()) {
+      memberOrder.assign(clqvars, clqvars + numclqvars);
+      std::stable_sort(memberOrder.begin(), memberOrder.end(),
+                       [&](CliqueVar a, CliqueVar b) {
+                         return numcliquesvar[a.index()] <
+                                numcliquesvar[b.index()];
+                       });
+    }
+    for (size_t i = 0; i != memberOrder.size() && !extensionvars.empty(); ++i) {
+      if (memberOrder[i] == extensionstart) continue;
 
       HighsInt newSize = shrinkToNeighbourhood(
-          neighbourhoodInds, numNeighbourhoodQueries, clqvars[i],
+          neighbourhoodInds, numNeighbourhoodQueries, memberOrder[i],
           extensionvars.data(), static_cast<HighsInt>(extensionvars.size()));
       extensionvars.erase(extensionvars.begin() + newSize, extensionvars.end());
     }
+    memberOrder.clear();
 
     const size_t numCandidates = extensionvars.size();
     if (!extensionvars.empty()) {
