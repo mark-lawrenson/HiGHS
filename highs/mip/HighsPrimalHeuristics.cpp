@@ -642,7 +642,8 @@ retry:
   fixingrate = neighbourhood.getFixingRate();
   // printf("fixing rate is %g\n", fixingrate);
   if (fixingrate < 0.1 ||
-      (mipsolver.submip && mipsolver.mipdata_->numImprovingSols != 0)) {
+      (mipsolver.submip &&
+       (mipsolver.mipdata_->numImprovingSols != 0 || nestedLnsReturned))) {
     // heur.childselrule = ChildSelectionRule::kBestCost;
     heur.setMinReliable(0);
     heur.solveDepthFirst(10, kDepthFirstNodeLimit);
@@ -667,6 +668,10 @@ retry:
       // (mipsolver.mipdata_->num_leaves))),
       200 + mipsolver.mipdata_->num_nodes / (node_reduction_factor * 20), 12);
   if (worker.terminatorTerminated()) return;
+  // In a sub-MIP (one worker), a nested sub-MIP that returned without
+  // improving it is usually started again on the same fixings with the same
+  // answer, so later RENS and RINS calls dive instead
+  if (mipsolver.submip && solve_sub_mip_return) nestedLnsReturned = true;
   if (!solve_sub_mip_return) {
     if (subMipShouldRetry(worker, heur, fixingrate, maxfixingrate, targetdepth))
       goto retry;
@@ -935,7 +940,8 @@ retry:
   // printf("fixing rate is %g\n", fixingrate);
   fixingrate = neighbourhood.getFixingRate();
   if (fixingrate < 0.1 ||
-      (mipsolver.submip && mipsolver.mipdata_->numImprovingSols != 0)) {
+      (mipsolver.submip &&
+       (mipsolver.mipdata_->numImprovingSols != 0 || nestedLnsReturned))) {
     // heur.childselrule = ChildSelectionRule::kBestCost;
     heur.setMinReliable(0);
     heur.solveDepthFirst(10, kDepthFirstNodeLimit);
@@ -960,6 +966,10 @@ retry:
       // (mipsolver.mipdata_->num_leaves))),
       200 + mipsolver.mipdata_->num_nodes / (node_reduction_factor * 20), 12);
   if (worker.terminatorTerminated()) return;
+  // In a sub-MIP (one worker), a nested sub-MIP that returned without
+  // improving it is usually started again on the same fixings with the same
+  // answer, so later RENS and RINS calls dive instead
+  if (mipsolver.submip && solve_sub_mip_return) nestedLnsReturned = true;
   if (!solve_sub_mip_return) {
     if (subMipShouldRetry(worker, heur, fixingrate, maxfixingrate, targetdepth))
       goto retry;
