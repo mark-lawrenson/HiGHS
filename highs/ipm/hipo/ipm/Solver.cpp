@@ -10,9 +10,27 @@
 #include "lp_data/HighsSolution.h"
 #include "parallel/HighsParallel.h"
 
+#if defined(__linux__) && defined(__GNUC__)
+// Resolves to null unless OpenBLAS is linked
+extern "C" int openblas_get_parallel(void) __attribute__((weak));
+#endif
+
 namespace hipo {
 
 namespace {
+
+// OpenBLAS built single-threaded and without USE_LOCKING, such as Debian's
+// openblas-serial, races in its buffer pool when several threads call it at
+// once: factors come out wrong, and differ from run to run. Such a build
+// reports no parallelism. A single-threaded build with locking is safe but
+// reports the same, so it loses the parallel techniques too.
+bool singleThreadedOpenBlas() {
+#if defined(__linux__) && defined(__GNUC__)
+  return openblas_get_parallel && openblas_get_parallel() == 0;
+#else
+  return false;
+#endif
+}
 // Whether the row multipliers y are a Farkas certificate of the LP: with
 // r = A^T y, every x within the bounds has
 //   r^T x <= sum_j max(r_j l_j, r_j u_j),
@@ -109,6 +127,19 @@ void Solver::chooseAllowedParallelism(const HighsOptions& Hoptions) {
     if (force && forbid) continue;
     if (force) options_.parallel[i] = ParallelType::kOn;
     if (forbid) options_.parallel[i] = ParallelType::kOff;
+  }
+
+  // Keep BLAS calls on one thread at a time when OpenBLAS is not safe to call
+  // from several, whatever the options ask for
+  if (highs::parallel::num_threads() > 1 && singleThreadedOpenBlas()) {
+    for (ParallelTechnique bit :
+         {ParallelTechnique::kTree, ParallelTechnique::kNode,
+          ParallelTechnique::kForwardSolve, ParallelTechnique::kDiagonalSolve,
+          ParallelTechnique::kBackwardSolve})
+      options_.setParallel(bit, ParallelType::kOff);
+    highsLogDev(Hoptions.log_options, HighsLogType::kInfo,
+                "HiPO: OpenBLAS is single-threaded, so the factorisation and "
+                "solves call it from one thread at a time\n");
   }
 }
 
