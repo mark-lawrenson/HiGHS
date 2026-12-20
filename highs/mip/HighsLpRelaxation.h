@@ -332,6 +332,16 @@ class HighsLpRelaxation {
 
   void storeBasis();
 
+  // Takes n consecutive row ids, unique in the process
+  static uint64_t takeRowIds(uint64_t n);
+
+  // Maps a basis stored on rows with the ids storedIds onto the current LP:
+  // a kept row takes its stored status, a new row enters basic, and a
+  // removed row drops out. Returns true when the result is a basis: every
+  // removed row was basic and as many variables are basic as there are rows
+  bool mapBasis(const HighsBasis& stored, const std::vector<uint64_t>& storedIds,
+                HighsBasis& out) const;
+
   std::shared_ptr<const HighsBasis> getStoredBasis() const {
     return basischeckpoint;
   }
