@@ -480,6 +480,21 @@ void Solver::refineWithIpx(double feasibility_tol) {
   ipx_lps_.Solve();
   info_.ipx_info = ipx_lps_.GetInfo();
 
+  // IPX that stops without an iteration can do nothing from HiPO's point,
+  // which may be one HiPO's own directions broke down at. Loading the model
+  // again clears the point, so IPX then starts from its own
+  const Int ipx_status = info_.ipx_info.status_ipm;
+  if (info_.ipx_info.iter == 0 &&
+      (ipx_status == IPX_STATUS_imprecise ||
+       ipx_status == IPX_STATUS_no_progress ||
+       ipx_status == IPX_STATUS_failed)) {
+    logger_.printInfo(
+        "IPX made no progress from HiPO's point, so start it from its own\n");
+    if (prepareIpx(feasibility_tol)) return;
+    ipx_lps_.Solve();
+    info_.ipx_info = ipx_lps_.GetInfo();
+  }
+
   // Hipo status_1 is no progress. If ipx fails, leave current hipo status,
   // because no progress is better than failed status.
 
