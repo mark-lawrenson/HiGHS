@@ -4855,6 +4855,10 @@ impl Highs {
     pub fn get_simplex_stats(&self) -> &HighsSimplexStats {
         self.ekk_instance_.get_simplex_stats()
     }
+    /// Synthetic ticks of simplex work, as simplex_work_limit counts them
+    pub fn get_simplex_work(&self) -> f64 {
+        self.ekk_instance_.cumulative_synthetic_tick_ + self.ekk_instance_.total_synthetic_tick_
+    }
 
     pub fn report_simplex_stats(&self, file: &mut HighsOutput) {
         match file {

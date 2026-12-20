@@ -106,6 +106,9 @@ pub struct HEkk {
 
     pub build_synthetic_tick_: f64,
     pub total_synthetic_tick_: f64,
+    /// Synthetic ticks of every INVERT and UPDATE since the iteration count
+    /// was zeroed, for simplex_work_limit
+    pub cumulative_synthetic_tick_: f64,
     pub debug_solve_call_num_: HighsInt,
     pub debug_basis_id_: HighsInt,
     pub time_report_: bool,
@@ -210,6 +213,7 @@ impl Default for HEkk {
             edge_weight_error_: 0.0,
             build_synthetic_tick_: 0.0,
             total_synthetic_tick_: 0.0,
+            cumulative_synthetic_tick_: 0.0,
             debug_solve_call_num_: 0,
             debug_basis_id_: 0,
             time_report_: false,
@@ -446,6 +450,7 @@ impl HEkk {
 
         self.build_synthetic_tick_ = 0.0;
         self.total_synthetic_tick_ = 0.0;
+        self.cumulative_synthetic_tick_ = 0.0;
 
         self.debug_solve_call_num_ = 0;
         self.debug_basis_id_ = 0;
@@ -1889,6 +1894,7 @@ impl HEkk {
 
     pub fn reset_synthetic_clock(&mut self) {
         self.build_synthetic_tick_ = self.simplex_nla_.build_synthetic_tick_;
+        self.cumulative_synthetic_tick_ += self.total_synthetic_tick_ + self.build_synthetic_tick_;
         self.total_synthetic_tick_ = 0.0;
     }
 }
@@ -2997,6 +3003,13 @@ impl HEkk {
             self.solve_bailout_ = true;
             self.model_status_ = HighsModelStatus::kTimeLimit;
         } else if self.iteration_count_ >= options.simplex_iteration_limit {
+            self.solve_bailout_ = true;
+            self.model_status_ = HighsModelStatus::kIterationLimit;
+        } else if options.simplex_work_limit < kHighsInf
+            && self.cumulative_synthetic_tick_ + self.total_synthetic_tick_ >= options.simplex_work_limit
+        {
+            // A budget in synthetic ticks, which are counts, so the stop is
+            // deterministic. It is reported as an iteration limit
             self.solve_bailout_ = true;
             self.model_status_ = HighsModelStatus::kIterationLimit;
         } else if callback.callback_active(kCallbackSimplexInterrupt)

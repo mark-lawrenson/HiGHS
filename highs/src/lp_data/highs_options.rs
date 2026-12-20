@@ -303,6 +303,7 @@ pub struct HighsOptions {
     pub simplex_dual_edge_weight_strategy: HighsInt,
     pub simplex_primal_edge_weight_strategy: HighsInt,
     pub simplex_iteration_limit: HighsInt,
+    pub simplex_work_limit: f64,
     pub simplex_update_limit: HighsInt,
     pub simplex_min_concurrency: HighsInt,
     pub simplex_max_concurrency: HighsInt,
@@ -481,6 +482,7 @@ impl HighsOptions {
             simplex_dual_edge_weight_strategy: 0,
             simplex_primal_edge_weight_strategy: 0,
             simplex_iteration_limit: 0,
+            simplex_work_limit: kHighsInf,
             simplex_update_limit: 0,
             simplex_min_concurrency: 0,
             simplex_max_concurrency: 0,
@@ -658,6 +660,7 @@ pub fn init_records() -> Vec<OptionRecord> {
     records.push(OptionRecord::Int(OptionRecordInt::new("simplex_dual_edge_weight_strategy", "Strategy for simplex dual edge weights: Choose / Dantzig / Devex / Steepest Edge (-1/0/1/2)", false, |o| &o.simplex_dual_edge_weight_strategy, |o| &mut o.simplex_dual_edge_weight_strategy, (kSimplexEdgeWeightStrategyMin) as HighsInt, (kSimplexEdgeWeightStrategyChoose) as HighsInt, (kSimplexEdgeWeightStrategyMax) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("simplex_primal_edge_weight_strategy", "Strategy for simplex primal edge weights: Choose / Dantzig / Devex / Steepest Edge (-1/0/1/2)", false, |o| &o.simplex_primal_edge_weight_strategy, |o| &mut o.simplex_primal_edge_weight_strategy, (kSimplexEdgeWeightStrategyMin) as HighsInt, (kSimplexEdgeWeightStrategyChoose) as HighsInt, (kSimplexEdgeWeightStrategyMax) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("simplex_iteration_limit", "Iteration limit for simplex solver when solving LPs, but not subproblems in the MIP solver", false, |o| &o.simplex_iteration_limit, |o| &mut o.simplex_iteration_limit, (0) as HighsInt, (kHighsIInf) as HighsInt, (kHighsIInf) as HighsInt)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("simplex_work_limit", "Limit on simplex work in synthetic ticks, a deterministic count of INVERT and UPDATE work; reaching it is reported as an iteration limit", false, |o| &o.simplex_work_limit, |o| &mut o.simplex_work_limit, (0) as f64, (kHighsInf) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Int(OptionRecordInt::new("simplex_update_limit", "Limit on the number of simplex UPDATE operations", false, |o| &o.simplex_update_limit, |o| &mut o.simplex_update_limit, (0) as HighsInt, (5000) as HighsInt, (kHighsIInf) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("simplex_min_concurrency", "Minimum level of concurrency in parallel simplex", true, |o| &o.simplex_min_concurrency, |o| &mut o.simplex_min_concurrency, (1) as HighsInt, (1) as HighsInt, (kSimplexConcurrencyLimit) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("simplex_max_concurrency", "Maximum level of concurrency in parallel simplex", false, |o| &o.simplex_max_concurrency, |o| &mut o.simplex_max_concurrency, (1) as HighsInt, (kSimplexConcurrencyLimit) as HighsInt, (kSimplexConcurrencyLimit) as HighsInt)));
