@@ -5,6 +5,8 @@
 //! Protocol (one line each way, see mip-torture's crates/mip-torture/src/protocol.rs):
 //!   -> solve <id> <mps-path> [option=value ...]
 //!   <- done <id> status=<s> [objective=<g>] [dual_bound=<g>] [x=<g>,<g>,...]
+//! With MT_WORK_COUNTERS set, as the shim, the reply also carries nodes=, lp_iterations=,
+//! ipm_iterations= and crossover_iterations= after the status.
 //! Options are time_limit, threads, seed, rel_gap, abs_gap, or any HiGHS option name.
 //!
 //! Everything this process prints is untrusted input to the harness.
@@ -141,6 +143,8 @@ struct Worker {
     // another thread count until it is reset. A request without the option leaves the
     // choice to HiGHS, which is a size of its own.
     scheduler_threads: i64,
+    // `MT_WORK_COUNTERS`, read once as the shim's static
+    work_counters: bool,
 }
 
 impl Worker {
@@ -189,6 +193,24 @@ impl Worker {
             out += &format!(" reason=model-status-{}-run-{}", model_status as i32, run_status as i32);
         }
 
+        if self.work_counters {
+            let mut nodes: i64 = 0;
+            if highs.get_info_value("mip_node_count", &mut nodes) == HighsStatus::kOk && nodes >= 0 {
+                out += &format!(" nodes={nodes}");
+            }
+            // HiGHS puts the total LP iterations of a MIP in this counter.
+            for (info, field) in [
+                ("simplex_iteration_count", "lp_iterations"),
+                ("ipm_iteration_count", "ipm_iterations"),
+                ("crossover_iteration_count", "crossover_iterations"),
+            ] {
+                let mut iterations: HighsInt = 0;
+                if highs.get_info_value(info, &mut iterations) == HighsStatus::kOk && iterations >= 0 {
+                    out += &format!(" {field}={iterations}");
+                }
+            }
+        }
+
         let info = highs.get_info();
         let solution = highs.get_solution();
         let has_point = (status == "optimal" || status == "limit")
@@ -215,7 +237,7 @@ impl Worker {
 }
 
 fn main() {
-    let mut worker = Worker { scheduler_threads: -1 };
+    let mut worker = Worker { scheduler_threads: -1, work_counters: std::env::var_os("MT_WORK_COUNTERS").is_some() };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
