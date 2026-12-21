@@ -3211,3 +3211,131 @@ TEST_CASE("network-cut-small-demand", "[highs_test_mip_solver]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
+  // max x + y with x + y <= 2 as the model row; the cut x + y <= 1 lives in
+  // the pools of the workers
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-1.0, -1.0};
+  lp.col_lower_ = {0.0, 0.0};
+  lp.col_upper_ = {1.0, 1.0};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {2.0};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1.0, 1.0};
+  lp.setMatrixDimensions();
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  REQUIRE(highs.setOptionValue("mip_warm_install", true) == HighsStatus::kOk);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const double feastol = 1e-6;
+  mipdata.feastol = feastol;
+  mipdata.setupDomainPropagation();
+  mipdata.rowintegral = {1};
+  mipdata.getLp().loadModel();
+
+  // Two workers, each with its own LP and cut pool, as in a parallel search
+  const HighsInt age_limit = options.mip_pool_age_limit;
+  for (HighsInt i = 1; i <= 2; i++) {
+    mipdata.lps.emplace_back(mipdata.getLp());
+    mipdata.domains.emplace_back(mipdata.getDomain());
+    mipdata.cutpools.emplace_back(lp.num_col_, age_limit,
+                                  options.mip_pool_soft_limit, i);
+    mipdata.conflictpools.emplace_back(5 * age_limit,
+                                       options.mip_pool_soft_limit);
+    mipdata.domains.back().addCutpool(mipdata.cutpools.back());
+    mipdata.domains.back().addConflictPool(mipdata.conflictpools.back());
+    mipdata.pseudocosts.emplace_back(mipsolver);
+    mipdata.workers.emplace_back(
+        mipsolver, &mipdata.lps.back(), &mipdata.domains.back(),
+        &mipdata.cutpools.back(), &mipdata.conflictpools.back(),
+        &mipdata.pseudocosts.back());
+    mipdata.lps.back().setMipWorker(mipdata.workers.back());
+  }
+  HighsLpRelaxation& worker_lp = mipdata.workers[0].getLpRelaxation();
+  HighsCutPool& worker_pool = mipdata.workers[0].getCutPool();
+  const std::vector<double> violating = {1.0, 1.0};
+  const std::vector<double> satisfying = {0.0, 0.0};
+
+  // The first worker finds the cut and adds it to its LP
+  HighsInt cut_index[] = {0, 1};
+  double cut_value[] = {1.0, 1.0};
+  const HighsInt cut =
+      worker_pool.addCut(mipsolver, cut_index, cut_value, 2, 1.0);
+  REQUIRE(cut >= 0);
+  const uint64_t cut_id = worker_pool.getCutId(cut);
+  auto separate = [&](HighsCutPool& pool, const std::vector<double>& point,
+                      bool thread_safe) {
+    HighsCutSet cutset;
+    pool.separate(point, mipdata.workers[0].getGlobalDomain(), cutset, feastol,
+                  mipdata.cutpools, thread_safe);
+    if (cutset.numCuts() > 0) worker_lp.addCuts(cutset);
+  };
+  separate(worker_pool, violating, false);
+  REQUIRE(worker_lp.numRows() == 2);
+
+  const HighsBasisStatus basic = HighsBasisStatus::kBasic;
+  const HighsBasisStatus lower = HighsBasisStatus::kLower;
+  const HighsBasisStatus upper = HighsBasisStatus::kUpper;
+  auto storedBasis = [&](const std::vector<HighsBasisStatus>& row_status) {
+    HighsBasis basis;
+    basis.valid = true;
+    basis.alien = false;
+    basis.col_status = {basic, lower};
+    basis.row_status = row_status;
+    REQUIRE(worker_lp.getLpSolver().setBasis(basis) == HighsStatus::kOk);
+    worker_lp.storeBasis();
+    return worker_lp.getStoredBasis();
+  };
+
+  SECTION("a cut stays in the worker's pool while its LP holds it") {
+    const auto parent = storedBasis({basic, upper});
+    worker_lp.removeCuts();
+    REQUIRE(worker_lp.numRows() == 1);
+
+    mipdata.parallel_lock = true;
+    REQUIRE(worker_lp.warmInstall(parent) ==
+            HighsLpRelaxation::WarmStart::kFull);
+    REQUIRE(worker_lp.numRows() == 2);
+    // Points that satisfy the cut age it out of the pool, unless it is in an LP
+    for (HighsInt i = 0; i <= age_limit; i++)
+      separate(worker_pool, satisfying, false);
+    REQUIRE(worker_pool.holdsCut(cut, cut_id));
+  }
+
+  SECTION("a cut and its global copy in one LP keep the parent basis") {
+    worker_pool.syncCutPool(mipsolver, mipdata.getCutPool());
+    separate(mipdata.getCutPool(), violating, true);
+    REQUIRE(worker_lp.numRows() == 3);
+    // The worker's cut is basic and its global copy is tight
+    const auto parent = storedBasis({basic, basic, upper});
+
+    mipdata.parallel_lock = true;
+    HighsLpRelaxation& other_lp = mipdata.workers[1].getLpRelaxation();
+    REQUIRE(other_lp.warmInstall(parent) ==
+            HighsLpRelaxation::WarmStart::kFull);
+    const HighsBasis& installed = other_lp.getLpSolver().getBasis();
+    REQUIRE(installed.valid);
+    REQUIRE(installed.col_status ==
+            std::vector<HighsBasisStatus>{basic, lower});
+    REQUIRE(installed.row_status ==
+            std::vector<HighsBasisStatus>{basic, upper});
+  }
+
+  mipdata.parallel_lock = false;
+  highs.resetThreadScheduler(true);
+}
