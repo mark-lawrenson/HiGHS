@@ -234,6 +234,7 @@ void HighsCutPool::performAging() {
         numPropNzs -= getRowLength(i);
       }
 
+      assert(numLps_[i] == 0);
       matrix_.removeRow(i);
       ages_[i] = -1;
       rhs_[i] = kHighsInf;
@@ -310,6 +311,7 @@ void HighsCutPool::separate(const std::vector<double>& sol,
           numPropNzs -= getRowLength(i);
         }
 
+        assert(numLps_[i] == 0);
         matrix_.removeRow(i);
         ages_[i] = -1;
         rhs_[i] = kHighsInf;
