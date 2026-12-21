@@ -275,6 +275,7 @@ _srcs = [
     'mip/HighsMipSolverData.cpp',
     'mip/HighsMipWorker.cpp',
     'mip/HighsModkSeparator.cpp',
+    'mip/HighsNetworkCutSeparator.cpp',
     'mip/HighsNodeQueue.cpp',
     'mip/HighsObjectiveFunction.cpp',
     'mip/HighsPathSeparator.cpp',
