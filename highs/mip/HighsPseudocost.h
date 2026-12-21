@@ -94,6 +94,7 @@ class HighsPseudocost {
   int64_t ncutoffstotal;
   int64_t delta_nsamplestotal;
   int64_t delta_ninferencestotal;
+  int64_t delta_nconflicts;
   HighsInt minreliable;
   double degeneracyFactor;
 
@@ -121,6 +122,7 @@ class HighsPseudocost {
   HighsPseudocost(const HighsMipSolver& mipsolver);
 
   void increaseConflictWeight() {
+    ++delta_nconflicts;
     conflict_weight *= 1.02;
 
     if (conflict_weight > 1000.0) {
@@ -442,6 +444,12 @@ class HighsPseudocost {
 
   void flushPseudoCost(HighsPseudocost& pseudocost) {
     assert(pseudocost.ncutoffsup.size() == this->ncutoffsup.size());
+    // Older scores decay only through the growth of the weight, so it has to
+    // grow here by every conflict that the worker analysed
+    for (int64_t i = 0; i != pseudocost.delta_nconflicts; ++i)
+      this->increaseConflictWeight();
+    const double conflict_scale =
+        this->conflict_weight / pseudocost.conflict_weight;
     for (const HighsPseudocostDelta& delta : pseudocost.deltas) {
       const HighsInt col = delta.col;
       assert(col >= 0 &&
@@ -454,8 +462,6 @@ class HighsPseudocost {
                       delta.inferencesup_sum, delta.ninferencesup);
       addDeltaAverage(this->inferencesdown[col], this->ninferencesdown[col],
                       delta.inferencesdown_sum, delta.ninferencesdown);
-      const double conflict_scale =
-          this->conflict_weight / pseudocost.conflict_weight;
       const double conflict_delta_up =
           conflict_scale * delta.conflictscoreup_sum;
       const double conflict_delta_down =
@@ -519,6 +525,7 @@ class HighsPseudocost {
     delta_inferences_sum = 0.0;
     delta_nsamplestotal = 0;
     delta_ninferencestotal = 0;
+    delta_nconflicts = 0;
   }
 };
 
