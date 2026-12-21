@@ -53,6 +53,16 @@ class HighsTreeSearch {
   void destroyOldWorkers();
   void createNewWorkers(HighsInt num_new_workers);
   void constructAdditionalWorkerData(HighsMipWorker& worker);
+
+  // What workers and the global data tell each other between rounds
+  void syncSolutions();
+  void syncPools(std::vector<HighsInt>& indices);
+  void syncGlobalDomain(std::vector<HighsInt>& indices);
+  void doResetWorkerDomain(HighsInt i);
+  void resetGlobalDomain(bool force, bool resetWorkers);
+  void syncGlobalPseudoCost();
+  void resetWorkerPseudoCosts(std::vector<HighsInt>& indices);
+  void syncSepaStats(HighsMipWorker& worker);
 };
 
 #endif

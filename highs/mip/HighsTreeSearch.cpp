@@ -8,6 +8,7 @@
 #include "mip/HighsTreeSearch.h"
 
 #include <atomic>
+#include <numeric>
 
 #include "mip/HighsCliqueTable.h"
 #include "mip/HighsCutPool.h"
@@ -134,119 +135,125 @@ void HighsTreeSearch::constructAdditionalWorkerData(HighsMipWorker& worker) {
   worker.resetSepa();
 }
 
-HighsTreeSearch::Outcome HighsTreeSearch::run() {
-  auto syncSolutions = [&]() -> void {
-    // Note: Upper bound / limit of workers updated via addIncumbent
-    for (HighsMipWorker& worker : mipdata_->workers) {
-      for (auto& sol : worker.solutions_) {
-        mipdata_->addIncumbent(std::get<0>(sol), std::get<1>(sol),
-                               std::get<2>(sol));
-      }
-      worker.solutions_.clear();
+void HighsTreeSearch::syncSolutions() {
+  // Note: Upper bound / limit of workers updated via addIncumbent
+  for (HighsMipWorker& worker : mipdata_->workers) {
+    for (auto& sol : worker.solutions_) {
+      mipdata_->addIncumbent(std::get<0>(sol), std::get<1>(sol),
+                             std::get<2>(sol));
     }
-  };
+    worker.solutions_.clear();
+  }
+}
 
-  auto syncPools = [&](std::vector<HighsInt>& indices) -> void {
-    if (!mipdata_->hasMultipleWorkers() || mipdata_->parallelLockActive())
-      return;
-    for (const HighsInt i : indices) {
-      mipdata_->workers[i].getConflictPool().syncConflictPool(
-          mipdata_->getConflictPool());
-      mipdata_->workers[i].getCutPool().syncCutPool(mipsolver,
-                                                    mipdata_->getCutPool());
-    }
-    mipdata_->getCutPool().performAging();
-    mipdata_->getConflictPool().performAging();
-  };
+void HighsTreeSearch::syncPools(std::vector<HighsInt>& indices) {
+  if (!mipdata_->hasMultipleWorkers() || mipdata_->parallelLockActive()) return;
+  for (const HighsInt i : indices) {
+    mipdata_->workers[i].getConflictPool().syncConflictPool(
+        mipdata_->getConflictPool());
+    mipdata_->workers[i].getCutPool().syncCutPool(mipsolver,
+                                                  mipdata_->getCutPool());
+  }
+  mipdata_->getCutPool().performAging();
+  mipdata_->getConflictPool().performAging();
+}
 
-  auto syncGlobalDomain = [&](std::vector<HighsInt>& indices) -> void {
-    if (!mipdata_->hasMultipleWorkers()) return;
-    for (const HighsInt i : indices) {
-      HighsMipWorker& worker = mipdata_->workers[i];
-      const auto& domchgstack = worker.getGlobalDomain().getDomainChangeStack();
-      for (const HighsDomainChange& domchg : domchgstack) {
-        if ((domchg.boundtype == HighsBoundType::kLower &&
-             domchg.boundval >
-                 mipdata_->getDomain().col_lower_[domchg.column]) ||
-            (domchg.boundtype == HighsBoundType::kUpper &&
-             domchg.boundval <
-                 mipdata_->getDomain().col_upper_[domchg.column])) {
-          mipdata_->getDomain().changeBound(domchg,
-                                            HighsDomain::Reason::unspecified());
-        }
-      }
-    }
-  };
-
-  auto doResetWorkerDomain = [&](HighsInt i) {
+void HighsTreeSearch::syncGlobalDomain(std::vector<HighsInt>& indices) {
+  if (!mipdata_->hasMultipleWorkers()) return;
+  for (const HighsInt i : indices) {
     HighsMipWorker& worker = mipdata_->workers[i];
-    for (const HighsDomainChange& domchg :
-         mipdata_->getDomain().getDomainChangeStack()) {
-      worker.getGlobalDomain().changeBound(domchg,
-                                           HighsDomain::Reason::unspecified());
-      if (worker.getGlobalDomain().infeasible()) {
-        return;
+    const auto& domchgstack = worker.getGlobalDomain().getDomainChangeStack();
+    for (const HighsDomainChange& domchg : domchgstack) {
+      if ((domchg.boundtype == HighsBoundType::kLower &&
+           domchg.boundval > mipdata_->getDomain().col_lower_[domchg.column]) ||
+          (domchg.boundtype == HighsBoundType::kUpper &&
+           domchg.boundval < mipdata_->getDomain().col_upper_[domchg.column])) {
+        mipdata_->getDomain().changeBound(domchg,
+                                          HighsDomain::Reason::unspecified());
       }
     }
+  }
+}
+
+void HighsTreeSearch::doResetWorkerDomain(HighsInt i) {
+  HighsMipWorker& worker = mipdata_->workers[i];
+  for (const HighsDomainChange& domchg :
+       mipdata_->getDomain().getDomainChangeStack()) {
+    worker.getGlobalDomain().changeBound(domchg,
+                                         HighsDomain::Reason::unspecified());
+    if (worker.getGlobalDomain().infeasible()) {
+      return;
+    }
+  }
 #ifndef NDEBUG
-    for (HighsInt col = 0; col < mipsolver.numCol(); ++col) {
-      assert(mipdata_->getDomain().col_lower_[col] ==
-             worker.getGlobalDomain().col_lower_[col]);
-      assert(mipdata_->getDomain().col_upper_[col] ==
-             worker.getGlobalDomain().col_upper_[col]);
-    }
+  for (HighsInt col = 0; col < mipsolver.numCol(); ++col) {
+    assert(mipdata_->getDomain().col_lower_[col] ==
+           worker.getGlobalDomain().col_lower_[col]);
+    assert(mipdata_->getDomain().col_upper_[col] ==
+           worker.getGlobalDomain().col_upper_[col]);
+  }
 #endif
-    worker.getGlobalDomain().setDomainChangeStack(
+  worker.getGlobalDomain().setDomainChangeStack(
+      std::vector<HighsDomainChange>());
+  // Warning: Resetting local domain cannot be done in parallel (changes
+  // propagationDomains of main pool)
+  worker.search_ptr_->resetLocalDomain();
+  worker.getGlobalDomain().clearChangedCols();
+}
+
+void HighsTreeSearch::resetGlobalDomain(bool force, bool resetWorkers) {
+  // if global propagation found bound changes, we update the domain
+  if (!mipdata_->getDomain().getChangedCols().empty() || force) {
+    profiling_->start(kMipClockUpdateLocalDomain);
+    highsLogDev(options_mip_->log_options, HighsLogType::kInfo,
+                "added %" HIGHSINT_FORMAT " global bound changes\n",
+                (HighsInt)mipdata_->getDomain().getChangedCols().size());
+    mipdata_->cliquetable.cleanupFixed(mipdata_->getDomain());
+    if (mipdata_->hasMultipleWorkers() && resetWorkers) {
+      // Sync worker domains here. cleanupFixed might have found extra changes
+      std::vector<HighsInt> indices(num_workers);
+      std::iota(indices.begin(), indices.end(), 0);
+      runTask([&](HighsInt i) { doResetWorkerDomain(i); }, false, true,
+              indices);
+    }
+    for (const HighsInt col : mipdata_->getDomain().getChangedCols())
+      mipdata_->implications.cleanupVarbounds(col);
+
+    mipdata_->getDomain().setDomainChangeStack(
         std::vector<HighsDomainChange>());
-    // Warning: Resetting local domain cannot be done in parallel (changes
-    // propagationDomains of main pool)
-    worker.search_ptr_->resetLocalDomain();
-    worker.getGlobalDomain().clearChangedCols();
+    if (!mipdata_->hasMultipleWorkers())
+      master_worker.search_ptr_->resetLocalDomain();
+    mipdata_->getDomain().clearChangedCols();
+    mipdata_->removeFixedIndices();
+    profiling_->stop(kMipClockUpdateLocalDomain);
+  }
+}
+
+void HighsTreeSearch::syncGlobalPseudoCost() {
+  if (!mipdata_->hasMultipleWorkers()) return;
+  for (HighsMipWorker& worker : mipdata_->workers) {
+    mipdata_->getPseudoCost().flushPseudoCost(worker.getPseudocost());
+  }
+}
+
+void HighsTreeSearch::resetWorkerPseudoCosts(std::vector<HighsInt>& indices) {
+  if (!mipdata_->hasMultipleWorkers()) return;
+  auto doResetWorkerPseudoCost = [&](HighsInt i) -> void {
+    mipdata_->getPseudoCost().syncPseudoCost(
+        mipdata_->workers[i].getPseudocost());
   };
+  runTask(doResetWorkerPseudoCost, false, false, indices);
+}
 
-  auto resetGlobalDomain = [&](bool force, bool resetWorkers) -> void {
-    // if global propagation found bound changes, we update the domain
-    if (!mipdata_->getDomain().getChangedCols().empty() || force) {
-      profiling_->start(kMipClockUpdateLocalDomain);
-      highsLogDev(options_mip_->log_options, HighsLogType::kInfo,
-                  "added %" HIGHSINT_FORMAT " global bound changes\n",
-                  (HighsInt)mipdata_->getDomain().getChangedCols().size());
-      mipdata_->cliquetable.cleanupFixed(mipdata_->getDomain());
-      if (mipdata_->hasMultipleWorkers() && resetWorkers) {
-        // Sync worker domains here. cleanupFixed might have found extra changes
-        std::vector<HighsInt> indices(num_workers);
-        std::iota(indices.begin(), indices.end(), 0);
-        runTask(doResetWorkerDomain, false, true, indices);
-      }
-      for (const HighsInt col : mipdata_->getDomain().getChangedCols())
-        mipdata_->implications.cleanupVarbounds(col);
+void HighsTreeSearch::syncSepaStats(HighsMipWorker& worker) {
+  mipdata_->cliquetable.getNumNeighbourhoodQueries() +=
+      worker.getNumNeighbourhoodQueries();
+  mipdata_->sepa_lp_iterations += worker.getSepaLpIterations();
+  mipdata_->total_lp_iterations += worker.getSepaLpIterations();
+  worker.resetSepaStats();
+}
 
-      mipdata_->getDomain().setDomainChangeStack(
-          std::vector<HighsDomainChange>());
-      if (!mipdata_->hasMultipleWorkers())
-        master_worker.search_ptr_->resetLocalDomain();
-      mipdata_->getDomain().clearChangedCols();
-      mipdata_->removeFixedIndices();
-      profiling_->stop(kMipClockUpdateLocalDomain);
-    }
-  };
-
-  auto syncGlobalPseudoCost = [&]() -> void {
-    if (!mipdata_->hasMultipleWorkers()) return;
-    for (HighsMipWorker& worker : mipdata_->workers) {
-      mipdata_->getPseudoCost().flushPseudoCost(worker.getPseudocost());
-    }
-  };
-
-  auto resetWorkerPseudoCosts = [&](std::vector<HighsInt>& indices) {
-    if (!mipdata_->hasMultipleWorkers()) return;
-    auto doResetWorkerPseudoCost = [&](HighsInt i) -> void {
-      mipdata_->getPseudoCost().syncPseudoCost(
-          mipdata_->workers[i].getPseudocost());
-    };
-    runTask(doResetWorkerPseudoCost, false, false, indices);
-  };
-
+HighsTreeSearch::Outcome HighsTreeSearch::run() {
   master_worker.resetSearch();
   master_worker.resetSepa();
   master_worker.upper_bound = mipdata_->upper_bound;
@@ -783,14 +790,6 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
       numWorkersDone.fetch_add(1, std::memory_order_relaxed);
     };
     runTask(processWorkerNodes, true, false, indices);
-  };
-
-  auto syncSepaStats = [&](HighsMipWorker& worker) {
-    mipdata_->cliquetable.getNumNeighbourhoodQueries() +=
-        worker.getNumNeighbourhoodQueries();
-    mipdata_->sepa_lp_iterations += worker.getSepaLpIterations();
-    mipdata_->total_lp_iterations += worker.getSepaLpIterations();
-    worker.resetSepaStats();
   };
 
   // Main solve loop
