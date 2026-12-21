@@ -106,6 +106,16 @@ void HighsLpRelaxation::LpRow::get(const HighsMipSolver& mipsolver,
                                    const double*& vals) const {
   switch (origin) {
     case kCutPool:
+#ifdef HIGHS_DEBUGSOL
+      if (mipsolver.options_mip_->mip_warm_install &&
+          !mipsolver.mipdata_->cutpools[cutpoolindex].holdsCut(index, id)) {
+        fprintf(stderr, "STALE-LP-ROW pool=%d slot=%d id=%llu current=%llu\n",
+                int(cutpoolindex), int(index), (unsigned long long)id,
+                (unsigned long long)mipsolver.mipdata_->cutpools[cutpoolindex]
+                    .getCutId(index));
+        assert(false);
+      }
+#endif
       mipsolver.mipdata_->cutpools[cutpoolindex].getCut(index, len, inds, vals);
       break;
     case kModel:
@@ -1311,7 +1321,11 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
       pos += len;
       cutset.lower_[j] = -kHighsInf;
       cutset.upper_[j] = pool.getRhs()[cutset.cutindices[j]];
-      pool.cutAddedToLp(cutset.cutindices[j], threadSafe);
+      // A worker separates its own pool with thread_safe = false, which ages
+      // and deletes every cut not marked as in an LP: only a cut of the global
+      // pool can wait for performAging to mark it
+      const bool ownCut = own != 0 && cutset.cutpools[j] == own;
+      pool.cutAddedToLp(cutset.cutindices[j], threadSafe && !ownCut);
     }
     cutset.ARstart_[cutset.numCuts()] = pos;
     addCuts(cutset);
