@@ -402,6 +402,7 @@ set(highs_sources
     mip/HighsSeparator.cpp
     mip/HighsTableauSeparator.cpp
     mip/HighsTransformedLp.cpp
+    mip/HighsTreeSearch.cpp
     model/HighsHessian.cpp
     model/HighsHessianUtils.cpp
     model/HighsModel.cpp
@@ -552,6 +553,7 @@ set(highs_headers
     mip/HighsSeparator.h
     mip/HighsTableauSeparator.h
     mip/HighsTransformedLp.h
+    mip/HighsTreeSearch.h
     mip/MipTimer.h
     model/HighsHessian.h
     model/HighsHessianUtils.h
