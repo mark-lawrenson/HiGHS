@@ -1168,8 +1168,14 @@ bool HighsLpRelaxation::mapBasis(const HighsBasis& stored,
   bool clean = (HighsInt)stored.col_status.size() == numCol;
 
   HighsHashTable<uint64_t, HighsInt> storedRow;
-  for (size_t i = 0; i != storedIds.size(); ++i)
-    storedRow.insert(storedIds[i], (HighsInt)i);
+  for (size_t i = 0; i != storedIds.size(); ++i) {
+    // An LP can hold a worker's cut and its copy in the global pool, which are
+    // one row here. Of a basic and a nonbasic row the nonbasic one stays: that
+    // drops a row and a basic variable
+    if (storedRow.insert(storedIds[i], (HighsInt)i)) continue;
+    HighsInt& j = storedRow[storedIds[i]];
+    if (stored.row_status[j] == HighsBasisStatus::kBasic) j = i;
+  }
   std::vector<uint8_t> kept(storedIds.size(), 0);
   for (HighsInt i = 0; i != numRow; ++i) {
     const HighsInt* j = storedRow.find(lprows[i].id);
@@ -1297,8 +1303,9 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
 
   HighsBasis mapped;
   const bool clean = mapBasis(stored, ids, mapped);
-  assert(clean);
-  if (clean) lpsolver.setBasis(mapped, "HighsLpRelaxation::warmInstall");
+  // two nonbasic copies of one cut: the LP keeps its own basis
+  if (!clean) return WarmStart::kPartial;
+  lpsolver.setBasis(mapped, "HighsLpRelaxation::warmInstall");
   return WarmStart::kFull;
 }
 
