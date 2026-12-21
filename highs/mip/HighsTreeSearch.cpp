@@ -140,6 +140,22 @@ void HighsTreeSearch::constructAdditionalWorkerData(HighsMipWorker& worker) {
   worker.resetSepa();
 }
 
+bool HighsTreeSearch::moreWorkersWanted() const {
+  return num_workers < max_num_workers &&
+         mipdata_->nodequeue.numNodes() > num_workers;
+}
+
+void HighsTreeSearch::addWorkers() {
+  HighsInt new_max_num_workers = std::min(
+      static_cast<HighsInt>(mipdata_->nodequeue.numNodes()), max_num_workers);
+  mipdata_->getPseudoCost().removeChanged();
+  if (num_workers == 1) {
+    constructAdditionalWorkerData(master_worker);
+  }
+  createNewWorkers(new_max_num_workers - num_workers);
+  num_workers = new_max_num_workers;
+}
+
 void HighsTreeSearch::syncSolutions() {
   // Note: Upper bound / limit of workers updated via addIncumbent
   for (HighsMipWorker& worker : mipdata_->workers) {
@@ -759,6 +775,165 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   runTask(processWorkerNodes, true, false, indices);
 }
 
+bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
+                               std::vector<HighsInt>& stallNodesPerWorker) {
+  // Check if one worker sent an early global termination signal
+  const int64_t early_termination_lp_iterations =
+      mipdata_->worker_lp_iterations_stop.load(std::memory_order_relaxed);
+  HighsInt early_terminated_worker = -1;
+  if (early_termination_lp_iterations != std::numeric_limits<int64_t>::max()) {
+    for (const HighsInt i : search_indices) {
+      if (mipdata_->workers[i].early_termination &&
+          mipdata_->workers[i].search_ptr_->lpiterations ==
+              early_termination_lp_iterations) {
+        early_terminated_worker = i;
+        break;
+      }
+    }
+    assert(early_terminated_worker != -1);
+    if (early_terminated_worker == -1) {
+      mipdata_->worker_lp_iterations_stop.store(
+          std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
+      for (const HighsInt i : search_indices) {
+        mipdata_->workers[i].early_termination = false;
+      }
+    } else {
+      // Clear all buffered solve information from workers that are not
+      // the earliest to terminate
+      for (const HighsInt i : search_indices) {
+        if (i == early_terminated_worker) continue;
+        HighsMipWorker& worker = mipdata_->workers[i];
+        worker.processedNodes.clear();
+        // Record the work about to be cleared, with heuristic and separation
+        // LP iterations also in the LP total, as when they are flushed
+        mipdata_->discarded_nodes += worker.search_ptr_->getLocalNodes();
+        mipdata_->discarded_lp_iterations +=
+            worker.search_ptr_->getLocalLpIterations() +
+            worker.getHeurLpIterations() + worker.getSepaLpIterations();
+        mipdata_->discarded_heuristic_lp_iterations +=
+            worker.search_ptr_->getLocalHeuristicLpIterations() +
+            worker.getHeurLpIterations();
+        mipdata_->discarded_sepa_lp_iterations += worker.getSepaLpIterations();
+        worker.search_ptr_->resetStatistics();
+        worker.resetHeurStats();
+        worker.resetSepaStats();
+        worker.solutions_.clear();
+      }
+      search_indices.clear();
+      search_indices.emplace_back(early_terminated_worker);
+    }
+  }
+
+  // Sync statistics, check infeasibility, and flush nodes from worker queues
+  bool infeasible = false;
+  for (const HighsInt i : search_indices) {
+    HighsMipWorker& worker = mipdata_->workers[i];
+    if (worker.getGlobalDomain().infeasible()) {
+      infeasible = true;
+    }
+    profiling_->start(kMipClockOpenNodesToQueue0);
+    assert(!worker.search_ptr_->hasNode());
+    for (auto& node_treeweight_pair : worker.processedNodes) {
+      HighsNodeQueue::OpenNode& node = node_treeweight_pair.first;
+      double tmpTreeWeight = mipdata_->nodequeue.emplaceNode(
+          std::move(node.domchgstack), std::move(node.branchings),
+          node.lower_bound, node.estimate, node.depth);
+      if (node_treeweight_pair.second) {
+        worker.search_ptr_->treeweight += tmpTreeWeight;
+      }
+    }
+    worker.processedNodes.clear();
+    profiling_->stop(kMipClockOpenNodesToQueue0);
+    worker.search_ptr_->flushStatistics(mipsolver);
+    syncSepaStats(worker);
+    mipdata_->heuristics.flushStatistics(mipsolver, worker);
+  }
+
+  if (infeasible) {
+    mipdata_->nodequeue.clear();
+    mipdata_->pruned_treeweight = 1.0;
+    mipdata_->updateLowerBound(std::min(kHighsInf, mipdata_->upper_bound));
+    return false;
+  }
+
+  syncSolutions();
+
+  if (early_terminated_worker == -1) {
+    mipdata_->updateLowerBound(std::min(
+        mipdata_->upper_bound, mipdata_->nodequeue.getBestLowerBound()));
+  }
+
+  if (mipdata_->checkLimits() || early_terminated_worker != -1) {
+    mipdata_->printDisplayLine();
+    return false;
+  }
+
+  for (const HighsInt i : search_indices) {
+    if (stallNodesPerWorker[i] == 0) {
+      numStallNodes = 0;
+    } else {
+      numStallNodes += stallNodesPerWorker[i];
+    }
+    stallNodesPerWorker[i] = 0;
+    if (options_mip_->mip_max_stall_nodes != kHighsIInf &&
+        numStallNodes >=
+            std::max(HighsInt{1}, options_mip_->mip_max_stall_nodes)) {
+      mipsolver.modelstatus_ = HighsModelStatus::kSolutionLimit;
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool HighsTreeSearch::syncRound(std::vector<HighsInt>& search_indices) {
+  // Sync global information
+  profiling_->start(kMipClockDomainPropagate);
+  syncPools(search_indices);
+  syncGlobalDomain(search_indices);
+  mipdata_->getDomain().propagate();
+  profiling_->stop(kMipClockDomainPropagate);
+
+  profiling_->start(kMipClockPruneInfeasibleNodes);
+  mipdata_->pruned_treeweight += mipdata_->nodequeue.pruneInfeasibleNodes(
+      mipdata_->getDomain(), mipdata_->feastol);
+  profiling_->stop(kMipClockPruneInfeasibleNodes);
+
+  if (mipdata_->getDomain().infeasible()) {
+    mipdata_->nodequeue.clear();
+    mipdata_->pruned_treeweight = 1.0;
+    mipdata_->updateLowerBound(std::min(kHighsInf, mipdata_->upper_bound));
+    mipdata_->printDisplayLine();
+    return false;
+  }
+
+  mipdata_->updateLowerBound(
+      std::min(mipdata_->upper_bound, mipdata_->nodequeue.getBestLowerBound()));
+  mipdata_->printDisplayLine();
+
+  if (mipdata_->nodequeue.empty()) return false;
+
+  // Reset global domain and sync worker's global domains.
+  resetGlobalDomain(moreWorkersWanted(), mipdata_->hasMultipleWorkers());
+
+  bool infeasible = false;
+  for (HighsMipWorker& worker : mipdata_->workers) {
+    if (worker.getGlobalDomain().infeasible()) {
+      infeasible = true;
+      break;
+    }
+  }
+  if (infeasible) {
+    mipdata_->nodequeue.clear();
+    mipdata_->pruned_treeweight = 1.0;
+    mipdata_->updateLowerBound(std::min(kHighsInf, mipdata_->upper_bound));
+    mipdata_->printDisplayLine();
+    return false;
+  }
+
+  return true;
+}
+
 HighsTreeSearch::Outcome HighsTreeSearch::run() {
   master_worker.resetSearch();
   master_worker.resetSepa();
@@ -770,7 +945,6 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
       master_worker.search_ptr_->getLocalDomain());
 
   profiling_->start(kMipClockSearch);
-  int64_t numStallNodes = 0;
 
   // Main solve loop
   std::vector<HighsInt> search_indices(1, 0);
@@ -797,7 +971,6 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
     resetWorkerPseudoCosts(search_indices);
 
     // Assign nodes to workers
-    bool limit_reached = false;
     if (root_node) {
       master_worker.preparedNodes.push_back(
           std::move(mipdata_->nodequeue.popBestBoundNode()));
@@ -820,180 +993,17 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
 
     root_node = false;
 
-    // Check if one worker sent an early global termination signal
-    const int64_t early_termination_lp_iterations =
-        mipdata_->worker_lp_iterations_stop.load(std::memory_order_relaxed);
-    HighsInt early_terminated_worker = -1;
-    if (early_termination_lp_iterations !=
-        std::numeric_limits<int64_t>::max()) {
-      for (const HighsInt i : search_indices) {
-        if (mipdata_->workers[i].early_termination &&
-            mipdata_->workers[i].search_ptr_->lpiterations ==
-                early_termination_lp_iterations) {
-          early_terminated_worker = i;
-          break;
-        }
-      }
-      assert(early_terminated_worker != -1);
-      if (early_terminated_worker == -1) {
-        mipdata_->worker_lp_iterations_stop.store(
-            std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
-        for (const HighsInt i : search_indices) {
-          mipdata_->workers[i].early_termination = false;
-        }
-      } else {
-        // Clear all buffered solve information from workers that are not
-        // the earliest to terminate
-        for (const HighsInt i : search_indices) {
-          if (i == early_terminated_worker) continue;
-          HighsMipWorker& worker = mipdata_->workers[i];
-          worker.processedNodes.clear();
-          // Record the work about to be cleared, with heuristic and separation
-          // LP iterations also in the LP total, as when they are flushed
-          mipdata_->discarded_nodes += worker.search_ptr_->getLocalNodes();
-          mipdata_->discarded_lp_iterations +=
-              worker.search_ptr_->getLocalLpIterations() +
-              worker.getHeurLpIterations() + worker.getSepaLpIterations();
-          mipdata_->discarded_heuristic_lp_iterations +=
-              worker.search_ptr_->getLocalHeuristicLpIterations() +
-              worker.getHeurLpIterations();
-          mipdata_->discarded_sepa_lp_iterations +=
-              worker.getSepaLpIterations();
-          worker.search_ptr_->resetStatistics();
-          worker.resetHeurStats();
-          worker.resetSepaStats();
-          worker.solutions_.clear();
-        }
-        search_indices.clear();
-        search_indices.emplace_back(early_terminated_worker);
-      }
-    }
-
-    // Sync statistics, check infeasibility, and flush nodes from worker queues
-    bool infeasible = false;
-    for (const HighsInt i : search_indices) {
-      HighsMipWorker& worker = mipdata_->workers[i];
-      if (worker.getGlobalDomain().infeasible()) {
-        infeasible = true;
-      }
-      profiling_->start(kMipClockOpenNodesToQueue0);
-      assert(!worker.search_ptr_->hasNode());
-      for (auto& node_treeweight_pair : worker.processedNodes) {
-        HighsNodeQueue::OpenNode& node = node_treeweight_pair.first;
-        double tmpTreeWeight = mipdata_->nodequeue.emplaceNode(
-            std::move(node.domchgstack), std::move(node.branchings),
-            node.lower_bound, node.estimate, node.depth);
-        if (node_treeweight_pair.second) {
-          worker.search_ptr_->treeweight += tmpTreeWeight;
-        }
-      }
-      worker.processedNodes.clear();
-      profiling_->stop(kMipClockOpenNodesToQueue0);
-      worker.search_ptr_->flushStatistics(mipsolver);
-      syncSepaStats(worker);
-      mipdata_->heuristics.flushStatistics(mipsolver, worker);
-    }
-
-    if (infeasible) {
-      mipdata_->nodequeue.clear();
-      mipdata_->pruned_treeweight = 1.0;
-      mipdata_->updateLowerBound(std::min(kHighsInf, mipdata_->upper_bound));
-      break;
-    }
-
-    syncSolutions();
-
-    if (early_terminated_worker == -1) {
-      mipdata_->updateLowerBound(std::min(
-          mipdata_->upper_bound, mipdata_->nodequeue.getBestLowerBound()));
-    }
-
-    limit_reached = mipdata_->checkLimits();
-    if (limit_reached || early_terminated_worker != -1) {
-      mipdata_->printDisplayLine();
-      break;
-    }
-
-    for (const HighsInt i : search_indices) {
-      if (stallNodesPerWorker[i] == 0) {
-        numStallNodes = 0;
-      } else {
-        numStallNodes += stallNodesPerWorker[i];
-      }
-      stallNodesPerWorker[i] = 0;
-      if (options_mip_->mip_max_stall_nodes != kHighsIInf &&
-          numStallNodes >=
-              std::max(HighsInt{1}, options_mip_->mip_max_stall_nodes)) {
-        limit_reached = true;
-        mipsolver.modelstatus_ = HighsModelStatus::kSolutionLimit;
-        break;
-      }
-    }
-    if (limit_reached) break;
+    if (!endRound(search_indices, stallNodesPerWorker)) break;
 
     assert(!nodesInstalled());
 
-    // Sync global information
-    profiling_->start(kMipClockDomainPropagate);
-    syncPools(search_indices);
-    syncGlobalDomain(search_indices);
-    mipdata_->getDomain().propagate();
-    profiling_->stop(kMipClockDomainPropagate);
-
-    profiling_->start(kMipClockPruneInfeasibleNodes);
-    mipdata_->pruned_treeweight += mipdata_->nodequeue.pruneInfeasibleNodes(
-        mipdata_->getDomain(), mipdata_->feastol);
-    profiling_->stop(kMipClockPruneInfeasibleNodes);
-
-    if (mipdata_->getDomain().infeasible()) {
-      mipdata_->nodequeue.clear();
-      mipdata_->pruned_treeweight = 1.0;
-      mipdata_->updateLowerBound(std::min(kHighsInf, mipdata_->upper_bound));
-      mipdata_->printDisplayLine();
-      break;
-    }
-
-    mipdata_->updateLowerBound(std::min(
-        mipdata_->upper_bound, mipdata_->nodequeue.getBestLowerBound()));
-    mipdata_->printDisplayLine();
-
-    if (mipdata_->nodequeue.empty()) break;
-
-    // Reset global domain and sync worker's global domains.
-    const bool spawn_more_workers =
-        num_workers < max_num_workers &&
-        mipdata_->nodequeue.numNodes() > num_workers;
-    resetGlobalDomain(spawn_more_workers, mipdata_->hasMultipleWorkers());
-
-    for (HighsMipWorker& worker : mipdata_->workers) {
-      if (worker.getGlobalDomain().infeasible()) {
-        infeasible = true;
-        break;
-      }
-    }
-    if (infeasible) {
-      mipdata_->nodequeue.clear();
-      mipdata_->pruned_treeweight = 1.0;
-      mipdata_->updateLowerBound(std::min(kHighsInf, mipdata_->upper_bound));
-      mipdata_->printDisplayLine();
-      break;
-    }
+    if (!syncRound(search_indices)) break;
 
     if (nodeLim == maxNodesPerWorkerLim &&
         checkWorkerRestartVotes(workerRestartVotes))
       return Outcome::kRestart;
 
-    if (spawn_more_workers) {
-      HighsInt new_max_num_workers =
-          std::min(static_cast<HighsInt>(mipdata_->nodequeue.numNodes()),
-                   max_num_workers);
-      mipdata_->getPseudoCost().removeChanged();
-      if (num_workers == 1) {
-        constructAdditionalWorkerData(master_worker);
-      }
-      createNewWorkers(new_max_num_workers - num_workers);
-      num_workers = new_max_num_workers;
-    }
+    if (moreWorkersWanted()) addWorkers();
   }
   syncSolutions();
   profiling_->stop(kMipClockSearch);

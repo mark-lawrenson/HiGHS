@@ -54,6 +54,8 @@ class HighsTreeSearch {
   void destroyOldWorkers();
   void createNewWorkers(HighsInt num_new_workers);
   void constructAdditionalWorkerData(HighsMipWorker& worker);
+  bool moreWorkersWanted() const;
+  void addWorkers();
 
   // What workers and the global data tell each other between rounds
   void syncSolutions();
@@ -110,6 +112,15 @@ class HighsTreeSearch {
                     std::vector<HighsInt>& stallNodes,
                     const bool skip_separation, const HighsInt nodeLim,
                     const HighsInt plungeLimit, double avgiter);
+
+  // Between rounds. Both return false when the search is over. endRound hands
+  // the workers' buffered nodes, statistics and solutions to the global data
+  // and checks the limits, and syncRound shares cuts, conflicts and bounds.
+  int64_t numStallNodes = 0;
+
+  bool endRound(std::vector<HighsInt>& search_indices,
+                std::vector<HighsInt>& stallNodesPerWorker);
+  bool syncRound(std::vector<HighsInt>& search_indices);
 };
 
 #endif
