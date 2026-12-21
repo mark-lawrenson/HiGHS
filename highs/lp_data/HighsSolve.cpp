@@ -1198,6 +1198,11 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
   info.mip_dual_bound = solver.dual_bound_;
   info.mip_gap = solver.gap_;
   info.primal_dual_integral = solver.primal_dual_integral_;
+  info.mip_discarded_nodes = solver.discarded_nodes_;
+  info.mip_discarded_lp_iterations = solver.discarded_lp_iterations_;
+  info.mip_discarded_heuristic_lp_iterations =
+      solver.discarded_heuristic_lp_iterations_;
+  info.mip_discarded_sepa_lp_iterations = solver.discarded_sepa_lp_iterations_;
   // Get the number of LP iterations, avoiding overflow if the int64_t
   // value is too large
   int64_t mip_total_lp_iterations = solver.total_lp_iterations_;

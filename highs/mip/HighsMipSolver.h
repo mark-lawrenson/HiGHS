@@ -69,6 +69,10 @@ class HighsMipSolver {
   double gap_;
   int64_t node_count_;
   int64_t total_lp_iterations_;
+  int64_t discarded_nodes_;
+  int64_t discarded_lp_iterations_;
+  int64_t discarded_heuristic_lp_iterations_;
+  int64_t discarded_sepa_lp_iterations_;
   double primal_dual_integral_;
 
   FILE* improving_solution_file_;

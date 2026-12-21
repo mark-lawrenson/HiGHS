@@ -135,6 +135,10 @@ struct HighsInfoStruct {
   double primal_dual_integral;
   double active_cost_norm;
   double active_bound_norm;
+  int64_t mip_discarded_nodes;
+  int64_t mip_discarded_lp_iterations;
+  int64_t mip_discarded_heuristic_lp_iterations;
+  int64_t mip_discarded_sepa_lp_iterations;
 };
 
 class HighsInfo : public HighsInfoStruct {
@@ -407,6 +411,31 @@ class HighsInfo : public HighsInfoStruct {
         new InfoRecordDouble("active_bound_norm", "Active bound norm", advanced,
                              &active_bound_norm, 0);
     records.push_back(record_double);
+
+    record_int64 = new InfoRecordInt64(
+        "mip_discarded_nodes",
+        "MIP nodes of workers discarded at early termination", advanced,
+        &mip_discarded_nodes, 0);
+    records.push_back(record_int64);
+
+    record_int64 = new InfoRecordInt64(
+        "mip_discarded_lp_iterations",
+        "MIP LP iterations of workers discarded at early termination", advanced,
+        &mip_discarded_lp_iterations, 0);
+    records.push_back(record_int64);
+
+    record_int64 = new InfoRecordInt64(
+        "mip_discarded_heuristic_lp_iterations",
+        "MIP heuristic LP iterations of workers discarded at early termination",
+        advanced, &mip_discarded_heuristic_lp_iterations, 0);
+    records.push_back(record_int64);
+
+    record_int64 =
+        new InfoRecordInt64("mip_discarded_sepa_lp_iterations",
+                            "MIP separation LP iterations of workers discarded "
+                            "at early termination",
+                            advanced, &mip_discarded_sepa_lp_iterations, 0);
+    records.push_back(record_int64);
   }
 
  public:

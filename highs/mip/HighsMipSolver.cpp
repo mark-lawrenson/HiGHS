@@ -1110,6 +1110,17 @@ restart:
           if (i == early_terminated_worker) continue;
           HighsMipWorker& worker = mipdata_->workers[i];
           worker.processedNodes.clear();
+          // Record the work about to be cleared, with heuristic and separation
+          // LP iterations also in the LP total, as when they are flushed
+          mipdata_->discarded_nodes += worker.search_ptr_->getLocalNodes();
+          mipdata_->discarded_lp_iterations +=
+              worker.search_ptr_->getLocalLpIterations() +
+              worker.getHeurLpIterations() + worker.getSepaLpIterations();
+          mipdata_->discarded_heuristic_lp_iterations +=
+              worker.search_ptr_->getLocalHeuristicLpIterations() +
+              worker.getHeurLpIterations();
+          mipdata_->discarded_sepa_lp_iterations +=
+              worker.getSepaLpIterations();
           worker.search_ptr_->resetStatistics();
           worker.resetHeurStats();
           worker.resetSepaStats();
@@ -1328,6 +1339,11 @@ void HighsMipSolver::cleanupSolve() {
   primal_bound_ = mipdata_->upper_bound + model_->offset_;
   node_count_ = mipdata_->num_nodes;
   total_lp_iterations_ = mipdata_->total_lp_iterations;
+  discarded_nodes_ = mipdata_->discarded_nodes;
+  discarded_lp_iterations_ = mipdata_->discarded_lp_iterations;
+  discarded_heuristic_lp_iterations_ =
+      mipdata_->discarded_heuristic_lp_iterations;
+  discarded_sepa_lp_iterations_ = mipdata_->discarded_sepa_lp_iterations;
   dual_bound_ = std::min(dual_bound_, primal_bound_);
   primal_dual_integral_ = mipdata_->primal_dual_integral.value;
 

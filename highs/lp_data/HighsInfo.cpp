@@ -30,6 +30,10 @@ void HighsInfo::invalidate() {
   max_integrality_violation = kHighsIllegalInfeasibilityMeasure;
   this->invalidateKkt();
   primal_dual_integral = -kHighsInf;
+  mip_discarded_nodes = -1;
+  mip_discarded_lp_iterations = -1;
+  mip_discarded_heuristic_lp_iterations = -1;
+  mip_discarded_sepa_lp_iterations = -1;
 }
 
 void HighsInfo::invalidateKkt() {

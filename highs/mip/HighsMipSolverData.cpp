@@ -66,6 +66,10 @@ HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
       heuristic_lp_iterations_before_run(0),
       sepa_lp_iterations_before_run(0),
       sb_lp_iterations_before_run(0),
+      discarded_nodes(0),
+      discarded_lp_iterations(0),
+      discarded_heuristic_lp_iterations(0),
+      discarded_sepa_lp_iterations(0),
       num_disp_lines(0),
       numImprovingSols(0),
       lower_bound(-kHighsInf),
@@ -814,6 +818,10 @@ void HighsMipSolverData::init() {
   heuristic_lp_iterations_before_run = 0;
   sepa_lp_iterations_before_run = 0;
   sb_lp_iterations_before_run = 0;
+  discarded_nodes = 0;
+  discarded_lp_iterations = 0;
+  discarded_heuristic_lp_iterations = 0;
+  discarded_sepa_lp_iterations = 0;
   num_disp_lines = 0;
   numCliqueEntriesAfterPresolve = 0;
   numCliqueEntriesAfterFirstPresolve = 0;

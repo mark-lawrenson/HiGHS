@@ -149,6 +149,12 @@ struct HighsMipSolverData {
   int64_t heuristic_lp_iterations_before_run;
   int64_t sepa_lp_iterations_before_run;
   int64_t sb_lp_iterations_before_run;
+  // Work cleared from the other workers when one ends the search early. It is
+  // in none of the totals above, and no search decision may read it.
+  int64_t discarded_nodes;
+  int64_t discarded_lp_iterations;
+  int64_t discarded_heuristic_lp_iterations;
+  int64_t discarded_sepa_lp_iterations;
   int64_t num_disp_lines;
 
   HighsInt numImprovingSols;

@@ -201,6 +201,8 @@ class HighsSearch {
 
   int64_t getLocalLpIterations() const;
 
+  int64_t getLocalHeuristicLpIterations() const { return heurlpiterations; }
+
   int64_t& getLocalNodes();
 
   int64_t& getLocalLeaves();
