@@ -389,6 +389,77 @@ bool HighsTreeSearch::checkWorkerRestartVotes(
   return false;
 }
 
+bool HighsTreeSearch::nodesInstalled() const {
+  for (const HighsMipWorker& worker : mipdata_->workers) {
+    if (worker.search_ptr_->hasNode()) return true;
+  }
+  return false;
+}
+
+void HighsTreeSearch::getSearchIndicesWithNoNodes(
+    std::vector<HighsInt>& indices, std::vector<RestartVote>& restarts) {
+  indices.clear();
+  std::fill(restarts.begin(), restarts.end(), RestartVote::kNoCheck);
+  const HighsInt num_search_workers = std::min(
+      num_workers, static_cast<HighsInt>(mipdata_->nodequeue.numActiveNodes()));
+
+  for (HighsInt i = 0; i < num_search_workers; i++) {
+    assert(!mipdata_->workers[i].search_ptr_->hasNode());
+    indices.emplace_back(i);
+    mipdata_->workers[i].setAllowHeuristics(true);
+  }
+}
+
+void HighsTreeSearch::prepareNodes(const std::vector<HighsInt>& indices) {
+  // The deterministic default prepares two nodes per worker when the queue
+  // holds enough. Opportunistic search, whose rounds need not wait for the
+  // slowest worker, prepares up to eight, so a worker whose plunges end
+  // early moves on to its next node; a node it does not reach goes back to
+  // the queue.
+  const bool opportunistic = options_mip_->mip_opportunistic_search &&
+                             !options_mip_->mip_search_simulate_concurrency;
+  constexpr size_t kMaxNodesPerWorkerPrepared = 8;
+  const HighsInt numNodesPerWorker =
+      !opportunistic
+          ? (indices.size() > 1 &&
+                     static_cast<size_t>(
+                         mipdata_->nodequeue.numActiveNodes()) >=
+                         2 * indices.size()
+                 ? 2
+                 : 1)
+      : indices.size() > 1
+          ? static_cast<HighsInt>(std::max(
+                size_t{1},
+                std::min(kMaxNodesPerWorkerPrepared,
+                         static_cast<size_t>(
+                             mipdata_->nodequeue.numActiveNodes()) /
+                             indices.size())))
+          : 1;
+  for (HighsInt j = 0; j != numNodesPerWorker; j++) {
+    for (const HighsInt i : indices) {
+      if ((indices.size() == 1 && numQueueLeaves - lastLbLeave >= 10) ||
+          (indices.size() > 1 && i == 0 && j == 0)) {
+        mipdata_->workers[i].preparedNodes.push_back(
+            std::move(mipdata_->nodequeue.popBestBoundNode()));
+        lastLbLeave = numQueueLeaves;
+      } else {
+        HighsInt bestBoundNodeStackSize =
+            mipdata_->nodequeue.getBestBoundDomchgStackSize();
+        double bestBoundNodeLb = mipdata_->nodequeue.getBestLowerBound();
+        mipdata_->workers[i].preparedNodes.push_back(
+            std::move(mipdata_->nodequeue.popBestNode()));
+        HighsNodeQueue::OpenNode& nextNode =
+            mipdata_->workers[i].preparedNodes.back();
+        if (nextNode.lower_bound == bestBoundNodeLb &&
+            static_cast<HighsInt>(nextNode.domchgstack.size()) ==
+                bestBoundNodeStackSize)
+          lastLbLeave = numQueueLeaves;
+      }
+      ++numQueueLeaves;
+    }
+  }
+}
+
 HighsTreeSearch::Outcome HighsTreeSearch::run() {
   master_worker.resetSearch();
   master_worker.resetSepa();
@@ -405,80 +476,6 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
   HighsInt maxNodesPerWorkerLim =
       max_num_workers > 1 ? kMaxNodesPerWorker : 10000;
   int64_t numStallNodes = 0;
-  int64_t lastLbLeave = 0;
-  int64_t numQueueLeaves = 0;
-
-  auto nodesInstalled = [&]() -> bool {
-    for (const HighsMipWorker& worker : mipdata_->workers) {
-      if (worker.search_ptr_->hasNode()) return true;
-    }
-    return false;
-  };
-
-  auto getSearchIndicesWithNoNodes = [&](std::vector<HighsInt>& indices,
-                                         std::vector<RestartVote>& restarts) {
-    indices.clear();
-    std::fill(restarts.begin(), restarts.end(), RestartVote::kNoCheck);
-    const HighsInt num_search_workers =
-        std::min(num_workers,
-                 static_cast<HighsInt>(mipdata_->nodequeue.numActiveNodes()));
-
-    for (HighsInt i = 0; i < num_search_workers; i++) {
-      assert(!mipdata_->workers[i].search_ptr_->hasNode());
-      indices.emplace_back(i);
-      mipdata_->workers[i].setAllowHeuristics(true);
-    }
-  };
-
-  auto prepareNodes = [&](const std::vector<HighsInt>& indices) {
-    // The deterministic default prepares two nodes per worker when the queue
-    // holds enough. Opportunistic search, whose rounds need not wait for the
-    // slowest worker, prepares up to eight, so a worker whose plunges end
-    // early moves on to its next node; a node it does not reach goes back to
-    // the queue.
-    const bool opportunistic = options_mip_->mip_opportunistic_search &&
-                               !options_mip_->mip_search_simulate_concurrency;
-    constexpr size_t kMaxNodesPerWorkerPrepared = 8;
-    const HighsInt numNodesPerWorker =
-        !opportunistic
-            ? (indices.size() > 1 &&
-                       static_cast<size_t>(
-                           mipdata_->nodequeue.numActiveNodes()) >=
-                           2 * indices.size()
-                   ? 2
-                   : 1)
-        : indices.size() > 1
-            ? static_cast<HighsInt>(std::max(
-                  size_t{1},
-                  std::min(kMaxNodesPerWorkerPrepared,
-                           static_cast<size_t>(
-                               mipdata_->nodequeue.numActiveNodes()) /
-                               indices.size())))
-            : 1;
-    for (HighsInt j = 0; j != numNodesPerWorker; j++) {
-      for (const HighsInt i : indices) {
-        if ((indices.size() == 1 && numQueueLeaves - lastLbLeave >= 10) ||
-            (indices.size() > 1 && i == 0 && j == 0)) {
-          mipdata_->workers[i].preparedNodes.push_back(
-              std::move(mipdata_->nodequeue.popBestBoundNode()));
-          lastLbLeave = numQueueLeaves;
-        } else {
-          HighsInt bestBoundNodeStackSize =
-              mipdata_->nodequeue.getBestBoundDomchgStackSize();
-          double bestBoundNodeLb = mipdata_->nodequeue.getBestLowerBound();
-          mipdata_->workers[i].preparedNodes.push_back(
-              std::move(mipdata_->nodequeue.popBestNode()));
-          HighsNodeQueue::OpenNode& nextNode =
-              mipdata_->workers[i].preparedNodes.back();
-          if (nextNode.lower_bound == bestBoundNodeLb &&
-              static_cast<HighsInt>(nextNode.domchgstack.size()) ==
-                  bestBoundNodeStackSize)
-            lastLbLeave = numQueueLeaves;
-        }
-        ++numQueueLeaves;
-      }
-    }
-  };
 
   auto evaluateNode = [&](HighsInt i) -> bool {
     if (!mipdata_->parallelLockActive())

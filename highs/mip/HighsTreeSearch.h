@@ -80,6 +80,15 @@ class HighsTreeSearch {
                            HighsCDouble currTreeWeight);
   void performRestart();
   bool checkWorkerRestartVotes(const std::vector<RestartVote>& votes);
+
+  // The choice of nodes: from the node queue to each worker's preparedNodes
+  int64_t lastLbLeave = 0;
+  int64_t numQueueLeaves = 0;
+
+  bool nodesInstalled() const;
+  void getSearchIndicesWithNoNodes(std::vector<HighsInt>& indices,
+                                   std::vector<RestartVote>& restarts);
+  void prepareNodes(const std::vector<HighsInt>& indices);
 };
 
 #endif
