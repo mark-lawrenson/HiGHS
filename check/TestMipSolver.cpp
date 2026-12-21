@@ -805,6 +805,7 @@ TEST_CASE("IP-with-fract-bounds-no-presolve", "[highs_test_mip_solver]") {
 }
 
 /*
+
 TEST_CASE("MIP-2084", "[highs_test_mip_solver]") {
 // To be used to debug #2084
   Highs h;
@@ -1224,6 +1225,7 @@ TEST_CASE("mip-lp-solver", "[highs_test_mip_solver]") {
 }
 
 /*
+
 TEST_CASE("mip-sub-solver-time", "[highs_test_mip_solver]") {
   const std::string model = "flugpl";  //"rgn"; //
   std::string model_file =
@@ -2511,6 +2513,7 @@ TEST_CASE("implied-row-dual-bound-invalidation", "[highs_test_mip_solver]") {
 }
 
 /*
+
 TEST_CASE("unresolved-infeasible-or-unbounded", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.num_col_ = 3;
@@ -6676,4 +6679,27 @@ TEST_CASE("mip-saved-solution-not-feasible", "[highs_test_mip_solver]") {
   check(-inf, HighsModelStatus::kUnboundedOrInfeasible);
 
   Highs::resetThreadScheduler(true);
+}
+
+TEST_CASE("network-cut-small-demand", "[highs_test_mip_solver]") {
+  // a fixed-charge network where three nodes demand 3e-7, less than the
+  // feasibility tolerance. a point that leaves them unserved is accepted, and
+  // the optimum is then 1467. a cut-set inequality that forces an arc open for
+  // such a demand cuts that point off: HiGHS then returned 1962 with presolve
+  // and 2080 without
+  const std::string model_file =
+      std::string(HIGHS_DIR) + "/check/instances/network-cut-small-demand.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  for (const std::string& presolve : {kHighsChooseString, kHighsOffString}) {
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("mip_rel_gap", 0);
+    h.setOptionValue("mip_abs_gap", 0);
+    h.clearSolver();
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 1467) < 1e-3);
+  }
+  h.resetThreadScheduler(true);
 }
