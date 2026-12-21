@@ -176,7 +176,8 @@ void HighsTreeSearch::syncPools(std::vector<HighsInt>& indices) {
                                                   mipdata_->getCutPool());
   }
   mipdata_->getCutPool().performAging();
-  mipdata_->getConflictPool().performAging();
+  // Apply the age resets that the workers buffered while the pool was locked
+  mipdata_->getConflictPool().performAging(true);
 }
 
 void HighsTreeSearch::syncGlobalDomain(std::vector<HighsInt>& indices) {

@@ -34,6 +34,7 @@ HighsPseudocost::HighsPseudocost(const HighsMipSolver& mipsolver)
       ncutoffstotal(0),
       delta_nsamplestotal(0),
       delta_ninferencestotal(0),
+      delta_nconflicts(0),
       minreliable(mipsolver.options_mip_->mip_pscost_minreliable),
       degeneracyFactor(1.0) {
   deltas.reserve(std::min(HighsInt{256}, mipsolver.numCol()));

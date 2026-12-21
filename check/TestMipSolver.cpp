@@ -2768,6 +2768,41 @@ TEST_CASE("conflict-pool-sync-empty-conflict", "[highs_test_mip_solver]") {
   REQUIRE(ranges[1].second - ranges[1].first == 0);
 }
 
+TEST_CASE("pseudocost-flush-conflict-weight", "[highs_test_mip_solver]") {
+  // the conflict scores of a worker decay with each conflict it analyses, and
+  // flushing the worker has to decay the global scores alike: with one worker
+  // both must then agree
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 0;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  HighsCallback callback(&highs);
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+
+  HighsPseudocost global(mipsolver);
+  global.increaseConflictWeight();
+  global.increaseConflictScoreUp(0);
+  global.removeChanged();
+  HighsPseudocost worker(mipsolver);
+
+  // 400 conflicts take the weight past the value at which it is rescaled
+  for (HighsInt num_conflicts : {1, 50, 400}) {
+    global.syncPseudoCost(worker);
+    for (HighsInt i = 0; i < num_conflicts; ++i) {
+      worker.increaseConflictWeight();
+      worker.increaseConflictScoreDown(1);
+    }
+    const double score_up = worker.getConflictScoreUp(0);
+    const double score_down = worker.getConflictScoreDown(1);
+    global.flushPseudoCost(worker);
+    REQUIRE(fabs(global.getConflictScoreUp(0) - score_up) <= 1e-9 * score_up);
+    REQUIRE(fabs(global.getConflictScoreDown(1) - score_down) <=
+            1e-9 * score_down);
+  }
+}
+
 TEST_CASE("issue-3510", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.num_col_ = 6;
