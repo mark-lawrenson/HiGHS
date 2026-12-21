@@ -19,6 +19,7 @@
 #include "mip/HighsMachineSchedSeparator.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsModkSeparator.h"
+#include "mip/HighsNetworkCutSeparator.h"
 #include "mip/HighsPathSeparator.h"
 #include "mip/HighsTableauSeparator.h"
 #include "mip/HighsTransformedLp.h"
@@ -41,6 +42,7 @@ HighsSeparation::HighsSeparation(HighsMipWorker& mipworker)
   separators.emplace_back(new HighsModkSeparator(mipsolver));
   modkSeparator = separators.back().get();
   separators.emplace_back(new HighsMachineSchedSeparator(mipsolver));
+  separators.emplace_back(new HighsNetworkCutSeparator(mipsolver));
 }
 
 HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,

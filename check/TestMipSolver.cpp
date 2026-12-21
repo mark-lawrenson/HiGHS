@@ -3188,3 +3188,26 @@ TEST_CASE("propagation-snap-to-opposite-bound", "[highs_test_mip_solver]") {
           1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("network-cut-small-demand", "[highs_test_mip_solver]") {
+  // a fixed-charge network where three nodes demand 3e-7, less than the
+  // feasibility tolerance. a point that leaves them unserved is accepted, and
+  // the optimum is then 1467. a cut-set inequality that forces an arc open for
+  // such a demand cuts that point off: HiGHS then returned 1962 with presolve
+  // and 2080 without
+  const std::string model_file =
+      std::string(HIGHS_DIR) + "/check/instances/network-cut-small-demand.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  for (const std::string& presolve : {kHighsChooseString, kHighsOffString}) {
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("mip_rel_gap", 0);
+    h.setOptionValue("mip_abs_gap", 0);
+    h.clearSolver();
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 1467) < 1e-3);
+  }
+  h.resetThreadScheduler(true);
+}
