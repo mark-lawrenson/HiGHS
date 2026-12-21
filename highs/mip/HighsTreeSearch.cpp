@@ -28,11 +28,12 @@ HighsTreeSearch::HighsTreeSearch(HighsMipSolver& mipsolver)
       mipdata_(mipsolver.mipdata_.get()),
       options_mip_(mipsolver.options_mip_),
       profiling_(mipsolver.profiling_),
-      submip(mipsolver.submip) {}
+      submip(mipsolver.submip),
+      master_worker(mipsolver.mipdata_->workers[0]),
+      max_num_workers(mipsolver.getMaxNumWorkers()) {}
 
 template <class F>
-void HighsTreeSearch::runTask(F&& f, highs::parallel::TaskGroup& tg,
-                              bool parallel_lock, bool force_serial,
+void HighsTreeSearch::runTask(F&& f, bool parallel_lock, bool force_serial,
                               const std::vector<HighsInt>& indices) {
   if (indices.empty()) return;
   mipsolver.setParallelLock(parallel_lock);
@@ -51,96 +52,89 @@ void HighsTreeSearch::runTask(F&& f, highs::parallel::TaskGroup& tg,
   mipsolver.setParallelLock(false);
 }
 
-HighsTreeSearch::Outcome HighsTreeSearch::run() {
-  HighsMipWorker& master_worker = mipdata_->workers[0];
+void HighsTreeSearch::destroyOldWorkers() {
+  if (mipdata_->workers.size() <= 1) return;
+  while (mipdata_->domains.size() > 1) {
+    mipdata_->domains.pop_back();
+  }
+  while (mipdata_->lps.size() > 1) {
+    mipdata_->lps.pop_back();
+  }
+  while (mipdata_->pseudocosts.size() > 1) {
+    mipdata_->pseudocosts.pop_back();
+  }
+  while (mipdata_->workers.size() > 1) {
+    mipdata_->workers.pop_back();
+  }
+  while (mipdata_->cutpools.size() > 1) {
+    mipdata_->cutpools.pop_back();
+  }
+  while (mipdata_->conflictpools.size() > 1) {
+    mipdata_->conflictpools.pop_back();
+  }
+}
 
-  const HighsInt max_num_workers = mipsolver.getMaxNumWorkers();
-  HighsInt num_workers = 1;
-  highs::parallel::TaskGroup tg;
-
-  auto destroyOldWorkers = [&]() {
-    if (mipdata_->workers.size() <= 1) return;
-    while (mipdata_->domains.size() > 1) {
-      mipdata_->domains.pop_back();
+void HighsTreeSearch::createNewWorkers(HighsInt num_new_workers) {
+  if (num_new_workers <= 0) return;
+  // Remove all cuts from non-global pool for copied LP
+  mipdata_->lps.emplace_back(mipdata_->getLp());
+  // Have to set the global sub-solver call time pointer here for
+  // new worker 0, since
+  // HighsLpRelaxation::removeWorkerSpecificRows(); solves an LP
+  mipdata_->lps.back().setProfiling(profiling_);
+  mipdata_->lps.back().removeWorkerSpecificRows();
+  for (HighsInt i = 0; i != num_new_workers; ++i) {
+    if (i != 0) {
+      mipdata_->lps.emplace_back(mipdata_->lps.back());
+      mipdata_->lps.back().setProfiling(profiling_);
     }
-    while (mipdata_->lps.size() > 1) {
-      mipdata_->lps.pop_back();
-    }
-    while (mipdata_->pseudocosts.size() > 1) {
-      mipdata_->pseudocosts.pop_back();
-    }
-    while (mipdata_->workers.size() > 1) {
-      mipdata_->workers.pop_back();
-    }
-    while (mipdata_->cutpools.size() > 1) {
-      mipdata_->cutpools.pop_back();
-    }
-    while (mipdata_->conflictpools.size() > 1) {
-      mipdata_->conflictpools.pop_back();
-    }
-  };
-
-  auto createNewWorkers = [&](HighsInt num_new_workers) {
-    if (num_new_workers <= 0) return;
-    // Remove all cuts from non-global pool for copied LP
-    mipdata_->lps.emplace_back(mipdata_->getLp());
-    // Have to set the global sub-solver call time pointer here for
-    // new worker 0, since
-    // HighsLpRelaxation::removeWorkerSpecificRows(); solves an LP
-    mipdata_->lps.back().setProfiling(profiling_);
-    mipdata_->lps.back().removeWorkerSpecificRows();
-    for (HighsInt i = 0; i != num_new_workers; ++i) {
-      if (i != 0) {
-        mipdata_->lps.emplace_back(mipdata_->lps.back());
-        mipdata_->lps.back().setProfiling(profiling_);
-      }
-      mipdata_->domains.emplace_back(mipdata_->getDomain());
-      mipdata_->cutpools.emplace_back(
-          mipsolver.numCol(), options_mip_->mip_pool_age_limit,
-          options_mip_->mip_pool_soft_limit, mipdata_->cutpools.size());
-      mipdata_->conflictpools.emplace_back(5 * options_mip_->mip_pool_age_limit,
-                                           options_mip_->mip_pool_soft_limit);
-      mipdata_->domains.back().addCutpool(mipdata_->cutpools.back());
-      assert(mipdata_->domains.back().getDomainChangeStack().empty());
-      mipdata_->domains.back().addConflictPool(mipdata_->conflictpools.back());
-      mipdata_->pseudocosts.emplace_back(mipsolver);
-      mipdata_->workers.emplace_back(
-          mipsolver, &mipdata_->lps.back(), &mipdata_->domains.back(),
-          &mipdata_->cutpools.back(), &mipdata_->conflictpools.back(),
-          &mipdata_->pseudocosts.back());
-      mipdata_->lps.back().setMipWorker(mipdata_->workers.back());
-      mipdata_->lps.back().notifyCutPoolsLpCopied(1);
-      mipdata_->workers.back().randgen.initialise(options_mip_->random_seed +
-                                                  mipdata_->workers.size() - 1);
-      mipdata_->debugSolution.registerDomain(
-          mipdata_->workers.back().search_ptr_->getLocalDomain());
-    }
-  };
-
-  // Use case: Change pointers in master worker to local copies of global info
-  auto constructAdditionalWorkerData = [&](HighsMipWorker& worker) {
-    assert(mipdata_->cutpools.size() == 1 &&
-           mipdata_->conflictpools.size() == 1);
-    assert(&worker == &mipdata_->workers[0]);
-    mipdata_->cutpools.emplace_back(mipsolver.numCol(),
-                                    options_mip_->mip_pool_age_limit,
-                                    options_mip_->mip_pool_soft_limit, 1);
-    worker.setCutPool(&mipdata_->cutpools.back());
+    mipdata_->domains.emplace_back(mipdata_->getDomain());
+    mipdata_->cutpools.emplace_back(
+        mipsolver.numCol(), options_mip_->mip_pool_age_limit,
+        options_mip_->mip_pool_soft_limit, mipdata_->cutpools.size());
     mipdata_->conflictpools.emplace_back(5 * options_mip_->mip_pool_age_limit,
                                          options_mip_->mip_pool_soft_limit);
-    worker.setConflictPool(&mipdata_->conflictpools.back());
-    mipdata_->domains.emplace_back(mipdata_->getDomain());
-    worker.setGlobalDomain(&mipdata_->domains.back());
-    worker.getGlobalDomain().addCutpool(worker.getCutPool());
-    assert(worker.getGlobalDomain().getDomainChangeStack().empty());
-    worker.getGlobalDomain().addConflictPool(worker.getConflictPool());
+    mipdata_->domains.back().addCutpool(mipdata_->cutpools.back());
+    assert(mipdata_->domains.back().getDomainChangeStack().empty());
+    mipdata_->domains.back().addConflictPool(mipdata_->conflictpools.back());
     mipdata_->pseudocosts.emplace_back(mipsolver);
-    worker.setPseudocost(&mipdata_->pseudocosts.back());
-    worker.getLpRelaxation().setMipWorker(worker);
-    worker.resetSearch();
-    worker.resetSepa();
-  };
+    mipdata_->workers.emplace_back(
+        mipsolver, &mipdata_->lps.back(), &mipdata_->domains.back(),
+        &mipdata_->cutpools.back(), &mipdata_->conflictpools.back(),
+        &mipdata_->pseudocosts.back());
+    mipdata_->lps.back().setMipWorker(mipdata_->workers.back());
+    mipdata_->lps.back().notifyCutPoolsLpCopied(1);
+    mipdata_->workers.back().randgen.initialise(options_mip_->random_seed +
+                                                mipdata_->workers.size() - 1);
+    mipdata_->debugSolution.registerDomain(
+        mipdata_->workers.back().search_ptr_->getLocalDomain());
+  }
+}
 
+// Use case: Change pointers in master worker to local copies of global info
+void HighsTreeSearch::constructAdditionalWorkerData(HighsMipWorker& worker) {
+  assert(mipdata_->cutpools.size() == 1 && mipdata_->conflictpools.size() == 1);
+  assert(&worker == &mipdata_->workers[0]);
+  mipdata_->cutpools.emplace_back(mipsolver.numCol(),
+                                  options_mip_->mip_pool_age_limit,
+                                  options_mip_->mip_pool_soft_limit, 1);
+  worker.setCutPool(&mipdata_->cutpools.back());
+  mipdata_->conflictpools.emplace_back(5 * options_mip_->mip_pool_age_limit,
+                                       options_mip_->mip_pool_soft_limit);
+  worker.setConflictPool(&mipdata_->conflictpools.back());
+  mipdata_->domains.emplace_back(mipdata_->getDomain());
+  worker.setGlobalDomain(&mipdata_->domains.back());
+  worker.getGlobalDomain().addCutpool(worker.getCutPool());
+  assert(worker.getGlobalDomain().getDomainChangeStack().empty());
+  worker.getGlobalDomain().addConflictPool(worker.getConflictPool());
+  mipdata_->pseudocosts.emplace_back(mipsolver);
+  worker.setPseudocost(&mipdata_->pseudocosts.back());
+  worker.getLpRelaxation().setMipWorker(worker);
+  worker.resetSearch();
+  worker.resetSepa();
+}
+
+HighsTreeSearch::Outcome HighsTreeSearch::run() {
   auto syncSolutions = [&]() -> void {
     // Note: Upper bound / limit of workers updated via addIncumbent
     for (HighsMipWorker& worker : mipdata_->workers) {
@@ -222,7 +216,7 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
         // Sync worker domains here. cleanupFixed might have found extra changes
         std::vector<HighsInt> indices(num_workers);
         std::iota(indices.begin(), indices.end(), 0);
-        runTask(doResetWorkerDomain, tg, false, true, indices);
+        runTask(doResetWorkerDomain, false, true, indices);
       }
       for (const HighsInt col : mipdata_->getDomain().getChangedCols())
         mipdata_->implications.cleanupVarbounds(col);
@@ -250,7 +244,7 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
       mipdata_->getPseudoCost().syncPseudoCost(
           mipdata_->workers[i].getPseudocost());
     };
-    runTask(doResetWorkerPseudoCost, tg, false, false, indices);
+    runTask(doResetWorkerPseudoCost, false, false, indices);
   };
 
   master_worker.resetSearch();
@@ -788,7 +782,7 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
       }
       numWorkersDone.fetch_add(1, std::memory_order_relaxed);
     };
-    runTask(processWorkerNodes, tg, true, false, indices);
+    runTask(processWorkerNodes, true, false, indices);
   };
 
   auto syncSepaStats = [&](HighsMipWorker& worker) {
@@ -802,9 +796,9 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
   // Main solve loop
   std::vector<HighsInt> search_indices(1, 0);
   search_indices.reserve(max_num_workers);
-  std::vector<RestartVote> workerRestartVotes(mipsolver.getMaxNumWorkers(),
+  std::vector<RestartVote> workerRestartVotes(max_num_workers,
                                               RestartVote::kNoCheck);
-  std::vector<HighsInt> stallNodesPerWorker(mipsolver.getMaxNumWorkers());
+  std::vector<HighsInt> stallNodesPerWorker(max_num_workers);
   bool root_node = true;  // Don't separate the root node again
   HighsInt nodeLim = max_num_workers > 1 ? 1 : maxNodesPerWorkerLim;  // ramp-up
   while (!mipdata_->nodequeue.empty()) {

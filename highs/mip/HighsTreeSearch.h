@@ -16,6 +16,7 @@
 
 #include "mip/HighsMipSolver.h"
 
+class HighsMipWorker;
 struct HighsMipSolverData;
 
 // Owns the workers, the choice of their nodes, the rounds they run in and what
@@ -37,9 +38,21 @@ class HighsTreeSearch {
   HighsProfiling* const profiling_;
   const bool submip;
 
+  // Workers. The master worker has the global data to itself until there are
+  // more workers, and then gets copies like the others.
+  HighsMipWorker& master_worker;
+  const HighsInt max_num_workers;
+  HighsInt num_workers = 1;
+  highs::parallel::TaskGroup tg;
+
   template <class F>
-  void runTask(F&& f, highs::parallel::TaskGroup& tg, bool parallel_lock,
-               bool force_serial, const std::vector<HighsInt>& indices);
+  void runTask(F&& f, bool parallel_lock, bool force_serial,
+               const std::vector<HighsInt>& indices);
+  // The workers of an earlier search live until the next one starts: whether
+  // there are several is visible to the root node in between.
+  void destroyOldWorkers();
+  void createNewWorkers(HighsInt num_new_workers);
+  void constructAdditionalWorkerData(HighsMipWorker& worker);
 };
 
 #endif
