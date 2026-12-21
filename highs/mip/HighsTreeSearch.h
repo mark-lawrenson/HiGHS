@@ -89,6 +89,27 @@ class HighsTreeSearch {
   void getSearchIndicesWithNoNodes(std::vector<HighsInt>& indices,
                                    std::vector<RestartVote>& restarts);
   void prepareNodes(const std::vector<HighsInt>& indices);
+
+  // A round: each worker takes its preparedNodes in turn, and leaves the open
+  // nodes in its processedNodes. When a round ends early is decided inside
+  // processNodes, from what the workers of that round have done.
+
+  // Maximum node processing budget for each worker in a batch during parallel
+  static constexpr HighsInt kMaxNodesPerWorker = 100;
+  const HighsInt maxNodesPerWorkerLim;
+
+  bool evaluateNode(HighsInt i);
+  void assignEarlyTermination(HighsMipWorker& worker);
+  bool pruneNode(const HighsInt i, bool& infeasible);
+  void separateAndStoreBasis(const HighsInt i, bool& infeasible);
+  bool backtrackPlunge(HighsInt i);
+  bool runHeuristics(const HighsInt i, bool& infeasible);
+  bool dive(HighsInt i, HighsInt nodeLim);
+  void processNodes(const std::vector<HighsInt>& indices,
+                    std::vector<RestartVote>& restarts,
+                    std::vector<HighsInt>& stallNodes,
+                    const bool skip_separation, const HighsInt nodeLim,
+                    const HighsInt plungeLimit, double avgiter);
 };
 
 #endif

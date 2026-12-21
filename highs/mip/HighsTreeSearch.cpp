@@ -35,7 +35,8 @@ HighsTreeSearch::HighsTreeSearch(HighsMipSolver& mipsolver)
       numNodesLastCheck(mipdata_->num_nodes),
       nextCheck(mipdata_->num_nodes),
       upperLimLastCheck(mipdata_->upper_limit),
-      lowerBoundLastCheck(mipdata_->lower_bound) {}
+      lowerBoundLastCheck(mipdata_->lower_bound),
+      maxNodesPerWorkerLim(max_num_workers > 1 ? kMaxNodesPerWorker : 10000) {}
 
 template <class F>
 void HighsTreeSearch::runTask(F&& f, bool parallel_lock, bool force_serial,
@@ -460,6 +461,304 @@ void HighsTreeSearch::prepareNodes(const std::vector<HighsInt>& indices) {
   }
 }
 
+bool HighsTreeSearch::evaluateNode(HighsInt i) {
+  if (!mipdata_->parallelLockActive())
+    profiling_->start(kMipClockEvaluateNode1);
+  HighsMipWorker& worker = mipdata_->workers[i];
+  if (worker.search_ptr_->evaluateNode() ==
+      HighsSearch::NodeResult::kSubOptimal) {
+    worker.search_ptr_->stashCurrentNode();
+    if (!mipdata_->parallelLockActive())
+      profiling_->stop(kMipClockEvaluateNode1);
+    return true;
+  }
+  if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockEvaluateNode1);
+  return false;
+}
+
+void HighsTreeSearch::assignEarlyTermination(HighsMipWorker& worker) {
+  if (worker.getGlobalDomain().infeasible() ||
+      mipdata_->lower_bound > worker.getOptimalityLimit()) {
+    mipdata_->updateWorkerEarlyTermination(worker);
+  }
+}
+
+bool HighsTreeSearch::pruneNode(const HighsInt i, bool& infeasible) {
+  assert(infeasible == false);
+  if (!mipdata_->parallelLockActive())
+    profiling_->start(kMipClockNodePrunedLoop);
+  bool pruned = false;
+  if (mipdata_->workers[i].search_ptr_->currentNodePruned()) {
+    mipdata_->workers[i].search_ptr_->backtrack();
+    mipdata_->workers[i].getGlobalDomain().propagate();
+    pruned = true;
+    ++mipdata_->workers[i].search_ptr_->getLocalNodes();
+    ++mipdata_->workers[i].search_ptr_->getLocalLeaves();
+    if (mipdata_->workers[i].getGlobalDomain().infeasible()) {
+      assignEarlyTermination(mipdata_->workers[i]);
+      infeasible = true;
+    }
+  }
+  if (!mipdata_->parallelLockActive())
+    profiling_->stop(kMipClockNodePrunedLoop);
+  return pruned;
+}
+
+void HighsTreeSearch::separateAndStoreBasis(const HighsInt i,
+                                            bool& infeasible) {
+  HighsMipWorker& worker = mipdata_->workers[i];
+  if (options_mip_->mip_allow_cut_separation_at_nodes) {
+    if (!mipdata_->parallelLockActive())
+      profiling_->start(kMipClockNodeSearchSeparation);
+    worker.sepa_ptr_->separate(worker.search_ptr_->getLocalDomain());
+    if (!mipdata_->parallelLockActive())
+      profiling_->stop(kMipClockNodeSearchSeparation);
+  } else {
+    worker.getCutPool().performAging();
+  }
+
+  if (worker.getGlobalDomain().infeasible()) {
+    worker.search_ptr_->cutoffNode();
+    worker.search_ptr_->stashOpenNodes();
+    assignEarlyTermination(worker);
+    infeasible = true;
+    return;
+  }
+
+  if (worker.getLpRelaxation().getStatus() !=
+          HighsLpRelaxation::Status::kError &&
+      worker.getLpRelaxation().getStatus() !=
+          HighsLpRelaxation::Status::kNotSet)
+    worker.getLpRelaxation().storeBasis();
+
+  std::shared_ptr<const HighsBasis> basis =
+      worker.getLpRelaxation().getStoredBasis();
+  if (!basis || !isBasisConsistent(worker.getLpRelaxation().getLp(), *basis)) {
+    HighsBasis b = mipdata_->firstrootbasis;
+    b.row_status.resize(worker.getLpRelaxation().numRows(),
+                        HighsBasisStatus::kBasic);
+    basis = std::make_shared<const HighsBasis>(std::move(b));
+    worker.getLpRelaxation().setStoredBasis(basis);
+  }
+}
+
+bool HighsTreeSearch::backtrackPlunge(HighsInt i) {
+  if (!mipdata_->parallelLockActive())
+    profiling_->start(kMipClockBacktrackPlunge);
+  HighsMipWorker& worker = mipdata_->workers[i];
+  const bool backtrack_plunge = worker.search_ptr_->backtrackPlunge();
+  if (!mipdata_->parallelLockActive())
+    profiling_->stop(kMipClockBacktrackPlunge);
+
+  if (!backtrack_plunge) return true;
+
+  assert(worker.search_ptr_->hasNode());
+
+  if (worker.getConflictPool().getNumConflicts() >
+      options_mip_->mip_pool_soft_limit) {
+    worker.getConflictPool().performAging();
+  }
+  return false;
+}
+
+bool HighsTreeSearch::runHeuristics(const HighsInt i, bool& infeasible) {
+  HighsMipWorker& worker = mipdata_->workers[i];
+  if (!mipdata_->parallelLockActive())
+    profiling_->start(kMipClockDiveEvaluateNode);
+  const HighsSearch::NodeResult evaluate_node_result =
+      worker.search_ptr_->evaluateNode();
+  if (!mipdata_->parallelLockActive())
+    profiling_->stop(kMipClockDiveEvaluateNode);
+
+  if (evaluate_node_result == HighsSearch::NodeResult::kSubOptimal) {
+    return true;
+  }
+
+  if (worker.search_ptr_->currentNodePruned()) {
+    ++worker.search_ptr_->getLocalLeaves();
+    return false;
+  }
+
+  if (!mipdata_->parallelLockActive())
+    profiling_->start(kMipClockDivePrimalHeuristics);
+  if (mipdata_->incumbent.empty()) {
+    if (!mipdata_->parallelLockActive())
+      profiling_->start(kMipClockDiveRandomizedRounding);
+    mipdata_->heuristics.randomizedRounding(
+        worker, worker.getLpRelaxation().getLpSolver().getSolution().col_value);
+    if (!mipdata_->parallelLockActive())
+      profiling_->stop(kMipClockDiveRandomizedRounding);
+  }
+  if (mipdata_->incumbent.empty()) {
+    if (options_mip_->mip_heuristic_run_rens) {
+      if (!mipdata_->parallelLockActive()) profiling_->start(kMipClockDiveRens);
+      mipdata_->heuristics.RENS(
+          worker,
+          worker.getLpRelaxation().getLpSolver().getSolution().col_value);
+      if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockDiveRens);
+    }
+  } else {
+    if (options_mip_->mip_heuristic_run_rins) {
+      if (!mipdata_->parallelLockActive()) profiling_->start(kMipClockDiveRins);
+      mipdata_->heuristics.RINS(
+          worker,
+          worker.getLpRelaxation().getLpSolver().getSolution().col_value);
+      if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockDiveRins);
+    }
+  }
+
+  if (!mipdata_->parallelLockActive())
+    profiling_->stop(kMipClockDivePrimalHeuristics);
+
+  if (worker.getGlobalDomain().infeasible()) infeasible = true;
+  return false;
+}
+
+bool HighsTreeSearch::dive(HighsInt i, HighsInt nodeLim) {
+  HighsMipWorker& worker = mipdata_->workers[i];
+  const int64_t diveNodeLim = nodeLim == kHighsIInf
+                                  ? std::numeric_limits<int64_t>::max()
+                                  : worker.search_ptr_->nnodes + nodeLim;
+  if (!worker.search_ptr_->currentNodePruned()) {
+    if (!mipdata_->parallelLockActive()) profiling_->start(kMipClockTheDive);
+    const HighsSearch::NodeResult search_dive_result =
+        worker.search_ptr_->dive(diveNodeLim);
+    if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockTheDive);
+    if (search_dive_result == HighsSearch::NodeResult::kSubOptimal) {
+      return true;
+    }
+    worker.search_ptr_->getLocalLeaves()++;
+  }
+  return nodeLim != kHighsIInf && worker.search_ptr_->nnodes >= diveNodeLim;
+}
+
+void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
+                                   std::vector<RestartVote>& restarts,
+                                   std::vector<HighsInt>& stallNodes,
+                                   const bool skip_separation,
+                                   const HighsInt nodeLim,
+                                   const HighsInt plungeLimit, double avgiter) {
+  // Workers that have used up their nodes for the current round. With
+  // opportunistic search, once half of the round's workers (and at least
+  // four) are done, the others stop at their next node or dive instead of
+  // being waited for; their remaining prepared nodes go back to the queue.
+  // When a round ends then depends on timing, so node counts are not
+  // repeatable between runs with several threads.
+  std::atomic<HighsInt> numWorkersDone{0};
+  const HighsInt numWorkersToEndRound =
+      indices.size() > 1 && options_mip_->mip_opportunistic_search &&
+              !options_mip_->mip_search_simulate_concurrency
+          ? std::max(HighsInt{4}, static_cast<HighsInt>(indices.size()) / 2)
+          : kHighsIInf;
+  auto roundOver = [&]() {
+    return numWorkersDone.load(std::memory_order_relaxed) >=
+           numWorkersToEndRound;
+  };
+  auto processWorkerNodes = [&](const HighsInt i) {
+    HighsMipWorker& worker = mipdata_->workers[i];
+    worker.prepNodeIdx = 0;
+    int64_t total_nodes_explored = 0;
+    bool considerHeuristics = true;
+    bool stop = false;
+    while (worker.prepNodeIdx != worker.preparedNodes.size()) {
+      int64_t nodes_explored = 0;
+      int64_t lastLocalNodeCount = worker.search_ptr_->getLocalNodes();
+      worker.search_ptr_->installNode(
+          std::move(worker.preparedNodes[worker.prepNodeIdx]));
+      ++worker.prepNodeIdx;
+      if (worker.search_ptr_->getCurrentEstimate() >= worker.upper_limit) {
+        stallNodes[i]++;
+      }
+      if (!skip_separation) {
+        evaluateNode(i);
+        assignEarlyTermination(worker);
+        if (pruneNode(i, stop)) {
+          total_nodes_explored++;
+          if (worker.early_termination) stop = true;
+          if (stop || total_nodes_explored >= nodeLim || roundOver()) break;
+          continue;
+        }
+        if (stop || worker.search_ptr_->checkLimits()) {
+          stop = true;
+          break;
+        };
+        if (!mipdata_->parallelLockActive()) mipdata_->printDisplayLine();
+        separateAndStoreBasis(i, stop);
+        if (stop) break;
+      }
+      worker.getConflictPool().performAging();
+      HighsInt iterlimit = 10 * std::max(avgiter, mipdata_->avgrootlpiters);
+      iterlimit = std::max(
+          {HighsInt{10000}, iterlimit,
+           static_cast<HighsInt>((3 * mipdata_->firstrootlpiters) / 2)});
+      worker.getLpRelaxation().setIterationLimit(iterlimit);
+      while (true) {
+        if (considerHeuristics &&
+            (skip_separation || nodeLim == maxNodesPerWorkerLim) &&
+            worker.getAllowHeuristics() && mipdata_->moreHeuristicsAllowed()) {
+          if (runHeuristics(i, stop)) break;
+          if (stop) break;
+        }
+        considerHeuristics = false;
+        if (worker.getGlobalDomain().infeasible()) {
+          stop = true;
+          break;
+        }
+        if (dive(i, nodeLim)) break;
+        if (worker.search_ptr_->checkLimits(
+                worker.search_ptr_->getLocalNodes())) {
+          stop = true;
+          break;
+        }
+
+        nodes_explored +=
+            worker.search_ptr_->getLocalNodes() - lastLocalNodeCount;
+        lastLocalNodeCount = worker.search_ptr_->getLocalNodes();
+        if (nodes_explored >= plungeLimit || roundOver()) break;
+        if (backtrackPlunge(i)) break;
+        if (!mipdata_->parallelLockActive()) {
+          worker.search_ptr_->flushStatistics(mipsolver);
+          mipdata_->printDisplayLine();
+          lastLocalNodeCount = 0;
+        }
+      }
+      nodes_explored +=
+          worker.search_ptr_->getLocalNodes() - lastLocalNodeCount;
+      lastLocalNodeCount = worker.search_ptr_->getLocalNodes();
+      total_nodes_explored += nodes_explored;
+      assignEarlyTermination(worker);
+      if (worker.early_termination) stop = true;
+      worker.search_ptr_->stashOpenNodes();
+      if (total_nodes_explored >= nodeLim || stop || roundOver()) {
+        break;
+      }
+    }
+    if (worker.search_ptr_->hasNode()) {
+      worker.search_ptr_->stashOpenNodes();
+    }
+    for (size_t j = worker.prepNodeIdx; j != worker.preparedNodes.size(); j++) {
+      worker.processedNodes.emplace_back(std::move(worker.preparedNodes[j]),
+                                         worker.search_ptr_->countTreeWeight);
+    }
+    worker.preparedNodes.clear();
+    worker.prepNodeIdx = 0;
+    if (nodeLim == maxNodesPerWorkerLim) {
+      // Need to spoof tree weight
+      HighsCDouble currTreeWeight = worker.search_ptr_->treeweight;
+      for (auto& node_treeweight_pair : worker.processedNodes) {
+        if (node_treeweight_pair.second &&
+            node_treeweight_pair.first.lower_bound > worker.optimality_limit) {
+          currTreeWeight +=
+              std::ldexp(1.0, 1 - node_treeweight_pair.first.depth);
+        }
+      }
+      restarts[i] = checkRestart(worker, 1, currTreeWeight);
+    }
+    numWorkersDone.fetch_add(1, std::memory_order_relaxed);
+  };
+  runTask(processWorkerNodes, true, false, indices);
+}
+
 HighsTreeSearch::Outcome HighsTreeSearch::run() {
   master_worker.resetSearch();
   master_worker.resetSepa();
@@ -471,319 +770,7 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
       master_worker.search_ptr_->getLocalDomain());
 
   profiling_->start(kMipClockSearch);
-  // Maximum node processing budget for each worker in a batch during parallel
-  constexpr HighsInt kMaxNodesPerWorker = 100;
-  HighsInt maxNodesPerWorkerLim =
-      max_num_workers > 1 ? kMaxNodesPerWorker : 10000;
   int64_t numStallNodes = 0;
-
-  auto evaluateNode = [&](HighsInt i) -> bool {
-    if (!mipdata_->parallelLockActive())
-      profiling_->start(kMipClockEvaluateNode1);
-    HighsMipWorker& worker = mipdata_->workers[i];
-    if (worker.search_ptr_->evaluateNode() ==
-        HighsSearch::NodeResult::kSubOptimal) {
-      worker.search_ptr_->stashCurrentNode();
-      if (!mipdata_->parallelLockActive())
-        profiling_->stop(kMipClockEvaluateNode1);
-      return true;
-    }
-    if (!mipdata_->parallelLockActive())
-      profiling_->stop(kMipClockEvaluateNode1);
-    return false;
-  };
-
-  auto assignEarlyTermination = [&](HighsMipWorker& worker) {
-    if (worker.getGlobalDomain().infeasible() ||
-        mipdata_->lower_bound > worker.getOptimalityLimit()) {
-      mipdata_->updateWorkerEarlyTermination(worker);
-    }
-  };
-
-  auto pruneNode = [&](const HighsInt i, bool& infeasible) -> bool {
-    assert(infeasible == false);
-    if (!mipdata_->parallelLockActive())
-      profiling_->start(kMipClockNodePrunedLoop);
-    bool pruned = false;
-    if (mipdata_->workers[i].search_ptr_->currentNodePruned()) {
-      mipdata_->workers[i].search_ptr_->backtrack();
-      mipdata_->workers[i].getGlobalDomain().propagate();
-      pruned = true;
-      ++mipdata_->workers[i].search_ptr_->getLocalNodes();
-      ++mipdata_->workers[i].search_ptr_->getLocalLeaves();
-      if (mipdata_->workers[i].getGlobalDomain().infeasible()) {
-        assignEarlyTermination(mipdata_->workers[i]);
-        infeasible = true;
-      }
-    }
-    if (!mipdata_->parallelLockActive())
-      profiling_->stop(kMipClockNodePrunedLoop);
-    return pruned;
-  };
-
-  auto separateAndStoreBasis = [&](const HighsInt i, bool& infeasible) -> void {
-    HighsMipWorker& worker = mipdata_->workers[i];
-    if (options_mip_->mip_allow_cut_separation_at_nodes) {
-      if (!mipdata_->parallelLockActive())
-        profiling_->start(kMipClockNodeSearchSeparation);
-      worker.sepa_ptr_->separate(worker.search_ptr_->getLocalDomain());
-      if (!mipdata_->parallelLockActive())
-        profiling_->stop(kMipClockNodeSearchSeparation);
-    } else {
-      worker.getCutPool().performAging();
-    }
-
-    if (worker.getGlobalDomain().infeasible()) {
-      worker.search_ptr_->cutoffNode();
-      worker.search_ptr_->stashOpenNodes();
-      assignEarlyTermination(worker);
-      infeasible = true;
-      return;
-    }
-
-    if (worker.getLpRelaxation().getStatus() !=
-            HighsLpRelaxation::Status::kError &&
-        worker.getLpRelaxation().getStatus() !=
-            HighsLpRelaxation::Status::kNotSet)
-      worker.getLpRelaxation().storeBasis();
-
-    std::shared_ptr<const HighsBasis> basis =
-        worker.getLpRelaxation().getStoredBasis();
-    if (!basis ||
-        !isBasisConsistent(worker.getLpRelaxation().getLp(), *basis)) {
-      HighsBasis b = mipdata_->firstrootbasis;
-      b.row_status.resize(worker.getLpRelaxation().numRows(),
-                          HighsBasisStatus::kBasic);
-      basis = std::make_shared<const HighsBasis>(std::move(b));
-      worker.getLpRelaxation().setStoredBasis(basis);
-    }
-  };
-
-  auto backtrackPlunge = [&](HighsInt i) {
-    if (!mipdata_->parallelLockActive())
-      profiling_->start(kMipClockBacktrackPlunge);
-    HighsMipWorker& worker = mipdata_->workers[i];
-    const bool backtrack_plunge = worker.search_ptr_->backtrackPlunge();
-    if (!mipdata_->parallelLockActive())
-      profiling_->stop(kMipClockBacktrackPlunge);
-
-    if (!backtrack_plunge) return true;
-
-    assert(worker.search_ptr_->hasNode());
-
-    if (worker.getConflictPool().getNumConflicts() >
-        options_mip_->mip_pool_soft_limit) {
-      worker.getConflictPool().performAging();
-    }
-    return false;
-  };
-
-  auto runHeuristics = [&](const HighsInt i, bool& infeasible) -> bool {
-    HighsMipWorker& worker = mipdata_->workers[i];
-    if (!mipdata_->parallelLockActive())
-      profiling_->start(kMipClockDiveEvaluateNode);
-    const HighsSearch::NodeResult evaluate_node_result =
-        worker.search_ptr_->evaluateNode();
-    if (!mipdata_->parallelLockActive())
-      profiling_->stop(kMipClockDiveEvaluateNode);
-
-    if (evaluate_node_result == HighsSearch::NodeResult::kSubOptimal) {
-      return true;
-    }
-
-    if (worker.search_ptr_->currentNodePruned()) {
-      ++worker.search_ptr_->getLocalLeaves();
-      return false;
-    }
-
-    if (!mipdata_->parallelLockActive())
-      profiling_->start(kMipClockDivePrimalHeuristics);
-    if (mipdata_->incumbent.empty()) {
-      if (!mipdata_->parallelLockActive())
-        profiling_->start(kMipClockDiveRandomizedRounding);
-      mipdata_->heuristics.randomizedRounding(
-          worker,
-          worker.getLpRelaxation().getLpSolver().getSolution().col_value);
-      if (!mipdata_->parallelLockActive())
-        profiling_->stop(kMipClockDiveRandomizedRounding);
-    }
-    if (mipdata_->incumbent.empty()) {
-      if (options_mip_->mip_heuristic_run_rens) {
-        if (!mipdata_->parallelLockActive())
-          profiling_->start(kMipClockDiveRens);
-        mipdata_->heuristics.RENS(
-            worker,
-            worker.getLpRelaxation().getLpSolver().getSolution().col_value);
-        if (!mipdata_->parallelLockActive())
-          profiling_->stop(kMipClockDiveRens);
-      }
-    } else {
-      if (options_mip_->mip_heuristic_run_rins) {
-        if (!mipdata_->parallelLockActive())
-          profiling_->start(kMipClockDiveRins);
-        mipdata_->heuristics.RINS(
-            worker,
-            worker.getLpRelaxation().getLpSolver().getSolution().col_value);
-        if (!mipdata_->parallelLockActive())
-          profiling_->stop(kMipClockDiveRins);
-      }
-    }
-
-    if (!mipdata_->parallelLockActive())
-      profiling_->stop(kMipClockDivePrimalHeuristics);
-
-    if (worker.getGlobalDomain().infeasible()) infeasible = true;
-    return false;
-  };
-
-  auto dive = [&](HighsInt i, HighsInt nodeLim) -> bool {
-    HighsMipWorker& worker = mipdata_->workers[i];
-    const int64_t diveNodeLim = nodeLim == kHighsIInf
-                                    ? std::numeric_limits<int64_t>::max()
-                                    : worker.search_ptr_->nnodes + nodeLim;
-    if (!worker.search_ptr_->currentNodePruned()) {
-      if (!mipdata_->parallelLockActive()) profiling_->start(kMipClockTheDive);
-      const HighsSearch::NodeResult search_dive_result =
-          worker.search_ptr_->dive(diveNodeLim);
-      if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockTheDive);
-      if (search_dive_result == HighsSearch::NodeResult::kSubOptimal) {
-        return true;
-      }
-      worker.search_ptr_->getLocalLeaves()++;
-    }
-    return nodeLim != kHighsIInf && worker.search_ptr_->nnodes >= diveNodeLim;
-  };
-
-  // Workers that have used up their nodes for the current round. With
-  // opportunistic search, once half of the round's workers (and at least
-  // four) are done, the others stop at their next node or dive instead of
-  // being waited for; their remaining prepared nodes go back to the queue.
-  // When a round ends then depends on timing, so node counts are not
-  // repeatable between runs with several threads.
-  std::atomic<HighsInt> numWorkersDone{0};
-
-  auto processNodes = [&](const std::vector<HighsInt>& indices,
-                          std::vector<RestartVote>& restarts,
-                          std::vector<HighsInt>& stallNodes,
-                          const bool skip_separation, const HighsInt nodeLim,
-                          const HighsInt plungeLimit, double avgiter) {
-    const HighsInt numWorkersToEndRound =
-        indices.size() > 1 && options_mip_->mip_opportunistic_search &&
-                !options_mip_->mip_search_simulate_concurrency
-            ? std::max(HighsInt{4}, static_cast<HighsInt>(indices.size()) / 2)
-            : kHighsIInf;
-    auto roundOver = [&]() {
-      return numWorkersDone.load(std::memory_order_relaxed) >=
-             numWorkersToEndRound;
-    };
-    numWorkersDone.store(0, std::memory_order_relaxed);
-    auto processWorkerNodes = [&](const HighsInt i) {
-      HighsMipWorker& worker = mipdata_->workers[i];
-      worker.prepNodeIdx = 0;
-      int64_t total_nodes_explored = 0;
-      bool considerHeuristics = true;
-      bool stop = false;
-      while (worker.prepNodeIdx != worker.preparedNodes.size()) {
-        int64_t nodes_explored = 0;
-        int64_t lastLocalNodeCount = worker.search_ptr_->getLocalNodes();
-        worker.search_ptr_->installNode(
-            std::move(worker.preparedNodes[worker.prepNodeIdx]));
-        ++worker.prepNodeIdx;
-        if (worker.search_ptr_->getCurrentEstimate() >= worker.upper_limit) {
-          stallNodes[i]++;
-        }
-        if (!skip_separation) {
-          evaluateNode(i);
-          assignEarlyTermination(worker);
-          if (pruneNode(i, stop)) {
-            total_nodes_explored++;
-            if (worker.early_termination) stop = true;
-            if (stop || total_nodes_explored >= nodeLim || roundOver()) break;
-            continue;
-          }
-          if (stop || worker.search_ptr_->checkLimits()) {
-            stop = true;
-            break;
-          };
-          if (!mipdata_->parallelLockActive()) mipdata_->printDisplayLine();
-          separateAndStoreBasis(i, stop);
-          if (stop) break;
-        }
-        worker.getConflictPool().performAging();
-        HighsInt iterlimit = 10 * std::max(avgiter, mipdata_->avgrootlpiters);
-        iterlimit = std::max(
-            {HighsInt{10000}, iterlimit,
-             static_cast<HighsInt>((3 * mipdata_->firstrootlpiters) / 2)});
-        worker.getLpRelaxation().setIterationLimit(iterlimit);
-        while (true) {
-          if (considerHeuristics &&
-              (skip_separation || nodeLim == maxNodesPerWorkerLim) &&
-              worker.getAllowHeuristics() &&
-              mipdata_->moreHeuristicsAllowed()) {
-            if (runHeuristics(i, stop)) break;
-            if (stop) break;
-          }
-          considerHeuristics = false;
-          if (worker.getGlobalDomain().infeasible()) {
-            stop = true;
-            break;
-          }
-          if (dive(i, nodeLim)) break;
-          if (worker.search_ptr_->checkLimits(
-                  worker.search_ptr_->getLocalNodes())) {
-            stop = true;
-            break;
-          }
-
-          nodes_explored +=
-              worker.search_ptr_->getLocalNodes() - lastLocalNodeCount;
-          lastLocalNodeCount = worker.search_ptr_->getLocalNodes();
-          if (nodes_explored >= plungeLimit || roundOver()) break;
-          if (backtrackPlunge(i)) break;
-          if (!mipdata_->parallelLockActive()) {
-            worker.search_ptr_->flushStatistics(mipsolver);
-            mipdata_->printDisplayLine();
-            lastLocalNodeCount = 0;
-          }
-        }
-        nodes_explored +=
-            worker.search_ptr_->getLocalNodes() - lastLocalNodeCount;
-        lastLocalNodeCount = worker.search_ptr_->getLocalNodes();
-        total_nodes_explored += nodes_explored;
-        assignEarlyTermination(worker);
-        if (worker.early_termination) stop = true;
-        worker.search_ptr_->stashOpenNodes();
-        if (total_nodes_explored >= nodeLim || stop || roundOver()) {
-          break;
-        }
-      }
-      if (worker.search_ptr_->hasNode()) {
-        worker.search_ptr_->stashOpenNodes();
-      }
-      for (size_t j = worker.prepNodeIdx; j != worker.preparedNodes.size();
-           j++) {
-        worker.processedNodes.emplace_back(std::move(worker.preparedNodes[j]),
-                                           worker.search_ptr_->countTreeWeight);
-      }
-      worker.preparedNodes.clear();
-      worker.prepNodeIdx = 0;
-      if (nodeLim == maxNodesPerWorkerLim) {
-        // Need to spoof tree weight
-        HighsCDouble currTreeWeight = worker.search_ptr_->treeweight;
-        for (auto& node_treeweight_pair : worker.processedNodes) {
-          if (node_treeweight_pair.second &&
-              node_treeweight_pair.first.lower_bound >
-                  worker.optimality_limit) {
-            currTreeWeight +=
-                std::ldexp(1.0, 1 - node_treeweight_pair.first.depth);
-          }
-        }
-        restarts[i] = checkRestart(worker, 1, currTreeWeight);
-      }
-      numWorkersDone.fetch_add(1, std::memory_order_relaxed);
-    };
-    runTask(processWorkerNodes, true, false, indices);
-  };
 
   // Main solve loop
   std::vector<HighsInt> search_indices(1, 0);
