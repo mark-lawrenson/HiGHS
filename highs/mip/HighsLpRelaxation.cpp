@@ -9,6 +9,7 @@
 
 #include <algorithm>
 
+#include "HighsExternalApi.h"
 #include "lp_data/HighsSolve.h"  // For useIpm()
 #include "mip/HighsCutPool.h"
 #include "mip/HighsDomain.h"
@@ -1153,9 +1154,12 @@ bool HighsLpRelaxation::setupIpm(Highs& ipm, const bool root_handoff,
 #endif
       */
       mip_ipm_solver == kHipoString ||
-      // The hand-off of the first root LP uses HiPO by default: on the
-      // energy MIPs that reach the budget it beat IPX on 9 of 10
-      (root_handoff && mip_ipm_solver == kHighsChooseString);
+      // The hand-off of the first root LP uses HiPO by default, when it is
+      // in the build: on the energy MIPs that reach the budget it beat IPX
+      // on 9 of 10. Asked for HiPO without it, ipm would keep its default
+      // solver and could repeat with simplex the LP simplex has given up
+      (root_handoff && mip_ipm_solver == kHighsChooseString &&
+       HighsExternalApi::isAvailable<HighsExtras::hipo>());
   // Later still, pass mip_ipm_solver and take action on failure in
   // solveLp
   const std::string ipm_solver = use_hipo ? kHipoString : kIpxString;
