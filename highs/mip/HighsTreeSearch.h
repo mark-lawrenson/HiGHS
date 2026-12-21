@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "mip/HighsMipSolver.h"
+#include "util/HighsCDouble.h"
 
 class HighsMipWorker;
 struct HighsMipSolverData;
@@ -63,6 +64,22 @@ class HighsTreeSearch {
   void syncGlobalPseudoCost();
   void resetWorkerPseudoCosts(std::vector<HighsInt>& indices);
   void syncSepaStats(HighsMipWorker& worker);
+
+  // Restarts. Each worker votes at the end of a round on its own estimate of
+  // the tree's size; the values of the last check are updated between rounds.
+  enum class RestartVote { kNoCheck, kNoHugeTree, kHugeTree, kWouldRestart };
+  HighsInt numHugeTreeEstim = 0;
+  int64_t numNodesLastCheck;
+  int64_t nextCheck;
+  double treeweightLastCheck = 0.0;
+  double upperLimLastCheck;
+  double lowerBoundLastCheck;
+
+  RestartVote checkRestart(const HighsMipWorker& worker,
+                           HighsInt numWorkerVotes,
+                           HighsCDouble currTreeWeight);
+  void performRestart();
+  bool checkWorkerRestartVotes(const std::vector<RestartVote>& votes);
 };
 
 #endif

@@ -31,7 +31,11 @@ HighsTreeSearch::HighsTreeSearch(HighsMipSolver& mipsolver)
       profiling_(mipsolver.profiling_),
       submip(mipsolver.submip),
       master_worker(mipsolver.mipdata_->workers[0]),
-      max_num_workers(mipsolver.getMaxNumWorkers()) {}
+      max_num_workers(mipsolver.getMaxNumWorkers()),
+      numNodesLastCheck(mipdata_->num_nodes),
+      nextCheck(mipdata_->num_nodes),
+      upperLimLastCheck(mipdata_->upper_limit),
+      lowerBoundLastCheck(mipdata_->lower_bound) {}
 
 template <class F>
 void HighsTreeSearch::runTask(F&& f, bool parallel_lock, bool force_serial,
@@ -253,6 +257,138 @@ void HighsTreeSearch::syncSepaStats(HighsMipWorker& worker) {
   worker.resetSepaStats();
 }
 
+HighsTreeSearch::RestartVote HighsTreeSearch::checkRestart(
+    const HighsMipWorker& worker, HighsInt numWorkerVotes,
+    HighsCDouble currTreeWeight) {
+  int64_t nNodes = worker.search_ptr_->nnodes + mipdata_->num_nodes;
+  const HighsInt incumbentRule = options_mip_->mip_restart_tree_incumbent_rule;
+  const bool incumbentAllows =
+      incumbentRule == 0 ||
+      (incumbentRule == 1) == (worker.upper_limit != kHighsInf);
+  if (!submip && nNodes >= nextCheck && options_mip_->mip_allow_restart &&
+      incumbentAllows) {
+    const HighsInt nTreeRestarts =
+        mipdata_->numRestarts - mipdata_->numRestartsRoot;
+    const HighsCDouble treeWeight =
+        currTreeWeight + mipdata_->pruned_treeweight;
+    double currNodeEstim =
+        numNodesLastCheck - mipdata_->num_nodes_before_run +
+        (nNodes - numNodesLastCheck) * double(1.0 - treeWeight) /
+            std::max(double(treeWeight - treeweightLastCheck),
+                     mipdata_->epsilon);
+    // printf(
+    //     "nTreeRestarts: %d, numNodesThisRun: %ld, numNodesLastCheck: %ld,
+    //     " "currNodeEstim: %g, " "prunedTreeWeightDelta: %g,
+    //     numHugeTreeEstim: %d, numLeavesThisRun:
+    //     "
+    //     "%ld\n",
+    //     nTreeRestarts, mipdata_->num_nodes -
+    //     mipdata_->num_nodes_before_run, numNodesLastCheck -
+    //     mipdata_->num_nodes_before_run, currNodeEstim, 100.0 *
+    //     double(mipdata_->pruned_treeweight - treeweightLastCheck),
+    //     numHugeTreeEstim,
+    //     mipdata_->num_leaves - mipdata_->num_leaves_before_run);
+
+    bool doRestart = false;
+
+    double activeIntegerRatio =
+        1.0 - mipdata_->percentageInactiveIntegers() / 100.0;
+    activeIntegerRatio *= activeIntegerRatio;
+    bool hugeTree = false;
+
+    if (!doRestart) {
+      double gapReduction = 1.0;
+      if (worker.upper_limit != kHighsInf) {
+        double oldGap = upperLimLastCheck - lowerBoundLastCheck;
+        double newGap = worker.upper_limit - mipdata_->lower_bound;
+        gapReduction = oldGap / newGap;
+      }
+
+      if (gapReduction <
+              1.0 + (options_mip_->mip_restart_tree_gap_reduction /
+                     activeIntegerRatio) &&
+          currNodeEstim >= activeIntegerRatio *
+                               options_mip_->mip_restart_tree_size_factor *
+                               (nNodes - mipdata_->num_nodes_before_run)) {
+        hugeTree = true;
+      } else {
+        numWorkerVotes = -kHighsIInf;
+      }
+
+      int64_t minHugeTreeOffset =
+          (mipdata_->num_leaves + worker.search_ptr_->nleaves -
+           mipdata_->num_leaves_before_run) /
+          1000;
+      int64_t minHugeTreeEstim = HighsIntegers::nearestInteger(
+          activeIntegerRatio *
+          (options_mip_->mip_restart_tree_min_estimates + minHugeTreeOffset) *
+          std::pow(options_mip_->mip_restart_tree_growth, nTreeRestarts));
+
+      doRestart = numHugeTreeEstim + numWorkerVotes >= minHugeTreeEstim;
+    }
+
+    if (doRestart) return RestartVote::kWouldRestart;
+    if (hugeTree) return RestartVote::kHugeTree;
+    return RestartVote::kNoHugeTree;
+  }
+  return RestartVote::kNoCheck;
+}
+
+void HighsTreeSearch::performRestart() {
+  highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
+               "\nRestarting search from the root node\n");
+  mipdata_->performRestart();
+  profiling_->stop(kMipClockSearch);
+}
+
+bool HighsTreeSearch::checkWorkerRestartVotes(
+    const std::vector<RestartVote>& votes) {
+  HighsInt numVoters = 0;
+  HighsInt numHugeTreeVotes = 0;
+  HighsInt numRestartVotes = 0;
+  for (const RestartVote vote : votes) {
+    if (vote != RestartVote::kNoCheck) {
+      ++numVoters;
+      if (vote == RestartVote::kWouldRestart) {
+        numRestartVotes++;
+      } else if (vote == RestartVote::kHugeTree) {
+        numHugeTreeVotes++;
+      }
+    }
+  }
+  bool forcedRestart = false;
+  if (options_mip_->mip_allow_restart && numVoters >= 2 &&
+      numRestartVotes / static_cast<double>(numVoters) >= 0.25) {
+    forcedRestart = true;
+  }
+  // Force a restart if enough individual workers vote for it
+  if (forcedRestart) {
+    performRestart();
+    return true;
+  }
+  // Using joint information after workers are synced, query a restart
+  const RestartVote vote =
+      checkRestart(master_worker, (numRestartVotes + numHugeTreeVotes + 2) / 2,
+                   master_worker.search_ptr_->treeweight);
+  if (vote == RestartVote::kWouldRestart) {
+    performRestart();
+    return true;
+  }
+
+  // Update the appropriate values in case of no restart
+  if (vote == RestartVote::kHugeTree) {
+    nextCheck = mipdata_->num_nodes + 100;
+    numHugeTreeEstim += (numRestartVotes + numHugeTreeVotes + 2) / 2;
+  } else if (vote == RestartVote::kNoHugeTree) {
+    numHugeTreeEstim = 0;
+    treeweightLastCheck = static_cast<double>(mipdata_->pruned_treeweight);
+    numNodesLastCheck = mipdata_->num_nodes;
+    upperLimLastCheck = mipdata_->upper_limit;
+    lowerBoundLastCheck = mipdata_->lower_bound;
+  }
+  return false;
+}
+
 HighsTreeSearch::Outcome HighsTreeSearch::run() {
   master_worker.resetSearch();
   master_worker.resetSepa();
@@ -271,150 +407,10 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
   int64_t numStallNodes = 0;
   int64_t lastLbLeave = 0;
   int64_t numQueueLeaves = 0;
-  HighsInt numHugeTreeEstim = 0;
-  int64_t numNodesLastCheck = mipdata_->num_nodes;
-  int64_t nextCheck = mipdata_->num_nodes;
-  double treeweightLastCheck = 0.0;
-  double upperLimLastCheck = mipdata_->upper_limit;
-  double lowerBoundLastCheck = mipdata_->lower_bound;
-
-  enum class RestartVote { kNoCheck, kNoHugeTree, kHugeTree, kWouldRestart };
 
   auto nodesInstalled = [&]() -> bool {
     for (const HighsMipWorker& worker : mipdata_->workers) {
       if (worker.search_ptr_->hasNode()) return true;
-    }
-    return false;
-  };
-
-  auto checkRestart = [&](const HighsMipWorker& worker, HighsInt numWorkerVotes,
-                          HighsCDouble currTreeWeight) -> RestartVote {
-    int64_t nNodes = worker.search_ptr_->nnodes + mipdata_->num_nodes;
-    const HighsInt incumbentRule =
-        options_mip_->mip_restart_tree_incumbent_rule;
-    const bool incumbentAllows =
-        incumbentRule == 0 ||
-        (incumbentRule == 1) == (worker.upper_limit != kHighsInf);
-    if (!submip && nNodes >= nextCheck && options_mip_->mip_allow_restart &&
-        incumbentAllows) {
-      const HighsInt nTreeRestarts =
-          mipdata_->numRestarts - mipdata_->numRestartsRoot;
-      const HighsCDouble treeWeight =
-          currTreeWeight + mipdata_->pruned_treeweight;
-      double currNodeEstim =
-          numNodesLastCheck - mipdata_->num_nodes_before_run +
-          (nNodes - numNodesLastCheck) * double(1.0 - treeWeight) /
-              std::max(double(treeWeight - treeweightLastCheck),
-                       mipdata_->epsilon);
-      // printf(
-      //     "nTreeRestarts: %d, numNodesThisRun: %ld, numNodesLastCheck: %ld,
-      //     " "currNodeEstim: %g, " "prunedTreeWeightDelta: %g,
-      //     numHugeTreeEstim: %d, numLeavesThisRun:
-      //     "
-      //     "%ld\n",
-      //     nTreeRestarts, mipdata_->num_nodes -
-      //     mipdata_->num_nodes_before_run, numNodesLastCheck -
-      //     mipdata_->num_nodes_before_run, currNodeEstim, 100.0 *
-      //     double(mipdata_->pruned_treeweight - treeweightLastCheck),
-      //     numHugeTreeEstim,
-      //     mipdata_->num_leaves - mipdata_->num_leaves_before_run);
-
-      bool doRestart = false;
-
-      double activeIntegerRatio =
-          1.0 - mipdata_->percentageInactiveIntegers() / 100.0;
-      activeIntegerRatio *= activeIntegerRatio;
-      bool hugeTree = false;
-
-      if (!doRestart) {
-        double gapReduction = 1.0;
-        if (worker.upper_limit != kHighsInf) {
-          double oldGap = upperLimLastCheck - lowerBoundLastCheck;
-          double newGap = worker.upper_limit - mipdata_->lower_bound;
-          gapReduction = oldGap / newGap;
-        }
-
-        if (gapReduction <
-                1.0 + (options_mip_->mip_restart_tree_gap_reduction /
-                       activeIntegerRatio) &&
-            currNodeEstim >= activeIntegerRatio *
-                                 options_mip_->mip_restart_tree_size_factor *
-                                 (nNodes - mipdata_->num_nodes_before_run)) {
-          hugeTree = true;
-        } else {
-          numWorkerVotes = -kHighsIInf;
-        }
-
-        int64_t minHugeTreeOffset =
-            (mipdata_->num_leaves + worker.search_ptr_->nleaves -
-             mipdata_->num_leaves_before_run) /
-            1000;
-        int64_t minHugeTreeEstim = HighsIntegers::nearestInteger(
-            activeIntegerRatio *
-            (options_mip_->mip_restart_tree_min_estimates + minHugeTreeOffset) *
-            std::pow(options_mip_->mip_restart_tree_growth, nTreeRestarts));
-
-        doRestart = numHugeTreeEstim + numWorkerVotes >= minHugeTreeEstim;
-      }
-
-      if (doRestart) return RestartVote::kWouldRestart;
-      if (hugeTree) return RestartVote::kHugeTree;
-      return RestartVote::kNoHugeTree;
-    }
-    return RestartVote::kNoCheck;
-  };
-
-  auto performRestart = [&] {
-    highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
-                 "\nRestarting search from the root node\n");
-    mipdata_->performRestart();
-    profiling_->stop(kMipClockSearch);
-  };
-
-  auto checkWorkerRestartVotes =
-      [&](const std::vector<RestartVote>& votes) -> bool {
-    HighsInt numVoters = 0;
-    HighsInt numHugeTreeVotes = 0;
-    HighsInt numRestartVotes = 0;
-    for (const RestartVote vote : votes) {
-      if (vote != RestartVote::kNoCheck) {
-        ++numVoters;
-        if (vote == RestartVote::kWouldRestart) {
-          numRestartVotes++;
-        } else if (vote == RestartVote::kHugeTree) {
-          numHugeTreeVotes++;
-        }
-      }
-    }
-    bool forcedRestart = false;
-    if (options_mip_->mip_allow_restart && numVoters >= 2 &&
-        numRestartVotes / static_cast<double>(numVoters) >= 0.25) {
-      forcedRestart = true;
-    }
-    // Force a restart if enough individual workers vote for it
-    if (forcedRestart) {
-      performRestart();
-      return true;
-    }
-    // Using joint information after workers are synced, query a restart
-    const RestartVote vote = checkRestart(
-        master_worker, (numRestartVotes + numHugeTreeVotes + 2) / 2,
-        master_worker.search_ptr_->treeweight);
-    if (vote == RestartVote::kWouldRestart) {
-      performRestart();
-      return true;
-    }
-
-    // Update the appropriate values in case of no restart
-    if (vote == RestartVote::kHugeTree) {
-      nextCheck = mipdata_->num_nodes + 100;
-      numHugeTreeEstim += (numRestartVotes + numHugeTreeVotes + 2) / 2;
-    } else if (vote == RestartVote::kNoHugeTree) {
-      numHugeTreeEstim = 0;
-      treeweightLastCheck = static_cast<double>(mipdata_->pruned_treeweight);
-      numNodesLastCheck = mipdata_->num_nodes;
-      upperLimLastCheck = mipdata_->upper_limit;
-      lowerBoundLastCheck = mipdata_->lower_bound;
     }
     return false;
   };
