@@ -3029,3 +3029,44 @@ TEST_CASE("repair-lp-fresh-factor", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("forcing-column-small-cost", "[highs_test_presolve]") {
+  // min -9 c x + 4 c y + c w - z / 4 with c = 2^-29, subject to
+  // 9 x - 4 y - 4 w <= -2^32 and w + 2^26 z <= 2^29, where x, y >= 0,
+  // 0 <= w <= 2^29 and z is an integer in [0, 8]. The optimum is 5, at
+  // x = z = 0 and y = w = 2^29. The cost of y is less than the dual feasibility
+  // tolerance. Taking y as a forcing column drops that cost and the first row,
+  // so nothing asks for w any more, and the point returned costs 6.
+  const double c = std::ldexp(1.0, -29);
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-9 * c, 4 * c, c, -0.25};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, std::ldexp(1.0, 29), 8};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf};
+  lp.row_upper_ = {-std::ldexp(1.0, 32), std::ldexp(1.0, 29)};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 2, 3};
+  lp.a_matrix_.value_ = {9, -4, -4, 1, std::ldexp(1.0, 26)};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // merging parallel columns has a tolerance on costs of its own, which makes
+  // the dual bound of this model wrong
+  REQUIRE(h.setOptionValue("presolve_rule_off",
+                           1 << kPresolveRuleParallelRowsAndCols) ==
+          HighsStatus::kOk);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 5) < 1e-5);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - 5) < 1e-5);
+  }
+  h.resetThreadScheduler(true);
+}

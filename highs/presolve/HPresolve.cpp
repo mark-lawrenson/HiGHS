@@ -3808,9 +3808,6 @@ HPresolve::Result HPresolve::detectDominatedCol(
   double colDualLower =
       -impliedDualRowBounds.getSumUpper(col, -model->col_cost_[col]);
 
-  // compute dynamism
-  HighsCDouble dynamism = computeDynamism(getColumnVector(col));
-
   const bool logging_on = analysis_.logging_on_;
 
   auto dominatedCol = [&](HighsInt col, double dualBound, double bound,
@@ -3837,8 +3834,7 @@ HPresolve::Result HPresolve::detectDominatedCol(
   };
 
   auto weaklyDominatedCol = [&](HighsInt col, double dualBound, double bound,
-                                double otherBound, const HighsCDouble& dynamism,
-                                HighsInt direction) {
+                                double otherBound, HighsInt direction) {
     // column is weakly dominated if the bounds on the column dual satisfy:
     // 1. lower bound >= 0 (direction =  1) or
     // 2. upper bound <= 0 (direction = -1).
@@ -3872,10 +3868,10 @@ HPresolve::Result HPresolve::detectDominatedCol(
                                         col, -model->col_cost_[col])
                                   : -impliedDualRowBounds.getSumLowerOrig(
                                         col, -model->col_cost_[col]);
-      if (std::abs(boundOnColDual) <=
-          std::max(static_cast<double>(options->dual_feasibility_tolerance /
-                                       dynamism),
-                   std::numeric_limits<double>::epsilon())) {
+      // the bound must be zero up to rounding errors: a column with a small
+      // cost can take a large value once its rows are removed, so dropping the
+      // cost may cut off the optimal solution
+      if (std::abs(boundOnColDual) <= kHighsTiny) {
         // 1. column dual's upper bound is zero (since the column's lower bound
         // is infinite) and column dual's lower bound is zero as well
         // (direction = 1) or
@@ -3922,12 +3918,12 @@ HPresolve::Result HPresolve::detectDominatedCol(
     // check for weakly dominated column
     HPRESOLVE_CHECKED_CALL(
         weaklyDominatedCol(col, colDualLower, model->col_lower_[col],
-                           model->col_upper_[col], dynamism, HighsInt{1}));
+                           model->col_upper_[col], HighsInt{1}));
     if (colDeleted[col]) return Result::kOk;
 
     HPRESOLVE_CHECKED_CALL(
         weaklyDominatedCol(col, colDualUpper, model->col_upper_[col],
-                           model->col_lower_[col], dynamism, HighsInt{-1}));
+                           model->col_lower_[col], HighsInt{-1}));
   }
   return Result::kOk;
 }
