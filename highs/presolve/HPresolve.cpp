@@ -3548,11 +3548,17 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
     // scale tolerance using dynamism (ratio between absolute largest and
     // smallest coefficients)
     if (direction * rowSide == -kHighsInf ||
-        direction * impliedRowBound == kHighsInf ||
-        abs(static_cast<HighsCDouble>(rowSide) -
-            static_cast<HighsCDouble>(impliedRowBound)) >
-            std::max(static_cast<double>(primal_feastol / dynamism),
-                     std::numeric_limits<double>::epsilon()))
+        direction * impliedRowBound == kHighsInf)
+      return Result::kOk;
+    const double slack = static_cast<double>(
+        direction * (static_cast<HighsCDouble>(impliedRowBound) -
+                     static_cast<HighsCDouble>(rowSide)));
+    // there is no tolerance for a positive slack: it leaves the columns room to
+    // move away from the bounds they would be fixed at, and however small that
+    // room is, a fixing can violate other rows with large coefficients
+    if (slack > 0 ||
+        -slack > std::max(static_cast<double>(primal_feastol / dynamism),
+                          std::numeric_limits<double>::epsilon()))
       return Result::kOk;
 
     // get stored row

@@ -3070,3 +3070,47 @@ TEST_CASE("forcing-column-small-cost", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("forcing-row-slack", "[highs_test_presolve]") {
+  // Found by mip-torture's wrong-false-infeasible-66be8f80. The rows
+  //   scale * x + scale * y >= scale and coef * x + y + w <= 1
+  // leave x = 0, y = 1, w = 0 as the only feasible point. The upper bound of x
+  // lets the activity of the first row exceed its side by less than the
+  // feasibility tolerance. Taking it as a forcing row fixes x at that bound and
+  // violates the second row.
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  for (const bool mip : {true, false}) {
+    const double slack = mip ? 5e-7 : 5e-8;
+    for (const auto& scaleAndCoef :
+         {std::make_pair(1.0 / 512, 160.0), std::make_pair(1.0, 1000.0)}) {
+      // the first row as >= and as <= inequality
+      for (const double sign : {1.0, -1.0}) {
+        const double scale = sign * scaleAndCoef.first;
+        HighsLp lp;
+        lp.num_col_ = 3;
+        lp.num_row_ = 2;
+        lp.col_cost_ = {1, 1, -1};
+        lp.col_lower_ = {0, 0, 0};
+        lp.col_upper_ = {slack / scaleAndCoef.first, 1, 3};
+        if (mip)
+          lp.integrality_ = {HighsVarType::kContinuous,
+                             HighsVarType::kContinuous, HighsVarType::kInteger};
+        lp.row_lower_ = {sign > 0 ? scale : -kHighsInf, -kHighsInf};
+        lp.row_upper_ = {sign > 0 ? kHighsInf : scale, 1};
+        lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+        lp.a_matrix_.start_ = {0, 2, 5};
+        lp.a_matrix_.index_ = {0, 1, 0, 1, 2};
+        lp.a_matrix_.value_ = {scale, scale, scaleAndCoef.second, 1, 1};
+        for (const std::string presolve : {"off", "on"}) {
+          REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+          REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+          REQUIRE(h.run() == HighsStatus::kOk);
+          REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+          REQUIRE(std::fabs(h.getInfo().objective_function_value - 1) < 1e-5);
+        }
+      }
+    }
+  }
+  h.resetThreadScheduler(true);
+}
