@@ -3354,7 +3354,13 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           // check for infeasibility
           isInfeasible =
               lhsFinite && rhsFinite && roundedRhs < roundedLhs - 0.5;
-          return true;
+          if (isInfeasible) return true;
+          // beyond 2^53 not every integer is a double, and a side that is off
+          // by one cuts off points
+          constexpr double maxInteger = 9007199254740992.0;
+          return maxVal <= maxInteger &&
+                 (!lhsFinite || abs(roundedLhs) <= maxInteger) &&
+                 (!rhsFinite || abs(roundedRhs) <= maxInteger);
         };
 
         auto scaleRow = [&](HighsInt row, HighsCDouble roundedLhs,

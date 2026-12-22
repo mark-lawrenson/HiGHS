@@ -3631,6 +3631,22 @@ TEST_CASE("scale-row-to-integers", "[highs_test_mip_solver]") {
     }
   }
 
+  SECTION("integral row beyond the integers of a double") {
+    // min -7 x + 10 y + 2 z,  -1e14 y - 480.47 z <= 99999999999519.53
+    // Times 100, the side is 9999999999951953. The nearest double is one less,
+    // which cut off y = -1 with z = 1. The optimum is -15 and used to be -13.
+    lp.num_col_ = 3;
+    lp.col_cost_ = {-7, 10, 2};
+    lp.col_lower_ = {0, -3, 0};
+    lp.col_upper_ = {1, -1, 3};
+    lp.integrality_.assign(3, HighsVarType::kInteger);
+    lp.row_upper_ = {99999999999519.53};
+    lp.a_matrix_.start_ = {0, 2};
+    lp.a_matrix_.index_ = {1, 2};
+    lp.a_matrix_.value_ = {-1e14, -480.47};
+    checkOptimumOfPresolve(lp, -15);
+  }
+
   SECTION("integral row weaker than the original one") {
     // min -8 x - 3 y,  3.0000000015 x + 2 y <= 161408.000001
     // The row used to become 3 x + 2 y <= 161408, which allows points that
