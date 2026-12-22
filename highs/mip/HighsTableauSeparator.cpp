@@ -41,14 +41,16 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
                                                HighsTransformedLp& transLp,
                                                HighsCutPool& cutpool) {
   Highs& lpSolver = lpRelaxation.getLpSolver();
-  if (!lpSolver.hasInvert()) return;
+  const bool nk = lpRelaxation.hasNodeLpInverse();
+  if (!nk && !lpSolver.hasInvert()) return;
 
   const HighsMipSolver& mip = lpRelaxation.getMipSolver();
   if (cutpool.getNumAvailableCuts() > mip.options_mip_->mip_pool_soft_limit)
     return;
 
   const HighsInt* basisinds =
-      lpRelaxation.getLpSolver().getBasicVariablesArray();
+      nk ? lpRelaxation.nodeLpBasicVariables()
+         : lpRelaxation.getLpSolver().getBasicVariablesArray();
   HighsInt numRow = lpRelaxation.numRows();
   HighsInt numCol = lpRelaxation.numCols();
 
@@ -97,7 +99,8 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
                               (HighsInt)mip.mipdata_->integral_cols.size()))});
 
   if ((HighsInt)fractionalBasisvars.size() > maxTries) {
-    const double* edgeWt = lpRelaxation.getLpSolver().getDualEdgeWeights();
+    const double* edgeWt = nk ? lpRelaxation.nodeLpEdgeWeights()
+                              : lpRelaxation.getLpSolver().getDualEdgeWeights();
     if (edgeWt) {
       // printf("choosing %ld/%zu with DSE weights\n", maxTries,
       // fractionalBasisvars.size());
@@ -141,8 +144,10 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   numTries += fractionalBasisvars.size();
 
   for (auto& fracvar : fractionalBasisvars) {
-    if (lpSolver.getBasisInverseRowSparse(fracvar.basisIndex, rowEpBuffer) !=
-        HighsStatus::kOk)
+    if (nk)
+      lpRelaxation.nodeLpInverseRow(basisinds[fracvar.basisIndex], rowEpBuffer);
+    else if (lpSolver.getBasisInverseRowSparse(fracvar.basisIndex,
+                                               rowEpBuffer) != HighsStatus::kOk)
       continue;
 
     // handled by other separator

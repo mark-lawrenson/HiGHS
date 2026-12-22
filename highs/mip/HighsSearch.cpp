@@ -722,15 +722,16 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
         }
 
         if (lp->unscaledDualFeasible(status)) {
+          const double solbound = lp->certifiedBound(solobj);
           if (upbranch) {
-            upbound[candidate] = solobj;
+            upbound[candidate] = solbound;
           } else {
-            downbound[candidate] = solobj;
+            downbound[candidate] = solbound;
           }
-          if (solobj > mipworker.getOptimalityLimit()) {
+          if (solbound > mipworker.getOptimalityLimit()) {
             addBoundExceedingConflict();
 
-            bool pruned = solobj > getCutoffBound();
+            bool pruned = solbound > getCutoffBound();
             if (pruned)
               mipsolver.mipdata_->debugSolution.nodePruned(localdom,
                                                            getCutoffBound());
@@ -744,7 +745,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
               branchUpwards(col, upval, fracval);
             }
             nodestack[nodestack.size() - 2].opensubtrees = pruned ? 0 : 1;
-            nodestack[nodestack.size() - 2].other_child_lb = solobj;
+            nodestack[nodestack.size() - 2].other_child_lb = solbound;
             nodestack[nodestack.size() - 2].skipDepthCount = 1;
             depthoffset -= 1;
 
@@ -1123,15 +1124,16 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
 
       if (result == NodeResult::kOpen) {
         if (lp->unscaledDualFeasible(status)) {
-          currnode.lower_bound =
-              std::max(currnode.lp_objective, currnode.lower_bound);
+          currnode.lower_bound = std::max(
+              lp->certifiedBound(currnode.lp_objective), currnode.lower_bound);
 
           if (currnode.lower_bound > getCutoffBound()) {
             result = NodeResult::kBoundExceeding;
             addBoundExceedingConflict();
           } else if (getUpperLimit() != kHighsInf) {
             if (!inheuristic) {
-              double gap = getUpperLimit() - lp->getObjective();
+              double gap =
+                  getUpperLimit() - lp->certifiedBound(lp->getObjective());
               lp->computeBasicDegenerateDuals(
                   gap + std::max(10 * getFeasTol(), getEpsilon() * gap),
                   localdom, getDomain(), getConflictPool(),

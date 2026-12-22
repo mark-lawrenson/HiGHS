@@ -18,6 +18,7 @@
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsMipWorker.h"
+#include "mip/HighsNodeLpHook.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/MipTimer.h"
 #include "util/HighsCDouble.h"
@@ -243,7 +244,66 @@ HighsLpRelaxation::HighsLpRelaxation(const HighsLpRelaxation& other)
   row_ep.size = 0;
 }
 
+#ifdef HIGHS_NODE_LP_STATS
+NodeLpStats gNodeLpStats;
+#endif
+
+// Strong branching: the kernel goes back to its snapshot of the node's basis,
+// HiGHS to its stored iterate
+void HighsLpRelaxation::Playground::putIterate() {
+  useNodeLpKernel = lp->mipsolver.options_mip_->mip_node_lp_kernel;
+  if (useNodeLpKernel)
+    basis = lp->lpsolver.getBasis();
+  else
+    lp->lpsolver.putIterate();
+}
+
+void HighsLpRelaxation::Playground::getIterate() {
+  if (useNodeLpKernel)
+    lp->lpsolver.setBasis(basis, "HighsLpRelaxation::Playground");
+  else
+    lp->lpsolver.getIterate();
+}
+
+bool HighsLpRelaxation::solveNodeLp() {
+  nodeLpSolved = false;
+  if (!mipsolver.options_mip_->mip_node_lp_kernel) return false;
+  if (lpsolver.getOptions().presolve == kHighsOnString ||
+      lpsolver.getOptions().simplex_strategy == kSimplexStrategyPrimal ||
+      !lpsolver.getBasis().valid)
+    return false;
+  if (!nodeLp) nodeLp = std::make_shared<NodeLpHook>();
+  nodeLpSolved = nodeLp->solve(lpsolver, nodeLpVersion, inStrongBranching);
+  return nodeLpSolved;
+}
+
+double HighsLpRelaxation::certifiedBound(double lpobjective) const {
+  return nodeLpSolved ? std::min(lpobjective, nodeLp->bound) : lpobjective;
+}
+
+bool HighsLpRelaxation::hasNodeLpInverse() const {
+  return nodeLpSolved && nodeLp->live && nodeLp->version == nodeLpVersion;
+}
+
+const HighsInt* HighsLpRelaxation::nodeLpBasicVariables() {
+  return nodeLp->basicVariables();
+}
+
+const double* HighsLpRelaxation::nodeLpEdgeWeights() const {
+  return nodeLp->edgeWeights();
+}
+
+void HighsLpRelaxation::nodeLpInverseRow(HighsInt var, HVector& row_ep) {
+  row_ep.clear();
+  row_ep.count = 0;
+  nodeLp->K.inverseRow(var, [&](int i, double v) {
+    row_ep.array[i] = v;
+    row_ep.index[row_ep.count++] = i;
+  });
+}
+
 void HighsLpRelaxation::loadModel() {
+  nodeLpVersion++;
   HighsLp lpmodel = *mipsolver.model_;
   lpmodel.col_lower_ = worker_ ? worker_->getGlobalDomain().col_lower_
                                : mipsolver.mipdata_->getDomain().col_lower_;
@@ -277,7 +337,8 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
     double threshold, HighsDomain& localdom, HighsDomain& globaldom,
     HighsConflictPool& conflictpool, HighsPseudocost& pseudocost,
     bool getdualproof) {
-  if (!lpsolver.hasInvert()) return;
+  const bool nk = hasNodeLpInverse();
+  if (!nk && !lpsolver.hasInvert()) return;
 
   HighsInt k = 0;
   const HighsLp& lp = lpsolver.getLp();
@@ -317,15 +378,20 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
     }
   }
 
-  const HighsInt* basicIndex = lpsolver.getBasicVariablesArray();
+  const HighsInt* basicIndex = nk ? mipsolver.mipdata_->integral_cols.data()
+                                  : lpsolver.getBasicVariablesArray();
 
   for (HighsInt row = 0; k > 0; row++) {
     HighsInt var = basicIndex[row];
     if (var >= num_col) continue;
+    if (nk && basis.col_status[var] != HighsBasisStatus::kBasic) continue;
     if (std::fabs(solution.col_dual[var]) != 1.0) continue;
 
     --k;
-    lpsolver.getBasisInverseRowSparse(row, row_ep);
+    if (nk)
+      nodeLpInverseRow(var, row_ep);
+    else
+      lpsolver.getBasisInverseRowSparse(row, row_ep);
 
     double sign = solution.col_dual[var];
     solution.col_dual[var] = 0.0;
@@ -561,6 +627,7 @@ void HighsLpRelaxation::addCuts(HighsCutSet& cutset) {
   assert(lpsolver.getLp().num_row_ == (HighsInt)lprows.size());
   if (numcuts > 0) {
     status = Status::kNotSet;
+    nodeLpVersion++;
     currentbasisstored = false;
     basischeckpoint.reset();
 
@@ -646,6 +713,7 @@ void HighsLpRelaxation::removeCuts(HighsInt ndelcuts,
     HighsBasis basis = lpsolver.getBasis();
     HighsInt nlprows = lpsolver.getNumRow();
     lpsolver.deleteRows(deletemask.data());
+    nodeLpVersion++;
     for (HighsInt i = mipsolver.numRow(); i != nlprows; ++i) {
       if (deletemask[i] >= 0) {
         lprows[deletemask[i]] = lprows[i];
@@ -663,7 +731,7 @@ void HighsLpRelaxation::removeCuts(HighsInt ndelcuts,
     basis.debug_origin_name = "HighsLpRelaxation::removeCuts";
     lpsolver.setBasis(basis);
     mipsolver.profiling_->solveCall("LP0", mipsolver.submip);
-    lpsolver.optimizeLp();
+    if (!solveNodeLp()) lpsolver.optimizeLp();
   }
 }
 
@@ -674,6 +742,7 @@ void HighsLpRelaxation::removeCuts() {
   HighsInt modelrows = mipsolver.numRow();
 
   lpsolver.deleteRows(modelrows, nlprows - 1);
+  nodeLpVersion++;
   for (HighsInt i = modelrows; i != nlprows; ++i) {
     if (lprows[i].origin == LpRow::Origin::kCutPool) {
       mipsolver.mipdata_->cutpools[lprows[i].cutpoolindex].lpCutRemoved(
@@ -1009,7 +1078,18 @@ void HighsLpRelaxation::storeDualInfProof() {
     }
   }
 
-  lpsolver.getDualRaySparse(hasdualproof, row_ep);
+  if (nodeLpSolved) {
+    const std::vector<double>& ray = nodeLp->rowMultipliers();
+    row_ep.clear();
+    row_ep.count = 0;
+    for (HighsInt i = 0; i < num_row; i++)
+      if (ray[i] != 0) {
+        row_ep.array[i] = ray[i];
+        row_ep.index[row_ep.count++] = i;
+      }
+    hasdualproof = true;
+  } else
+    lpsolver.getDualRaySparse(hasdualproof, row_ep);
 
   if (!hasdualproof) {
     highsLogDev(mipsolver.options_mip_->log_options, HighsLogType::kVerbose,
@@ -1585,6 +1665,7 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
     }
   }
   HighsStatus callstatus;
+  nodeLpSolved = false;
   // Now allowing the use of IPM at the root node
   lpsolver.setOptionValue("solver", use_solver);
   const bool use_choose = use_solver == kHighsChooseString;
@@ -1641,7 +1722,16 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
           mipsolver.submip ? "sub-" : "");
     mipsolver.profiling_->setSubMip(profiling_submip);
     mipsolver.profiling_->solveCall("LP2", mipsolver.submip);
-    callstatus = lpsolver.optimizeLp();
+    if (solveNodeLp())
+      callstatus = HighsStatus::kOk;
+    else {
+      NODE_LP_STAT(NodeLpStats::Timer timer);
+      callstatus = lpsolver.optimizeLp();
+      NODE_LP_STAT(gNodeLpStats.highs++);
+      NODE_LP_STAT(gNodeLpStats.highs_iterations +=
+                   std::max(HighsInt{0}, info.simplex_iteration_count));
+      NODE_LP_STAT(gNodeLpStats.highs_ticks += timer.read());
+    }
   }
   if (root_handoff) {
     // No later solve of this LP, at a node or after a restart, may inherit
