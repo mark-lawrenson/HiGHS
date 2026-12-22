@@ -2227,12 +2227,12 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
     }
 
     if (getLp().unscaledDualFeasible(getLp().getStatus())) {
-      updateLowerBound(std::max(getLp().getObjective(), lower_bound));
+      const double lpbound = getLp().certifiedBound(getLp().getObjective());
+      updateLowerBound(std::max(lpbound, lower_bound));
 
       if (lpWasSolved) {
         redcostfixing.addRootRedcost(
-            mipsolver, getLp().getLpSolver().getSolution().col_dual,
-            getLp().getObjective());
+            mipsolver, getLp().getLpSolver().getSolution().col_dual, lpbound);
         if (upper_limit != kHighsInf)
           redcostfixing.propagateRootRedcost(mipsolver);
       }

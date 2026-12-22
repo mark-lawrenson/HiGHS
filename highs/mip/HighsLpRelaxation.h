@@ -20,6 +20,7 @@ class HighsDomain;
 struct HighsCutSet;
 class HighsPseudocost;
 class HighsMipWorker;
+struct NodeLpHook;
 
 class HighsLpRelaxation {
  public:
@@ -127,6 +128,13 @@ class HighsLpRelaxation {
   // follows it
   HighsInt handoff_iters = 0;
   HighsMipWorker* worker_;
+  // The kernel for warm re-solves (mip_node_lp_kernel), the version of the rows
+  // that it must hold, and whether it solved the last LP
+  std::shared_ptr<NodeLpHook> nodeLp;
+  int64_t nodeLpVersion = 0;
+  bool nodeLpSolved = false;
+  bool inStrongBranching = false;
+  bool solveNodeLp();
 
   void storeDualInfProof();
 
@@ -135,6 +143,16 @@ class HighsLpRelaxation {
   bool checkDualProof() const;
 
  public:
+  // The basis inverse, if the node LP kernel solved the last LP
+  bool hasNodeLpInverse() const;
+  const HighsInt* nodeLpBasicVariables();
+  const double* nodeLpEdgeWeights() const;
+  void nodeLpInverseRow(HighsInt var, HVector& row_ep);
+
+  // What an objective of the last LP proves as a lower bound: the objective
+  // itself, or the bound of the certified duals if the kernel solved the LP
+  double certifiedBound(double lpobjective) const;
+
   HighsLpRelaxation(const HighsMipSolver& mip);
 
   HighsLpRelaxation(const HighsLpRelaxation& other);
@@ -150,33 +168,45 @@ class HighsLpRelaxation {
     friend class HighsLpRelaxation;
     HighsLpRelaxation* lp;
     bool iterateStored;
+    bool useNodeLpKernel = false;
+    HighsBasis basis;
 
     Playground(HighsLpRelaxation* lp) : lp(lp), iterateStored(false) {}
+    void putIterate();
+    void getIterate();
 
    public:
     Playground(Playground&& other)
-        : lp(other.lp), iterateStored(other.iterateStored) {
+        : lp(other.lp),
+          iterateStored(other.iterateStored),
+          useNodeLpKernel(other.useNodeLpKernel),
+          basis(other.basis) {
       other.iterateStored = false;
     }
 
     Playground& operator=(Playground&& other) {
       std::swap(lp, other.lp);
       std::swap(iterateStored, other.iterateStored);
+      std::swap(useNodeLpKernel, other.useNodeLpKernel);
+      std::swap(basis, other.basis);
       return *this;
     }
 
     HighsLpRelaxation::Status solveLp(HighsDomain& localdom) {
       if (iterateStored) {
         lp->flushDomain(localdom);
-        lp->getLpSolver().getIterate();
+        getIterate();
       } else {
         assert(lp->getLpSolver().getInfo().valid);
-        lp->getLpSolver().putIterate();
+        putIterate();
         lp->flushDomain(localdom);
         iterateStored = true;
       }
 
-      return lp->run(false);
+      lp->inStrongBranching = true;
+      const HighsLpRelaxation::Status st = lp->run(false);
+      lp->inStrongBranching = false;
+      return st;
     }
 
     Playground(const Playground& other) = delete;
@@ -184,7 +214,7 @@ class HighsLpRelaxation {
 
     ~Playground() {
       if (iterateStored) {
-        lp->getLpSolver().getIterate();
+        getIterate();
         lp->run();
         // If desired, here is the place to clear the stored iterate
       }
