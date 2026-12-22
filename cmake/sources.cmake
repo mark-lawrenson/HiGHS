@@ -550,6 +550,7 @@ set(highs_headers
     mip/HighsPrimalHeuristics.h
     mip/HighsPseudocost.h
     mip/HighsRedcostFixing.h
+    mip/HighsRoundEnd.h
     mip/HighsSearch.h
     mip/HighsSeparation.h
     mip/HighsSeparator.h

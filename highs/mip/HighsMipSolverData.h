@@ -298,7 +298,7 @@ struct HighsMipSolverData {
 
   void updateWorkerEarlyTermination(HighsMipWorker& worker) {
     int64_t current = worker_lp_iterations_stop.load(std::memory_order_relaxed);
-    const int64_t candidate = worker.search_ptr_->lpiterations;
+    const int64_t candidate = worker.getWorkClock();
     while (candidate < current &&
            !worker_lp_iterations_stop.compare_exchange_weak(
                current, candidate, std::memory_order_relaxed,

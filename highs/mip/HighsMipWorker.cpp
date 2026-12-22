@@ -212,3 +212,8 @@ void HighsMipWorker::resetHeurStats() {
   heur_stats.infeasObservations = 0;
   heur_stats.numInfeasObservations = 0;
 }
+
+int64_t HighsMipWorker::getWorkClock() const {
+  return search_ptr_->getLocalLpIterations() + sepa_stats.sepa_lp_iterations +
+         heur_stats.lp_iterations;
+}

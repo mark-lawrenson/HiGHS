@@ -8,6 +8,7 @@
 #include "mip/HighsTreeSearch.h"
 
 #include <atomic>
+#include <memory>
 #include <numeric>
 
 #include "mip/HighsCliqueTable.h"
@@ -18,6 +19,7 @@
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsMipWorker.h"
 #include "mip/HighsPseudocost.h"
+#include "mip/HighsRoundEnd.h"
 #include "mip/HighsSearch.h"
 #include "mip/HighsSeparation.h"
 #include "mip/MipTimer.h"
@@ -670,12 +672,36 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
               !options_mip_->mip_search_simulate_concurrency
           ? std::max(HighsInt{4}, static_cast<HighsInt>(indices.size()) / 2)
           : kHighsIInf;
-  auto roundOver = [&]() {
-    return numWorkersDone.load(std::memory_order_relaxed) >=
-           numWorkersToEndRound;
-  };
+  // The deterministic search ends its rounds in the same way, but judges who
+  // is done by work clocks. A worker asks who had finished a little before
+  // its own clock, which the others have mostly passed, so that it seldom
+  // waits for an answer. Workers wait for each other, so each needs a thread
+  // of its own: no other task may be open in the scheduler, which holds when
+  // its first thread is here with no open task.
+  const HighsInt numWorkersInRound = static_cast<HighsInt>(indices.size());
+  const HighsInt numFinishedToEndRound =
+      std::max(HighsInt{4}, numWorkersInRound / 2);
+  std::unique_ptr<HighsRoundEnd> roundEnd;
+  if (!submip && numWorkersInRound > numFinishedToEndRound &&
+      options_mip_->mip_search_early_round_end &&
+      !options_mip_->mip_opportunistic_search &&
+      !options_mip_->mip_search_simulate_concurrency &&
+      highs::parallel::thread_num() == 0 &&
+      HighsTaskExecutor::getThisWorkerDeque()->getCurrentHead() == 0)
+    roundEnd.reset(new HighsRoundEnd(numWorkersInRound, numFinishedToEndRound));
+  const int64_t lookBehind = static_cast<int64_t>(4 * std::max(1.0, avgiter));
   auto processWorkerNodes = [&](const HighsInt i) {
     HighsMipWorker& worker = mipdata_->workers[i];
+    auto roundOver = [&]() -> bool {
+      if (roundEnd) {
+        worker.publishWorkClock();
+        const int64_t clock = worker.getWorkClock();
+        const int64_t stamp = clock - clock / 8 - lookBehind;
+        return stamp > 0 && roundEnd->endedBefore(i, stamp);
+      }
+      return numWorkersDone.load(std::memory_order_relaxed) >=
+             numWorkersToEndRound;
+    };
     worker.prepNodeIdx = 0;
     int64_t total_nodes_explored = 0;
     bool considerHeuristics = true;
@@ -776,7 +802,37 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
     }
     numWorkersDone.fetch_add(1, std::memory_order_relaxed);
   };
-  runTask(processWorkerNodes, true, false, indices);
+  if (!roundEnd) {
+    runTask(processWorkerNodes, true, false, indices);
+    return;
+  }
+
+  // This thread takes the first worker itself rather than sync, so the others
+  // are all stolen
+  auto takePart = [&](const HighsInt i) {
+    // Reports the finish however the worker ends, as others may wait for it
+    struct Participation {
+      HighsMipWorker& worker;
+      ~Participation() {
+        worker.roundEnd->finish(worker.roundEndIndex, worker.getWorkClock());
+        worker.roundEnd = nullptr;
+      }
+    };
+    Participation participation{mipdata_->workers[i]};
+    roundEnd->start();
+    processWorkerNodes(i);
+  };
+  for (const HighsInt i : indices) {
+    assert(i == indices[i]);
+    mipdata_->workers[i].roundEnd = roundEnd.get();
+    mipdata_->workers[i].roundEndIndex = i;
+  }
+  mipsolver.setParallelLock(true);
+  for (HighsInt i = 1; i < numWorkersInRound; ++i)
+    tg.spawn([&takePart, i] { takePart(i); });
+  takePart(0);
+  tg.taskWait();
+  mipsolver.setParallelLock(false);
 }
 
 bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
@@ -788,7 +844,7 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
   if (early_termination_lp_iterations != std::numeric_limits<int64_t>::max()) {
     for (const HighsInt i : search_indices) {
       if (mipdata_->workers[i].early_termination &&
-          mipdata_->workers[i].search_ptr_->lpiterations ==
+          mipdata_->workers[i].getWorkClock() ==
               early_termination_lp_iterations) {
         early_terminated_worker = i;
         break;

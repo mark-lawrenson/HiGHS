@@ -1955,6 +1955,7 @@ HighsSearch::NodeResult HighsSearch::dive(int64_t nodeLim) {
   do {
     ++nnodes;
     NodeResult result = evaluateNode();
+    mipworker.publishWorkClock();
 
     if (checkLimits(nnodes)) return result;
 
@@ -2028,7 +2029,7 @@ bool HighsSearch::checkLocalLimits() const {
 
   const int64_t stop = mipsolver.mipdata_->worker_lp_iterations_stop.load(
       std::memory_order_relaxed);
-  if (stop <= lpiterations) {
+  if (stop <= mipworker.getWorkClock()) {
     return true;
   }
 

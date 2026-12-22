@@ -542,6 +542,7 @@ struct HighsOptionsStruct {
   bool mip_warm_install;
   bool mip_opportunistic_search;
   HighsInt mip_search_prepared_nodes;
+  bool mip_search_early_round_end;
   bool mip_allow_cut_separation_at_nodes;
   bool mip_separation_by_yield;
   double mip_root_sepa_rounds_factor;
@@ -739,6 +740,7 @@ struct HighsOptionsStruct {
         mip_warm_install(true),
         mip_opportunistic_search(false),
         mip_search_prepared_nodes(8),
+        mip_search_early_round_end(true),
         // clang-format off
         mip_allow_cut_separation_at_nodes(true),
         mip_separation_by_yield(true),
@@ -1550,6 +1552,15 @@ class HighsOptions : public HighsOptionsStruct {
         "(2 reproduces the earlier search)",
         advanced, &mip_search_prepared_nodes, 1, 8, 8);
     records.push_back(record_int);
+
+    record_bool = new OptionRecordBool(
+        "mip_search_early_round_end",
+        "Whether a worker of the deterministic parallel MIP search stops "
+        "after a dive once half of the workers, and at least four, had "
+        "finished their nodes, judged by LP iterations rather than time. Has "
+        "no effect with mip_search_simulate_concurrency",
+        advanced, &mip_search_early_round_end, true);
+    records.push_back(record_bool);
 
     record_int = new OptionRecordInt(
         "ipm_iteration_limit", "Iteration limit for IPM solver", advanced,

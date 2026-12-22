@@ -16,6 +16,7 @@
 #include "mip/HighsNodeQueue.h"
 #include "mip/HighsPrimalHeuristics.h"
 #include "mip/HighsPseudocost.h"
+#include "mip/HighsRoundEnd.h"
 #include "mip/HighsSeparation.h"
 
 class HighsSearch;
@@ -79,9 +80,21 @@ class HighsMipWorker {
   double optimality_limit;
   bool early_termination;
 
+  // Set while this worker takes part in a round that ends early
+  HighsRoundEnd* roundEnd = nullptr;
+  HighsInt roundEndIndex = 0;
+
   std::vector<std::tuple<std::vector<double>, double, int>> solutions_;
 
   HighsRandom randgen;
+
+  // LP iterations of this worker since its statistics were last flushed, so
+  // in the current round: a measure of work that does not depend on timing
+  int64_t getWorkClock() const;
+
+  void publishWorkClock() {
+    if (roundEnd) roundEnd->publish(roundEndIndex, getWorkClock());
+  }
 
   const HighsMipSolver& getMipSolver() const;
 
