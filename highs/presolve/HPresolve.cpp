@@ -3553,10 +3553,11 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
     const double slack = static_cast<double>(
         direction * (static_cast<HighsCDouble>(impliedRowBound) -
                      static_cast<HighsCDouble>(rowSide)));
-    // there is no tolerance for a positive slack: it leaves the columns room to
-    // move away from the bounds they would be fixed at, and however small that
-    // room is, a fixing can violate other rows with large coefficients
-    if (slack > 0 ||
+    // a positive slack leaves the columns room to move away from the bounds they
+    // would be fixed at, and however small that room is, a fixing can violate
+    // other rows with large coefficients. so only allow a rounding error, and do
+    // not scale it by the side: a slack of one ulp of a large side can be real
+    if (slack > kHighsTiny ||
         -slack > std::max(static_cast<double>(primal_feastol / dynamism),
                           std::numeric_limits<double>::epsilon()))
       return Result::kOk;

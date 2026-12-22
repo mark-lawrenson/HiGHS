@@ -3175,3 +3175,34 @@ TEST_CASE("repair-lp-without-presolve", "[highs_test_presolve]") {
 
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("forcing-row-rounding", "[highs_test_presolve]") {
+  // Found by mip-torture's incomplete-must-solve-41e2d67f. The only feasible
+  // point is (3/8, 3/8, 0, 7/4, 11/8). Presolve divides by 3, so that a row
+  // that is forcing misses its side by a rounding error of 4e-16. If it is not
+  // taken as a forcing row, a later reduction gives a point that violates rows
+  // by 0.5. Simplex or crossover would repair that point, so switch both off.
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 7;
+  lp.col_cost_ = {0, 0, 0, 1, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 1};
+  lp.col_upper_ = {1, 1, 5, 3, 4};
+  lp.row_lower_ = {1.75, 5.25, 4.125, -kHighsInf, 0, -1.375, 1.75};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 4.625, 3.125, 0, -1.375, 1.75};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 8, 11, 12, 14, 16};
+  lp.a_matrix_.index_ = {0, 4, 1, 3, 4, 0, 3, 4, 2, 3, 4, 2, 2, 4, 1, 4};
+  lp.a_matrix_.value_ = {1, 1, 1, 2, 1, -1, 1, 2, 1, 1, 1, 2, 3, -1, 1, 1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("solver", kIpxString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("run_crossover", kHighsOffString) ==
+          HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 1.75) < 1e-6);
+  h.resetThreadScheduler(true);
+}
