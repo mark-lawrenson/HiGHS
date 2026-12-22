@@ -1,0 +1,2115 @@
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+/*                                                                       */
+/*    This file is part of the HiGHS linear optimization suite           */
+/*                                                                       */
+/*    Available as open-source under the MIT License                     */
+/*                                                                       */
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+/**@file mip/HighsNodeLp.h
+ * @brief Dual simplex kernel for the short warm LP re-solves of the MIP search
+ *
+ * - The LU factor of the active rows is fixed between refactorisations and
+ *   numbered in pivot order. Basis changes are product-form columns on the
+ *   active rows, read by row in BTRAN.
+ * - Rows whose own slack is basic never enter factor or updates; a slack that
+ *   leaves adds its row as a short row list.
+ * - PRICE scans active columns only: rows of the matrix keep nonbasic, nonfixed
+ *   columns in front.
+ * - Snapshots let a sibling or a strong-branching LP start from the parent's
+ *   factor, updates and weights. Updates are append-only between
+ *   refactorisations, so going back is a truncation.
+ *
+ * Positions: 0..na-1 are the active basic variables (pivot order, then rows
+ * that joined since the refactorisation), CAP+i is the basic slack of row i.
+ *
+ * Nothing here is trusted: HighsNodeLpHook certifies each result against the LP
+ * that the Highs instance holds.
+ */
+#ifndef HIGHS_NODE_LP_H_
+#define HIGHS_NODE_LP_H_
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <vector>
+
+#include "util/HFactor.h"
+#include "util/HighsSparseMatrix.h"
+
+namespace nodelp {
+static const double INF = std::numeric_limits<double>::infinity();
+static const double TINY = 1e-14, MARK = 1e-50;
+enum Status { kOpt = 0, kInfeas = 1, kCut = 2, kFail = 3, kIter = 4 };
+
+struct Vec {
+  std::vector<double> a;
+  std::vector<int> ix;
+  int nz = 0, nk = 0;  // nk: leading entries of ix that are active positions
+  void init(int size) {
+    a.assign(size, 0.0);
+    ix.assign(size + 1, 0);
+    nz = nk = 0;
+  }
+  void clear() {
+    double* p = a.data();
+    const int* q = ix.data();
+    for (int k = 0; k < nz; k++) p[q[k]] = 0;
+    nz = nk = 0;
+  }
+};
+
+class HighsNodeLp {
+ public:
+  int m = 0, n = 0, N = 0, CAP = 0,
+      Z = 0;  // Z: a position that always holds zero
+  // A x + s = 0
+  std::vector<int> cs, ci, rs, ri, ract, c2r, r2c;
+  std::vector<double> cv, rv, c, c0, lo, up, x, d, scol, srow, pt, wfl, ul, uu;
+  std::vector<int8_t> mv;
+  std::vector<int> pos, nbl, nbp;
+  int nnb = 0;
+  double offset = 0, cutoff = INF, z = 0, dtol = 1e-7;
+  bool perturbed = false;
+  // basis by position
+  std::vector<int> bv, rowOf, rowpos;
+  std::vector<double> xb, lb, ub, w, inf, ptb;
+  std::vector<uint8_t> inl;
+  std::vector<int> il;
+  int nil = 0, na = 0, k0 = 0;
+  // factor of the active rows, fixed, in pivot order
+  HighsSparseMatrix hA;
+  HFactor hf;
+  std::vector<HighsInt> hb;
+  std::vector<int> us, ui, urs, uri, ls, li, lrs, lri, lcols, lrows;
+  std::vector<double> uv, uinv, urv, lv, lrv;
+  std::vector<uint64_t> B, B2, Lm, Rm;
+  // the same factor as one stream of entries in pivot order: a solve is one
+  // loop, with no branch per column
+  struct Ent {
+    int i, t;
+    double v;
+  };
+  std::vector<Ent> SL, SU;
+  double streamCost = 1.6, pivotCost = 45;
+  bool useStream(double dens) const {
+    return streamCost * (SL.size() + SU.size()) + k0 < pivotCost * dens * k0;
+  }
+  // slack-row entries of each active column
+  std::vector<int> ss, se, si;
+  std::vector<double> sv;
+  int stop_ = 0;
+  // product-form updates
+  std::vector<int> er, es, ei, ers, eri, from;
+  std::vector<uint8_t> etype;
+  std::vector<double> ev, einv, erv, g;
+  std::vector<int> oss, ose,
+      ostop;  // undo log of the slack-row lists, one entry per update
+  std::vector<double> Estore, X;
+  double* E = nullptr;
+  int S_ = 64;  // row stride
+  size_t Erows = 0;
+  int nup = 0, maxup = 64;
+  double etaDense = 0.15;
+  void growE(int rows) {
+    if ((size_t)rows <= Erows) return;
+    Erows = rows + rows / 4 + 64;
+    Estore.assign(Erows * S_ + 8, 0.0);
+    E = (double*)(((uintptr_t)Estore.data() + 63) & ~(uintptr_t)63);
+  }
+  static double dotn(const double* p, const double* q, int k) {
+    double r = 0;
+#pragma GCC ivdep
+    for (int i = 0; i < k; i++) r += p[i] * q[i];
+    return r;
+  }
+  static void axpy(double* y, double f, const double* q, int k) {
+#pragma GCC ivdep
+    for (int i = 0; i < k; i++) y[i] += f * q[i];
+  }
+  // work
+  Vec rho, aq, tau, bf;
+  std::vector<int> sbuf, tl, tj, tmpi;
+  std::vector<double> acc, ta, batch, ox, od, tmpw, tmp2;
+  int ntl = 0, nt = 0;
+  struct Cand {
+    double a, dj, range;
+    int j;
+  };
+  std::vector<Cand> cand;
+  std::vector<int> grpv;
+  int64_t its = 0;  // pivots, over all solves
+  double densA = 0.1, densT = 0.1, densB = 0.1, denseCut = 0.2;
+  uint64_t rng = 88172645463325252ull;
+
+  static void setb(uint64_t* b, int s) { b[s >> 6] |= uint64_t{1} << (s & 63); }
+  double rnd() {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return (rng >> 11) * (1.0 / 9007199254740992.0);
+  }
+
+  void load(int nc, int nr, const std::vector<int>& st,
+            const std::vector<int>& idx, const std::vector<double>& val,
+            const std::vector<double>& cost, const std::vector<double>& cl,
+            const std::vector<double>& cu, const std::vector<double>& rl,
+            const std::vector<double>& ru, double off) {
+    n = nc;
+    m = nr;
+    N = n + m;
+    offset = off;
+    CAP = m + maxup + 8;
+    Z = CAP - 1;
+    cs = st;
+    ci = idx;
+    cv = val;
+    const int nz = cs[n];
+    // geometric scaling by powers of two, only when the entries are spread as
+    // HiGHS's test has it
+    scol.assign(n, 1.0);
+    srow.assign(m, 1.0);
+    double mn = INF, mx = 0;
+    for (int k = 0; k < nz; k++) {
+      const double v = std::fabs(cv[k]);
+      if (v > 0) {
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
+      }
+    }
+    if (mn < 0.2 || mx > 5) {
+      std::vector<double> lo1(m), hi1(m);
+      for (int pass = 0; pass < 4; pass++) {
+        std::fill(lo1.begin(), lo1.end(), INF);
+        std::fill(hi1.begin(), hi1.end(), 0.0);
+        for (int j = 0; j < n; j++)
+          for (int k = cs[j]; k < cs[j + 1]; k++) {
+            const double v = std::fabs(cv[k]) * scol[j];
+            lo1[ci[k]] = std::min(lo1[ci[k]], v);
+            hi1[ci[k]] = std::max(hi1[ci[k]], v);
+          }
+        for (int i = 0; i < m; i++)
+          srow[i] = hi1[i] > 0 ? 1.0 / std::sqrt(lo1[i] * hi1[i]) : 1.0;
+        for (int j = 0; j < n; j++) {
+          double a = INF, b = 0;
+          for (int k = cs[j]; k < cs[j + 1]; k++) {
+            const double v = std::fabs(cv[k]) * srow[ci[k]];
+            a = std::min(a, v);
+            b = std::max(b, v);
+          }
+          scol[j] = b > 0 ? 1.0 / std::sqrt(a * b) : 1.0;
+        }
+      }
+      for (int i = 0; i < m; i++)
+        srow[i] = std::exp2(std::round(std::log2(srow[i])));
+      for (int j = 0; j < n; j++) {
+        double b = 0;
+        for (int k = cs[j]; k < cs[j + 1]; k++)
+          b = std::max(b, std::fabs(cv[k]) * srow[ci[k]]);
+        scol[j] = b > 0 ? std::exp2(std::round(std::log2(1.0 / b))) : 1.0;
+      }
+      for (int j = 0; j < n; j++)
+        for (int k = cs[j]; k < cs[j + 1]; k++) cv[k] *= scol[j] * srow[ci[k]];
+    }
+    rs.assign(m + 1, 0);
+    ri.resize(nz);
+    rv.resize(nz);
+    c2r.resize(nz);
+    r2c.resize(nz);
+    for (int k = 0; k < nz; k++) rs[ci[k] + 1]++;
+    for (int i = 0; i < m; i++) rs[i + 1] += rs[i];
+    std::vector<int> p(rs.begin(), rs.end() - 1);
+    for (int j = 0; j < n; j++)
+      for (int k = cs[j]; k < cs[j + 1]; k++) {
+        const int q = p[ci[k]]++;
+        ri[q] = j;
+        rv[q] = cv[k];
+        c2r[k] = q;
+        r2c[q] = k;
+      }
+    ract.assign(rs.begin(), rs.end() - 1);
+    wfl.assign(N, 1.0);
+    for (int j = 0; j < n; j++) {
+      double q = 0;
+      for (int k = cs[j]; k < cs[j + 1]; k++) q += cv[k] * cv[k];
+      wfl[j] = q > 0 ? 1.0 / q : 1.0;
+    }
+    ul = cl;
+    uu = cu;
+    c.assign(N, 0.0);
+    for (int j = 0; j < n; j++) c[j] = cost[j] * scol[j];
+    c0 = c;
+    lo.resize(N);
+    up.resize(N);
+    pt.resize(N);
+    for (int j = 0; j < n; j++) {
+      lo[j] = cl[j] / scol[j];
+      up[j] = cu[j] / scol[j];
+      pt[j] = 1e-6 / scol[j];
+    }
+    for (int i = 0; i < m; i++) {
+      lo[n + i] = -ru[i] * srow[i];
+      up[n + i] = -rl[i] * srow[i];
+      pt[n + i] = 1e-6 * srow[i];
+    }
+    x.assign(N, 0.0);
+    d.assign(N, 0.0);
+    mv.assign(N, 0);
+    pos.assign(N, Z);
+    nbl.assign(n, 0);
+    nbp.assign(n, -1);
+    nnb = 0;
+    const int sz = CAP + m;
+    bv.assign(sz, -1);
+    rowOf.assign(sz, 0);
+    rowpos.assign(m, 0);
+    xb.assign(sz, 0.0);
+    lb.assign(sz, 0.0);
+    ub.assign(sz, 0.0);
+    w.assign(sz, 1.0);
+    inf.assign(sz, 0.0);
+    ptb.assign(sz, 1e-6);
+    inl.assign(sz, 0);
+    il.assign(sz + 1, 0);
+    nil = 0;
+    na = k0 = 0;
+    for (int i = 0; i < m; i++) rowOf[CAP + i] = i;
+    B.assign(CAP / 64 + 2, 0);
+    B2 = B;
+    Lm = B;
+    Rm = B;
+    rho.init(sz);
+    aq.init(sz);
+    tau.init(sz);
+    bf.init(sz);
+    sbuf.assign(2 * sz + 2, 0);
+    tmpi.assign(4 * sz + 8, 0);
+    acc.assign(n + 1, 0.0);
+    tl.assign(n + 1, 0);
+    tj.assign(N + 1, 0);
+    ta.assign(N + 1, 0.0);
+    cand.resize(N + 1);
+    ox.assign(N, 0.0);
+    od.assign(N, 0.0);
+    tmpw.assign(N, 1.0);
+    tmp2.assign(maxup + 8, 0.0);
+    ss.assign(CAP, 0);
+    se.assign(CAP, 0);
+    from.assign(CAP, 0);
+    g.assign(maxup + 8, 0.0);
+    X.assign(maxup + 8, 0.0);
+    S_ = (maxup + 7) / 8 * 8;
+    Erows = 0;
+    er.clear();
+    es.assign(1, 0);
+    ei.clear();
+    hA.format_ = MatrixFormat::kColwise;
+    hA.num_col_ = n;
+    hA.num_row_ = m;
+    hA.start_.assign(cs.begin(), cs.end());
+    hA.index_.assign(ci.begin(), ci.end());
+    hA.value_ = cv;
+    hb.assign(m, 0);
+    for (int i = 0; i < m; i++) hb[i] = n + i;
+    hf.setup(hA, hb);
+    perturbed = false;
+    snaps.clear();
+    store.clear();
+    ver = 0;
+  }
+
+  // ---------------------------------------------------------------- active
+  // columns in front of each row
+  void swapRow(int a, int b) {
+    if (a == b) return;
+    std::swap(ri[a], ri[b]);
+    std::swap(rv[a], rv[b]);
+    std::swap(r2c[a], r2c[b]);
+    c2r[r2c[a]] = a;
+    c2r[r2c[b]] = b;
+  }
+  void activate(int j) {
+    if (nbp[j] >= 0) return;
+    nbp[j] = nnb;
+    nbl[nnb++] = j;
+    for (int k = cs[j]; k < cs[j + 1]; k++) swapRow(c2r[k], ract[ci[k]]++);
+  }
+  void deactivate(int j) {
+    const int q = nbp[j];
+    if (q < 0) return;
+    nbl[q] = nbl[--nnb];
+    nbp[nbl[q]] = q;
+    nbp[j] = -1;
+    for (int k = cs[j]; k < cs[j + 1]; k++) swapRow(c2r[k], --ract[ci[k]]);
+  }
+  void setActive(int j) {
+    if (j < n) {
+      if (pos[j] == Z && mv[j] != 0)
+        activate(j);
+      else
+        deactivate(j);
+    }
+  }
+
+  // ---------------------------------------------------------------- factor
+  // vars: the basic variables, with their weights in tmpw when carryW
+  bool refactor(const int* vars, bool carryW) {
+    clearE(0);
+    if (!snaps.empty() && snaps.back()->ver == ver) {
+      store.emplace_back(ver, std::unique_ptr<Factor>(new Factor()));
+      swapFactor(*store.back().second);
+      if (!pool.empty()) {
+        swapFactor(*pool.back());
+        pool.pop_back();
+      }
+    }
+    ver = ++vers;
+    for (int i = 0; i < m; i++) hb[i] = vars[i];
+    const HighsInt rd = hf.build();
+    if (rd > 0) return false;
+    for (int k = 0; k < nil; k++) inl[il[k]] = 0;
+    nil = 0;
+    int k = 0;
+    const int np = (int)hf.u_pivot_index.size();
+    for (int t = 0; t < np; t++) {
+      const int i = hf.u_pivot_index[t], v = hb[i];
+      if (v == n + i) {
+        rowpos[i] = CAP + i;
+        place(CAP + i, v);
+        continue;
+      }
+      rowpos[i] = k;
+      rowOf[k] = i;
+      place(k, v);
+      k++;
+    }
+    na = k0 = k;
+    for (int i = 0; i < m; i++)
+      if (rowpos[i] < CAP) {
+        bv[CAP + i] = -1;
+        inf[CAP + i] = 0;
+      }
+    if (carryW) {
+      for (int p = 0; p < k; p++) w[p] = tmpw[bv[p]];
+      for (int i = 0; i < m; i++)
+        if (rowpos[i] >= CAP) w[CAP + i] = tmpw[n + i];
+    }
+    us.assign(1, 0);
+    ui.clear();
+    uv.clear();
+    uinv.resize(k);
+    ss.resize(CAP);
+    se.resize(CAP);
+    if ((int)si.size() < cs[n] + 1024) {
+      si.resize(cs[n] + 1024);
+      sv.resize(si.size());
+    }
+    stop_ = 0;
+    std::vector<int>& rc = tmpi;
+    for (int p = 0; p <= k; p++) rc[p] = 0;
+    int kk = 0;
+    for (int t = 0; t < np; t++) {
+      const int i = hf.u_pivot_index[t];
+      if (rowpos[i] >= CAP) {
+        if (hf.u_last_p[t] != hf.u_start[t]) return false;
+        continue;
+      }
+      uinv[kk] = 1.0 / hf.u_pivot_value[t];
+      ss[kk] = stop_;
+      for (int e = hf.u_start[t]; e < hf.u_last_p[t]; e++) {
+        const int p = rowpos[hf.u_index[e]];
+        const double v = hf.u_value[e];
+        if (p >= CAP) {
+          si[stop_] = p;
+          sv[stop_++] = v;
+        } else {
+          ui.push_back(p);
+          uv.push_back(v);
+          rc[p]++;
+        }
+      }
+      us.push_back((int)ui.size());
+      se[kk] = stop_;
+      kk++;
+    }
+    urs.assign(k + 1, 0);
+    for (int p = 0; p < k; p++) urs[p + 1] = urs[p] + rc[p];
+    uri.resize(ui.size());
+    urv.resize(ui.size());
+    for (int p = 0; p < k; p++) rc[p] = urs[p];
+    for (int t = 0; t < k; t++)
+      for (int e = us[t]; e < us[t + 1]; e++) {
+        const int q = rc[ui[e]]++;
+        uri[q] = t;
+        urv[q] = uv[e];
+      }
+    ls.assign(k + 1, 0);
+    lrs.assign(k + 1, 0);
+    li.clear();
+    lv.clear();
+    lri.clear();
+    lrv.clear();
+    lcols.clear();
+    lrows.clear();
+    Lm.assign(CAP / 64 + 2, 0);
+    Rm.assign(CAP / 64 + 2, 0);
+    kk = 0;
+    for (int t = 0; t < m; t++) {
+      const int i = hf.l_pivot_index[t];
+      const int p = rowpos[i];
+      if (p >= CAP) continue;
+      if (p != kk) return false;  // L and U share the pivot order after INVERT
+      ls[kk] = (int)li.size();
+      lrs[kk] = (int)lri.size();
+      for (int e = hf.l_start[t]; e < hf.l_start[t + 1]; e++) {
+        li.push_back(rowpos[hf.l_index[e]]);
+        lv.push_back(hf.l_value[e]);
+      }
+      for (int e = hf.lr_start[t]; e < hf.lr_start[t + 1]; e++) {
+        lri.push_back(rowpos[hf.lr_index[e]]);
+        lrv.push_back(hf.lr_value[e]);
+      }
+      if ((int)li.size() > ls[kk]) {
+        setb(Lm.data(), kk);
+        lcols.push_back(kk);
+      }
+      if ((int)lri.size() > lrs[kk]) {
+        setb(Rm.data(), kk);
+        lrows.push_back(kk);
+      }
+      kk++;
+    }
+    ls[k] = (int)li.size();
+    lrs[k] = (int)lri.size();
+    SL.resize(li.size());
+    SU.resize(ui.size());
+    for (int t = 0; t < k; t++)
+      for (int e = ls[t]; e < ls[t + 1]; e++) SL[e] = {li[e], t, lv[e]};
+    for (int t = 0; t < k; t++)
+      for (int e = us[t]; e < us[t + 1]; e++)
+        SU[e] = {ui[e], t, uv[e] * uinv[t]};
+    growE(k0 + maxup + 2);
+    er.clear();
+    es.assign(1, 0);
+    ei.clear();
+    ev.clear();
+    ers.assign(1, 0);
+    eri.clear();
+    erv.clear();
+    einv.clear();
+    etype.clear();
+    oss.clear();
+    ose.clear();
+    ostop.clear();
+    nup = 0;
+
+    return true;
+  }
+  void place(int p, int v) {
+    bv[p] = v;
+    pos[v] = p;
+    lb[p] = lo[v];
+    ub[p] = up[v];
+    ptb[p] = pt[v];
+  }
+  bool refactorNow() {
+    std::vector<int>& v = sbuf;
+    int k = 0;
+    for (int p = 0; p < na; p++) {
+      v[k++] = bv[p];
+      tmpw[bv[p]] = w[p];
+    }
+    for (int i = 0; i < m; i++)
+      if (rowpos[i] >= CAP) {
+        v[k++] = n + i;
+        tmpw[n + i] = w[CAP + i];
+      }
+    if (k != m || !refactor(v.data(), true)) return false;
+    computeDuals();
+    for (int j = 0; j < N; j++)
+      if (pos[j] == Z) {
+        x[j] = side(j);
+        setActive(j);
+      }
+    computePrimal();
+    return true;
+  }
+
+  // solve with the factor and the updates; right-hand side by position in v,
+  // result in place
+  void ftran(Vec& v, double& dens) {
+    double* a = v.a.data();
+    int* ix = v.ix.data();
+    int* sb = sbuf.data();
+    int ns = 0, nk = 0;
+    const bool dense = useStream(dens);
+    uint64_t* b = B.data();
+    if (!dense) {
+      for (int k = 0; k < v.nz; k++) {
+        const int p = ix[k];
+        if (p >= CAP)
+          sb[ns++] = p;
+        else if (p < k0)
+          setb(b, p);
+      }
+    } else
+      for (int k = 0; k < v.nz; k++)
+        if (ix[k] >= CAP) sb[ns++] = ix[k];
+    const int nw = (k0 >> 6) + 1;
+    if (!dense) {
+      for (int wd = 0; wd < nw; wd++) {
+        uint64_t done = 0;
+        for (;;) {
+          const uint64_t q = b[wd] & Lm[wd] & ~done;
+          if (!q) break;
+          const int s = __builtin_ctzll(q);
+          done |= (uint64_t{2} << s) - 1;
+          const int t = wd * 64 + s;
+          const double xv = a[t];
+          if (std::fabs(xv) <= TINY) continue;
+          for (int e = ls[t]; e < ls[t + 1]; e++) {
+            const int i = li[e];
+            a[i] -= lv[e] * xv;
+            setb(b, i);
+          }
+        }
+      }
+      for (int wd = nw - 1; wd >= 0; wd--)
+        while (b[wd]) {
+          const int s = 63 - __builtin_clzll(b[wd]);
+          b[wd] &= ~(uint64_t{1} << s);
+          const int t = wd * 64 + s;
+          double xv = a[t];
+          if (std::fabs(xv) <= TINY) {
+            a[t] = 0;
+            continue;
+          }
+          xv *= uinv[t];
+          a[t] = xv;
+          ix[nk++] = t;
+          for (int e = us[t]; e < us[t + 1]; e++) {
+            const int i = ui[e];
+            a[i] -= uv[e] * xv;
+            setb(b, i);
+          }
+        }
+    } else {
+      const Ent* p = SL.data();
+      for (const Ent *e = p, *z_ = p + SL.size(); e < z_; e++)
+        a[e->i] -= e->v * a[e->t];
+      p = SU.data();
+      for (const Ent* e = p + SU.size(); e-- > p;) a[e->i] -= e->v * a[e->t];
+      const double* un = uinv.data();
+#pragma GCC ivdep
+      for (int t = 0; t < k0; t++) a[t] *= un[t];
+    }
+    const int ne = (int)er.size();
+    if (dense && ne && (double)ei.size() > etaDense * na * ne) {
+      double* x_ = X.data();
+      int* fr = from.data();
+      for (int e = 0; e < ne; e++) fr[er[e]] = 0;
+      auto cur = [&](int p, int e) {
+        return a[p] - dotn(E + (size_t)p * S_ + fr[p], x_ + fr[p], e - fr[p]);
+      };
+      for (int e = 0; e < ne; e++) {
+        const int r = er[e];
+        double xr;
+        if (etype[e]) {
+          xr = a[r];
+          for (int q = ers[e]; q < ers[e + 1]; q++)
+            xr -= erv[q] * cur(eri[q], e);
+        } else
+          xr = cur(r, e);
+        x_[e] = xr * einv[e];
+        a[r] = x_[e];
+        fr[r] = e + 1;
+      }
+      // rows that pivoted start after their last pivot; all others take the
+      // whole row
+      int* pv = tmpi.data();
+      double* sv_ = tmp2.data();
+      int npv = 0;
+      for (int e = 0; e < ne; e++) {
+        const int r = er[e];
+        if (fr[r] == e + 1) {
+          pv[npv] = r;
+          sv_[npv++] = cur(r, ne);
+          fr[r] = 0;
+        }
+      }
+      for (int p = 0; p < na; p++) a[p] -= dotn(E + (size_t)p * S_, x_, ne);
+      for (int k = 0; k < npv; k++) a[pv[k]] = sv_[k];
+    } else
+      for (int e = 0; e < ne; e++) {
+        const int r = er[e];
+        double xr = a[r];
+        if (etype[e]) {
+          for (int q = ers[e]; q < ers[e + 1]; q++) xr -= erv[q] * a[eri[q]];
+          if (std::fabs(xr) <= TINY) {
+            a[r] = 0;
+            continue;
+          }
+          if (!dense) ix[nk++] = r;
+        } else if (std::fabs(xr) <= TINY)
+          continue;
+        xr *= einv[e];
+        a[r] = xr;
+        if (dense)
+          for (int q = es[e]; q < es[e + 1]; q++) a[ei[q]] -= ev[q] * xr;
+        else
+          for (int q = es[e]; q < es[e + 1]; q++) {
+            const int i = ei[q];
+            double t = a[i];
+            ix[nk] = i;
+            nk += t == 0;
+            t -= ev[q] * xr;
+            a[i] = t == 0 ? MARK : t;
+          }
+      }
+    int k2 = 0;
+    if (dense) {
+      for (int p = 0; p < na; p++) {
+        const bool keep = std::fabs(a[p]) > TINY;
+        ix[k2] = p;
+        k2 += keep;
+        if (!keep) a[p] = 0;
+      }
+    } else
+      for (int k = 0; k < nk; k++) {
+        const int p = ix[k];
+        if (std::fabs(a[p]) > TINY)
+          ix[k2++] = p;
+        else
+          a[p] = 0;
+      }
+    v.nk = v.nz = k2;
+    nsl = ns;
+    dens += 0.1 * (k2 / (na + 1.0) - dens);
+  }
+  int nsl = 0;  // slack-row entries that were loaded, listed in sbuf
+  void slackCols(Vec& v) {
+    double* a = v.a.data();
+    int* ix = v.ix.data();
+    int* sb = sbuf.data();
+    int ns = nsl;
+    for (int k = 0; k < v.nk; k++) {
+      const int p = ix[k];
+      const double xv = a[p];
+      for (int e = ss[p]; e < se[p]; e++) {
+        const int i = si[e];
+        double t = a[i];
+        sb[ns] = i;
+        ns += t == 0;
+        t -= sv[e] * xv;
+        a[i] = t == 0 ? MARK : t;
+      }
+    }
+    int nz = v.nk;
+    for (int k = 0; k < ns; k++) {
+      const int i = sb[k];
+      if (std::fabs(a[i]) > TINY)
+        ix[nz++] = i;
+      else
+        a[i] = 0;
+    }
+    v.nz = nz;
+  }
+
+  // row p of B^{-1} by position (= by row); returns its squared norm
+  double btran(int p) {
+    double* a = rho.a.data();
+    int* ix = rho.ix.data();
+    uint64_t *b = B.data(), *b2 = B2.data();
+    int nk = 0;
+    const bool S = p >= CAP;
+    if (S) {
+      const int i = p - CAP;
+      for (int q = ract[i]; q < rs[i + 1]; q++) {
+        const int l = pos[ri[q]];
+        if (l != Z) {
+          a[l] = -rv[q];
+          ix[nk++] = l;
+        }
+      }
+    } else {
+      a[p] = 1;
+      ix[nk++] = p;
+    }
+    const int ne = (int)er.size();
+    if (ne) {
+      double* G = g.data();
+      for (int k = 0; k < nk; k++)
+        axpy(G, a[ix[k]], E + (size_t)ix[k] * S_, ne);
+      for (int e = ne - 1; e >= 0; e--) {
+        const int r = er[e];
+        const double old = a[r], s = G[e];
+        G[e] = 0;
+        if (old == 0 && s == 0) continue;
+        double nw = (old - s) * einv[e];
+        if (std::fabs(nw) <= TINY) nw = 0;
+        if (old == 0) ix[nk++] = r;
+        a[r] = nw == 0 ? MARK : nw;
+        const double dl = nw - old;
+        axpy(G, dl, E + (size_t)r * S_, e);
+        if (etype[e] && nw != 0)
+          for (int q = ers[e]; q < ers[e + 1]; q++) {
+            const int l = eri[q];
+            const double dv = -erv[q] * nw;
+            double t = a[l];
+            if (t == 0) ix[nk++] = l;
+            t += dv;
+            a[l] = t == 0 ? MARK : t;
+            axpy(G, dv, E + (size_t)l * S_, e);
+          }
+      }
+    }
+    // joined rows are final; the others go through the factor
+    int out = 0;
+    double nrm = 0;
+    const bool dense = useStream(densB);
+    int start = k0;
+    for (int k = 0; k < nk; k++) {
+      const int l = ix[k];
+      if (l >= k0) {
+        const double v = a[l];
+        if (std::fabs(v) > TINY) {
+          sbuf[out++] = l;
+          nrm += v * v;
+        } else
+          a[l] = 0;
+        continue;
+      }
+      if (dense)
+        start = std::min(start, l);
+      else
+        setb(b, l);
+    }
+    const int nw = (k0 >> 6) + 1;
+    int kk = 0;
+    if (!dense) {
+      for (int wd = 0; wd < nw; wd++)
+        while (b[wd]) {
+          const int t = wd * 64 + __builtin_ctzll(b[wd]);
+          b[wd] &= b[wd] - 1;
+          double yv = a[t];
+          if (std::fabs(yv) <= TINY) {
+            a[t] = 0;
+            continue;
+          }
+          yv *= uinv[t];
+          a[t] = yv;
+          setb(b2, t);
+          for (int e = urs[t]; e < urs[t + 1]; e++) {
+            const int i = uri[e];
+            a[i] -= urv[e] * yv;
+            setb(b, i);
+          }
+        }
+      for (int wd = nw - 1; wd >= 0; wd--) {
+        uint64_t done = 0;
+        for (;;) {
+          const uint64_t q = b2[wd] & Rm[wd] & ~done;
+          if (!q) break;
+          const int s = 63 - __builtin_clzll(q);
+          done |= ~((uint64_t{1} << s) - 1);
+          const int t = wd * 64 + s;
+          const double yv = a[t];
+          for (int e = lrs[t]; e < lrs[t + 1]; e++) {
+            const int i = lri[e];
+            a[i] -= lrv[e] * yv;
+            setb(b2, i);
+          }
+        }
+      }
+      for (int wd = 0; wd < nw; wd++) {
+        uint64_t q = b2[wd];
+        b2[wd] = 0;
+        while (q) {
+          const int t = wd * 64 + __builtin_ctzll(q);
+          q &= q - 1;
+          const double v = a[t];
+          if (std::fabs(v) > TINY) {
+            ix[kk++] = t;
+            nrm += v * v;
+          } else
+            a[t] = 0;
+        }
+      }
+    } else {
+      const double* un = uinv.data();
+#pragma GCC ivdep
+      for (int t = start; t < k0; t++) a[t] *= un[t];
+      const Ent* p = SU.data();
+      for (const Ent *e = p + us[start], *z_ = p + SU.size(); e < z_; e++)
+        a[e->t] -= e->v * a[e->i];
+      p = SL.data();
+      for (const Ent* e = p + SL.size(); e-- > p;) a[e->t] -= e->v * a[e->i];
+      for (int t = 0; t < k0; t++) {
+        const double v = a[t];
+        const bool keep = std::fabs(v) > TINY;
+        ix[kk] = t;
+        kk += keep;
+        if (keep)
+          nrm += v * v;
+        else
+          a[t] = 0;
+      }
+    }
+    for (int k = 0; k < out; k++) ix[kk++] = sbuf[k];
+    rho.nk = kk;
+    densB += 0.1 * (kk / (na + 1.0) - densB);
+    if (S) {
+      a[p] = 1;
+      ix[kk++] = p;
+      nrm += 1;
+    }
+    rho.nz = kk;
+    return nrm;
+  }
+
+  // the variable at position r gives way to the one whose column is in aq;
+  // returns the position of the new variable
+  int updateFactor(int r) {
+    const double* a = aq.a.data();
+    const int* ix = aq.ix.data();
+    const int e = (int)er.size();
+    int np = r;
+    if (r >= CAP) {
+      const int i = r - CAP;
+      np = na++;
+      for (int q = ract[i]; q < rs[i + 1]; q++) {
+        const int l = pos[ri[q]];
+        if (l == Z) continue;
+        eri.push_back(l);
+        erv.push_back(rv[q]);
+        int s = ss[l], t = --se[l];
+        for (; s <= t; s++)
+          if (si[s] == r) {
+            std::swap(si[s], si[t]);
+            std::swap(sv[s], sv[t]);
+            break;
+          }
+      }
+      rowpos[i] = np;
+      rowOf[np] = i;
+      etype.push_back(1);
+      bv[r] = -1;
+      inf[r] = 0;
+      oss.push_back(0);
+      ose.push_back(0);
+    } else {
+      etype.push_back(0);
+      oss.push_back(ss[r]);
+      ose.push_back(se[r]);
+    }
+    ostop.push_back(stop_);
+    ers.push_back((int)eri.size());
+    er.push_back(np);
+    einv.push_back(1.0 / a[r]);
+    for (int k = 0; k < aq.nk; k++) {
+      const int p = ix[k];
+      if (p == r) continue;
+      ei.push_back(p);
+      ev.push_back(a[p]);
+      E[(size_t)p * S_ + e] = a[p];
+    }
+    es.push_back((int)ei.size());
+    nup++;
+    return np;
+  }
+  // ---------------------------------------------------------------- snapshots
+  struct Factor {
+    std::vector<int> us, ui, urs, uri, ls, li, lrs, lri, lcols, lrows, ss, se,
+        si, er, es, ei, ers, eri, oss, ose, ostop, rowOf;
+    std::vector<double> uv, uinv, urv, lv, lrv, sv, ev, einv, erv;
+    std::vector<uint64_t> Lm, Rm;
+    std::vector<Ent> SL, SU;
+    std::vector<uint8_t> etype;
+    int k0 = 0, na = 0, nup = 0, stop_ = 0;
+  };
+  struct Snap {
+    int ver, nup, na;
+    double z;
+    uint64_t key;
+    std::vector<int> pos, bv;
+    std::vector<int8_t> mv;
+    std::vector<double> x, d, lo, up, ul, uu, xb, w;
+    std::vector<uint8_t> stat;
+  };
+  std::vector<std::unique_ptr<Snap>> snaps, freeSnaps;
+  std::vector<std::pair<int, std::unique_ptr<Factor>>> store;
+  std::vector<std::unique_ptr<Factor>> pool;
+  int ver = 0, vers = 0;
+  int maxSnaps = 1000000;
+  double shiftTol = 1e-9;
+  void swapFactor(Factor& f) {
+    us.swap(f.us);
+    ui.swap(f.ui);
+    urs.swap(f.urs);
+    uri.swap(f.uri);
+    ls.swap(f.ls);
+    li.swap(f.li);
+    lrs.swap(f.lrs);
+    lri.swap(f.lri);
+    lcols.swap(f.lcols);
+    lrows.swap(f.lrows);
+    ss.swap(f.ss);
+    se.swap(f.se);
+    si.swap(f.si);
+    er.swap(f.er);
+    es.swap(f.es);
+    ei.swap(f.ei);
+    ers.swap(f.ers);
+    eri.swap(f.eri);
+    oss.swap(f.oss);
+    ose.swap(f.ose);
+    ostop.swap(f.ostop);
+    uv.swap(f.uv);
+    uinv.swap(f.uinv);
+    urv.swap(f.urv);
+    lv.swap(f.lv);
+    lrv.swap(f.lrv);
+    sv.swap(f.sv);
+    ev.swap(f.ev);
+    einv.swap(f.einv);
+    erv.swap(f.erv);
+    Lm.swap(f.Lm);
+    Rm.swap(f.Rm);
+    SL.swap(f.SL);
+    SU.swap(f.SU);
+    etype.swap(f.etype);
+    std::swap(k0, f.k0);
+    std::swap(na, f.na);
+    std::swap(nup, f.nup);
+    std::swap(stop_, f.stop_);
+    if (f.rowOf.size() != (size_t)CAP) f.rowOf.resize(CAP);
+    std::swap_ranges(f.rowOf.begin(), f.rowOf.end(), rowOf.begin());
+  }
+  void clearE(int from_) {
+    if (Erows)
+      for (int e = from_; e < (int)er.size(); e++)
+        for (int q = es[e]; q < es[e + 1]; q++) E[(size_t)ei[q] * S_ + e] = 0;
+  }
+  static uint64_t hash(const uint8_t* p, size_t k) {
+    uint64_t h = 1469598103934665603ull;
+    size_t i = 0;
+    for (; i + 8 <= k; i += 8) {
+      uint64_t v;
+      std::memcpy(&v, p + i, 8);
+      h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+      h ^= h >> 32;
+    }
+    for (; i < k; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+  }
+  // statuses as HighsBasisStatus
+  void status(uint8_t* st) const {
+    for (int j = 0; j < n; j++)
+      st[j] = pos[j] != Z      ? 1
+              : lo[j] == up[j] ? 0
+              : mv[j] == -1    ? 2
+              : mv[j] == 2     ? 3
+                               : 0;
+    for (int i = 0; i < m; i++) {
+      const int j = n + i;
+      st[j] = pos[j] != Z      ? 1
+              : lo[j] == up[j] ? 0
+              : mv[j] == 1     ? 2
+              : mv[j] == 2     ? 3
+                               : 0;
+    }
+  }
+  void drop(size_t k) {  // keep k snapshots
+    while (snaps.size() > k) {
+      freeSnaps.push_back(std::move(snaps.back()));
+      snaps.pop_back();
+    }
+    while (!store.empty() &&
+           (snaps.empty() || store.back().first > snaps.back()->ver)) {
+      if (pool.size() < 4) pool.push_back(std::move(store.back().second));
+      store.pop_back();
+    }
+  }
+  void snapshot(const uint8_t* stat) {
+    if ((int)snaps.size() >= maxSnaps) {
+      freeSnaps.push_back(std::move(snaps.front()));
+      snaps.erase(snaps.begin());
+      while (!store.empty() && store.front().first < snaps.front()->ver)
+        store.erase(store.begin());
+    }
+    std::unique_ptr<Snap> q;
+    if (freeSnaps.empty())
+      q.reset(new Snap());
+    else {
+      q = std::move(freeSnaps.back());
+      freeSnaps.pop_back();
+    }
+    Snap& s = *q;
+    s.ver = ver;
+    s.nup = nup;
+    s.na = na;
+    s.z = z;
+    s.pos = pos;
+    s.bv = bv;
+    s.mv = mv;
+    s.x = x;
+    s.d = d;
+    s.lo = lo;
+    s.up = up;
+    s.ul = ul;
+    s.uu = uu;
+    s.xb = xb;
+    s.w = w;
+    s.stat.assign(stat, stat + N);
+    s.key = hash(stat, N);
+    snaps.push_back(std::move(q));
+  }
+  int find(const uint8_t* stat) const {
+    const uint64_t h = hash(stat, N);
+    for (int k = (int)snaps.size() - 1; k >= 0; k--)
+      if (snaps[k]->key == h && !std::memcmp(snaps[k]->stat.data(), stat, N))
+        return k;
+    return -1;
+  }
+  // false: the stored factor does not fit the snapshot, and the kernel has to
+  // be loaded again
+  bool restore(int k) {
+    drop(k + 1);
+    const Snap& s = *snaps[k];
+    if (s.ver != ver) {
+      clearE(0);
+      Factor& f =
+          *store.back().second;  // the newest stored factor is this snapshot's
+      swapFactor(f);
+      if (pool.size() < 4) pool.push_back(std::move(store.back().second));
+      store.pop_back();
+      ver = s.ver;
+      for (int i = 0; i < m; i++) rowpos[i] = CAP + i;
+      for (int p = 0; p < na; p++) rowpos[rowOf[p]] = p;
+      growE(k0 + maxup + 2);
+      for (int e = 0; e < s.nup; e++)
+        for (int q = es[e]; q < es[e + 1]; q++)
+          E[(size_t)ei[q] * S_ + e] = ev[q];
+    } else
+      clearE(s.nup);
+    for (int e = (int)er.size() - 1; e >= s.nup; e--) {
+      const int np = er[e];
+      ss[np] = oss[e];
+      se[np] = ose[e];
+      stop_ = ostop[e];
+      if (etype[e]) {
+        rowpos[rowOf[np]] = CAP + rowOf[np];
+        na--;
+        for (int q = ers[e]; q < ers[e + 1]; q++) se[eri[q]]++;
+      }
+    }
+    if ((int)er.size() > s.nup) {
+      er.resize(s.nup);
+      einv.resize(s.nup);
+      etype.resize(s.nup);
+      oss.resize(s.nup);
+      ose.resize(s.nup);
+      ostop.resize(s.nup);
+      es.resize(s.nup + 1);
+      ei.resize(es.back());
+      ev.resize(es.back());
+      ers.resize(s.nup + 1);
+      eri.resize(ers.back());
+      erv.resize(ers.back());
+    }
+    nup = s.nup;
+    if (na != s.na) return false;
+    if (perturbed || shifted > 0) {
+      c = c0;
+      perturbed = false;
+      shifted = 0;
+    }
+    pos = s.pos;
+    bv = s.bv;
+    mv = s.mv;
+    x = s.x;
+    d = s.d;
+    lo = s.lo;
+    up = s.up;
+    ul = s.ul;
+    uu = s.uu;
+    xb = s.xb;
+    w = s.w;
+    z = s.z;
+    for (int q = 0; q < nil; q++) {
+      inl[il[q]] = 0;
+      inf[il[q]] = 0;
+    }
+    nil = 0;
+    auto bas = [&](int p) {
+      const int v = bv[p];
+      lb[p] = lo[v];
+      ub[p] = up[v];
+      ptb[p] = pt[v];
+      setInf(p);
+    };
+    for (int p = 0; p < na; p++) bas(p);
+    for (int i = 0; i < m; i++)
+      if (rowpos[i] >= CAP)
+        bas(CAP + i);
+      else
+        inf[CAP + i] = 0;
+    for (int j = 0; j < n; j++) setActive(j);
+    return true;
+  }
+  // bounds by difference with the ones in force
+  void setBounds(const double* L, const double* U) {
+    chg.clear();
+    nl_.clear();
+    nu_.clear();
+    for (int j = 0; j < n; j++)
+      if (ul[j] != L[j] || uu[j] != U[j]) {
+        chg.push_back(j);
+        nl_.push_back(L[j]);
+        nu_.push_back(U[j]);
+        ul[j] = L[j];
+        uu[j] = U[j];
+      }
+    hot((int)chg.size(), chg.data(), nl_.data(), nu_.data());
+  }
+  std::vector<int> chg;
+  std::vector<double> nl_, nu_;
+
+  // slack-row entries of the column that enters at position p
+  void newColumn(int p, int q) {
+    ss[p] = stop_;
+    if (q < n) {
+      if (stop_ + cs[q + 1] - cs[q] > (int)si.size()) {
+        si.resize(2 * si.size());
+        sv.resize(si.size());
+      }
+      for (int k = cs[q]; k < cs[q + 1]; k++) {
+        const int l = rowpos[ci[k]];
+        if (l >= CAP) {
+          si[stop_] = l;
+          sv[stop_++] = cv[k];
+        }
+      }
+    }
+    se[p] = stop_;
+  }
+  void addTo(Vec& v, int j, double f) {  // v += f * column j
+    double* a = v.a.data();
+    int* ix = v.ix.data();
+    int nz = v.nz;
+    if (j < n) {
+      for (int e = cs[j]; e < cs[j + 1]; e++) {
+        const int i = rowpos[ci[e]];
+        double t = a[i];
+        ix[nz] = i;
+        nz += t == 0;
+        t += cv[e] * f;
+        a[i] = t == 0 ? MARK : t;
+      }
+    } else {
+      const int i = rowpos[j - n];
+      double t = a[i];
+      ix[nz] = i;
+      nz += t == 0;
+      t += f;
+      a[i] = t == 0 ? MARK : t;
+    }
+    v.nz = nz;
+  }
+
+  // ---------------------------------------------------------------- values
+  // from scratch
+  double side(int j) {
+    const double l = lo[j], u = up[j];
+    if (l == u) {
+      mv[j] = 0;
+      return l;
+    }
+    const bool fl = l > -INF, fu = u < INF;
+    if (fl && fu) {
+      if (d[j] > dtol)
+        mv[j] = 1;
+      else if (d[j] < -dtol)
+        mv[j] = -1;
+      else if (mv[j] != -1)
+        mv[j] = 1;
+      return mv[j] == 1 ? l : u;
+    }
+    if (fl) {
+      mv[j] = 1;
+      if (d[j] < -dtol) shift(j);
+      return l;
+    }
+    if (fu) {
+      mv[j] = -1;
+      if (d[j] > dtol) shift(j);
+      return u;
+    }
+    mv[j] = 2;
+    if (std::fabs(d[j]) > dtol) shift(j);
+    return 0;
+  }
+  double shifted = 0;
+  void shift(int j) {
+    c[j] -= d[j];
+    d[j] = 0;
+    perturbed = true;
+  }
+  void setInf(int p) {
+    const double v = xb[p], q = std::max(lb[p] - v, v - ub[p]);
+    const double f = q > ptb[p] ? q * q : 0;
+    inf[p] = f;
+    if (f > 0 && !inl[p]) {
+      inl[p] = 1;
+      il[nil++] = p;
+    }
+  }
+  void computePrimal() {
+    double* a = aq.a.data();
+    for (int j = 0; j < n; j++)
+      if (pos[j] == Z && x[j] != 0) {
+        const double v = x[j];
+        for (int k = cs[j]; k < cs[j + 1]; k++) a[rowpos[ci[k]]] -= cv[k] * v;
+      }
+    for (int i = 0; i < m; i++)
+      if (pos[n + i] == Z) a[rowpos[i]] -= x[n + i];
+    aq.nz = 0;
+    for (int i = 0; i < m; i++)
+      if (a[rowpos[i]] != 0) aq.ix[aq.nz++] = rowpos[i];
+    double dn = 1;
+    ftran(aq, dn);
+    slackCols(aq);
+    for (int k = 0; k < nil; k++) inl[il[k]] = 0;
+    nil = 0;
+    for (int p = 0; p < na; p++) {
+      xb[p] = a[p];
+      setInf(p);
+    }
+    for (int i = 0; i < m; i++)
+      if (rowpos[i] >= CAP) {
+        xb[CAP + i] = a[CAP + i];
+        setInf(CAP + i);
+      }
+    aq.clear();
+    z = offset;
+    for (int j = 0; j < N; j++)
+      if (pos[j] == Z) z += d[j] * x[j];
+  }
+  void computeDuals() {
+    double* y = tau.a.data();
+    for (int p = 0; p < na; p++) y[p] = c[bv[p]];
+    for (int e = (int)er.size() - 1; e >= 0; e--) {
+      double s = y[er[e]];
+      for (int q = es[e]; q < es[e + 1]; q++) s -= ev[q] * y[ei[q]];
+      s *= einv[e];
+      y[er[e]] = s;
+      if (etype[e])
+        for (int q = ers[e]; q < ers[e + 1]; q++) y[eri[q]] -= erv[q] * s;
+    }
+    for (int t = 0; t < k0; t++) {
+      double v = y[t];
+      if (v == 0) continue;
+      v *= uinv[t];
+      y[t] = v;
+      for (int e = urs[t]; e < urs[t + 1]; e++) y[uri[e]] -= urv[e] * v;
+    }
+    for (int s = (int)lrows.size() - 1; s >= 0; s--) {
+      const int t = lrows[s];
+      const double v = y[t];
+      if (v != 0)
+        for (int e = lrs[t]; e < lrs[t + 1]; e++) y[lri[e]] -= lrv[e] * v;
+    }
+    for (int j = 0; j < n; j++) d[j] = c[j];
+    for (int i = 0; i < m; i++) d[n + i] = c[n + i];
+    for (int p = 0; p < na; p++) {
+      const double v = y[p];
+      y[p] = 0;
+      if (v == 0) continue;
+      const int i = rowOf[p];
+      d[n + i] = c[n + i] - v;
+      for (int q = rs[i]; q < rs[i + 1]; q++) d[ri[q]] -= rv[q] * v;
+    }
+    for (int p = 0; p < na; p++) d[bv[p]] = 0;
+  }
+  // W rows of B^{-1} at a time
+  template <int W>
+  void weightRun(const int* lab, int nb) {
+    double* A = batch.data();
+    uint64_t *b = B.data(), *b2 = B2.data();
+    const int nw = (k0 >> 6) + 1;
+    for (int l = 0; l < nb; l++) {
+      const int p = lab[l];
+      if (p >= CAP) {
+        const int i = p - CAP;
+        for (int q = ract[i]; q < rs[i + 1]; q++) {
+          const int t = pos[ri[q]];
+          if (t != Z) {
+            A[W * t + l] = -rv[q];
+            setb(b, t);
+          }
+        }
+      } else {
+        A[W * p + l] = 1;
+        setb(b, p);
+      }
+    }
+    for (int wd = 0; wd < nw; wd++)
+      while (b[wd]) {
+        const int t = wd * 64 + __builtin_ctzll(b[wd]);
+        b[wd] &= b[wd] - 1;
+        double* a = A + W * t;
+        const double uu = uinv[t];
+#pragma GCC ivdep
+        for (int l = 0; l < W; l++) a[l] *= uu;
+        setb(b2, t);
+        for (int e = urs[t]; e < urs[t + 1]; e++) {
+          const int i = uri[e];
+          double* q = A + W * i;
+          const double v = urv[e];
+#pragma GCC ivdep
+          for (int l = 0; l < W; l++) q[l] -= v * a[l];
+          setb(b, i);
+        }
+      }
+    double nm[W] = {0};
+    for (int wd = nw - 1; wd >= 0; wd--)
+      while (b2[wd]) {
+        const int s = 63 - __builtin_clzll(b2[wd]);
+        b2[wd] &= ~(uint64_t{1} << s);
+        const int t = wd * 64 + s;
+        double* a = A + W * t;
+        for (int e = lrs[t]; e < lrs[t + 1]; e++) {
+          const int i = lri[e];
+          double* q = A + W * i;
+          const double v = lrv[e];
+#pragma GCC ivdep
+          for (int l = 0; l < W; l++) q[l] -= v * a[l];
+          setb(b2, i);
+        }
+#pragma GCC ivdep
+        for (int l = 0; l < W; l++) {
+          nm[l] += a[l] * a[l];
+          a[l] = 0;
+        }
+      }
+    for (int l = 0; l < nb; l++)
+      w[lab[l]] = nm[l] + (lab[l] >= CAP ? 1.0 : 0.0);
+  }
+  // squared row norms of B^{-1} right after a refactorisation
+  void freshWeights() {
+    if ((int)batch.size() < 8 * CAP) batch.assign(8 * CAP, 0.0);
+    // kernel rows grouped by the first later pivot each reaches
+    std::vector<int>& o = tj;
+    int cl = 0;
+    {
+      int *first = tmpi.data(), *nx = first + k0 + 1, *st = nx + k0 + 1;
+      int ns = 0;
+      for (int s = 0; s <= k0; s++) first[s] = -1;
+      for (int s = 0; s < k0; s++) {
+        int par = k0;
+        for (int e = urs[s]; e < urs[s + 1]; e++) par = std::min(par, uri[e]);
+        nx[s] = first[par];
+        first[par] = s;
+      }
+      for (int r = first[k0]; r >= 0; r = nx[r]) {
+        st[ns++] = r;
+        while (ns) {
+          const int q = st[--ns];
+          o[cl++] = q;
+          for (int ch = first[q]; ch >= 0; ch = nx[ch]) st[ns++] = ch;
+        }
+      }
+    }
+    const int BW = 8;
+    for (int k = 0; k < cl; k += BW) weightRun<8>(&o[k], std::min(BW, cl - k));
+
+    // slack rows with at most one basic column need no solve
+    rest.clear();
+    for (int i = 0; i < m; i++) {
+      if (rowpos[i] < CAP) continue;
+      int nb = 0, l0 = 0, mn = 1 << 30;
+      double v0 = 0;
+      for (int q = ract[i]; q < rs[i + 1]; q++) {
+        const int l = pos[ri[q]];
+        if (l != Z) {
+          nb++;
+          l0 = l;
+          v0 = rv[q];
+          mn = std::min(mn, l);
+        }
+      }
+      if (nb == 0) {
+        w[CAP + i] = 1;
+      } else if (nb == 1) {
+        w[CAP + i] = 1 + v0 * v0 * w[l0];
+      } else
+        rest.emplace_back(mn, CAP + i);
+    }
+
+    std::sort(rest.begin(), rest.end());
+    int lab[8];
+    for (size_t k = 0; k < rest.size(); k += BW) {
+      const int nb = (int)std::min<size_t>(BW, rest.size() - k);
+      for (int l = 0; l < nb; l++) lab[l] = rest[k + l].second;
+      weightRun<8>(lab, nb);
+    }
+  }
+  std::vector<std::pair<int, int>> rest;
+
+  // ---------------------------------------------------------------- starts
+  // stat as HighsBasisStatus: 0 lower, 1 basic, 2 upper; rows in terms of their
+  // activity
+  bool cold(const uint8_t* stat, const double* cl, const double* cu) {
+    for (int j = 0; j < n; j++) {
+      ul[j] = cl[j];
+      uu[j] = cu[j];
+      lo[j] = cl[j] / scol[j];
+      up[j] = cu[j] / scol[j];
+    }
+    if (perturbed || shifted > 0) {
+      c = c0;
+      perturbed = false;
+      shifted = 0;
+    }
+    std::vector<int>& v = sbuf;
+    int k = 0;
+    for (int j = 0; j < N; j++) {
+      pos[j] = Z;
+      if (stat[j] == 1) {
+        if (k == m) return false;
+        v[k++] = j;
+        mv[j] = 0;
+      } else
+        mv[j] = j < n ? (stat[j] == 2 ? -1 : 1) : (stat[j] == 2 ? 1 : -1);
+    }
+    if (k != m) return false;
+    if (!refactor(v.data(), false)) return false;
+
+    computeDuals();
+    for (int j = 0; j < N; j++)
+      if (pos[j] == Z) x[j] = side(j);
+    for (int j = 0; j < n; j++) setActive(j);
+    computePrimal();
+
+    freshWeights();
+
+    return true;
+  }
+  void hot(int nc, const int* idx, const double* nl, const double* nu) {
+    bf.nz = 0;
+    for (int k = 0; k < nc; k++) {
+      const int j = idx[k];
+      const bool wasFixed = pos[j] == Z && nbp[j] < 0;
+      lo[j] = nl[k] / scol[j];
+      up[j] = nu[k] / scol[j];
+      const int p = pos[j];
+      if (p != Z) {
+        lb[p] = lo[j];
+        ub[p] = up[j];
+        setInf(p);
+        continue;
+      }
+      if (wasFixed) d[j] = freshDual(j, c[j]);  // PRICE skips fixed columns
+      const double nx = side(j), dx = nx - x[j];
+      setActive(j);
+      if (dx == 0) continue;
+      z += d[j] * dx;
+      x[j] = nx;
+      addTo(bf, j, -dx);
+    }
+    if (bf.nz) {
+      ftran(bf, densA);
+      slackCols(bf);
+      for (int k = 0; k < bf.nz; k++) {
+        const int p = bf.ix[k];
+        xb[p] += bf.a[p];
+        setInf(p);
+      }
+      bf.clear();
+    }
+  }
+
+  int chooseRow() {
+    double bn = 0, bd = 1;
+    int br = -1, k = 0;
+    for (int t = 0; t < nil; t++) {
+      const int p = il[t];
+      const double v = inf[p];
+      if (v == 0) {
+        inl[p] = 0;
+        continue;
+      }
+      il[k++] = p;
+      if (v * bd > bn * w[p]) {
+        bn = v;
+        bd = w[p];
+        br = p;
+      }
+    }
+    nil = k;
+    return br;
+  }
+  // pivotal row on the active columns and the nonbasic slacks
+  void price() {
+    ntl = 0;
+    nt = 0;
+    const double* a = rho.a.data();
+    long work = 0;
+    for (int k = 0; k < rho.nz; k++) {
+      const int i = rowOf[rho.ix[k]];
+      work += ract[i] - rs[i];
+    }
+
+    if (work < nnb / 2) {
+      for (int k = 0; k < rho.nz; k++) {
+        const int p = rho.ix[k], i = rowOf[p];
+        const double v = a[p];
+        for (int e = rs[i]; e < ract[i]; e++) {
+          const int j = ri[e];
+          double t = acc[j];
+          tl[ntl] = j;
+          ntl += t == 0;
+          t += v * rv[e];
+          acc[j] = t == 0 ? MARK : t;
+        }
+      }
+      for (int k = 0; k < ntl; k++) {
+        const int j = tl[k];
+        const double v = acc[j];
+        acc[j] = 0;
+        tj[nt] = j;
+        ta[nt] = v;
+        nt += std::fabs(v) > TINY;
+      }
+    } else {
+      for (int k = 0; k < rho.nz; k++) {
+        const int p = rho.ix[k], i = rowOf[p];
+        const double v = a[p];
+        for (int e = rs[i]; e < ract[i]; e++) acc[ri[e]] += v * rv[e];
+      }
+      for (int k = 0; k < nnb; k++) {
+        const int j = nbl[k];
+        const double v = acc[j];
+        acc[j] = 0;
+        tj[nt] = j;
+        ta[nt] = v;
+        nt += std::fabs(v) > TINY;
+      }
+    }
+    for (int k = 0; k < rho.nz; k++) {
+      const int i = rowOf[rho.ix[k]];
+      tj[nt] = n + i;
+      ta[nt] = a[rho.ix[k]];
+      nt += pos[n + i] == Z;
+    }
+  }
+  // steepest-edge solve on rho, on the slack rows only where aq is nonzero;
+  // then primal values and weights
+  void dseAndUpdate(int r, double alpha, double thp, double wr) {
+    std::swap(rho, tau);
+    ftran(tau, densT);
+    double* t = tau.a.data();
+    const double* a = aq.a.data();
+    const int* ix = aq.ix.data();
+    long byCol = 0, byRow = 0;
+    for (int k = 0; k < tau.nk; k++) byCol += se[tau.ix[k]] - ss[tau.ix[k]];
+    for (int k = aq.nk; k < aq.nz; k++) {
+      const int i = ix[k] - CAP;
+      byRow += rs[i + 1] - ract[i];
+    }
+
+    const double kai = -2.0 / alpha, nw = wr / (alpha * alpha);
+    auto upd = [&](int p, double tp) {
+      const double v = a[p];
+      xb[p] -= thp * v;
+      w[p] = std::max(w[p] + v * (nw * v + kai * tp), wfl[bv[p]]);
+      setInf(p);
+    };
+    for (int k = 0; k < aq.nk; k++) upd(ix[k], t[ix[k]]);
+    if (byRow <= byCol) {
+      for (int k = aq.nk; k < aq.nz; k++) {
+        const int p = ix[k], i = p - CAP;
+        double v = t[p];
+        for (int e = ract[i]; e < rs[i + 1]; e++) v -= rv[e] * t[pos[ri[e]]];
+        upd(p, v);
+      }
+      for (int k = 0; k < nsl; k++) t[sbuf[k]] = 0;
+    } else {
+      slackCols(tau);
+      for (int k = aq.nk; k < aq.nz; k++) upd(ix[k], t[ix[k]]);
+    }
+    tau.clear();
+  }
+  void basisChange(int r, int q, double bound, double thp, double alpha,
+                   double wr, bool atLower) {
+    const int p = bv[r];
+    const int np = updateFactor(r);
+    x[p] = bound;
+    pos[p] = Z;
+    mv[p] = lo[p] == up[p] ? 0 : atLower ? 1 : -1;
+    place(np, q);
+    mv[q] = 0;
+    xb[np] = x[q] + thp;
+    w[np] = wr / (alpha * alpha);
+    setInf(np);
+    newColumn(np, q);
+    setActive(p);
+    setActive(q);
+    aq.clear();
+  }
+
+  double freshDual(int j, double cj) const {
+    double v = cj;
+    for (int e = cs[j]; e < cs[j + 1]; e++)
+      v += cv[e] * (d[n + ci[e]] - c[n + ci[e]]);
+    return v;
+  }
+  // valid bound for the true costs from the current duals
+  bool offCost() const {
+    return perturbed || shifted > shiftTol;
+  }  // the costs in force are not the true ones
+  double trueBound() {
+    double s = offset;
+    if (!offCost()) {
+      for (int k = 0; k < nnb; k++) s += d[nbl[k]] * x[nbl[k]];
+      for (int j = n; j < N; j++) s += pos[j] == Z ? d[j] * x[j] : 0.0;
+      for (int j = 0; j < n; j++)
+        if (pos[j] == Z && nbp[j] < 0 && x[j] != 0)
+          s += freshDual(j, c[j]) * x[j];
+      return s;
+    }
+    for (int j = 0; j < N; j++) {
+      double dj = d[j];
+      if (j < n && pos[j] == Z && nbp[j] < 0) continue;
+      dj -= c[j] - c0[j];
+      if (std::fabs(dj) < 1e-13) continue;
+      s += dj * (dj > 0 ? lo[j] : up[j]);
+    }
+    for (int j = 0; j < n; j++)
+      if (pos[j] == Z && nbp[j] < 0 && x[j] != 0)
+        s += freshDual(j, c0[j]) * x[j];
+    return s;
+  }
+  void perturb() {
+    perturbed = true;
+    double big = 0;
+    for (int j = 0; j < n; j++) big = std::max(big, std::fabs(c0[j]));
+    const double base = 5e-7 * (big > 100 ? std::sqrt(std::sqrt(big)) : 1.0);
+    for (int j = 0; j < N; j++) {
+      if (pos[j] != Z || mv[j] == 0 || mv[j] == 2) continue;
+      const double e =
+          (1 + std::fabs(c0[j])) * base * (1 + rnd()) * (j < n ? 1.0 : 1e-1);
+      c[j] += mv[j] * e;
+      d[j] += mv[j] * e;
+      z += mv[j] * e * x[j];
+    }
+  }
+
+  int solve(int itlim = 100000) {
+    int it = 0, stall = 0, cleanups = 0;
+    double nextCheck = cutoff;
+    for (;;) {
+      if (nup >= maxup) {
+        if (!refactorNow()) return kFail;
+      }
+      if (it++ > itlim) {
+        output(false, 0);
+        return kIter;
+      }
+
+      int r;
+      double wr = 0;
+      for (;;) {
+        r = chooseRow();
+
+        if (r < 0) break;
+        wr = btran(r);
+
+        const double old = w[r];
+        w[r] = wr;
+        if (old >= 0.25 * wr) break;
+        rho.clear();
+      }
+      if (r < 0) {
+        if (perturbed || shifted > shiftTol) {
+          if (++cleanups > 8) return kFail;
+          const int s = primal();
+          if (s == 1) {
+            stall = 0;
+            continue;
+          }
+          if (s < 0) return kFail;
+        }
+        output(false, 0);
+        return kOpt;
+      }
+      const bool below = xb[r] < lb[r];
+      const double bound = below ? lb[r] : ub[r], delta = xb[r] - bound,
+                   sg = below ? -1.0 : 1.0;
+      price();
+
+      const double Ta = nup < 10 ? 1e-9 : nup < 20 ? 3e-8 : 1e-6;
+      int nc = 0;
+      double thm = INF;
+      Cand* C = cand.data();
+      for (int k = 0; k < nt; k++) {
+        const int j = tj[k];
+        const int mj = mv[j];
+        if (mj == 0) continue;
+        const double al = ta[k] * sg, a = mj == 2 ? std::fabs(al) : al * mj;
+        if (!(a > Ta)) continue;
+        const double dj = mj == 2 ? 0.0 : d[j] * mj;
+        C[nc++] = {a, dj, up[j] - lo[j], j};
+        const double rel = dj + dtol;
+        if (rel < thm * a) thm = rel / a;
+      }
+      double slope = std::fabs(delta), sel = thm;
+      int cn = 0, gs = 0, ng = 0, jmin = -1;
+      if ((int)grpv.size() < nc + 2) grpv.resize(nc + nc / 2 + 64);
+      int* grp = grpv.data();
+      grp[0] = 0;  // a step can pass any number of groups
+      while (cn < nc) {
+        double rem = INF;
+        int jn = -1;
+        for (int k = cn; k < nc; k++) {
+          if (C[k].dj <= sel * C[k].a || C[k].j == jmin) {
+            slope -= C[k].range * C[k].a;
+            std::swap(C[cn], C[k]);
+            cn++;
+          } else {
+            const double q = C[k].dj + dtol;
+            if (q < rem * C[k].a) {
+              rem = q / C[k].a;
+              jn = C[k].j;
+            }
+          }
+        }
+        if (cn > gs) {
+          grp[++ng] = cn;
+          gs = cn;
+        }
+        if (slope < 0 || (jn < 0 && cn < nc)) break;
+        sel = rem;
+        jmin = jn;
+      }
+
+      if (nc == 0 || slope > ptb[r]) {
+        double room = 0;
+        for (int k = 0; k < nt; k++) {
+          const int j = tj[k];
+          const double al = ta[k] * sg,
+                       a = mv[j] == 2 ? std::fabs(al) : al * mv[j];
+          if (a > 1e-11 && a <= Ta) room += a * (up[j] - lo[j]);
+        }
+        if (slope > ptb[r] + room) {
+          its++;
+          ray.assign(m, 0.0);
+          for (int k = 0; k < rho.nz; k++) {
+            const int i = rowOf[rho.ix[k]];
+            ray[i] = (below ? 1.0 : -1.0) * rho.a[rho.ix[k]] * srow[i];
+          }
+          rho.clear();
+          return kInfeas;
+        }
+        rho.clear();
+
+        if (nup == 0 || !refactorNow()) return kFail;
+
+        continue;
+      }
+      double amax = 0;
+      for (int k = 0; k < cn; k++) amax = std::max(amax, C[k].a);
+      const double fin = std::min(0.1 * amax, 1.0);
+      int bi = -1, g0 = 0;
+      for (int gg = ng - 1; gg >= 0; gg--) {
+        double bm = 0;
+        int bb = -1;
+        for (int k = grp[gg]; k < grp[gg + 1]; k++)
+          if (C[k].a > bm) {
+            bm = C[k].a;
+            bb = k;
+          }
+        if (bm > fin) {
+          bi = bb;
+          g0 = grp[gg];
+          break;
+        }
+      }
+      if (bi < 0) {
+        for (int k = 0; k < cn; k++)
+          if (C[k].a == amax) bi = k;
+        g0 = 0;
+      }
+      const int q = C[bi].j;
+      double alphaR = C[bi].a * sg * mv[q];
+      if (mv[q] == 2)
+        for (int k = 0; k < nt; k++)
+          if (tj[k] == q) alphaR = ta[k];
+      if (C[bi].dj < 0) {
+        shifted += std::fabs(d[q]);
+        c[q] -= d[q];
+        d[q] = 0;
+      }
+      const double thd = d[q] / alphaR;
+      if (thd == 0) g0 = 0;
+      double left = std::fabs(delta), dz = 0;
+      for (int k = 0; k < g0; k++) {
+        left -= C[k].a * C[k].range;
+        dz += C[k].dj * C[k].range;
+      }
+      dz += d[q] * (left * sg / alphaR);
+
+      if (z + dz > nextCheck) {
+        const double z1 = trueBound();
+        const bool off = offCost();
+        if (z1 + (off ? 0.0 : dz) > cutoff) {
+          its++;
+          cutRow = r;
+          output(true, off ? 0.0 : thd);
+          rho.clear();
+          return kCut;
+        }
+        if (!off)
+          z = z1;
+        else
+          nextCheck = z + dz + 1e-6 * std::max(1.0, std::fabs(z));
+      }
+      if (dz <= 1e-9 * std::max(1.0, std::fabs(z))) {
+        if (++stall > 100 && !perturbed) {
+          rho.clear();
+          perturb();
+          continue;
+        }
+      } else if (stall > 0)
+        stall--;
+      aq.nz = 0;
+      addTo(aq, q, 1.0);
+      ftran(aq, densA);
+      slackCols(aq);
+      const double alpha = aq.a[r];
+
+      if (std::fabs(alpha - alphaR) > 1e-7 * std::max(1.0, std::fabs(alpha)) ||
+          std::fabs(alpha) < 1e-9) {
+        aq.clear();
+        rho.clear();
+        if (nup == 0 || !refactorNow()) return kFail;
+
+        continue;
+      }
+      if (g0 > 0) {
+        bf.nz = 0;
+        for (int k = 0; k < g0; k++) {
+          const int j = C[k].j;
+          const double dx = mv[j] * C[k].range;
+          x[j] = mv[j] == 1 ? up[j] : lo[j];
+          mv[j] = -mv[j];
+          addTo(bf, j, -dx);
+        }
+
+        ftran(bf, densA);
+        slackCols(bf);
+        for (int k = 0; k < bf.nz; k++) {
+          const int p = bf.ix[k];
+          xb[p] += bf.a[p];
+          setInf(p);
+        }
+        bf.clear();
+      }
+      for (int k = 0; k < nt; k++) d[tj[k]] -= thd * ta[k];
+      d[q] = 0;
+      d[bv[r]] = -thd;
+
+      const double thp = (xb[r] - bound) / alpha;
+      dseAndUpdate(r, alpha, thp, wr);
+      z += dz;
+      basisChange(r, q, bound, thp, alpha, wr, below);
+      its++;
+    }
+  }
+
+  // remove cost shifts from an optimal basis: 0 optimal for the true costs, 1
+  // go on with the dual, -1 failure
+  int primal() {
+    c = c0;
+    perturbed = false;
+    shifted = 0;
+    computeDuals();
+
+    for (int it = 0; it < 5000; it++) {
+      int q = -1;
+      double best = 0;
+      for (int k = 0; k < nnb; k++) {
+        const int j = nbl[k];
+        const double v = mv[j] == 2 ? std::fabs(d[j]) : -d[j] * mv[j];
+        if (v > dtol && v > best) {
+          best = v;
+          q = j;
+        }
+      }
+      for (int i = 0; i < m; i++) {
+        const int j = n + i;
+        if (pos[j] != Z || mv[j] == 0) continue;
+        const double v = mv[j] == 2 ? std::fabs(d[j]) : -d[j] * mv[j];
+        if (v > dtol && v > best) {
+          best = v;
+          q = j;
+        }
+      }
+      if (q < 0) {
+        z = trueBound();
+        return 0;
+      }
+      if (nup >= maxup) {
+        if (!refactorNow2()) return -1;
+        continue;
+      }
+      const double dir = d[q] < 0 ? 1.0 : -1.0;
+      aq.nz = 0;
+      addTo(aq, q, 1.0);
+      ftran(aq, densA);
+      slackCols(aq);
+      double tm = INF;  // two passes with the feasibility tolerance
+      for (int k = 0; k < aq.nz; k++) {
+        const int p = aq.ix[k];
+        const double rt = -dir * aq.a[p];
+        if (rt > 1e-9)
+          tm = std::min(tm, (ub[p] - xb[p] + ptb[p]) / rt);
+        else if (rt < -1e-9)
+          tm = std::min(tm, (lb[p] - xb[p] - ptb[p]) / rt);
+      }
+      int r = -1;
+      double ba = 0, step = 0;
+      bool low = false;
+      for (int k = 0; k < aq.nz; k++) {
+        const int p = aq.ix[k];
+        const double rt = -dir * aq.a[p];
+        double s;
+        if (rt > 1e-9)
+          s = (ub[p] - xb[p]) / rt;
+        else if (rt < -1e-9)
+          s = (lb[p] - xb[p]) / rt;
+        else
+          continue;
+        if (s <= tm && std::fabs(rt) > ba) {
+          ba = std::fabs(rt);
+          r = p;
+          step = std::max(0.0, s);
+          low = rt < 0;
+        }
+      }
+      const double range = up[q] - lo[q];
+      if (r < 0 && range == INF) {
+        aq.clear();
+        return -1;
+      }
+      if (r < 0 || step >= range) {  // bound to bound
+        for (int k = 0; k < aq.nz; k++) {
+          const int p = aq.ix[k];
+          xb[p] -= dir * range * aq.a[p];
+          setInf(p);
+        }
+        x[q] = mv[q] == 1 ? up[q] : lo[q];
+        mv[q] = -mv[q];
+        aq.clear();
+        continue;
+      }
+      const double wr = btran(r), alpha = aq.a[r];
+      price();
+      const double thd = d[q] / alpha;
+      for (int k = 0; k < nt; k++) d[tj[k]] -= thd * ta[k];
+      d[q] = 0;
+      d[bv[r]] = -thd;
+      dseAndUpdate(r, alpha, dir * step, wr);
+      basisChange(r, q, low ? lb[r] : ub[r], dir * step, alpha, wr, low);
+      its++;
+      if (nil > 0 && chooseRow() >= 0) {
+        for (int j = 0; j < N; j++)
+          if (pos[j] == Z) {
+            const double nx = side(j);
+            if (nx != x[j]) {
+              x[j] = nx;
+            }
+          }
+        computePrimal();
+        return 1;
+      }
+    }
+    return -1;
+  }
+  bool refactorNow2() {  // keeps the sides, whatever the signs of the duals
+    std::vector<int>& v = sbuf;
+    int k = 0;
+    for (int p = 0; p < na; p++) {
+      v[k++] = bv[p];
+      tmpw[bv[p]] = w[p];
+    }
+    for (int i = 0; i < m; i++)
+      if (rowpos[i] >= CAP) {
+        v[k++] = n + i;
+        tmpw[n + i] = w[CAP + i];
+      }
+    if (k != m || !refactor(v.data(), true)) return false;
+    computeDuals();
+    computePrimal();
+    return true;
+  }
+
+  int cutRow = 0;
+  std::vector<double> ray;  // weights w of the rows with w'Ax <= max w'r
+                            // violated by every point in the bounds
+  // row of the inverse of the unscaled basis for a basic structural variable:
+  // out(row, value)
+  template <class F>
+  void inverseRow(int v, F&& out) {
+    const int p = pos[v];
+    btran(p);
+    for (int k = 0; k < rho.nz; k++) {
+      const int i = rowOf[rho.ix[k]];
+      out(i,
+          rho.a[rho.ix[k]] * srow[i] * (v < n ? scol[v] : 1.0 / srow[v - n]));
+    }
+    rho.clear();
+  }
+  // what a MIP reads after a node LP: column values, reduced costs, row
+  // activities, row duals (unscaled)
+  void output(bool cut, double thd) {
+    for (int p = 0; p < na; p++) x[bv[p]] = xb[p];
+    for (int i = 0; i < m; i++)
+      if (rowpos[i] >= CAP) x[n + i] = xb[CAP + i];
+    for (int j = 0; j < n; j++) {
+      ox[j] = x[j] * scol[j];
+      od[j] = d[j] / scol[j];
+    }
+    for (int i = 0; i < m; i++) {
+      ox[n + i] = -x[n + i] / srow[i];
+      od[n + i] = -d[n + i] * srow[i];
+    }
+    if (cut)
+      for (int k = 0; k < nt; k++) {
+        const int j = tj[k];
+        const double v = d[j] - thd * ta[k];
+        od[j] = j < n ? v / scol[j] : -v * srow[j - n];
+      }
+    if (cut) {
+      const int j = bv[cutRow];
+      od[j] = j < n ? -thd / scol[j] : thd * srow[j - n];
+    }
+    if (offCost())
+      for (int j = 0; j < N; j++)
+        if (pos[j] == Z || j >= n)
+          od[j] = j < n ? od[j] - (c[j] - c0[j]) / scol[j]
+                        : od[j] + (c[j] - c0[j]) * srow[j - n];
+    if (!cut)
+      for (int j = 0; j < n; j++)
+        if (pos[j] == Z && nbp[j] < 0) od[j] = freshDual(j, c[j]) / scol[j];
+  }
+  double objective() const {
+    double s = offset;
+    for (int j = 0; j < n; j++) s += c0[j] * x[j];
+    return s;
+  }
+};
+}  // namespace nodelp
+#endif

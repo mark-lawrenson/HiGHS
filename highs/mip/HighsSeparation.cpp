@@ -85,7 +85,8 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
       if (&propdomain == &mipdata.getDomain() &&
           lp->unscaledDualFeasible(status)) {
         mipdata.redcostfixing.addRootRedcost(
-            mipdata.mipsolver, lp->getSolution().col_dual, lp->getObjective());
+            mipdata.mipsolver, lp->getSolution().col_dual,
+            lp->certifiedBound(lp->getObjective()));
         if (mipworker_.upper_limit != kHighsInf)
           mipdata.redcostfixing.propagateRootRedcost(mipdata.mipsolver);
       }
@@ -180,7 +181,8 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
     if (&propdomain == &mipdata.getDomain() &&
         lp->unscaledDualFeasible(status)) {
       mipdata.redcostfixing.addRootRedcost(
-          mipdata.mipsolver, lp->getSolution().col_dual, lp->getObjective());
+          mipdata.mipsolver, lp->getSolution().col_dual,
+          lp->certifiedBound(lp->getObjective()));
       if (mipdata.upper_limit != kHighsInf)
         mipdata.redcostfixing.propagateRootRedcost(mipdata.mipsolver);
     }

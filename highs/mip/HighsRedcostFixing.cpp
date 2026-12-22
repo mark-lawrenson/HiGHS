@@ -79,7 +79,7 @@ void HighsRedcostFixing::propagateRedCost(const HighsMipSolver& mipsolver,
                                           HighsPseudocost& pseudocost,
                                           double upper_limit) {
   const std::vector<double>& lpredcost = lp.getSolution().col_dual;
-  double lpobjective = lp.getObjective();
+  double lpobjective = lp.certifiedBound(lp.getObjective());
   HighsCDouble gap = static_cast<HighsCDouble>(upper_limit) - lpobjective;
 
   double tolerance = std::max(10 * mipsolver.mipdata_->feastol,

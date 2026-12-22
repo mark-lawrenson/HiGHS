@@ -106,7 +106,13 @@ struct InvertibleRepresentation {
  * after FTRAN, and the assumed order of the RHS before BTRAN
  *
  */
+namespace nodelp {
+class HighsNodeLp;
+}
+
 class HFactor {
+  friend class nodelp::HighsNodeLp;
+
  public:
   HFactor()
       : build_realTick(0.0),

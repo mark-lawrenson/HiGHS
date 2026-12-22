@@ -41,6 +41,8 @@ const char* highsGithash();
  * @brief Class to set parameters and run HiGHS
  */
 class Highs {
+  friend struct NodeLpHook;
+
  public:
   Highs();
   virtual ~Highs() { this->closeLogFile(); }
