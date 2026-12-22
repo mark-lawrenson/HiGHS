@@ -1,3 +1,6 @@
+#include <cstring>
+#include <random>
+
 #include "HCheckConfig.h"
 #include "Highs.h"
 #include "SpecialLps.h"
@@ -7,6 +10,7 @@
 #include "mip/HighsImplications.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsNodeLp.h"
 #include "mip/HighsNodeLpHook.h"
 #include "mip/HighsTransformedLp.h"
 
@@ -6877,4 +6881,45 @@ TEST_CASE("node-lp-kernel-rounding", "[highs_test_mip_solver]") {
     if (kernel.solve(h, 1, false)) REQUIRE(kernel.bound <= -kMostActivity);
   }
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("node-lp-update-rows-same-bits", "[highs_test_mip_solver]") {
+  // The node LP kernel applies its updates to several rows at once. The search
+  // path stays the same only if each row gets the bits of its own sum, taken
+  // from the first update to the last
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  auto value = [&]() {
+    // Sizes far apart, so that another order of additions shows
+    return std::ldexp(static_cast<double>(random() >> 11) + 1, below(40) - 72) *
+           (below(2) ? 1 : -1);
+  };
+  const int stride = 48;
+  for (int trial = 0; trial < 5000; trial++) {
+    const int num_row = trial < 20 ? trial : below(70);
+    const int num_update = below(stride + 1);
+    std::vector<double> rows(num_row * stride + 1, 0.0);
+    std::vector<double> x(stride);
+    std::vector<double> y(num_row + 4);
+    for (double& v : x) v = below(8) ? value() : 0;
+    for (double& v : y) v = below(4) ? value() : 0;
+    for (int i = 0; i < num_row; i++) {
+      // Empty rows, and rows that end early or have gaps
+      const int length = below(4) ? below(num_update + 1) : 0;
+      const bool gaps = below(2);
+      for (int e = 0; e < length; e++)
+        if (!gaps || below(3) == 0) rows[i * stride + e] = value();
+    }
+    std::vector<double> expected = y;
+    for (int i = 0; i < num_row; i++) {
+      double sum = 0;
+      for (int e = 0; e < num_update; e++) sum += rows[i * stride + e] * x[e];
+      expected[i] -= sum;
+    }
+    nodelp::HighsNodeLp::subtractRows(y.data(), rows.data(), stride, num_row,
+                                      x.data(), num_update);
+    // The values after the last row have to be untouched too
+    REQUIRE(std::memcmp(y.data(), expected.data(), y.size() * sizeof(double)) ==
+            0);
+  }
 }

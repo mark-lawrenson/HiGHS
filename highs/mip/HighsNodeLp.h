@@ -125,6 +125,32 @@ class HighsNodeLp {
     for (int i = 0; i < k; i++) r += p[i] * q[i];
     return r;
   }
+  // y[i] -= rows[i]'q for num_row rows that lie stride apart, as dotn gives it
+  // to the last bit. The additions of one row wait on each other, so four rows
+  // are summed side by side, each in its own order.
+  static void subtractRows(double* y, const double* rows, size_t stride,
+                           int num_row, const double* q, int k) {
+    int i = 0;
+    for (; i + 4 <= num_row; i += 4) {
+      const double* p0 = rows + i * stride;
+      const double* p1 = p0 + stride;
+      const double* p2 = p1 + stride;
+      const double* p3 = p2 + stride;
+      double r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+      for (int e = 0; e < k; e++) {
+        const double v = q[e];
+        r0 += p0[e] * v;
+        r1 += p1[e] * v;
+        r2 += p2[e] * v;
+        r3 += p3[e] * v;
+      }
+      y[i] -= r0;
+      y[i + 1] -= r1;
+      y[i + 2] -= r2;
+      y[i + 3] -= r3;
+    }
+    for (; i < num_row; i++) y[i] -= dotn(rows + i * stride, q, k);
+  }
   static void axpy(double* y, double f, const double* q, int k) {
 #pragma GCC ivdep
     for (int i = 0; i < k; i++) y[i] += f * q[i];
@@ -639,7 +665,7 @@ class HighsNodeLp {
           fr[r] = 0;
         }
       }
-      for (int p = 0; p < na; p++) a[p] -= dotn(E + (size_t)p * S_, x_, ne);
+      subtractRows(a, E, S_, na, x_, ne);
       for (int k = 0; k < npv; k++) a[pv[k]] = sv_[k];
     } else
       for (int e = 0; e < ne; e++) {
