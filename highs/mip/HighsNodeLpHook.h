@@ -26,6 +26,7 @@
 
 #include "Highs.h"
 #include "mip/HighsNodeLp.h"
+#include "util/HighsCDouble.h"
 
 #ifdef HIGHS_NODE_LP_STATS
 #include "mip/HighsNodeLpStats.h"
@@ -79,6 +80,9 @@ struct NodeLpHook {
   void claimBasis();
   static void setFlags(const HighsBasis& basis, std::vector<uint8_t>& flags);
   Certificate certify(const Highs& highs, int status);
+  static double reducedCostError(const HighsLp& lp, HighsInt j, double spread);
+  static double largestBound(const HighsLp& lp, HighsInt j);
+  Certificate certifyRay(const HighsLp& lp, double primal_tolerance);
 };
 
 inline void NodeLpHook::load(const HighsLp& lp) {
@@ -135,6 +139,84 @@ inline const HighsInt* NodeLpHook::basicVariables() {
   return basic_variable_.data();
 }
 
+// The rounding error of d_j = c_j - sum_i a_ij y_i, if spread is
+// |c_j| + sum_i |a_ij y_i|: up to a unit of rounding, 1.11e-16, of that for
+// each operation
+inline double NodeLpHook::reducedCostError(const HighsLp& lp, const HighsInt j,
+                                           const double spread) {
+  const std::vector<HighsInt>& start = lp.a_matrix_.start_;
+  return 1.2e-16 * (start[j + 1] - start[j] + 2) * spread;
+}
+
+// What an error in d_j is multiplied by in a bound. The larger bound covers a
+// d_j of the wrong sign. An infinite bound is the caller's to deal with.
+inline double NodeLpHook::largestBound(const HighsLp& lp, const HighsInt j) {
+  double largest = 0;
+  if (lp.col_lower_[j] > -kHighsInf) largest = std::fabs(lp.col_lower_[j]);
+  if (lp.col_upper_[j] < kHighsInf)
+    largest = std::max(largest, std::fabs(lp.col_upper_[j]));
+  return largest;
+}
+
+// Checks the ray of an infeasible claim. For any row multipliers y, with
+// d = -A'y, the sum of min(y_i r_i) over the row sides and min(d_j x_j) over
+// the column bounds is at most zero if the LP is feasible, so a positive gap
+// proves that it is not. As in HEkk::proofOfPrimalInfeasibility, products are
+// exact, the rounding of the terms is charged, and the gap has to survive
+// moving each side and bound by a small multiple of the feasibility tolerance,
+// since huge multipliers come from a nearly singular basis.
+//
+// The multipliers are rounded too, which can hide a small d_j of a column with
+// a large bound. So the gap is also charged for the rounding of every d_j. On
+// an infinite bound no charge is enough: a ray that needs one proves nothing.
+inline NodeLpHook::Certificate NodeLpHook::certifyRay(
+    const HighsLp& lp, const double primal_tolerance) {
+  const HighsInt n = lp.num_col_;
+  const HighsInt m = lp.num_row_;
+  const HighsSparseMatrix& a = lp.a_matrix_;
+  HighsCDouble gap = 0;
+  double size = 0;       // of the multipliers used
+  double terms = 0;      // sizes of the terms, for their rounding
+  double cancelled = 0;  // error of the d_j, times the bounds
+  auto add = [&](const double multiplier, const double side) {
+    const HighsCDouble term = static_cast<HighsCDouble>(multiplier) * side;
+    gap += term;
+    size += std::fabs(multiplier);
+    terms += std::fabs(static_cast<double>(term));
+  };
+  for (HighsInt i = 0; i < m; i++) {
+    y_[i] = -K.ray[i];
+    if (y_[i] == 0) continue;
+    const double side = y_[i] > 0 ? lp.row_lower_[i] : lp.row_upper_[i];
+    if (std::fabs(side) >= kHighsInf)
+      y_[i] = 0;
+    else
+      add(y_[i], side);
+  }
+  for (HighsInt j = 0; j < n; j++) {
+    HighsCDouble sum = 0;
+    double spread = 0;
+    for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; el++) {
+      const HighsCDouble term =
+          static_cast<HighsCDouble>(a.value_[el]) * y_[a.index_[el]];
+      sum -= term;
+      spread += std::fabs(static_cast<double>(term));
+    }
+    cancelled += reducedCostError(lp, j, spread) * largestBound(lp, j);
+    const double d = static_cast<double>(sum);
+    if (d == 0) continue;
+    const double side = d > 0 ? lp.col_lower_[j] : lp.col_upper_[j];
+    if (std::fabs(side) >= kHighsInf) return Certificate::kRay;
+    add(d, side);
+  }
+  // In units of the infeasible basic variable, whose multiplier is then one
+  const double unit = K.rayUnit;
+  const double proven =
+      (static_cast<double>(gap) - kHighsMacheps * terms - cancelled) * unit;
+  const double required = primal_tolerance * std::max(1.0, 1e-3 * size * unit);
+  return proven > required ? Certificate::kOk : Certificate::kRay;
+}
+
 // Checks the claim of the kernel against the LP of the Highs instance. Uses of
 // the kernel: its column values and row duals, or its ray. Everything else,
 // reduced costs, activities, objective and bound, is recomputed here.
@@ -142,7 +224,13 @@ inline const HighsInt* NodeLpHook::basicVariables() {
 // For any row multipliers y, with d = c - A'y,
 //   bound(y) = offset + sum_i min(y_i r_i) + sum_j min(d_j x_j)
 // over the row sides and column bounds is a lower bound on the LP's optimum.
-// With c = 0, a positive bound proves that the LP is infeasible.
+//
+// Rounding makes the bound a little too good in two ways, and both are charged.
+// The sum over rows and columns is compensated, so what it loses is a few units
+// of rounding of the sum of its terms' sizes. The error of a computed d_j is
+// larger than that when its terms cancel: up to (terms + 1) units of rounding
+// of |c_j| + sum_i |a_ij y_i|, and a bound of x_j multiplies it. Whatever the
+// sign of the error, it costs no more than that times the larger bound.
 //
 // Written so that a NaN fails: each test is of the form !(value <= limit).
 inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
@@ -153,7 +241,6 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   const HighsInt m = lp.num_row_;
   const HighsSparseMatrix& a = lp.a_matrix_;
   const bool optimal = status == nodelp::kOpt;
-  const bool ray = status == nodelp::kInfeas;
   const double primal_tolerance = options.primal_feasibility_tolerance;
   const double dual_tolerance = options.dual_feasibility_tolerance;
 
@@ -174,22 +261,21 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   };
 
   y_.resize(m);
-  double scale = 1;
-  if (ray) {
-    scale = 0;
-    for (HighsInt i = 0; i < m; i++) {
-      y_[i] = -K.ray[i];
-      scale = std::max(scale, std::fabs(y_[i]));
-    }
-    if (!(scale > 0) || !std::isfinite(scale)) return Certificate::kRay;
-  } else {
-    for (HighsInt i = 0; i < m; i++) y_[i] = K.od[n + i];
+  if (status == nodelp::kInfeas) {
+    for (HighsInt j = 0; j < n + m; j++)
+      if (!atClaim(claim_[j], 0,
+                   j < n ? lp.col_lower_[j] : lp.row_lower_[j - n],
+                   j < n ? lp.col_upper_[j] : lp.row_upper_[j - n]))
+        return Certificate::kBasis;
+    return certifyRay(lp, primal_tolerance);
   }
-  // A multiplier on an infinite bound is dropped, so it must be negligible
-  const double dropped_limit = ray ? 1e-9 * scale : dual_tolerance;
+  for (HighsInt i = 0; i < m; i++) y_[i] = K.od[n + i];
 
-  double lower = ray ? 0 : lp.offset_;
+  // A multiplier on an infinite bound is dropped, so it must be negligible
+  double lower = lp.offset_;
+  double lost = 0;  // what the additions to lower have rounded off
   double magnitude = std::fabs(lower);
+  double cancelled = 0;  // error of the reduced costs, times the bounds
   double dropped = 0;
   auto add = [&](const double multiplier, const double side) {
     if (std::fabs(side) >= kHighsInf) {
@@ -197,14 +283,17 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
       return false;
     }
     const double term = multiplier * side;
-    lower += term;
+    const double sum = lower + term;
+    lost += std::fabs(lower) >= std::fabs(term) ? (lower - sum) + term
+                                                : (term - sum) + lower;
+    lower = sum;
     magnitude += std::fabs(term);
     return true;
   };
   for (HighsInt i = 0; i < m; i++) {
     if (y_[i] == 0) continue;
     if (!add(y_[i], y_[i] > 0 ? lp.row_lower_[i] : lp.row_upper_[i])) {
-      if (!(std::fabs(y_[i]) <= dropped_limit)) return Certificate::kDual;
+      if (!(std::fabs(y_[i]) <= dual_tolerance)) return Certificate::kDual;
       y_[i] = 0;
     }
   }
@@ -217,19 +306,30 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   double finite = 0;  // stays zero unless a value is infinite or NaN
   if (optimal) row_activity_.assign(m, 0.0);
   for (HighsInt j = 0; j < n; j++) {
-    double d = ray ? 0 : lp.col_cost_[j];
+    double d = lp.col_cost_[j];
+    double spread = std::fabs(d);
     if (optimal && x[j] != 0) {
       const double xj = x[j];
       for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; el++) {
-        d -= a.value_[el] * y_[a.index_[el]];
+        const double term = a.value_[el] * y_[a.index_[el]];
+        d -= term;
+        spread += std::fabs(term);
         row_activity_[a.index_[el]] += a.value_[el] * xj;
       }
       objective += lp.col_cost_[j] * xj;
     } else {
-      for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; el++)
-        d -= a.value_[el] * y_[a.index_[el]];
+      for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; el++) {
+        const double term = a.value_[el] * y_[a.index_[el]];
+        d -= term;
+        spread += std::fabs(term);
+      }
     }
     finite += 0 * d;
+    const double error = reducedCostError(lp, j, spread);
+    cancelled += error * largestBound(lp, j);
+    // On an infinite bound the error counts as a dropped multiplier
+    if (lp.col_lower_[j] <= -kHighsInf) dropped = std::max(dropped, d + error);
+    if (lp.col_upper_[j] >= kHighsInf) dropped = std::max(dropped, error - d);
     if (d != 0) add(d, d > 0 ? lp.col_lower_[j] : lp.col_upper_[j]);
     if (optimal) {
       finite += 0 * x[j];
@@ -258,20 +358,18 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
         dual = std::max(dual, std::fabs(y_[i]));
     }
   }
-  // Rounding in the sums, so that the bound is on the safe side
-  const double rounding = 1e-15 * magnitude;
-  lower -= rounding;
-  NODE_LP_STAT(gNodeLpStats.margins(status, primal, dual, dropped / scale,
+  // Rounding in the sum, so that the bound is on the safe side
+  lower = lower + lost - 1e-15 * magnitude;
+  // A unit of rounding is 1.11e-16. The gap of an optimal solution is judged
+  // before this charge, which is no fault of the solution
+  const double proven = lower - cancelled;
+  NODE_LP_STAT(gNodeLpStats.margins(status, primal, dual, dropped,
                                     objective - lower, lower,
-                                    options.objective_bound, magnitude, scale));
-  if (!(finite == 0) || !std::isfinite(lower)) return Certificate::kDual;
-  if (!(dropped <= dropped_limit)) return Certificate::kDual;
-  if (ray)
-    // Each unit of the ray may gain a tolerance of primal infeasibility
-    return lower > 1e-9 * std::max(scale, magnitude) ? Certificate::kOk
-                                                     : Certificate::kRay;
+                                    options.objective_bound, magnitude, 1));
+  if (!(finite == 0) || !std::isfinite(proven)) return Certificate::kDual;
+  if (!(dropped <= dual_tolerance)) return Certificate::kDual;
   if (!optimal) {
-    if (!(lower > options.objective_bound)) return Certificate::kBound;
+    if (!(proven > options.objective_bound)) return Certificate::kBound;
   } else {
     // The tolerance is as in HEkkDual, whose test is on scaled values
     if (!(primal <= primal_tolerance * (1 + 1e-7))) return Certificate::kPrimal;
@@ -279,9 +377,8 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
     if (!(objective - lower <=
           0.5 * primal_tolerance * std::max(1.0, 1e-3 * std::fabs(objective))))
       return Certificate::kGap;
-    lower = std::min(lower, objective);
   }
-  bound = lower;
+  bound = optimal ? std::min(proven, objective) : proven;
   objective_ = objective;
   max_primal_infeasibility_ = primal;
   max_dual_infeasibility_ = dual;

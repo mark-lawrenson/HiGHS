@@ -1806,6 +1806,8 @@ class HighsNodeLp {
         if (slope > ptb[r] + room) {
           its++;
           ray.assign(m, 0.0);
+          const int leaving = bv[r];
+          rayUnit = leaving < n ? scol[leaving] : 1.0 / srow[leaving - n];
           for (int k = 0; k < rho.nz; k++) {
             const int i = rowOf[rho.ix[k]];
             ray[i] = (below ? 1.0 : -1.0) * rho.a[rho.ix[k]] * srow[i];
@@ -2057,6 +2059,8 @@ class HighsNodeLp {
   }
 
   int cutRow = 0;
+  double rayUnit = 1;       // times ray: the multiplier of the infeasible basic
+                            // variable is one, without scaling
   std::vector<double> ray;  // weights w of the rows with w'Ax <= max w'r
                             // violated by every point in the bounds
   // row of the inverse of the unscaled basis for a basic structural variable:
