@@ -330,13 +330,16 @@ bool HighsNetworkCutSeparator::cutFromSet(const HighsMipSolver& mipsolver,
   double slack = 0.0;
   for (HighsInt v : nodeSet) {
     HighsInt i = nodeRow[v];
-    double w = flip * orient[v] / scale[v];
+    double w = flip * orient[v];
     B += flip * demand[v];
     slack += 1.0 / scale[v];
     for (HighsInt k = mipdata.ARstart_[i]; k < mipdata.ARstart_[i + 1]; ++k) {
       HighsInt j = mipdata.ARindex_[k];
       if (agg[j] == 0.0) touched.push_back(j);
-      agg[j] += w * mipdata.ARvalue_[k];
+      // Divide rather than multiply by 1 / scale: a coefficient equal to the
+      // scale of its row then gives exactly 1, and a flow between two nodes of
+      // the set cancels to exactly zero
+      agg[j] += w * (mipdata.ARvalue_[k] / scale[v]);
       if (agg[j] == 0.0) agg[j] = 1e-300;  // keep it marked as touched
     }
   }
@@ -349,8 +352,16 @@ bool HighsNetworkCutSeparator::cutFromSet(const HighsMipSolver& mipsolver,
   for (HighsInt j : touched) {
     double c = agg[j];
     agg[j] = 0.0;
-    if (!ok || std::fabs(c) <= 1e-9) continue;
+    if (!ok || std::fabs(c) <= 1e-300) continue;
     slack += std::fabs(c);
+    // The coefficients of a node row may differ by 1e-9, so a flow inside the
+    // set can keep a small coefficient. Its bound can be large enough for the
+    // term to serve the demand, so it counts like any other. Taken at its own
+    // bound it needs no integer column in the cut.
+    if (c > 0 && c <= 1e-9 && dom.col_upper_[j] < kHighsInf) {
+      D -= c * dom.col_upper_[j];
+      continue;
+    }
     if (c < 0) {
       if (dom.col_lower_[j] == -kHighsInf) {
         ok = false;

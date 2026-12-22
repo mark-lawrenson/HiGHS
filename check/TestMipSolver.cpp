@@ -6923,3 +6923,24 @@ TEST_CASE("node-lp-update-rows-same-bits", "[highs_test_mip_solver]") {
             0);
   }
 }
+
+TEST_CASE("network-cut-dropped-term", "[highs_test_mip_solver]") {
+  // a fixed-charge network of five node pairs a, b. a column x runs from b to a
+  // with coefficient 1 at a and -0.9999999991 at b, and has a bound of 1e9.
+  // summed over the pair it keeps 9e-10, which is worth 0.9 of the demand of 1.
+  // the point with every x = 1e9, z = 999999999.1, f = 0.1, y = 1 and the rest
+  // zero is exactly feasible at cost 50. a cut-set inequality that drops the
+  // 9e-10 cuts it off: HiGHS then returned 30000
+  const std::string model_file =
+      std::string(HIGHS_DIR) + "/check/instances/network-cut-dropped-term.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0);
+  h.setOptionValue("mip_abs_gap", 0);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 50) < 1e-3);
+  h.resetThreadScheduler(true);
+}
