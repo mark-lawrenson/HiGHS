@@ -672,7 +672,7 @@ struct HighsOptionsStruct {
         presolve_rule_logging(false),
         presolve_remove_slacks(false),
         presolve_fm_obj_reformulation(false),
-        presolve_telescoped_rows(false),
+        presolve_telescoped_rows(true),
         no_unnecessary_rebuild_refactor(false),
         rebuild_refactor_solution_error_tolerance(0.0),
         dual_steepest_edge_weight_error_tolerance(0.0),
@@ -1929,7 +1929,7 @@ class HighsOptions : public HighsOptionsStruct {
         "presolve_telescoped_rows",
         "Add the sums of consecutive rows on differences of cumulative integer "
         "variables, in which all negative entries cancel",
-        advanced, &presolve_telescoped_rows, false);
+        advanced, &presolve_telescoped_rows, true);
     records.push_back(record_bool);
 
     record_int = new OptionRecordInt(
