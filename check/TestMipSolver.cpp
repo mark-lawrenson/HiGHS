@@ -3633,3 +3633,27 @@ TEST_CASE("scale-row-to-integers", "[highs_test_mip_solver]") {
     checkOptimumOfPresolve(lp, -430416);
   }
 }
+
+TEST_CASE("strengthen-inequalities-tiny-cover-ratio",
+          "[highs_test_mip_solver]") {
+  // The third row is -x - 1e14 y - 100 z <= 99999999999407.75. All other
+  // columns together leave 0.0012 of it to y. The ratio 0.0012 / 1e14 used to
+  // be rounded up to 0 instead of 1 as the coefficient of y in a cover
+  // inequality, and presolve did not stop.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-0.01, -1, 5, -1};
+  lp.col_lower_ = {0, -2, 1, -1};
+  lp.col_upper_ = {392.2488, 0, 3, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_.assign(4, -kHighsInf);
+  lp.row_upper_ = {2000457.67904, 998.29664, 99999999999407.75, 7430800};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 11};
+  lp.a_matrix_.index_ = {0, 2, 3, 0, 1, 2, 0, 1, 2, 1, 2};
+  lp.a_matrix_.value_ = {0.8, 1e6,   25.5, 0.8,      100, 392.2488,
+                         -1,  -1e14, -100, -7431000, -100};
+  checkOptimumOfPresolve(lp, 0.077512);
+}

@@ -203,9 +203,12 @@ HPresolve::Result HPresolve::strengthenInequalities(
 
       HighsCDouble step = kHighsInf;
       for (size_t i = 0; i != cover.size(); ++i) {
-        coefs[i] =
-            static_cast<double>(ceil(min(reducedcost[cover[i]], lambda) / al -
-                                     options->small_matrix_value));
+        // the ratio is positive, so the coefficient is at least one, also when
+        // the ratio is less than the tolerance
+        coefs[i] = static_cast<double>(
+            max(ceil(min(reducedcost[cover[i]], lambda) / al -
+                     options->small_matrix_value),
+                1.0));
         slackupper += upper[cover[i]] * coefs[i];
         step = min(step, reducedcost[cover[i]] / coefs[i]);
       }
