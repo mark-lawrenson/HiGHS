@@ -1447,10 +1447,32 @@ try_again:
         tmpSolver.getInfo().simplex_iteration_count;
     if (tmpSolver.getInfo().primal_solution_status == kSolutionStatusFeasible) {
       this->total_repair_lp_feasible++;
-      original_space_solution = tmpSolver.getSolution();
-      calculateRowValuesQuad(*mipsolver.orig_model_,
-                             original_space_solution.col_value,
-                             original_space_solution.row_value);
+      auto getRepairedSolution = [&]() {
+        original_space_solution = tmpSolver.getSolution();
+        calculateRowValuesQuad(*mipsolver.orig_model_,
+                               original_space_solution.col_value,
+                               original_space_solution.row_value);
+      };
+      getRepairedSolution();
+      // Simplex can finish on an updated factorization. A small error in a
+      // column value can then be multiplied by a large coefficient, so that the
+      // point violates a row when it is evaluated from the column values. If
+      // so, solve again from the optimal basis with a fresh factorization
+      HighsCDouble repaired_objective_value = 0;
+      if (!mipsolver.solutionFeasible(
+              mipsolver.orig_model_, original_space_solution.col_value,
+              &original_space_solution.row_value, original_space_violation,
+              repaired_objective_value)) {
+        const HighsBasis basis = tmpSolver.getBasis();
+        tmpSolver.clearSolver();
+        tmpSolver.setBasis(basis);
+        tmpSolver.optimizeLp();
+        this->total_repair_lp_iterations +=
+            tmpSolver.getInfo().simplex_iteration_count;
+        if (tmpSolver.getInfo().primal_solution_status ==
+            kSolutionStatusFeasible)
+          getRepairedSolution();
+      }
       allow_try_again = false;
       goto try_again;
     }

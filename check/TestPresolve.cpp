@@ -2995,3 +2995,37 @@ TEST_CASE("aggregator-small-costs", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("repair-lp-fresh-factor", "[highs_test_presolve]") {
+  // min 0.005 x + 5e-5 y + 2e-8 z, 70000 n + y >= 350000.9999991,
+  // 500000 x + 5000 y + z >= 5034.995500004, 9 n - 5 z <= 45,
+  // 100 n - 3 y = 497.0000027, n integer, 0 <= x <= 7e-5, 0 <= y <= 1,
+  // 0 <= z <= 5e5. The point of the root LP misses a row, and the LP that
+  // repairs it used to end with a point that misses a row as well.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0.005, 5e-5, 2e-8};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, 7e-5, 1, 500000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {350000.9999991, 5034.995500004, -kHighsInf, 497.0000027};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 45, 497.0000027};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 7, 9};
+  lp.a_matrix_.index_ = {0, 2, 1, 2, 3, 0, 3, 0, 2};
+  lp.a_matrix_.value_ = {70000, 1, 500000, 5000, 1, 9, -5, 100, -3};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 5.0349955e-05) <
+            1e-9);
+  }
+  h.resetThreadScheduler(true);
+}
