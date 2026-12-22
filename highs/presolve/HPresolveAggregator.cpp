@@ -158,6 +158,16 @@ void HPresolve::substituteFreeCol(HighsPostsolveStack& postsolve_stack,
   assert(isDualImpliedFree(row));
   assert(isImpliedFree(col));
 
+  // the column may be implied free only because the row is an implied equation;
+  // then its cost can give the row dual the wrong sign, which is corrected in
+  // postsolve
+  if (!isEquation(row)) {
+    if (isImpliedEquationAtLower(row))
+      postsolve_stack.impliedEquation(row, true, getStoredRow());
+    else if (isImpliedEquationAtUpper(row))
+      postsolve_stack.impliedEquation(row, false, getStoredRow());
+  }
+
   HighsPostsolveStack::RowType rowType;
   double rhs;
   dualImpliedFreeGetRhsAndRowType(row, rhs, rowType, relaxRowDualBounds);

@@ -3206,3 +3206,109 @@ TEST_CASE("forcing-row-rounding", "[highs_test_presolve]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 1.75) < 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("crossed-implied-row-dual-bounds", "[highs_test_presolve]") {
+  // Columns bound the dual of the ranged row in opposite directions, since the
+  // bounds of one are implied by the row and the bounds of the other, and vice
+  // versa. The two bounds on the row dual do not hold together.
+  auto solve = [&](const HighsLp& lp, bool use_ipm,
+                   const std::vector<double>& solution) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    if (use_ipm) {
+      // simplex or crossover would repair a wrong point
+      REQUIRE(h.setOptionValue("solver", kIpxString) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("run_crossover", kHighsOffString) ==
+              HighsStatus::kOk);
+    }
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+
+    // check the primal values, that the duals add up to the costs, and that a
+    // dual is positive only at a lower bound and negative only at an upper one
+    const HighsSolution& s = h.getSolution();
+    auto checkDual = [](double dual, double value, double lower, double upper) {
+      if (dual > 1e-6) REQUIRE(std::fabs(value - lower) < 1e-6);
+      if (dual < -1e-6) REQUIRE(std::fabs(value - upper) < 1e-6);
+    };
+    std::vector<double> cost = s.col_dual;
+    for (HighsInt i = 0; i < lp.num_row_; ++i) {
+      checkDual(s.row_dual[i], s.row_value[i], lp.row_lower_[i],
+                lp.row_upper_[i]);
+      for (HighsInt k = lp.a_matrix_.start_[i]; k < lp.a_matrix_.start_[i + 1];
+           ++k)
+        cost[lp.a_matrix_.index_[k]] += lp.a_matrix_.value_[k] * s.row_dual[i];
+    }
+    for (HighsInt j = 0; j < lp.num_col_; ++j) {
+      REQUIRE(std::fabs(s.col_value[j] - solution[j]) < 1e-6);
+      REQUIRE(std::fabs(cost[j] - lp.col_cost_[j]) < 1e-6);
+      checkDual(s.col_dual[j], s.col_value[j], lp.col_lower_[j],
+                lp.col_upper_[j]);
+    }
+    h.resetThreadScheduler(true);
+  };
+
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0.5, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {-1, 1};
+
+  // the first column used to be substituted with the wrong side of the row,
+  // which gives -1 for the second
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1.125, 1};
+  lp.row_lower_ = {-1};
+  lp.row_upper_ = {0};
+  solve(lp, true, {0, 0});
+
+  // the row dual used to have the wrong sign
+  lp.col_lower_ = {0.875, 0.375};
+  lp.col_upper_ = {1.875, kHighsInf};
+  lp.row_lower_ = {-1};
+  lp.row_upper_ = {-0.5};
+  solve(lp, true, {0.875, 0.375});
+
+  // correcting the sign of the row dual must keep the basis consistent
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-1, 1, 0.5};
+  lp.col_lower_ = {1.375, 1.75, 1.5};
+  lp.col_upper_ = {1.875, 2.25, 2.625};
+  lp.row_lower_ = {-kHighsInf, 3.625};
+  lp.row_upper_ = {-2, 4.125};
+  lp.a_matrix_.start_ = {0, 1, 4};
+  lp.a_matrix_.index_ = {2, 0, 1, 2};
+  lp.a_matrix_.value_ = {-1, 1, -1, 2};
+  solve(lp, false, {1.875, 1.75, 2});
+
+  // bounds on a row dual that cross must be kept if one of them comes from a
+  // column without a bound, since they prove that this LP is not bounded:
+  // presolve used to reduce it to empty, with the wrong sign for two duals
+  HighsLp unbounded;
+  unbounded.num_col_ = 3;
+  unbounded.num_row_ = 2;
+  unbounded.sense_ = ObjSense::kMaximize;
+  unbounded.col_cost_ = {0, 1, -1};
+  unbounded.col_lower_ = {0, 0, -kHighsInf};
+  unbounded.col_upper_.assign(3, kHighsInf);
+  unbounded.row_lower_ = {-kHighsInf, 0};
+  unbounded.row_upper_ = {0, kHighsInf};
+  unbounded.a_matrix_.format_ = MatrixFormat::kRowwise;
+  unbounded.a_matrix_.start_ = {0, 3, 5};
+  unbounded.a_matrix_.index_ = {0, 1, 2, 0, 1};
+  unbounded.a_matrix_.value_ = {1, -2, 1, 2, -1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("solver", kIpxString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("run_crossover", kHighsOffString) ==
+          HighsStatus::kOk);
+  REQUIRE(h.passModel(unbounded) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+  h.resetThreadScheduler(true);
+}

@@ -427,13 +427,29 @@ void HighsPostsolveStack::RedundantRow::undo(const HighsOptions& options,
 }
 
 void HighsPostsolveStack::ImpliedEquation::undo(
-    const std::vector<Nonzero>& rowValues, HighsSolution& solution) const {
+    const HighsOptions& options, const std::vector<Nonzero>& rowValues,
+    HighsSolution& solution, HighsBasis& basis) const {
   if (!solution.dual_valid) return;
   double oldDual = solution.row_dual[row];
   if (atLower ? (oldDual < 0) : (oldDual > 0)) {
     solution.row_dual[row] = 0;
     for (const auto& nz : rowValues)
       solution.col_dual[nz.index] += nz.value * oldDual;
+
+    // a basic column that now has a nonzero reduced cost is at a bound: make
+    // it nonbasic, and the row basic in its place
+    if (!basis.valid || basis.row_status[row] == HighsBasisStatus::kBasic)
+      return;
+    for (const auto& nz : rowValues) {
+      HighsBasisStatus& status = basis.col_status[nz.index];
+      if (status != HighsBasisStatus::kBasic) continue;
+      status = computeStatus(solution.col_dual[nz.index], status,
+                             options.dual_feasibility_tolerance);
+      if (status != HighsBasisStatus::kBasic) {
+        basis.row_status[row] = HighsBasisStatus::kBasic;
+        return;
+      }
+    }
   }
 }
 

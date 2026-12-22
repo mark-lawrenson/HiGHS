@@ -219,8 +219,9 @@ class HighsPostsolveStack {
     HighsInt row;
     bool atLower;
 
-    void undo(const std::vector<Nonzero>& rowValues,
-              HighsSolution& solution) const;
+    void undo(const HighsOptions& options,
+              const std::vector<Nonzero>& rowValues, HighsSolution& solution,
+              HighsBasis& basis) const;
   };
 
   struct ForcingRow {
@@ -1229,7 +1230,7 @@ class HighsPostsolveStack {
           ImpliedEquation reduction;
           reductionValues_.pop(rowValues_);
           reductionValues_.pop(reduction);
-          reduction.undo(rowValues_, solution);
+          reduction.undo(options, rowValues_, solution, basis);
           break;
         }
         case ReductionType::kForcingRow: {

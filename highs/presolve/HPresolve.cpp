@@ -706,6 +706,29 @@ void HPresolve::updateRowDualImpliedBounds(HighsInt row, HighsInt col,
 
   const double threshold = 1000 * options->dual_feasibility_tolerance;
 
+  // checks whether the column gives the row dual an upper (direction = 1) or
+  // lower (direction = -1) bound by relaxing a finite bound that is implied
+  auto isRelaxed = [&](HighsInt col, double val, HighsInt direction) {
+    return direction * val > 0 ? model->col_upper_[col] != kHighsInf
+                               : model->col_lower_[col] != -kHighsInf;
+  };
+
+  // two bounds on the row dual that cross prove that the problem has no optimal
+  // solution, and must be kept for that. the exception is when both come from
+  // relaxing a finite column bound: if the opposite bound makes the row an
+  // implied equation, the bound of this column may be implied only by that
+  // equation. relaxing it as well would then make the problem unbounded, i.e.
+  // the two bounds on the row dual do not hold together
+  auto bothRelaxed = [&](HighsInt col, double val, HighsInt oppositeSource,
+                         HighsInt direction) {
+    if (oppositeSource == -1 || !isRelaxed(col, val, direction)) return false;
+    // do not use findNonzero, since it would splay the row
+    for (const HighsSliceNonzero& nonzero : getColumnVector(oppositeSource))
+      if (nonzero.index() == row)
+        return isRelaxed(oppositeSource, nonzero.value(), -direction);
+    return false;
+  };
+
   auto checkImpliedBound = [&](HighsInt row, HighsInt col, double val,
                                double dualRowBnd, double residualAct,
                                HighsInt direction) {
@@ -717,12 +740,16 @@ void HPresolve::updateRowDualImpliedBounds(HighsInt row, HighsInt col,
         options->dual_feasibility_tolerance)
       return;
 
+    // only tighten bound if it is tighter by a wide enough margin
     if (direction * val > 0) {
-      // only tighten bound if it is tighter by a wide enough margin
-      if (impliedBound < implRowDualUpper[row] - threshold)
+      if (impliedBound < implRowDualUpper[row] - threshold &&
+          (impliedBound >= implRowDualLower[row] ||
+           !bothRelaxed(col, val, rowDualLowerSource[row], HighsInt{1})))
         changeImplRowDualUpper(row, impliedBound, col);
     } else {
-      if (impliedBound > implRowDualLower[row] + threshold)
+      if (impliedBound > implRowDualLower[row] + threshold &&
+          (impliedBound <= implRowDualUpper[row] ||
+           !bothRelaxed(col, val, rowDualUpperSource[row], HighsInt{-1})))
         changeImplRowDualLower(row, impliedBound, col);
     }
   };
