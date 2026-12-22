@@ -437,6 +437,7 @@ set(highs_sources
     presolve/HPresolveUtils.cpp
     presolve/HPresolveVarBndAggregation.cpp
     presolve/HPresolveZeroCostSingleton.cpp
+    presolve/HPresolveTelescope.cpp
     presolve/HPresolveTest.cpp
     presolve/ICrash.cpp
     presolve/ICrashUtil.cpp

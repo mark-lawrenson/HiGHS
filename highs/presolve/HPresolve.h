@@ -575,6 +575,8 @@ class HPresolve {
   Result fourierMotzkin(HighsPostsolveStack& postsolve_stack,
                         HighsInt& numColsEliminated);
 
+  Result addTelescopedRows(HighsPostsolveStack& postsolve_stack);
+
   Result removeRowSingletons(HighsPostsolveStack& postsolve_stack);
 
   Result presolveColSingletons(HighsPostsolveStack& postsolve_stack);

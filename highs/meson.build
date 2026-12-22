@@ -319,6 +319,7 @@ _srcs = [
     'presolve/HPresolveUtils.cpp',
     'presolve/HPresolveVarBndAggregation.cpp',
     'presolve/HPresolveZeroCostSingleton.cpp',
+    'presolve/HPresolveTelescope.cpp',
     'presolve/HPresolveTest.cpp',
     'presolve/HighsPostsolveStack.cpp',
     'presolve/HighsSymmetry.cpp',
