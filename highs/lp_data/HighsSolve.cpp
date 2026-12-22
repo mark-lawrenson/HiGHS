@@ -153,6 +153,50 @@ static HighsStatus solveLpWithSelection(HighsLpSolverObject& solver_object,
   return status;
 }
 
+// Simplex claimed that the LP is infeasible, but the proof doesn't hold, so
+// the model status is unknown. This happens at a nearly singular basis,
+// from which simplex finds nothing better to do, so solve the LP from
+// scratch with the other simplex algorithm. Unless this gives a definitive
+// model status, keep the result of the first solve, since its basis is
+// typically dual feasible
+static HighsStatus solveAfterRefusedInfeasibility(
+    HighsLpSolverObject& solver_object) {
+  HighsOptions& options = solver_object.options_;
+  HEkk& ekk_instance = solver_object.ekk_instance_;
+  const HighsBasis basis = solver_object.basis_;
+  const HighsSolution solution = solver_object.solution_;
+  const HighsInfo info = solver_object.highs_info_;
+  const HighsInt first_strategy = options.simplex_strategy;
+
+  highsLogUser(options.log_options, HighsLogType::kInfo,
+               "Proof of LP infeasibility is not reliable, so solve again\n");
+  ekk_instance.invalidate();
+  solver_object.basis_.clear();
+  options.simplex_strategy = first_strategy == kSimplexStrategyPrimal
+                                 ? kSimplexStrategyDual
+                                 : kSimplexStrategyPrimal;
+  const HighsStatus call_status = solveCatchCall(
+      options.log_options, "Simplex", solver_object.model_status_,
+      [&] { return solveLpSimplex(solver_object); });
+  options.simplex_strategy = first_strategy;
+
+  const HighsModelStatus model_status = solver_object.model_status_;
+  if (call_status == HighsStatus::kOk &&
+      (model_status == HighsModelStatus::kOptimal ||
+       model_status == HighsModelStatus::kInfeasible ||
+       model_status == HighsModelStatus::kUnbounded))
+    return HighsStatus::kOk;
+  const HighsInt simplex_iteration_count =
+      solver_object.highs_info_.simplex_iteration_count;
+  ekk_instance.invalidate();
+  solver_object.basis_ = basis;
+  solver_object.solution_ = solution;
+  solver_object.highs_info_ = info;
+  solver_object.highs_info_.simplex_iteration_count = simplex_iteration_count;
+  solver_object.model_status_ = HighsModelStatus::kUnknown;
+  return HighsStatus::kWarning;
+}
+
 // The method below runs the simplex, IPX, HiPO or PDLP solver on the LP
 HighsStatus solveLp(HighsLpSolverObject& solver_object,
                     const std::string& message) {
@@ -203,6 +247,9 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
                    "Inconsistent solution returned from solver\n");
       return_status = HighsStatus::kError;
     }
+    if (solver_object.model_status_ == HighsModelStatus::kUnknown &&
+        solver_object.ekk_instance_.refused_infeasibility_)
+      return_status = solveAfterRefusedInfeasibility(solver_object);
     return return_status;
   };
   if (!solver_object.lp_.num_row_ || solver_object.lp_.numNz() == 0) {

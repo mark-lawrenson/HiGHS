@@ -249,6 +249,11 @@ class HEkk {
   vector<HighsInt> proof_index_;
   vector<double> proof_value_;
 
+  // Whether the last solve refused a claim of primal infeasibility because
+  // its proof is too weak for the size of its multipliers, or because
+  // primal simplex has no proof
+  bool refused_infeasibility_ = false;
+
   // Data to be retained after computing primal or dual ray
   HighsRayRecord dual_ray_record_;
   HighsRayRecord primal_ray_record_;

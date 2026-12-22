@@ -69,6 +69,7 @@ class HEkkPrimal {
   void hyperChooseColumnDualChange();
 
   void phase1ComputeDual();
+  bool phase1ProofOfInfeasibility();
   void phase1UpdatePrimal();
   void basicFeasibilityChangeBtran();
   void basicFeasibilityChangePrice();

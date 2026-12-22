@@ -158,3 +158,27 @@ TEST_CASE("Sparse-matrix-change-format", "[highs_sparse_matrix]") {
   REQUIRE(matrix_rw == matrix_get_rw_from_cw);
   REQUIRE(matrix_rw == matrix_get_rw_from_rw);
 }
+
+TEST_CASE("Sparse-matrix-transpose-product-cancellation",
+          "[highs_sparse_matrix]") {
+  // (1 + 2^-30)^2 - (1 + 2^-29) = 2^-60 is lost if the products are rounded
+  const double a = 1 + std::ldexp(1.0, -30);
+  HighsSparseMatrix matrix;
+  matrix.num_col_ = 1;
+  matrix.num_row_ = 2;
+  matrix.format_ = MatrixFormat::kColwise;
+  matrix.start_ = {0, 2};
+  matrix.index_ = {0, 1};
+  matrix.value_ = {a, 1 + std::ldexp(1.0, -29)};
+  HVector y;
+  y.setup(2);
+  y.array = {a, -1};
+  for (HighsInt orientation = 0; orientation < 2; orientation++) {
+    if (orientation) matrix.ensureRowwise();
+    std::vector<double> value;
+    std::vector<HighsInt> index;
+    matrix.productTransposeQuad(value, index, y);
+    REQUIRE(index == std::vector<HighsInt>{0});
+    REQUIRE(value[0] == std::ldexp(1.0, -60));
+  }
+}

@@ -198,6 +198,16 @@ enum class BadBasisChangeReason {
 const HighsInt kAllowedNumBadDevexWeight = 3;
 const double kBadDevexWeightFactor = 3;
 
+// A proof of primal infeasibility must survive moving each row side and
+// column bound that it uses by this multiple of the primal feasibility
+// tolerance
+const double kInfeasibilityProofMargin = 1e-3;
+
+// A proof of primal infeasibility must hold for all values of the variables
+// up to this in absolute value. Doubles beyond it are further apart than the
+// usual feasibility tolerance
+const double kInfeasibilityProofLargeValue = 1e10;
+
 //
 // Relation between HiGHS basis and Simplex basis
 //

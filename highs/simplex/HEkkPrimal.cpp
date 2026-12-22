@@ -507,9 +507,15 @@ void HEkkPrimal::solvePhase1() {
         // Remove any bound shifts or perturbations and return to
         // phase 1
         cleanup();
-      } else {
+      } else if (phase1ProofOfInfeasibility()) {
         ekk_instance_.model_status_ = HighsModelStatus::kInfeasible;
         solve_phase = kSolvePhaseExit;
+      } else {
+        // The phase 1 duals don't prove infeasibility and there is no
+        // basis change to make, so no definitive statement about the LP
+        // can be made
+        ekk_instance_.refused_infeasibility_ = true;
+        solve_phase = kSolvePhaseTabooBasis;
       }
     }
   }
@@ -1850,6 +1856,28 @@ void HEkkPrimal::phase1ComputeDual() {
     info.workDual_[iCol] = -nonbasicFlag[iCol] * bufferLong.array[iCol];
   for (HighsInt iRow = 0, iCol = num_col; iRow < num_row; iRow++, iCol++)
     info.workDual_[iCol] = -nonbasicFlag[iCol] * buffer.array[iRow];
+}
+
+bool HEkkPrimal::phase1ProofOfInfeasibility() {
+  // At an optimal basis of phase 1, the multipliers of the phase 1 costs
+  // of the basic variables give a proof of primal infeasibility
+  const HighsSimplexInfo& info = ekk_instance_.info_;
+  HVector multipliers;
+  multipliers.setup(num_row);
+  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+    const double cost = info.workCost_[ekk_instance_.basis_.basicIndex_[iRow]];
+    if (!cost) continue;
+    multipliers.array[iRow] = cost;
+    multipliers.index[multipliers.count++] = iRow;
+  }
+  ekk_instance_.fullBtran(multipliers);
+  // Indices aren't maintained if the solution is dense
+  multipliers.count = 0;
+  for (HighsInt iRow = 0; iRow < num_row; iRow++)
+    if (multipliers.array[iRow]) multipliers.index[multipliers.count++] = iRow;
+  const HighsInt move_out = 1;
+  return ekk_instance_.proofOfPrimalInfeasibility(multipliers, move_out,
+                                                  kNoRayIndex);
 }
 
 void HEkkPrimal::phase1UpdatePrimal() {

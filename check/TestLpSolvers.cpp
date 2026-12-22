@@ -846,3 +846,111 @@ TEST_CASE("limit-basic-point-feasibility", "[highs_lp_solver]") {
   lpKktCheck(model_status, info, lp, solution, basis, options, "");
   REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
 }
+
+TEST_CASE("weak-infeasibility-proof", "[highs_lp_solver]") {
+  // The rows x[k+1] = 10 x[k] - 9 multiply any distance of x[0] from 1 by
+  // 10^9 at x[9], which is fixed at 1. With x[0] >= 1 + 1e-13 the point of all
+  // ones is feasible to 1e-13. At the basis with x[0] nonbasic, x[9] exceeds
+  // its bound by 1e-4, and with multipliers of up to 1e9 this gives a
+  // "proof" of infeasibility, which must not be believed
+  const HighsInt num_row = 9;
+  const HighsInt num_col = num_row + 1;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = num_row;
+  lp.col_cost_.assign(num_col, 1);
+  lp.col_lower_.assign(num_col, 0);
+  lp.col_upper_.assign(num_col, 10);
+  lp.col_lower_[num_row] = 1;
+  lp.col_upper_[num_row] = 1;
+  lp.row_lower_.assign(num_row, -9);
+  lp.row_upper_.assign(num_row, -9);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+    lp.a_matrix_.index_.push_back(iRow);
+    lp.a_matrix_.value_.push_back(-10);
+    lp.a_matrix_.index_.push_back(iRow + 1);
+    lp.a_matrix_.value_.push_back(1);
+    lp.a_matrix_.start_.push_back(2 * (iRow + 1));
+  }
+  HighsBasis basis;
+  basis.col_status.assign(num_col, HighsBasisStatus::kBasic);
+  basis.col_status[0] = HighsBasisStatus::kLower;
+  basis.row_status.assign(num_row, HighsBasisStatus::kLower);
+
+  auto solve = [&](const double lower, const HighsInt simplex_strategy) {
+    lp.col_lower_[0] = lower;
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+    h.setOptionValue("simplex_strategy", simplex_strategy);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    h.run();
+    if (h.getModelStatus() == HighsModelStatus::kOptimal)
+      REQUIRE(h.getInfo().objective_function_value ==
+              Approx(static_cast<double>(num_col)));
+    return h.getModelStatus();
+  };
+  for (const HighsInt simplex_strategy :
+       {kSimplexStrategyDual, kSimplexStrategyPrimal}) {
+    REQUIRE(solve(1 + 1e-13, simplex_strategy) == HighsModelStatus::kOptimal);
+    // Here x[0] would have to violate its bound by 1e-2, so the LP is
+    // infeasible, although the multipliers are the same
+    REQUIRE(solve(1 + 1e-2, simplex_strategy) == HighsModelStatus::kInfeasible);
+  }
+}
+
+TEST_CASE("infeasibility-proof-rounded-multipliers", "[highs_lp_solver]") {
+  // min t with x0 = 2.5 t, x1 = 55.3 x0, 59.2 x1 - 8184.4 t >= 2.7e-5 and
+  // t in [0, 1e8]. In exact arithmetic on the stored coefficients the last
+  // row is 3.36e-5 at t = 1e8, so the LP is feasible. At the basis with t
+  // nonbasic at zero, the true multipliers of the rows give t a positive
+  // coefficient, but the rounded ones a negative coefficient, so that they
+  // seem to prove infeasibility
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 1};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 1e8};
+  lp.row_lower_ = {0, 0, 2.7e-5};
+  lp.row_upper_ = {0, 0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 2, 0, 1, 1, 2};
+  lp.a_matrix_.value_ = {1, -2.5, -55.3, 1, 59.2, -8184.4};
+  HighsBasis basis;
+  basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kBasic,
+                      HighsBasisStatus::kLower};
+  basis.row_status = {HighsBasisStatus::kLower, HighsBasisStatus::kLower,
+                      HighsBasisStatus::kBasic};
+  auto requireNotInfeasible = [&]() {
+    for (const HighsInt simplex_strategy :
+         {kSimplexStrategyDual, kSimplexStrategyPrimal}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", kHighsOffString);
+      h.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+      h.setOptionValue("simplex_strategy", simplex_strategy);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+      h.run();
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+    }
+  };
+  requireNotInfeasible();
+  // The same with the upper bound on t as a row, so that only columns with
+  // infinite bounds have rounded coefficients
+  lp.num_row_ = 4;
+  lp.col_upper_[2] = kHighsInf;
+  lp.row_lower_.push_back(-kHighsInf);
+  lp.row_upper_.push_back(1e8);
+  lp.a_matrix_.start_.push_back(7);
+  lp.a_matrix_.index_.push_back(2);
+  lp.a_matrix_.value_.push_back(1);
+  basis.row_status.push_back(HighsBasisStatus::kBasic);
+  requireNotInfeasible();
+}

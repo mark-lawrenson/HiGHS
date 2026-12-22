@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -1292,9 +1293,10 @@ void HighsSparseMatrix::productTransposeQuad(
       HighsCDouble value = 0.0;
       for (HighsInt iEl = this->start_[iCol]; iEl < this->start_[iCol + 1];
            iEl++)
-        value += column.array[this->index_[iEl]] * this->value_[iEl];
+        value += static_cast<HighsCDouble>(column.array[this->index_[iEl]]) *
+                 this->value_[iEl];
 
-      if (abs(value) - kHighsTiny > 0.0) {
+      if (abs(value) - std::numeric_limits<double>::min() > 0.0) {
         result_value.push_back(double(value));
         result_index.push_back(iCol);
       }
@@ -1305,7 +1307,8 @@ void HighsSparseMatrix::productTransposeQuad(
       double multiplier = column.array[iRow];
       for (HighsInt iEl = this->start_[iRow]; iEl < this->start_[iRow + 1];
            iEl++)
-        sum.add(this->index_[iEl], multiplier * this->value_[iEl]);
+        sum.add(this->index_[iEl],
+                static_cast<HighsCDouble>(multiplier) * this->value_[iEl]);
     }
     if (debug_report >= kDebugReportAll) {
       HighsSparseVectorSum report_sum(num_col_);
@@ -1317,7 +1320,12 @@ void HighsSparseMatrix::productTransposeQuad(
       }
     }
 
-    sum.cleanup([](HighsInt, double x) { return std::abs(x) <= kHighsTiny; });
+    // Keep every nonzero, however small, since it can be multiplied by a
+    // large bound. HighsSparseVectorSum represents zero by the least
+    // normalized number
+    sum.cleanup([](HighsInt, double x) {
+      return std::abs(x) <= std::numeric_limits<double>::min();
+    });
     result_index = std::move(sum.nonzeroinds);
     HighsInt result_num_nz = static_cast<HighsInt>(result_index.size());
     result_value.reserve(result_num_nz);
