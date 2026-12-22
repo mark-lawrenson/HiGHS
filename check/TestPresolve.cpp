@@ -2587,3 +2587,55 @@ TEST_CASE("propagate-substitutions-before-clique-lifting",
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("column-stuffing-slack", "[highs_test_presolve]") {
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  auto check = [&](const HighsLp& lp, const double optimum) {
+    for (const std::string presolve : {"off", "on"}) {
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+    }
+  };
+
+  // min x, scale * (10000 x + y) >= scale * 1.0001, x and y in [0, 1]. The
+  // optimum is 1e-8 at y = 1. Fixing x at 0 misses the row by scale * 1e-4,
+  // which is less than the feasibility tolerance, but needs y = 1.0001.
+  const double scale = std::ldexp(1.0, -13);
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 1};
+  lp.row_lower_ = {scale * 1.0001};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {scale * 10000, scale};
+  check(lp, 1e-8);
+
+  // min -x + 0.1 v, scale * (x + 1e7 w) <= scale * 5, w + v >= 0.5, all in
+  // [0, 1], v binary. The optimum is -0.9 at x = v = 1. The whole term of x is
+  // less than the feasibility tolerance, but the row has room for it.
+  const double smallScale = std::ldexp(1.0, -24);
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-1, 0, 0.1};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf, 0.5};
+  lp.row_upper_ = {smallScale * 5, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 1, 2};
+  lp.a_matrix_.value_ = {smallScale, smallScale * 1e7, 1, 1};
+  check(lp, -0.9);
+
+  h.resetThreadScheduler(true);
+}
