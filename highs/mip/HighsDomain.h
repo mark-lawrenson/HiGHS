@@ -8,6 +8,8 @@
 #ifndef HIGHS_DOMAIN_H_
 #define HIGHS_DOMAIN_H_
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -381,6 +383,13 @@ class HighsDomain {
 
     void recomputeLocks();
     void cacheGlobalRedundantRows();
+    // Whether a row side that is missed by the given amount is redundant. Allow
+    // only rounding errors: a column fixed because the row is redundant stays
+    // in the row, and propagating the row can then cut off feasible points
+    bool isMissNegligible(const HighsCDouble& miss, double side) const {
+      return miss <=
+             std::min(domain->feastol(), 5e-15 * std::max(1.0, std::abs(side)));
+    }
     // Called for every row of a column whose bound tightens while dual-fix
     // probing is active, so defined here to be inlined into the activity
     // updates.
@@ -390,7 +399,9 @@ class HighsDomain {
           (redundantRowFlags_[idx] & skipMask_) ||
           mipsolver->model_->row_upper_[row] == kHighsInf)
         return;
-      if (domain->isRowUpperRedundant(row)) addRedundantRow(idx);
+      const double side = mipsolver->model_->row_upper_[row];
+      if (isMissNegligible(domain->activitymax_[row] - side, side))
+        addRedundantRow(idx);
     }
     void updateLhsRedundant(HighsInt row) {
       RowSide idx{row, false};
@@ -398,7 +409,9 @@ class HighsDomain {
           (redundantRowFlags_[idx] & skipMask_) ||
           mipsolver->model_->row_lower_[row] == -kHighsInf)
         return;
-      if (domain->isRowLowerRedundant(row)) addRedundantRow(idx);
+      const double side = mipsolver->model_->row_lower_[row];
+      if (isMissNegligible(side - domain->activitymin_[row], side))
+        addRedundantRow(idx);
     }
     void addRedundantRow(RowSide idx) {
       redundantRowInds_.push_back(idx);

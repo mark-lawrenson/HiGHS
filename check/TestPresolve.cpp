@@ -3346,3 +3346,40 @@ TEST_CASE("implied-bound-tolerance", "[highs_test_presolve]") {
           1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("dual-fix-probing-slack", "[highs_test_presolve]") {
+  // max -6x + 4y - z, x in {0..3}, y in {-3..0}, 0 <= z <= 9. The first row,
+  // times 16, is 3x - 2y + z >= 12.000008. Dual-fix probing used to take it as
+  // redundant at x = 2, y = -3, z = 0, where it misses its side by 5e-7, and
+  // fixed z = 0. Propagating the row then cut off x = 2, which left -26. The
+  // optimum is -24.000008, and -24 at z = 0 is within the tolerance
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {-6, 0, 4, -1};
+  lp.col_lower_ = {0, -9, -3, 0};
+  lp.col_upper_ = {3, 0, 0, 9};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {0.7500005, -kHighsInf, -4, -16};
+  lp.row_upper_ = {kHighsInf, -1.06250025, kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 12};
+  lp.a_matrix_.index_ = {0, 2, 3, 0, 1, 2, 0, 1, 2, 0, 2, 3};
+  lp.a_matrix_.value_ = {0.1875, -0.125, 0.0625, -0.25, 0.03125, 0.25,
+                         -0.5,   0.5,    1,      -4,    2,       -2};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 24.000008) < 1e-5);
+  }
+  h.resetThreadScheduler(true);
+}
