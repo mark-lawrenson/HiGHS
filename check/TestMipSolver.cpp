@@ -3279,3 +3279,37 @@ TEST_CASE("mip-scaling-keeps-small-coefficients", "[highs_test_mip_solver]") {
     h.resetThreadScheduler(true);
   }
 }
+
+TEST_CASE("domination-small-coefficient-difference",
+          "[highs_test_mip_solver]") {
+  // min z1 + 0.375 s0
+  // 2e-9 y0 - s0 = 2.3,  2e-9 y1 + s0 - s1 = 5.3,  y0 <= 3.5e9 z0,
+  // y1 <= 3.5e9 z1,  z0 and z1 binary
+  // s0 is at most 4.7, so the second row needs y1 and z1 = 1. The optimum is 1,
+  // with z0 = 1, y0 = 1.15e9 and y1 = 2.65e9. Presolve used to take columns as
+  // dominated when their coefficients differ by up to 1e-9. It then fixed a
+  // column at the wrong bound, and the MIP was solved to 2.7625.
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 1, 0, 0, 0.375, 0};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {1, 1, kHighsInf, kHighsInf, 13.3333333333, 13.3333333333};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[0] = lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {2.3, -kHighsInf, 5.3, -kHighsInf};
+  lp.row_upper_ = {2.3, 0, 5.3, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 2, 4, 6, 8, 9};
+  lp.a_matrix_.index_ = {1, 3, 0, 1, 2, 3, 0, 2, 2};
+  lp.a_matrix_.value_ = {-3.5e9, -3.5e9, 2e-9, 1, 2e-9, 1, -1, 1, -1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 1) < 1e-6);
+  h.resetThreadScheduler(true);
+}
