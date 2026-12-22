@@ -739,7 +739,7 @@ struct HighsOptionsStruct {
         mip_lifting_for_probing(-1),
         mip_search_simulate_concurrency(false),
         mip_warm_install(true),
-        mip_node_lp_kernel(false),
+        mip_node_lp_kernel(true),
         mip_opportunistic_search(false),
         mip_search_prepared_nodes(8),
         mip_search_early_round_end(true),
@@ -1542,7 +1542,7 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_node_lp_kernel",
         "Whether warm LPs of the MIP search are solved by the node LP kernel, "
         "with every result certified and HiGHS as the fallback",
-        advanced, &mip_node_lp_kernel, false);
+        advanced, &mip_node_lp_kernel, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
