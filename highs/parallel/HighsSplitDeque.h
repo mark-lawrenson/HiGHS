@@ -210,16 +210,24 @@ class HighsSplitDeque {
       // instead would wait forever. So after registering, the worker looks
       // for a stealable task once more. The seq_cst fences here and in
       // publishWork pair up: either the publisher finds this sleeper, or
-      // this worker sees the task. If it sees one and is still on top of
-      // the sleeper stack, it takes itself off (so no publisher can inject a
-      // task into it) and steals. A worker that cannot take itself off was
-      // popped by a publisher whose task is on its way, or lies under a
-      // later sleeper that makes the same check.
+      // this worker sees the task. If it sees one and is on top of the
+      // sleeper stack, it takes itself off (so no publisher can inject a
+      // task into it) and steals. A worker that is not on top was popped by a
+      // publisher, whose task is on its way, or lies under a later sleeper.
+      // That one may take a single task and leave others, so this worker keeps
+      // looking until it is on top, has a task injected, or none is left.
       while (true) {
         pushSleeper(localDeque);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (!localDeque->anyStealable()) break;
-        if (!tryPopSelf(localDeque)) break;
+        bool offStack = false;
+        while (localDeque->anyStealable()) {
+          offStack = tryPopSelf(localDeque);
+          if (offStack) break;
+          if (localDeque->stealerData.semaphore.try_acquire())
+            return takeInjectedTask(localDeque);
+          std::this_thread::yield();
+        }
+        if (!offStack) break;
         const int numWorkers = localDeque->ownerData.numWorkers;
         const int self = localDeque->ownerData.ownerId;
         for (int i = 1; i < numWorkers; ++i) {
@@ -231,9 +239,12 @@ class HighsSplitDeque {
         std::this_thread::yield();
       }
       localDeque->stealerData.semaphore.acquire();
+      return takeInjectedTask(localDeque);
+    }
 
+    // The task that came with the semaphore this worker has just acquired
+    static HighsTask* takeInjectedTask(HighsSplitDeque* localDeque) {
       TSAN_ANNOTATE_HAPPENS_AFTER(&localDeque->stealerData.injectedTask);
-
       return localDeque->stealerData.injectedTask;
     }
   };
