@@ -3253,87 +3253,104 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
                                                 : options->small_matrix_value);
 
         auto roundRhs = [&](HighsCDouble rhs, HighsCDouble& roundedRhs,
-                            HighsCDouble& fractionRhs, double minRhsTightening,
-                            bool& rhsTightened, HighsInt direction) {
+                            HighsCDouble& fractionRhs,
+                            HighsCDouble minRhsTightening, bool& rhsTightened,
+                            HighsInt direction, double tolerance) {
           // round rhs
           roundedRhs = direction * floor(direction * rhs + primal_feastol);
           // compute fractional part
           fractionRhs = direction * (rhs - roundedRhs);
           // check if tightened
-          rhsTightened =
-              fractionRhs >= minRhsTightening - options->small_matrix_value;
+          rhsTightened = fractionRhs >= minRhsTightening - tolerance;
         };
 
-        auto checkScaleRow =
-            [&](HighsInt row, HighsCDouble& roundedLhs,
-                HighsCDouble& roundedRhs, HighsCDouble& fractionLhs,
-                HighsCDouble& fractionRhs, double& minLhsTightening,
-                double& minRhsTightening, double& maxVal, bool& lhsTightened,
-                bool& rhsTightened, bool& isInfeasible, double intScale) {
-              HighsCDouble lhs = model->row_lower_[row];
-              HighsCDouble rhs = model->row_upper_[row];
-              bool lhsFinite = lhs != -kHighsInf;
-              bool rhsFinite = rhs != kHighsInf;
-              if (lhsFinite) lhs = lhs * intScale;
-              if (rhsFinite) rhs = rhs * intScale;
-              roundedLhs = -kHighsInf;
-              roundedRhs = kHighsInf;
-              fractionLhs = 0.0;
-              fractionRhs = 0.0;
-              minRhsTightening = 0.0;
-              minLhsTightening = 0.0;
-              maxVal = 0.0;
-              lhsTightened = false;
-              rhsTightened = false;
-              isInfeasible = false;
-              for (size_t i = 0; i < rowCoefs.size(); ++i) {
-                // computed scaled coefficient
-                HighsCDouble scaleCoef =
-                    static_cast<HighsCDouble>(rowCoefs[i]) * intScale;
-                // round to the nearest integer
-                HighsCDouble intCoef = floor(scaleCoef + 0.5);
-                // compute difference
-                HighsCDouble coefDelta = intCoef - scaleCoef;
-                // store integral coefficient and maximum absolute value
-                rowCoefs[i] = static_cast<double>(intCoef);
-                maxVal = std::max(std::abs(rowCoefs[i]), maxVal);
-                // get column upper bound
-                double ub = model->col_upper_[rowIndex[i]];
-                if (coefDelta < -options->small_matrix_value) {
-                  // for the >= side of the constraint a smaller coefficient is
-                  // stronger: Therefore we relax the left hand side using the
-                  // bound constraint, if the bound is infinite, abort
-                  if (lhsFinite) {
-                    if (ub == kHighsInf) return false;
-                    lhs += ub * coefDelta;
-                  }
-                  minRhsTightening = std::max(-static_cast<double>(coefDelta),
-                                              minRhsTightening);
-                } else if (coefDelta > options->small_matrix_value) {
-                  if (rhsFinite) {
-                    if (ub == kHighsInf) return false;
-                    rhs += ub * coefDelta;
-                  }
-                  // the coefficient was relaxed regarding the rows lower bound.
-                  // Therefore the lower bound should be tightened by at least
-                  // this amount for the scaled constraint to dominate the
-                  // unscaled constraint be rounded by at least this value
-                  minLhsTightening = std::max(static_cast<double>(coefDelta),
-                                              minLhsTightening);
-                }
-              }
-              // round left-hand and right-hand sides
-              if (lhsFinite)
-                roundRhs(lhs, roundedLhs, fractionLhs, minLhsTightening,
-                         lhsTightened, HighsInt{-1});
-              if (rhsFinite)
-                roundRhs(rhs, roundedRhs, fractionRhs, minRhsTightening,
-                         rhsTightened, HighsInt{1});
-              // check for infeasibility
-              isInfeasible =
-                  lhsFinite && rhsFinite && roundedRhs < roundedLhs - 0.5;
-              return true;
-            };
+        auto checkScaleRow = [&](HighsInt row, HighsCDouble& roundedLhs,
+                                 HighsCDouble& roundedRhs,
+                                 HighsCDouble& fractionLhs,
+                                 HighsCDouble& fractionRhs,
+                                 HighsCDouble& minShift, HighsCDouble& maxShift,
+                                 double& maxVal, bool& lhsTightened,
+                                 bool& rhsTightened, bool& isInfeasible,
+                                 double intScale, HighsCDouble& scale) {
+          bool lhsFinite = model->row_lower_[row] != -kHighsInf;
+          bool rhsFinite = model->row_upper_[row] != kHighsInf;
+          roundedLhs = -kHighsInf;
+          roundedRhs = kHighsInf;
+          fractionLhs = 0.0;
+          fractionRhs = 0.0;
+          minShift = 0.0;
+          maxShift = 0.0;
+          maxVal = 0.0;
+          lhsTightened = false;
+          rhsTightened = false;
+          isInfeasible = false;
+          // round the scaled coefficients to the nearest integers, and find
+          // the one that counts most over the bounds of its column
+          std::vector<double> intCoefs(rowCoefs.size());
+          size_t ref = 0;
+          double refRange = -1.0;
+          for (size_t i = 0; i < rowCoefs.size(); ++i) {
+            intCoefs[i] = static_cast<double>(
+                floor(static_cast<HighsCDouble>(rowCoefs[i]) * intScale + 0.5));
+            maxVal = std::max(std::abs(intCoefs[i]), maxVal);
+            if (intCoefs[i] == 0.0) continue;
+            double range =
+                std::abs(intCoefs[i]) * (model->col_upper_[rowIndex[i]] -
+                                         model->col_lower_[rowIndex[i]]);
+            if (range > refRange) {
+              ref = i;
+              refRange = range;
+            }
+          }
+          if (refRange < 0.0) return false;
+          // intScale is rounded, so measure against the scale that makes
+          // this coefficient integral. it leaves no difference at all in a
+          // row that is a multiple of the integral one, since the products
+          // of two doubles below are exact
+          scale = static_cast<HighsCDouble>(intCoefs[ref]) / rowCoefs[ref];
+          for (size_t i = 0; i < rowCoefs.size(); ++i) {
+            HighsCDouble coefDelta =
+                static_cast<HighsCDouble>(intCoefs[i]) * rowCoefs[ref] -
+                static_cast<HighsCDouble>(intCoefs[ref]) * rowCoefs[i];
+            if (coefDelta == 0.0) continue;
+            coefDelta /= rowCoefs[ref];
+            // the activity of the row changes by coefDelta * x. add up the
+            // smallest and the largest change over the bounds of the
+            // columns, however small coefDelta is: a bound can be large
+            double lb = model->col_lower_[rowIndex[i]];
+            double ub = model->col_upper_[rowIndex[i]];
+            if (lb == -kHighsInf || ub == kHighsInf) return false;
+            minShift += coefDelta * (coefDelta > 0.0 ? lb : ub);
+            maxShift += coefDelta * (coefDelta > 0.0 ? ub : lb);
+          }
+          rowCoefs = std::move(intCoefs);
+          HighsCDouble lhs = model->row_lower_[row];
+          HighsCDouble rhs = model->row_upper_[row];
+          if (lhsFinite) lhs *= scale;
+          if (rhsFinite) rhs *= scale;
+          // relax the sides, so that the integral row holds wherever the
+          // scaled one does
+          if (lhsFinite) lhs += minShift;
+          if (rhsFinite) rhs += maxShift;
+          // the scaled row holds in turn wherever the integral one does if
+          // rounding tightens a side by the whole range of the change. what
+          // is missing must be within the feasibility tolerance of the row
+          // before scaling
+          const HighsCDouble minTightening = maxShift - minShift;
+          const double tolerance =
+              std::min(options->small_matrix_value, primal_feastol * intScale);
+          // round left-hand and right-hand sides
+          if (lhsFinite)
+            roundRhs(lhs, roundedLhs, fractionLhs, minTightening, lhsTightened,
+                     HighsInt{-1}, tolerance);
+          if (rhsFinite)
+            roundRhs(rhs, roundedRhs, fractionRhs, minTightening, rhsTightened,
+                     HighsInt{1}, tolerance);
+          // check for infeasibility
+          isInfeasible =
+              lhsFinite && rhsFinite && roundedRhs < roundedLhs - 0.5;
+          return true;
+        };
 
         auto scaleRow = [&](HighsInt row, HighsCDouble roundedLhs,
                             HighsCDouble roundedRhs, double scalar) {
@@ -3368,16 +3385,17 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           HighsCDouble roundedRhs;
           HighsCDouble fractionLhs;
           HighsCDouble fractionRhs;
-          double minLhsTightening;
-          double minRhsTightening;
+          HighsCDouble minShift;
+          HighsCDouble maxShift;
+          HighsCDouble scale;
           double maxVal;
           bool lhsTightened;
           bool rhsTightened;
           bool isInfeasible;
           if (checkScaleRow(row, roundedLhs, roundedRhs, fractionLhs,
-                            fractionRhs, minLhsTightening, minRhsTightening,
-                            maxVal, lhsTightened, rhsTightened, isInfeasible,
-                            intScale)) {
+                            fractionRhs, minShift, maxShift, maxVal,
+                            lhsTightened, rhsTightened, isInfeasible, intScale,
+                            scale)) {
             // check for infeasibility
             if (isInfeasible) return Result::kPrimalInfeasible;
             // only accept row whose sides were tightened
@@ -3390,17 +3408,19 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
                                    maxVal)) {
                 if (rangedOrEquationRow) {
                   // ranged or equation row
-                  // scale value is large, just tighten the sides
-                  roundedLhs /= intScale;
-                  roundedRhs /= intScale;
+                  // scale value is large, just tighten the sides. the
+                  // coefficients stay as they are, so take out the change that
+                  // the integral ones made to the activity
+                  roundedLhs = (roundedLhs - maxShift) / scale;
+                  roundedRhs = (roundedRhs - minShift) / scale;
                   if (roundedRhs < model->row_upper_[row] - primal_feastol)
                     changeRowUpper(row, static_cast<double>(roundedRhs));
                   if (roundedLhs > model->row_lower_[row] + primal_feastol)
                     changeRowLower(row, static_cast<double>(roundedLhs));
-                } else if ((rhsTightened &&
-                            fractionRhs < minRhsTightening - primal_feastol) ||
-                           (lhsTightened &&
-                            fractionLhs < minLhsTightening - primal_feastol)) {
+                } else if ((rhsTightened && fractionRhs < maxShift - minShift -
+                                                              primal_feastol) ||
+                           (lhsTightened && fractionLhs < maxShift - minShift -
+                                                              primal_feastol)) {
                   // <= or >= inequality
                   // scale value is large, so we scale back the altered
                   // constraint the scaled back constraint must be stronger

@@ -3559,3 +3559,79 @@ TEST_CASE("round-row-small-coefficient-difference", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {0.999999999, 5};
   checkOptimumOfPresolve(lp, 19635, {kHighsOnString});
 }
+
+TEST_CASE("scale-row-to-integers", "[highs_test_mip_solver]") {
+  // presolve scales a row and rounds its coefficients to integers. What that
+  // changes in the activity depends on the bounds of the columns
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+
+  SECTION("negative column") {
+    // min -7 x + y,  59250000000000 x - 100 y <= -177750000000000
+    // The scale 1/100 is not a double. It used to be infeasible, since the
+    // side was rounded to one unit below x = -3.
+    lp.col_cost_ = {-7, 1};
+    lp.col_lower_ = {-3, -2};
+    lp.col_upper_ = {0, 0};
+    lp.row_upper_ = {-177750000000000};
+    lp.a_matrix_.value_ = {59250000000000, -100};
+    checkOptimumOfPresolve(lp, 21);
+  }
+
+  SECTION("small difference on a wide column") {
+    // min -7 x + 8 y,  3.0000000005 x - 2 y <= -21837.0000036395
+    // The difference to 3 used to be ignored, though it counts 3.6e-6 at the
+    // optimum x = -7279. It used to end at 50960. With presolve off, the MIP
+    // solver itself still does.
+    lp.col_cost_ = {-7, 8};
+    lp.col_lower_ = {-10000, 0};
+    lp.col_upper_ = {0, 4};
+    lp.row_upper_ = {-21837.0000036395};
+    lp.a_matrix_.value_ = {3.0000000005, -2};
+    checkOptimumOfPresolve(lp, 50953, {kHighsOnString});
+  }
+
+  SECTION("multiple of an integral row on unbounded columns") {
+    // 15 x + 21 y - 27 z <= 143 is 3 times 5 x + 7 y - 9 z <= 47.67, so the
+    // side can be rounded to 47, although the scale 1/3 is not a double and no
+    // column has an upper bound. The row x >= 1 only makes presolve return a
+    // reduced model.
+    lp.num_col_ = 3;
+    lp.num_row_ = 5;
+    lp.col_cost_ = {3, 4, 6};
+    lp.col_lower_ = {0, 0, 0};
+    lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf};
+    lp.integrality_.assign(3, HighsVarType::kInteger);
+    lp.row_lower_ = {-kHighsInf, 5, 11, 13, 1};
+    lp.row_upper_ = {143, kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+    lp.a_matrix_.start_ = {0, 3, 6, 9, 12, 13};
+    lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0};
+    lp.a_matrix_.value_ = {15, 21, -27, 4, -3, 7, -2, 9, 5, 7, 3, -5, 1};
+
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.presolve() == HighsStatus::kOk);
+    const std::vector<double>& upper = h.getPresolvedLp().row_upper_;
+    REQUIRE(std::count(upper.begin(), upper.end(), 47) == 1);
+    h.resetThreadScheduler(true);
+  }
+
+  SECTION("integral row weaker than the original one") {
+    // min -8 x - 3 y,  3.0000000015 x + 2 y <= 161408.000001
+    // The row used to become 3 x + 2 y <= 161408, which allows points that
+    // violate the original one by 8e-5. It used to end at -430414.
+    lp.col_cost_ = {-8, -3};
+    lp.col_lower_ = {0, 0};
+    lp.col_upper_ = {100000, 4};
+    lp.row_upper_ = {161408.000001};
+    lp.a_matrix_.value_ = {3.0000000015, 2};
+    checkOptimumOfPresolve(lp, -430416);
+  }
+}
