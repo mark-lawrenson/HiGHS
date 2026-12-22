@@ -3829,10 +3829,11 @@ HPresolve::Result HPresolve::detectDominatedCol(
                                 double otherBound, const HighsCDouble& dynamism,
                                 HighsInt direction) {
     // column is weakly dominated if the bounds on the column dual satisfy:
-    // 1. lower bound >= -dual feasibility tolerance (direction =  1) or
-    // 2. upper bound <=  dual feasibility tolerance (direction = -1).
-    if (direction * dualBound < -options->dual_feasibility_tolerance)
-      return Result::kOk;
+    // 1. lower bound >= 0 (direction =  1) or
+    // 2. upper bound <= 0 (direction = -1).
+    // there is no tolerance: a bound with the wrong sign costs its value times
+    // the distance the column is moved, which can be large.
+    if (direction * dualBound < 0) return Result::kOk;
     if (direction * bound != -kHighsInf) {
       if (logging_on)
         analysis_.startPresolveRuleLog(kPresolveRuleWeaklyDominatedCol);

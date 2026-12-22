@@ -2639,3 +2639,33 @@ TEST_CASE("column-stuffing-slack", "[highs_test_presolve]") {
 
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("weakly-dominated-column-small-cost", "[highs_test_presolve]") {
+  // min 5e-8 x + 0.001 y, x + 1e5 y >= 1e5, 0 <= x <= 2e5, y binary. The
+  // optimum is 0.001 at y = 1. Fixing x at its upper bound because its cost is
+  // less than the dual feasibility tolerance costs 0.01.
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {5e-8, 0.001};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {2e5, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {1e5};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {1, 1e5};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 0.001) < 1e-6);
+  }
+  h.resetThreadScheduler(true);
+}
