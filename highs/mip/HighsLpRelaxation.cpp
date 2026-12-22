@@ -346,9 +346,25 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
         row_ap.add(inds[j], row_ep.array[iRow] * vals[j]);
     }
 
-    double eps = mipsolver.mipdata_->epsilon;
-    row_ap.cleanup(
-        [eps](HighsInt, double val) { return std::fabs(val) <= eps; });
+    // small coefficients are dropped. where the term can still count over the
+    // range of its column, its least value relaxes the right-hand side of the
+    // proof below, and there is no proof if that is infinite
+    const double eps = mipsolver.mipdata_->epsilon;
+    HighsCDouble droppedActivity = 0.0;
+    bool validProof = true;
+    row_ap.cleanup([&](HighsInt col, double val) {
+      if (std::fabs(val) > eps) return false;
+      const double lb = globaldom.col_lower_[col];
+      const double ub = globaldom.col_upper_[col];
+      if (!termIsZero(val, lb, ub, eps)) {
+        const double bound = sign * val > 0 ? lb : ub;
+        if (std::fabs(bound) == kHighsInf)
+          validProof = false;
+        else
+          droppedActivity += static_cast<HighsCDouble>(sign * val) * bound;
+      }
+      return true;
+    });
 
     for (HighsInt iCol : row_ap.nonzeroinds) {
       if (iCol == var) continue;
@@ -375,7 +391,9 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
     if (degenerateColDual < threshold) continue;
 
     if (degenerateColDual == kHighsInf && getdualproof) {
-      HighsCDouble rhs = 0;
+      if (!validProof) continue;
+
+      HighsCDouble rhs = -droppedActivity;
       for (HighsInt i = 0; i < row_ep.count; ++i) {
         HighsInt iRow = row_ep.index[i];
         const double lb = lp.row_lower_[iRow];
