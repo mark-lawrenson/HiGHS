@@ -3250,3 +3250,103 @@ TEST_CASE("aggregator-keeps-symmetry", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("telescoped-rows", "[highs_test_presolve]") {
+  // max sum of values, for four items over three periods. x_i,t is one if item
+  // i is done by period t, and the capacity rows are on the differences:
+  // sum a_i (x_i,t - x_i,t-1) <= u_t, the second one written as a >= row. With
+  // presolve_telescoped_rows the sums sum a_i x_i,t <= u_1 + ... + u_t of the
+  // second and the third period are added. The last row is redundant.
+  const HighsInt num_item = 4;
+  const HighsInt num_period = 3;
+  const std::vector<double> weight = {0.3, 0.5, 0.7, 1.1};
+  const std::vector<double> capacity = {0.8, 0.1, 0.7};
+  const std::vector<double> value = {4, 3, 2, 5, 4, 1, 7, 6, 5, 9, 8, 7};
+  HighsLp lp;
+  lp.num_col_ = num_item * num_period;
+  lp.num_row_ = num_period + 1;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = value;
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, 1);
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt period = 0; period < num_period; period++) {
+    const double sign = period == 1 ? -1 : 1;
+    lp.row_lower_.push_back(sign < 0 ? -capacity[period] : -kHighsInf);
+    lp.row_upper_.push_back(sign < 0 ? kHighsInf : capacity[period]);
+    for (HighsInt item = 0; item < num_item; item++) {
+      const HighsInt col = item * num_period + period;
+      if (period > 0) {
+        lp.a_matrix_.index_.push_back(col - 1);
+        lp.a_matrix_.value_.push_back(-sign * weight[item]);
+      }
+      lp.a_matrix_.index_.push_back(col);
+      lp.a_matrix_.value_.push_back(sign * weight[item]);
+    }
+    lp.a_matrix_.start_.push_back(
+        static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+  }
+  lp.row_lower_.push_back(-kHighsInf);
+  lp.row_upper_.push_back(2);
+  lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {0, 1});
+  lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {1, 1});
+  lp.a_matrix_.start_.push_back(
+      static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+
+  // best value by enumeration. All weights and capacities are multiples of
+  // 0.1, so this counts in tenths
+  double best = 0;
+  for (HighsInt point = 0; point < (1 << lp.num_col_); point++) {
+    bool feasible = true;
+    double objective = 0;
+    for (HighsInt period = 0; period < num_period; period++) {
+      long activity = 0;
+      for (HighsInt item = 0; item < num_item; item++) {
+        const HighsInt col = item * num_period + period;
+        const long done = (point >> col) & 1;
+        const long before = period > 0 ? (point >> (col - 1)) & 1 : 0;
+        activity += std::lround(10 * weight[item]) * (done - before);
+        objective += value[col] * done;
+      }
+      feasible = feasible && activity <= std::lround(10 * capacity[period]);
+    }
+    if (feasible) best = std::max(best, objective);
+  }
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // stop once the redundant row is removed, so that the rows can be counted
+  h.setOptionValue("presolve_reduction_limit", 1);
+  std::vector<HighsInt> num_row;
+  for (const bool telescoped_rows : {false, true}) {
+    REQUIRE(h.setOptionValue("presolve_telescoped_rows", telescoped_rows) ==
+            HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.presolve() == HighsStatus::kOk);
+    num_row.push_back(h.getPresolvedLp().num_row_);
+  }
+  REQUIRE(num_row[0] == 3);
+  REQUIRE(num_row[1] == 5);
+
+  // no entries may be left over: with another weight for undoing the first item
+  // in the second period, no sum is added
+  HighsLp near_miss = lp;
+  REQUIRE(near_miss.a_matrix_.index_[num_item] == 0);
+  near_miss.a_matrix_.value_[num_item] *= 2;
+  REQUIRE(h.passModel(near_miss) == HighsStatus::kOk);
+  REQUIRE(h.presolve() == HighsStatus::kOk);
+  REQUIRE(h.getPresolvedLp().num_row_ == 3);
+
+  h.resetOptions();
+  h.setOptionValue("output_flag", dev_run);
+  for (const bool telescoped_rows : {false, true}) {
+    h.setOptionValue("presolve_telescoped_rows", telescoped_rows);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - best) < 1e-6);
+  }
+  h.resetThreadScheduler(true);
+}

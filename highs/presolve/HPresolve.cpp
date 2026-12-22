@@ -4229,6 +4229,12 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
       return presolveReturn();
     }
 
+    // the sums are rows of the presolved model, so a sub-MIP and a restart
+    // have them already
+    if (options->presolve_telescoped_rows && mipsolver != nullptr &&
+        !mipsolver->submip && mipsolver->mipdata_->numRestarts == 0)
+      HPRESOLVE_CHECKED_CALL(addTelescopedRows(postsolve_stack));
+
     HPRESOLVE_TIMED_CHECKED_CALL(kPresolveClockInitial,
                                  initialRowAndColPresolve(postsolve_stack));
 
