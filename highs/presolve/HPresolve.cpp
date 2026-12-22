@@ -337,6 +337,15 @@ bool HPresolve::isEquation(HighsInt row) const {
   return (model->row_lower_[row] == model->row_upper_[row]);
 }
 
+bool HPresolve::isCutRow(HighsInt row) const {
+  return mipsolver != nullptr &&
+         mipsolver->mipdata_->postSolveStack.isCutRow(row);
+}
+
+bool HPresolve::isModelEquation(HighsInt row) const {
+  return isEquation(row) && !isCutRow(row);
+}
+
 bool HPresolve::isRanged(HighsInt row) const {
   return (model->row_lower_[row] != -kHighsInf &&
           model->row_upper_[row] != kHighsInf);
@@ -826,8 +835,7 @@ HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
     // do not use the implied bound if this a not a model row, since the
     // row can be removed and should not be used, e.g., to identify a
     // column as implied free
-    bool useImplBound = mipsolver == nullptr ||
-                        !mipsolver->mipdata_->postSolveStack.isCutRow(row);
+    bool useImplBound = !isCutRow(row);
 
     if (direction * val > 0) {
       // upper bound

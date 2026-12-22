@@ -272,6 +272,15 @@ class HPresolve {
 
   bool isEquation(HighsInt row) const;
 
+  // Is the row a cut? After a root restart the cuts of the LP are rows of the
+  // model until presolve is done, when they move back to the cut pool. A cut
+  // can be valid only because of a row of the model, so no such row may be
+  // weakened or removed because of a cut row.
+  bool isCutRow(HighsInt row) const;
+
+  // Is the row an equation that holds in the model without its cut rows?
+  bool isModelEquation(HighsInt row) const;
+
   bool isRanged(HighsInt row) const;
 
   bool isRedundant(HighsInt row, double sumLower, double sumUpper) const;

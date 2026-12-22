@@ -597,6 +597,125 @@ TEST_CASE("test-parallel-rows-cut-ordering", "[highs_test_presolve_rules]") {
   REQUIRE(!postsolve_stack.isCutRow(0));
 }
 
+// Presolve a MIP as after a root restart, with its last num_cut rows as cuts.
+// They are valid for the other rows, and presolve moves them to the cut pool,
+// so the rows that are left must still have the given optimal objective value.
+static void presolveWithCutRows(const HighsLp& lp, const HighsInt num_cut,
+                                const std::string& rule_option,
+                                const HighsInt rule_value,
+                                const double optimal_objective) {
+  highs::parallel::initialize_scheduler(1);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  REQUIRE(highs.setOptionValue("threads", 1) == HighsStatus::kOk);
+  REQUIRE(highs.setOptionValue(rule_option, rule_value) == HighsStatus::kOk);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  // the model in highs is column-wise
+  const HighsLp mip = highs.getLp();
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsProfiling profiling;
+
+  HighsMipSolver mipsolver(callback, options, mip, solution);
+  mipsolver.timer_.start();
+  profiling.initialize(mipsolver.timer_, true, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->init();
+  mipsolver.mipdata_->numRestarts = 1;
+  presolve::HighsPostsolveStack& postsolve_stack =
+      mipsolver.mipdata_->postSolveStack;
+  for (HighsInt i = mip.num_row_ - num_cut; i < mip.num_row_; i++)
+    postsolve_stack.setRowType(
+        i, presolve::HighsPostsolveStack::OrigRowType::kCut);
+  mipsolver.mipdata_->setupDomainPropagation();
+
+  presolve::HPresolve presolve;
+  presolve.setInput(mipsolver, -1);
+  REQUIRE(presolve.okSetupPresolveDataStructures());
+  const HighsModelStatus status = presolve.run(postsolve_stack);
+
+  // presolve either solves the MIP or leaves a model to solve
+  double objective = mipsolver.model_->offset_;
+  if (status != HighsModelStatus::kOptimal) {
+    REQUIRE(status == HighsModelStatus::kNotset);
+    Highs presolved;
+    presolved.setOptionValue("output_flag", dev_run);
+    presolved.setOptionValue("presolve", kHighsOffString);
+    presolved.setOptionValue("threads", 1);
+    REQUIRE(presolved.passModel(*mipsolver.model_) == HighsStatus::kOk);
+    REQUIRE(presolved.run() == HighsStatus::kOk);
+    REQUIRE(presolved.getModelStatus() == HighsModelStatus::kOptimal);
+    objective = presolved.getInfo().objective_function_value;
+  }
+  REQUIRE(std::fabs(objective - optimal_objective) < 1e-5);
+
+  HighsTaskExecutor::shutdown(true);
+}
+
+TEST_CASE("test-parallel-rows-cut-equation", "[highs_test_presolve_rules]") {
+  // the cut is an equation and parallel to the last three rows, except for
+  // their singletons s and w. adding it to them leaves only bounds on s and w
+  //   a + e             <= 17
+  //   b + f             <= 15
+  //   2b + 3c + 2a + w  >= 11
+  //   2b + 3c + 2a - w  >= 11
+  //   2b + 3c + 2a + s  <= 14, s >= 3
+  //   2b + 3c + 2a       = 11  (cut)
+  HighsLp lp;
+  lp.num_col_ = 7;  // a b c w s e f
+  lp.num_row_ = 6;
+  lp.col_cost_ = {-3, -2, -2, 0, 2, 0, 0};
+  lp.col_lower_ = {0, 0, 0, -2, 3, 0, 0};
+  lp.col_upper_ = {6, 3, 5, 2, 9, 9, 9};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+  for (HighsInt col : {0, 1, 2}) lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, 11, 11, -kHighsInf, 11};
+  lp.row_upper_ = {17, 15, kHighsInf, kHighsInf, 14, 11};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.num_col_ = lp.num_col_;
+  lp.a_matrix_.num_row_ = lp.num_row_;
+  lp.a_matrix_.start_ = {0, 2, 4, 8, 12, 16, 19};
+  lp.a_matrix_.index_ = {0, 5, 1, 6, 0, 1, 2, 3, 0, 1,
+                         2, 3, 0, 1, 2, 4, 0, 1, 2};
+  lp.a_matrix_.value_ = {1, 1,  1, 1, 2, 2, 3, 1, 2, 2,
+                         3, -1, 2, 2, 3, 1, 2, 2, 3};
+  presolveWithCutRows(lp, 1, "presolve_rule_test",
+                      kPresolveRuleParallelRowsAndCols, -8);
+}
+
+TEST_CASE("test-sparsify-cut-equation", "[highs_test_presolve_rules]") {
+  // the cut is the difference of the rows. sparsify must not subtract it from
+  // the first row, which would leave the second row twice
+  //   3x + u + v + 2y = 7
+  //        u + v +  y = 1
+  //   3x         +  y = 6  (cut)
+  HighsLp lp;
+  lp.num_col_ = 4;  // x u v y
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-4, -1, 1, -2};
+  lp.col_lower_ = {0, -2, -3, 0};
+  lp.col_upper_ = {5, 3, 3, 7};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+  lp.row_lower_ = {7, 1, 6};
+  lp.row_upper_ = {7, 1, 6};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.num_col_ = lp.num_col_;
+  lp.a_matrix_.num_row_ = lp.num_row_;
+  lp.a_matrix_.start_ = {0, 4, 7, 9};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 2, 3, 0, 3};
+  lp.a_matrix_.value_ = {3, 1, 1, 2, 1, 1, 1, 3, 1};
+  HighsInt rule_off = 0;
+  for (HighsInt rule = kPresolveRuleDominatedCol; rule < kPresolveRuleCount;
+       rule++)
+    if (rule != kPresolveRuleSparsify) rule_off |= 1 << rule;
+  presolveWithCutRows(lp, 1, "presolve_rule_off", rule_off, -44.0 / 3.0);
+}
+
 TEST_CASE("test-effective-costs", "[highs_test_presolve]") {
   // Debugging ZeroObjSingletonContinuousCol for germanrr highlighted
   // the deficiency in computing the active_cost_norm when the

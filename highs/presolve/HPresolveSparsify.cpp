@@ -30,6 +30,9 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
     assert(!rowDeleted[eqrow]);
     assert(isEquation(eqrow));
 
+    // a row plus a multiple of a cut row is weaker once the cut row is gone
+    if (isCutRow(eqrow)) continue;
+
     storeRow(eqrow);
 
     HighsInt sparsestCol = -1;

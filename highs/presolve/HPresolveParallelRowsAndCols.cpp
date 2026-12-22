@@ -543,9 +543,10 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         // singleton except when one row has no extra singleton and is an
         // equation. In that case we sparsify the other row by adding the
         // equation and can subsequently solve it as an individual component as
-        // it is a row which only contains singletons
-        if ((numSingleton != 0 || !isEquation(i)) &&
-            (numSingletonCandidate != 0 || !isEquation(parallelRowCand)))
+        // it is a row which only contains singletons. A cut row cannot be that
+        // equation, since it does not stay in the model
+        if ((numSingleton != 0 || !isModelEquation(i)) &&
+            (numSingletonCandidate != 0 || !isModelEquation(parallelRowCand)))
           continue;
       } else if (numSingletonCandidate != numSingleton) {
         // if only one of the two constraints has an extra singleton,
@@ -553,7 +554,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         // if that is the case we can add that equation to the other row
         // and will make it into either a row singleton or a doubleton equation
         // which is removed afterwards
-        if (!isEquation(i) && !isEquation(parallelRowCand)) continue;
+        if (!isModelEquation(i) && !isModelEquation(parallelRowCand)) continue;
       }
 
       double rowScale = rowMax[parallelRowCand].first / rowMax[i].first;
@@ -661,7 +662,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         markRowDeleted(i);
         for (HighsInt rowiter : rowpositions) unlink(rowiter);
         break;
-      } else if (isEquation(i)) {
+      } else if (isModelEquation(i)) {
         // row i is equation and parallel (except for singletons)
         // add to the row parallelRowCand
         // printf(
@@ -681,7 +682,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         // contains singleton columns
         if (rowDeleted[i] || rowsize[i] == rowsizeSingleton[i]) break;
         storeRow(i);
-      } else if (isEquation(parallelRowCand)) {
+      } else if (isModelEquation(parallelRowCand)) {
         // printf(
         //    "nearly parallel case with %" HIGHSINT_FORMAT " singletons in eq
         //    row and %" HIGHSINT_FORMAT " " "singletons in other inequality
