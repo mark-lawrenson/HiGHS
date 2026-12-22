@@ -3503,6 +3503,9 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             roundedRhs = ceil(rhs * scalar - primal_feastol);
             if (roundedRhs <= primal_feastol) return false;
             HighsCDouble rhsRatio = rhs / roundedRhs;
+            // the most that a point of the rounded row can violate the original
+            // one by
+            HighsCDouble maxViolation = 0.0;
 
             for (size_t i = 0; i < rowCoefs.size(); ++i) {
               // coefficient sign has not been flipped for complemented
@@ -3518,11 +3521,21 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               // return if coefficient is weaker
               if (absCoef < threshold - options->small_matrix_value)
                 return false;
+              // a coefficient that is only a little weaker counts over the
+              // bounds of its column
+              const HighsCDouble deficit =
+                  roundedRowCoefs[i] * rhsRatio - absCoef;
+              const double range = model->col_upper_[rowIndex[i]] -
+                                   model->col_lower_[rowIndex[i]];
+              if (deficit > 0.0 && (range != kHighsInf ||
+                                    !HighsIntegers::isStorageError(
+                                        static_cast<double>(deficit), absCoef)))
+                maxViolation += deficit * range;
               // accept rounding if at least one coefficient is improved
               accept =
                   accept || (absCoef > threshold + options->small_matrix_value);
             }
-            return accept;
+            return accept && maxViolation <= 0.1 * primal_feastol;
           };
 
           // set up scalars suggested by Achterberg et al.
