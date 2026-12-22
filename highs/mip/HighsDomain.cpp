@@ -2789,7 +2789,11 @@ bool HighsDomain::propagate() {
             __builtin_prefetch(conflictprop.conflictFlag_.data() + ahead);
             __builtin_prefetch(conflictprop.watchedLiterals_.data() + 2 * ahead);
           }
-          if (k + 8 < numConflicts) {
+          // A conflict deleted since it was queued can lie past the end of the
+          // ranges: syncConflictPool clears them and leaves the queues alone.
+          if (k + 8 < numConflicts &&
+              propagateinds[k + 8] <
+                  static_cast<HighsInt>(conflictRanges.size())) {
             auto range = conflictRanges[propagateinds[k + 8]];
             if (range.first >= 0) {
               const auto* first =
