@@ -241,6 +241,13 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
           model->col_cost_[col] * static_cast<HighsCDouble>(colScale) -
           model->col_cost_[duplicateCol]);
       // if (std::abs(objDiff) > options->small_matrix_value) continue;
+      // costs are equal only up to rounding errors: treating a cheaper column
+      // as equal costs the difference times the distance the column is moved,
+      // which can be large
+      const double objDiffTol = std::min(
+          options->dual_feasibility_tolerance,
+          kHighsTiny * std::max(std::abs(model->col_cost_[col] * colScale),
+                                std::abs(model->col_cost_[duplicateCol])));
       constexpr HighsInt kMergeParallelCols = 0;
       constexpr HighsInt kDominanceColToUpper = 1;
       constexpr HighsInt kDominanceColToLower = 2;
@@ -252,7 +259,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
       // the cases are a lot simpler due to the helper functions
       // for checking the infinite bounds which automatically
       // incorporate the check for the variable types that allow domination.
-      if (objDiff < -options->dual_feasibility_tolerance) {
+      if (objDiff < -objDiffTol) {
         // scaled col is better than duplicate col
         if (colUpperInf() && model->col_lower_[duplicateCol] != -kHighsInf)
           reductionCase = kDominanceDuplicateColToLower;
@@ -263,7 +270,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
               colScale > 0 ? kDominanceColToUpper : kDominanceColToLower;
         else
           continue;
-      } else if (objDiff > options->dual_feasibility_tolerance) {
+      } else if (objDiff > objDiffTol) {
         // duplicate col is better than scaled col
         if (colLowerInf() && model->col_upper_[duplicateCol] != kHighsInf)
           reductionCase = kDominanceDuplicateColToUpper;
