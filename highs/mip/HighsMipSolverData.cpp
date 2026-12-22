@@ -1166,14 +1166,29 @@ void HighsMipSolverData::runSetup() {
     HighsInt start = ARstart_[i];
     HighsInt end = ARstart_[i + 1];
     bool integral = true;
+    // the most that the fractional parts of the coefficients can add to the
+    // activity over the bounds of the columns
+    double maxfraction = 0.0;
     for (HighsInt j = start; j != end; ++j) {
-      integral = integral && mipsolver.isColIntegral(ARindex_[j]) &&
-                 fractionality(ARvalue_[j]) <= epsilon;
+      HighsInt col = ARindex_[j];
+      double fraction = fractionality(ARvalue_[j]);
+      integral =
+          integral && mipsolver.isColIntegral(col) && fraction <= epsilon;
+      if (integral && fraction != 0.0) {
+        double maxabscol = std::max(std::fabs(model.col_lower_[col]),
+                                    std::fabs(model.col_upper_[col]));
+        if (maxabscol != kHighsInf ||
+            !HighsIntegers::isStorageError(fraction, ARvalue_[j]))
+          maxfraction += fraction * maxabscol;
+      }
 
       maxabsval = std::max(maxabsval, std::abs(ARvalue_[j]));
     }
 
-    if (integral) {
+    // the rounded sides hold for the integral part of the activity, which is
+    // off by maxfraction at most. a feasible point can miss a side by that
+    // much, so leave most of the tolerance to rounding errors
+    if (integral && maxfraction <= 0.1 * feastol) {
       if (presolvedModel.row_lower_[i] != -kHighsInf)
         presolvedModel.row_lower_[i] =
             std::ceil(presolvedModel.row_lower_[i] - feastol);
@@ -1183,7 +1198,10 @@ void HighsMipSolverData::runSetup() {
             std::floor(presolvedModel.row_upper_[i] + feastol);
     }
 
-    rowintegral[i] = integral;
+    // separators take the slack of an integral row as an integer. rounding its
+    // coefficient in a cut can multiply what the slack is off by about 200 (see
+    // f0max in HighsCutGeneration), so allow much less here
+    rowintegral[i] = integral && maxfraction <= epsilon;
     maxAbsRowCoef[i] = maxabsval;
   }
 

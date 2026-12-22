@@ -124,6 +124,14 @@ class HighsIntegers {
     return m[3];
   }
 
+  // whether a change of a coefficient can come from storing decimals such as
+  // 0.7 as doubles alone. on an unbounded column any other change counts
+  // without limit
+  static bool isStorageError(double change, double coef) {
+    return std::abs(change) <=
+           4 * std::numeric_limits<double>::epsilon() * std::abs(coef);
+  }
+
   static double integralScale(const double* vals, HighsInt numVals,
                               double deltadown, double deltaup) {
     if (numVals == 0) return 0.0;

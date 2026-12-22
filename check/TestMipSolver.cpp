@@ -3458,10 +3458,8 @@ TEST_CASE("mip-strip-without-integral-point", "[highs_test_mip_solver]") {
 
 namespace {
 // solves the MIP with presolve on and off and checks its optimum
-void checkOptimumOfPresolve(const HighsLp& lp, const double optimum,
-                            const std::vector<std::string>& presolve_values = {
-                                kHighsOnString, kHighsOffString}) {
-  for (const std::string& presolve : presolve_values) {
+void checkOptimumOfPresolve(const HighsLp& lp, const double optimum) {
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
     REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
@@ -3543,7 +3541,7 @@ TEST_CASE("round-row-small-coefficient-difference", "[highs_test_mip_solver]") {
   // min -x + 8 y,  0.999999999 x + 5 y <= -19634.999980365
   // Presolve rounds the row to x + 5 y <= -19635. It used to keep 0.999999999,
   // which is only 1e-9 away, and that row cuts off the optimum x = -19635.
-  // With presolve off, the MIP solver itself still ends at 19636.
+  // With presolve off, the setup of the MIP solver rounded the side alike.
   HighsLp lp;
   lp.num_col_ = 2;
   lp.num_row_ = 1;
@@ -3557,7 +3555,7 @@ TEST_CASE("round-row-small-coefficient-difference", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 2};
   lp.a_matrix_.index_ = {0, 1};
   lp.a_matrix_.value_ = {0.999999999, 5};
-  checkOptimumOfPresolve(lp, 19635, {kHighsOnString});
+  checkOptimumOfPresolve(lp, 19635);
 }
 
 TEST_CASE("scale-row-to-integers", "[highs_test_mip_solver]") {
@@ -3587,14 +3585,14 @@ TEST_CASE("scale-row-to-integers", "[highs_test_mip_solver]") {
   SECTION("small difference on a wide column") {
     // min -7 x + 8 y,  3.0000000005 x - 2 y <= -21837.0000036395
     // The difference to 3 used to be ignored, though it counts 3.6e-6 at the
-    // optimum x = -7279. It used to end at 50960. With presolve off, the MIP
-    // solver itself still does.
+    // optimum x = -7279. It used to end at 50960, with presolve off too: the
+    // setup of the MIP solver rounded the side alike.
     lp.col_cost_ = {-7, 8};
     lp.col_lower_ = {-10000, 0};
     lp.col_upper_ = {0, 4};
     lp.row_upper_ = {-21837.0000036395};
     lp.a_matrix_.value_ = {3.0000000005, -2};
-    checkOptimumOfPresolve(lp, 50953, {kHighsOnString});
+    checkOptimumOfPresolve(lp, 50953);
   }
 
   SECTION("multiple of an integral row on unbounded columns") {
