@@ -603,13 +603,16 @@ TEST_CASE("test-parallel-rows-cut-ordering", "[highs_test_presolve_rules]") {
 static void presolveWithCutRows(const HighsLp& lp, const HighsInt num_cut,
                                 const std::string& rule_option,
                                 const HighsInt rule_value,
-                                const double optimal_objective) {
+                                const double optimal_objective,
+                                const HighsInt lifting = -1) {
   highs::parallel::initialize_scheduler(1);
 
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
   REQUIRE(highs.setOptionValue("threads", 1) == HighsStatus::kOk);
   REQUIRE(highs.setOptionValue(rule_option, rule_value) == HighsStatus::kOk);
+  REQUIRE(highs.setOptionValue("mip_lifting_for_probing", lifting) ==
+          HighsStatus::kOk);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   // the model in highs is column-wise
   const HighsLp mip = highs.getLp();
@@ -714,6 +717,72 @@ TEST_CASE("test-sparsify-cut-equation", "[highs_test_presolve_rules]") {
        rule++)
     if (rule != kPresolveRuleSparsify) rule_off |= 1 << rule;
   presolveWithCutRows(lp, 1, "presolve_rule_off", rule_off, -44.0 / 3.0);
+}
+
+TEST_CASE("test-implied-bound-aggregation-cut", "[highs_test_presolve_rules]") {
+  // the bound z >= 40 x3 is a cut that follows from the rows with u. merging
+  // the bounds on z for the clique must not put the merged row in the place of
+  // the cut, since it would go to the cut pool
+  //   z >= 20 x2
+  //   x1 + x2 + x3 <= 1
+  //   z >= 40 x3 + 5u - 5
+  //   z >= 40 x3 - 5u
+  //   z >= 10 x1
+  //   z >= 40 x3  (cut)
+  HighsLp lp;
+  lp.num_col_ = 5;  // x1 u x2 x3 z
+  lp.num_row_ = 6;
+  lp.col_cost_ = {-36, 0, -5, -27, 3};
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_ = {1, 1, 1, 1, 100};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0, -kHighsInf, -5, 0, 0, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 1, kHighsInf, kHighsInf, kHighsInf, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.num_col_ = lp.num_col_;
+  lp.a_matrix_.num_row_ = lp.num_row_;
+  lp.a_matrix_.start_ = {0, 2, 5, 8, 11, 13, 15};
+  lp.a_matrix_.index_ = {2, 4, 0, 2, 3, 1, 3, 4, 1, 3, 4, 0, 4, 3, 4};
+  lp.a_matrix_.value_ = {-20, 1,   1, 1,   1, -5, -40, 1,
+                         5,   -40, 1, -10, 1, 40, -1};
+  HighsInt rule_off = 0;
+  for (HighsInt rule = kPresolveRuleDominatedCol; rule < kPresolveRuleCount;
+       rule++)
+    if (rule != kPresolveRuleProbing) rule_off |= 1 << rule;
+  presolveWithCutRows(lp, 1, "presolve_rule_off", rule_off, -6);
+}
+
+TEST_CASE("test-probing-redundant-row-cut", "[highs_test_presolve_rules]") {
+  // probing on x finds the row 2z + 3y <= 5 redundant: for x = 1, z is 0, and
+  // for x = 0, the cut fixes y at 0. without the cut only that row does so
+  //   z - 2u + 2x >= 0
+  //   z + 2u + 2x >= 2
+  //   z      + 2x <= 2
+  //   2z + 3y     <= 5
+  //   2y + c      <= 5
+  //   3z + y + a  <= 10
+  //   y - x       <= 0  (cut)
+  HighsLp lp;
+  lp.num_col_ = 7;  // z y u a b c x
+  lp.num_row_ = 7;
+  lp.col_cost_ = {2, -5, 0, 1, -1, -2, 6};
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_ = {3, 3, 1, 6, 1, 4, 1};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  for (HighsInt col : {3, 4, 5})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_.assign(lp.num_row_, -kHighsInf);
+  lp.row_lower_[0] = 0;
+  lp.row_lower_[1] = 2;
+  lp.row_upper_ = {kHighsInf, kHighsInf, 2, 5, 5, 10, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.num_col_ = lp.num_col_;
+  lp.a_matrix_.num_row_ = lp.num_row_;
+  lp.a_matrix_.start_ = {0, 3, 6, 8, 10, 12, 15, 17};
+  lp.a_matrix_.index_ = {0, 2, 6, 0, 2, 6, 0, 6, 0, 1, 1, 5, 0, 1, 3, 1, 6};
+  lp.a_matrix_.value_ = {1, -2, 2, 1, 2, 2, 1, 2, 2, 3, 2, 1, 3, 1, 1, 1, -1};
+  presolveWithCutRows(lp, 1, "presolve_rule_test", kPresolveRuleProbing, -6, 0);
 }
 
 TEST_CASE("test-effective-costs", "[highs_test_presolve]") {

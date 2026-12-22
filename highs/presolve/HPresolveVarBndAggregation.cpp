@@ -91,8 +91,11 @@ void HPresolve::extractVarBounds(HighsInt row) {
     // compute coefficient for binary variable
     double vbCoef = -binCoef / nonzero.value();
 
-    // only record origin for size-2 one-sided rows that can be safely rewritten
-    HighsInt origin = rowsize[row] == 2 && !isRanged(row) ? row : -1;
+    // only record origin for size-2 one-sided rows that can be safely
+    // rewritten. a cut row cannot, since the row that replaces rows of the
+    // model must stay
+    HighsInt origin =
+        rowsize[row] == 2 && !isRanged(row) && !isCutRow(row) ? row : -1;
 
     // add VLB
     if (vlbConstant != -kHighsInf)

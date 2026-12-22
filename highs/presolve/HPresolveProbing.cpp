@@ -333,6 +333,11 @@ HPresolve::Result HPresolve::liftingForProbing(
            decltype(comp)>
       coefficients(comp);
 
+  // propagation uses the cut rows that the model has after a restart, so a row
+  // of the model may be redundant only because of them
+  const bool hasCutRows = mipsolver->mipdata_->numRestarts > 0 &&
+                          !postsolve_stack.getCutRows().empty();
+
   // consider lifting opportunities
   size_t numrowsremoved = 0;
   for (const auto& elm : liftingOpportunities) {
@@ -360,6 +365,10 @@ HPresolve::Result HPresolve::liftingForProbing(
 
     // remove redundant rows
     if (isredundant) {
+      if (hasCutRows && !isCutRow(row)) {
+        coefficients.clear();
+        continue;
+      }
       numrowsremoved++;
       postsolve_stack.redundantRow(row);
       removeRow(row);
