@@ -96,6 +96,9 @@ struct HighsMipSolverData {
   bool analyticCenterComputed;
   HighsModelStatus analyticCenterStatus;
   bool detectSymmetries;
+  // set when presolve found that the aggregator loses the symmetry of the
+  // model, and keeps the aggregator off, also after restarts
+  bool aggregatorLosesSymmetry = false;
   HighsInt numRestarts;
   HighsInt numRestartsRoot;
   HighsInt numCliqueEntriesAfterPresolve;
@@ -208,7 +211,9 @@ struct HighsMipSolverData {
   void init();
   void basisTransfer();
   void checkObjIntegrality();
-  void runMipPresolve(const HighsInt presolve_reduction_limit);
+  // returns false if presolve has to start again from the original model with
+  // aggregatorLosesSymmetry set
+  bool runMipPresolve(const HighsInt presolve_reduction_limit);
   void setupDomainPropagation();
   void saveReportMipSolution(const double new_upper_limit);
   void checkAddSolution(const bool from_cleanup_solve = false);

@@ -305,9 +305,18 @@ class HighsSymmetryDetection {
                           HighsInt pathDepth, HighsInt& backtrackDepth);
 
  public:
+  // Vertices refined and edges touched by the search, a deterministic count,
+  // and the count at which run() stops and reports workLimitReached
+  int64_t work = 0;
+  double workLimit = kHighsInf;
+  bool workLimitReached = false;
+
   void loadModelAsGraph(const HighsLp& model, double epsilon);
 
   bool initializeDetection();
+
+  /// whether color refinement leaves binary columns that may be interchangeable
+  bool hasBinaryCandidates() const;
 
   void run(HighsSymmetries& symmetries, const HighsTimer* timer = nullptr,
            double timeLimit = kHighsInf);

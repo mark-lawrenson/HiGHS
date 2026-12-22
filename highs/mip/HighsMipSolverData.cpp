@@ -846,7 +846,7 @@ void HighsMipSolverData::init() {
     dispfreq = 100;
 }
 
-void HighsMipSolverData::runMipPresolve(
+bool HighsMipSolverData::runMipPresolve(
     const HighsInt presolve_reduction_limit) {
   mipsolver.timer_.start(mipsolver.timer_.presolve_clock);
   presolve::HPresolve presolve;
@@ -855,12 +855,14 @@ void HighsMipSolverData::runMipPresolve(
   presolve_status = presolve.getPresolveStatus();
   mipsolver.timer_.stop(mipsolver.timer_.presolve_clock);
 
-  if (presolve.failed()) return;
+  if (presolve.aggregatorLostSymmetry()) return false;
+  if (presolve.failed()) return true;
   // Report the final presolve reductions unless this is a restart
   if (mipsolver.options_mip_->presolve != kHighsOffString && numRestarts == 0)
     reportPresolveReductions(mipsolver.options_mip_->log_options,
                              presolve_status, *mipsolver.orig_model_,
                              *mipsolver.model_);
+  return true;
 }
 
 void HighsMipSolverData::checkAddSolution(const bool from_cleanup_solve) {

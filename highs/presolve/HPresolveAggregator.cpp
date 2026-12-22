@@ -8,6 +8,8 @@
 #include "../extern/pdqsort/pdqsort.h"
 #include "presolve/HPresolve.h"
 #include "presolve/HPresolveUtils.h"
+#include "presolve/HighsPostsolveStack.h"
+#include "presolve/HighsSymmetry.h"
 
 namespace presolve {
 
@@ -138,6 +140,89 @@ HPresolve::Result HPresolve::aggregator(HighsPostsolveStack& postsolve_stack) {
 
   analysis_.logging_on_ = logging_on;
   if (logging_on) analysis_.stopPresolveRuleLog(kPresolveRuleAggregator);
+  return Result::kOk;
+}
+
+HighsLp HPresolve::getCurrentModel() const {
+  HighsLp lp;
+  std::vector<HighsInt> newRow(model->num_row_, -1);
+  for (HighsInt row = 0; row != model->num_row_; ++row) {
+    if (rowDeleted[row]) continue;
+    newRow[row] = lp.num_row_++;
+    lp.row_lower_.push_back(model->row_lower_[row]);
+    lp.row_upper_.push_back(model->row_upper_[row]);
+  }
+  lp.a_matrix_.start_.assign(1, 0);
+  for (HighsInt col = 0; col != model->num_col_; ++col) {
+    if (colDeleted[col]) continue;
+    ++lp.num_col_;
+    lp.col_cost_.push_back(model->col_cost_[col]);
+    lp.col_lower_.push_back(model->col_lower_[col]);
+    lp.col_upper_.push_back(model->col_upper_[col]);
+    lp.integrality_.push_back(model->integrality_[col]);
+    for (const auto& nz : getColumnVector(col)) {
+      lp.a_matrix_.index_.push_back(newRow[nz.index()]);
+      lp.a_matrix_.value_.push_back(nz.value());
+    }
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  }
+  lp.a_matrix_.num_col_ = lp.num_col_;
+  lp.a_matrix_.num_row_ = lp.num_row_;
+  return lp;
+}
+
+HPresolve::Result HPresolve::aggregatorCheckingSymmetry(
+    HighsPostsolveStack& postsolve_stack) {
+  if (!checkAggregatorSymmetry || substitutionOpportunities.empty())
+    return aggregator(postsolve_stack);
+
+  // Where an equation has several columns that are interchangeable, the
+  // aggregator substitutes one of them and thereby makes it differ from the
+  // others. That is a good trade while other symmetry remains, but orbital
+  // fixing and orbitopes only act on binary columns, and have nothing left to
+  // do once none of these are interchangeable.
+  //
+  // Presolve may call the aggregator dozens of times, so all checks together
+  // have one limit on their work, a deterministic count that takes about 0.2
+  // seconds. Once it is reached the aggregator runs unchecked.
+  constexpr int64_t kMaxWork = 2000000;
+
+  // Color refinement is cheap, and proves for most models that there is no
+  // symmetry which could be lost
+  auto refine = [&](HighsSymmetryDetection& detection, const HighsLp& lp) {
+    detection.loadModelAsGraph(lp, options->small_matrix_value);
+    const bool candidates =
+        detection.initializeDetection() && detection.hasBinaryCandidates();
+    aggregatorSymmetryWork += lp.a_matrix_.index_.size() + detection.work;
+    return candidates;
+  };
+
+  const HighsLp modelBefore = getCurrentModel();
+  HighsSymmetryDetection detectionBefore;
+  if (!refine(detectionBefore, modelBefore)) {
+    checkAggregatorSymmetry = false;
+    return aggregator(postsolve_stack);
+  }
+
+  const size_t numReductions = postsolve_stack.numReductions();
+  HPRESOLVE_CHECKED_CALL(aggregator(postsolve_stack));
+
+  if (postsolve_stack.numReductions() != numReductions) {
+    const HighsLp modelAfter = getCurrentModel();
+    HighsSymmetryDetection detectionAfter;
+    if (!refine(detectionAfter, modelAfter)) {
+      // The refinement may only have failed to tell the columns apart before,
+      // so confirm that there was a symmetry
+      HighsSymmetries symmetries;
+      detectionBefore.work = 0;
+      detectionBefore.workLimit =
+          static_cast<double>(kMaxWork - aggregatorSymmetryWork);
+      detectionBefore.run(symmetries, timer, options->time_limit);
+      if (symmetries.numGenerators > 0) return Result::kSymmetryLost;
+      checkAggregatorSymmetry = false;
+    }
+  }
+  if (aggregatorSymmetryWork >= kMaxWork) checkAggregatorSymmetry = false;
   return Result::kOk;
 }
 
