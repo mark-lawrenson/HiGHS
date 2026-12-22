@@ -1438,8 +1438,15 @@ try_again:
     // HiPO or IPX to solve an LP without a basis, use simplex
     tmpSolver.setOptionValue("solver", kSimplexString);
     tmpSolver.optimizeLp();
+    // Rounding in presolve can make a feasible LP look infeasible, or leave a
+    // point that violates a row after postsolve. So unless there is a feasible
+    // point, solve again without presolve, and not from the basis it left
     if (use_presolve &&
-        tmpSolver.getModelStatus() == HighsModelStatus::kSolveError) {
+        tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
+        tmpSolver.getModelStatus() != HighsModelStatus::kTimeLimit) {
+      this->total_repair_lp_iterations +=
+          tmpSolver.getInfo().simplex_iteration_count;
+      tmpSolver.clearSolver();
       tmpSolver.setOptionValue("presolve", kHighsOffString);
       tmpSolver.optimizeLp();
     }

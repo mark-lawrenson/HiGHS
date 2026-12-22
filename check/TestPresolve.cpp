@@ -3114,3 +3114,64 @@ TEST_CASE("forcing-row-slack", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("repair-lp-without-presolve", "[highs_test_presolve]") {
+  // Two feasible MIPs for which the point of the root LP misses a row, and
+  // presolve spoils the LP that repairs it. Both used to end as infeasible.
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // MIP presolve would solve them before a repair LP is needed
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  auto solve = [&](HighsLp& lp, const double optimum) {
+    lp.sense_ = ObjSense::kMaximize;
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
+            1e-6 * std::fabs(optimum));
+  };
+
+  // The repair LP comes back from postsolve with a violated row.
+  // n = 4 and x3 = 600000, so x1 = 0.5 and x5 = 300.0625
+  HighsLp violated;
+  violated.num_col_ = 6;
+  violated.num_row_ = 6;
+  violated.col_cost_ = {0, -4e-6, 0, 0, 0.04, -8e-10};
+  violated.col_lower_ = {0, 0, 0, 0, 0, 0};
+  violated.col_upper_ = {4, kHighsInf, 3, 600000, kHighsInf, kHighsInf};
+  violated.integrality_.assign(6, HighsVarType::kContinuous);
+  violated.integrality_[0] = HighsVarType::kInteger;
+  violated.row_lower_ = {2402402, -200, 5399999.999999976, 0, 5154000, 3600013};
+  violated.row_upper_ = {kHighsInf, kHighsInf, kHighsInf,
+                         0,         kHighsInf, kHighsInf};
+  violated.a_matrix_.start_ = {0, 4, 6, 9, 10, 14, 18};
+  violated.a_matrix_.index_ = {0, 1, 4, 5, 1, 5, 0, 3, 4,
+                               4, 1, 2, 3, 5, 1, 2, 3, 4};
+  violated.a_matrix_.value_ = {600000, 3, -400000, 8,  -4000,  6,
+                               900000, 3, -70,     -4, 700000, 800,
+                               8,      6, 8,       3,  6,      -70000};
+  solve(violated, -4e-6 * 0.5 - 8e-10 * 300.0625);
+
+  // Presolve finds the repair LP infeasible.
+  // x6 = 1e-4, so x2 = 300000 and x5 = (7 * 300000 + 4e-4 - 2e6) / 3000
+  HighsLp infeasible;
+  infeasible.num_col_ = 7;
+  infeasible.num_row_ = 5;
+  infeasible.col_cost_ = {0, 0, 0, 0, 0, 6e-6, 0};
+  infeasible.col_lower_.assign(7, 0);
+  infeasible.col_upper_.assign(7, kHighsInf);
+  infeasible.col_upper_[1] = 1;
+  infeasible.integrality_.assign(7, HighsVarType::kContinuous);
+  infeasible.integrality_[1] = HighsVarType::kInteger;
+  infeasible.row_lower_ = {-2700000.0005, 90, -kHighsInf, 1800000, 2000000};
+  infeasible.row_upper_ = {-2700000.0005, kHighsInf, 1e-9, kHighsInf,
+                           kHighsInf};
+  infeasible.a_matrix_.start_ = {0, 2, 4, 6, 8, 11};
+  infeasible.a_matrix_.index_ = {2, 6, 0, 6, 0, 3, 2, 4, 2, 5, 6};
+  infeasible.a_matrix_.value_ = {-9, -5,   -50, 900000, 7, 4,
+                                 6,  -100, 7,   -3000,  4};
+  solve(infeasible, 6e-6 * (7 * 300000 + 4e-4 - 2e6) / 3000);
+
+  h.resetThreadScheduler(true);
+}
