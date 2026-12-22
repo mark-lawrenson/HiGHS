@@ -3312,3 +3312,37 @@ TEST_CASE("crossed-implied-row-dual-bounds", "[highs_test_presolve]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("implied-bound-tolerance", "[highs_test_presolve]") {
+  // An implied bound that misses the bound of its column by less than the
+  // feasibility tolerance used to count as implying it. Large coefficients in
+  // other rows multiply the miss, and the MIP was called infeasible. The
+  // optimum is computed in exact arithmetic
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 4;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {2, 0.5, 0.19, -2e-5, 0, 1.91e-5, 0.014, 0, 0};
+  lp.col_lower_ = {-2, 0, 0, -18432, 0, -131072, 0, 0, -0.0002441};
+  lp.col_upper_ = {kHighsInf, 0.0068359375, kHighsInf, 0, 0.0000762939453125,
+                   kHighsInf, 0.002,        kHighsInf, 0};
+  lp.integrality_.assign(9, HighsVarType::kContinuous);
+  lp.integrality_[7] = HighsVarType::kInteger;
+  lp.row_lower_ = {0.22974, -kHighsInf, 10000, 393230.975830078125};
+  lp.row_upper_ = {0.22974, 300, kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7, 12, 15};
+  lp.a_matrix_.index_ = {4, 7, 8, 0, 1, 3, 7, 2, 3, 5, 6, 8, 0, 4, 6};
+  lp.a_matrix_.value_ = {-16,   0.078125, 14,      2,      30000,
+                         -0.44, 60,       -2000,   0.12,   -0.16,
+                         -100,  -40000,   -196608, 197000, -300};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 5.19051759439883) <
+          1e-6);
+  h.resetThreadScheduler(true);
+}

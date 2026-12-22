@@ -224,9 +224,14 @@ bool HPresolve::isLowerImplied(HighsInt col) const {
 
 bool HPresolve::isLowerImplied(HighsInt col, double implLower) const {
   // checks whether the given implied lower bound on the column implies the
-  // column's lower bound
-  return (model->col_lower_[col] == -kHighsInf ||
-          implLower >= model->col_lower_[col] - primal_feastol);
+  // column's lower bound. allow only rounding errors: once the bound is
+  // dropped, the column can violate it by the difference, and a row with a
+  // large coefficient multiplies that
+  const double lower = model->col_lower_[col];
+  return (lower == -kHighsInf ||
+          implLower >=
+              lower - std::min(primal_feastol,
+                               kHighsTiny * std::max(1.0, std::abs(lower))));
 }
 
 bool HPresolve::isLowerStrictlyImplied(HighsInt col, double* tolerance) const {
@@ -242,9 +247,12 @@ bool HPresolve::isUpperImplied(HighsInt col) const {
 
 bool HPresolve::isUpperImplied(HighsInt col, double implUpper) const {
   // checks whether the given implied upper bound on the column implies the
-  // column's upper bound
-  return (model->col_upper_[col] == kHighsInf ||
-          implUpper <= model->col_upper_[col] + primal_feastol);
+  // column's upper bound, up to rounding errors as in isLowerImplied
+  const double upper = model->col_upper_[col];
+  return (upper == kHighsInf ||
+          implUpper <=
+              upper + std::min(primal_feastol,
+                               kHighsTiny * std::max(1.0, std::abs(upper))));
 }
 
 bool HPresolve::isUpperStrictlyImplied(HighsInt col, double* tolerance) const {
