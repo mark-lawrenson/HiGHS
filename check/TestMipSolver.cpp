@@ -7,6 +7,7 @@
 #include "mip/HighsImplications.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsNodeLpHook.h"
 #include "mip/HighsTransformedLp.h"
 
 const bool dev_run = false;
@@ -6830,4 +6831,50 @@ TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
 
   mipdata.parallel_lock = false;
   highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("node-lp-kernel-rounding", "[highs_test_mip_solver]") {
+  // x1 = 5.4 t and x2 = 2 x1, with 0 <= t <= 1e9. The double nearest to 5.4 is
+  // a little larger, so 60 x2 - 648 t is 4.26e-5 at t = 1e9, although the
+  // reduced cost of t, 648 - 5.4 * 120, rounds to zero. The node LP kernel used
+  // to take that zero for exact
+  const double kMostActivity = 4.263256414560601e-05;
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.addVar(0, 1e9);
+  h.addVar(-kHighsInf, kHighsInf);
+  h.addVar(-kHighsInf, kHighsInf);
+  const std::vector<HighsInt> first = {0, 1};
+  const std::vector<HighsInt> second = {1, 2};
+  const std::vector<HighsInt> last = {0, 2};
+  const std::vector<double> first_value = {-5.4, 1};
+  const std::vector<double> second_value = {-2, 1};
+  const std::vector<double> last_value = {-648, 60};
+  h.addRow(0, 0, 2, first.data(), first_value.data());
+  h.addRow(0, 0, 2, second.data(), second_value.data());
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  basis.useful = true;
+  basis.col_status = {HighsBasisStatus::kLower, HighsBasisStatus::kBasic,
+                      HighsBasisStatus::kBasic};
+  basis.row_status = {HighsBasisStatus::kLower, HighsBasisStatus::kLower};
+  NodeLpHook kernel;
+
+  SECTION("a feasible LP is not infeasible") {
+    // feasible at t = 1e9
+    h.addRow(2e-5, kHighsInf, 2, last.data(), last_value.data());
+    basis.row_status.push_back(HighsBasisStatus::kBasic);
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    const bool solved = kernel.solve(h, 1, false);
+    REQUIRE(!(solved && h.getModelStatus() == HighsModelStatus::kInfeasible));
+  }
+
+  SECTION("the bound is not above the optimum") {
+    h.changeColCost(0, 648);
+    h.changeColCost(2, -60);
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    if (kernel.solve(h, 1, false)) REQUIRE(kernel.bound <= -kMostActivity);
+  }
+  h.resetThreadScheduler(true);
 }
