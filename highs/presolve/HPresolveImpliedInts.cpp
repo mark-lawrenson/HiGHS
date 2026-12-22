@@ -84,6 +84,14 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
   // check if a continuous variable is implied integer
   assert(model->integrality_[col] == HighsVarType::kContinuous);
 
+  // accept only rounding errors in a row side: rounding the column moves the
+  // row by the distance to the integer times the coefficient of the column
+  auto isIntegral = [&](double side) {
+    return fractionality(side) <=
+           std::min(primal_feastol,
+                    std::max(1e-12, kHighsTiny * std::abs(side)));
+  };
+
   bool runDualDetection = true;
 
   for (const HighsSliceNonzero& nz : getColumnVector(col)) {
@@ -109,7 +117,7 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
       runDualDetection = false;
       double scale = 1.0 / nz.value();
 
-      if (fractionality(rowLower * scale) > primal_feastol) continue;
+      if (!isIntegral(rowLower * scale)) continue;
 
       if (!rowCoefficientsIntegral(nz.index(), scale)) continue;
 
@@ -128,11 +136,11 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
   for (const HighsSliceNonzero& nz : getColumnVector(col)) {
     double scale = 1.0 / nz.value();
     if (model->row_upper_[nz.index()] != kHighsInf &&
-        fractionality(model->row_upper_[nz.index()] * scale) > primal_feastol)
+        !isIntegral(model->row_upper_[nz.index()] * scale))
       return StatusResult(false);
 
     if (model->row_lower_[nz.index()] != -kHighsInf &&
-        fractionality(model->row_lower_[nz.index()] * scale) > primal_feastol)
+        !isIntegral(model->row_lower_[nz.index()] * scale))
       return StatusResult(false);
 
     if (!rowCoefficientsIntegral(nz.index(), scale)) return StatusResult(false);

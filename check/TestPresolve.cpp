@@ -2669,3 +2669,34 @@ TEST_CASE("weakly-dominated-column-small-cost", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("implied-integer-row-side", "[highs_test_presolve]") {
+  // 2 x + 100 y + z = 107.9999986, w + z <= 0, x in [0, 4], y binary, w and z
+  // non-negative. The only solution is x = 3.9999993, y = 1, so x must not be
+  // taken for an integer because it is within the feasibility tolerance of one.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {4, 1, kHighsInf, kHighsInf};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {107.9999986, -kHighsInf};
+  lp.row_upper_ = {107.9999986, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 3, 2, 3};
+  lp.a_matrix_.value_ = {2, 100, 1, 1, 1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getSolution().col_value[0] - 3.9999993) < 1e-6);
+  }
+  h.resetThreadScheduler(true);
+}
