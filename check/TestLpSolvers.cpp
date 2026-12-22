@@ -1,4 +1,6 @@
+#include <chrono>
 #include <fstream>
+#include <thread>
 
 #include "HCheckConfig.h"
 #include "Highs.h"
@@ -901,6 +903,45 @@ TEST_CASE("weak-infeasibility-proof", "[highs_lp_solver]") {
     // infeasible, although the multipliers are the same
     REQUIRE(solve(1 + 1e-2, simplex_strategy) == HighsModelStatus::kInfeasible);
   }
+
+  // The first solve is refused without an iteration. If a limit stops the
+  // second solve, that is what must be reported
+  lp.col_lower_[0] = 1 + 1e-13;
+  auto solveAtLimit = [&](const HighsModelStatus limit) {
+    Highs h;
+    h.setOptionValue("log_to_console", dev_run);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+    h.setOptionValue("simplex_callback_frequency", 1);
+    bool solving_again = false;
+    h.setCallback([&](int callback_type, const std::string& message,
+                      const HighsCallbackOutput* data_out,
+                      HighsCallbackInput* data_in, void*) {
+      if (callback_type == kCallbackLogging) {
+        if (message.find("solve again") == std::string::npos) return;
+        solving_again = true;
+        // Let the time limit pass between the two solves
+        if (limit == HighsModelStatus::kTimeLimit)
+          std::this_thread::sleep_for(std::chrono::milliseconds(600));
+      } else if (limit == HighsModelStatus::kInterrupt && solving_again) {
+        data_in->user_interrupt = true;
+      }
+    });
+    h.startCallback(kCallbackLogging);
+    h.startCallback(kCallbackSimplexInterrupt);
+    if (limit == HighsModelStatus::kTimeLimit)
+      h.setOptionValue("time_limit", 0.5);
+    if (limit == HighsModelStatus::kIterationLimit)
+      h.setOptionValue("simplex_iteration_limit", 1);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kWarning);
+    REQUIRE(solving_again);
+    REQUIRE(h.getModelStatus() == limit);
+  };
+  solveAtLimit(HighsModelStatus::kIterationLimit);
+  solveAtLimit(HighsModelStatus::kTimeLimit);
+  solveAtLimit(HighsModelStatus::kInterrupt);
 }
 
 TEST_CASE("infeasibility-proof-rounded-multipliers", "[highs_lp_solver]") {

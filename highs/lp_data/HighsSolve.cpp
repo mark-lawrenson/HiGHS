@@ -158,7 +158,7 @@ static HighsStatus solveLpWithSelection(HighsLpSolverObject& solver_object,
 // from which simplex finds nothing better to do, so solve the LP from
 // scratch with the other simplex algorithm. Unless this gives a definitive
 // model status, keep the result of the first solve, since its basis is
-// typically dual feasible
+// typically dual feasible, but report any limit that stopped the second solve
 static HighsStatus solveAfterRefusedInfeasibility(
     HighsLpSolverObject& solver_object) {
   HighsOptions& options = solver_object.options_;
@@ -193,7 +193,11 @@ static HighsStatus solveAfterRefusedInfeasibility(
   solver_object.solution_ = solution;
   solver_object.highs_info_ = info;
   solver_object.highs_info_.simplex_iteration_count = simplex_iteration_count;
-  solver_object.model_status_ = HighsModelStatus::kUnknown;
+  const bool at_limit = model_status == HighsModelStatus::kTimeLimit ||
+                        model_status == HighsModelStatus::kIterationLimit ||
+                        model_status == HighsModelStatus::kInterrupt;
+  solver_object.model_status_ =
+      at_limit ? model_status : HighsModelStatus::kUnknown;
   return HighsStatus::kWarning;
 }
 
