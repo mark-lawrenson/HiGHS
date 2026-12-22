@@ -2412,12 +2412,17 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
                                               staycoef);
   }
 
-  // possibly tighten bounds of the column that stays
-  bool lowerTightened = stayImplLower > oldStayLower + primal_feastol;
+  // possibly tighten bounds of the column that stays. a bound that is not
+  // tightened lets the substituted column miss its own bound by the difference
+  // times the ratio of the coefficients, so allow the feasibility tolerance
+  // for both columns
+  const double boundTol =
+      primal_feastol * std::min(1.0, std::abs(substcoef / staycoef));
+  bool lowerTightened = stayImplLower > oldStayLower + boundTol;
   if (lowerTightened)
     HPRESOLVE_CHECKED_CALL(changeColLower(staycol, stayImplLower));
 
-  bool upperTightened = stayImplUpper < oldStayUpper - primal_feastol;
+  bool upperTightened = stayImplUpper < oldStayUpper - boundTol;
   if (upperTightened)
     HPRESOLVE_CHECKED_CALL(changeColUpper(staycol, stayImplUpper));
 
@@ -4932,9 +4937,13 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     model->offset_ += model->col_cost_[substcol] * offset;
     assert(std::isfinite(model->offset_));
 
-    model->col_cost_[staycol] += scale * model->col_cost_[substcol];
+    const double costShift = scale * model->col_cost_[substcol];
+    model->col_cost_[staycol] += costShift;
 
-    if (std::abs(model->col_cost_[staycol]) <= options->small_matrix_value)
+    // drop the cost only if rounding errors may have left it. a small cost
+    // that is not zero can still add up over the range of the column
+    if (std::abs(model->col_cost_[staycol]) <=
+        std::min(options->small_matrix_value, 1e-12 * std::abs(costShift)))
       model->col_cost_[staycol] = 0.0;
     model->col_cost_[substcol] = 0.0;
   }

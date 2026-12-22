@@ -2871,3 +2871,61 @@ TEST_CASE("parallel-columns-small-cost-difference", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("doubleton-equation-tolerances", "[highs_test_presolve]") {
+  // Each model has an integer column of its own, so that it is a MIP.
+  // min -15 * 2^-27 x - 191 * 2^-23 y, 5 x + 1024 y = 5 * 2^21, y <= 1
+  // Substituting y leaves x a cost of -5.8e-10, which matters at x = 2^21. The
+  // optimum is -0.234375.
+  HighsLp cost;
+  cost.num_col_ = 3;
+  cost.num_row_ = 1;
+  cost.col_cost_ = {-std::ldexp(15, -27), -std::ldexp(191, -23), 0};
+  cost.col_lower_ = {0, 0, 0};
+  cost.col_upper_ = {kHighsInf, 1, 1};
+  cost.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                       HighsVarType::kInteger};
+  cost.row_lower_ = {std::ldexp(5, 21)};
+  cost.row_upper_ = cost.row_lower_;
+  cost.a_matrix_.format_ = MatrixFormat::kRowwise;
+  cost.a_matrix_.start_ = {0, 2};
+  cost.a_matrix_.index_ = {0, 1};
+  cost.a_matrix_.value_ = {5, 1024};
+
+  // min 2048.75 x + 0.328125 k + 6144 y, x >= 1,
+  //   128 x + 56 k + 1048576 y >= 5243231.5625, k <= 4 integer, y <= 5
+  // The second row is an equation at the optimum. With k = 4, x >= 1 then
+  // implies y <= 5 - 4e-7. At y = 5, x would be 0.9966. The optimum is
+  // 32770.0625 - 0.0025634765625.
+  HighsLp bound = cost;
+  bound.num_row_ = 2;
+  bound.col_cost_ = {2048.75, 0.328125, 6144};
+  bound.col_upper_ = {32768, 4, 5};
+  bound.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                        HighsVarType::kContinuous};
+  bound.row_lower_ = {524288, 5243231.5625};
+  bound.row_upper_ = {kHighsInf, kHighsInf};
+  bound.a_matrix_.start_ = {0, 1, 4};
+  bound.a_matrix_.index_ = {0, 0, 1, 2};
+  bound.a_matrix_.value_ = {524288, 128, 56, 1048576};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  for (const auto& lpAndOptimum :
+       {std::make_pair(cost, -0.234375),
+        std::make_pair(bound, 32770.0625 - 0.0025634765625)}) {
+    for (const std::string presolve : {"off", "on"}) {
+      REQUIRE(h.passModel(lpAndOptimum.first) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value -
+                        lpAndOptimum.second) < 1e-4);
+      REQUIRE(std::fabs(h.getInfo().mip_dual_bound - lpAndOptimum.second) <
+              1e-4);
+    }
+  }
+  h.resetThreadScheduler(true);
+}
