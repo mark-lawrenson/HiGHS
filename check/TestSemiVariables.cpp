@@ -376,26 +376,58 @@ void semiModel0(HighsLp& lp) {
 TEST_CASE("3015", "[highs_test_semi_variables]") {
   std::string filename;
   filename = std::string(HIGHS_DIR) + "/check/instances/3015.mps";
-  double optimal_objective_value = -1407973.679417;
-  Highs highs;
-  highs.setOptionValue("output_flag", dev_run);
-  // Disable Fourier-Motzkin presolve so that the semi-variable
-  // infeasibility is still triggered with default mip_feasibility_tolerance
-  highs.setOptionValue("presolve_rule_off", 1 << kPresolveRuleFourierMotzkin);
-  highs.readModel(filename);
-  HighsStatus status = highs.run();
-  REQUIRE(status == HighsStatus::kError);
-  REQUIRE(highs.getModelStatus() == HighsModelStatus::kSolveError);
+  const double optimal_objective_value = -1407973.679417;
+  for (const bool node_lp_kernel : {false, true}) {
+    Highs highs;
+    const HighsInfo& info = highs.getInfo();
+    highs.setOptionValue("output_flag", dev_run);
+    REQUIRE(highs.setOptionValue("mip_node_lp_kernel", node_lp_kernel) ==
+            HighsStatus::kOk);
+    // Disable Fourier-Motzkin presolve so that the semi-variable
+    // infeasibility is still triggered with default mip_feasibility_tolerance
+    highs.setOptionValue("presolve_rule_off", 1 << kPresolveRuleFourierMotzkin);
+    REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+    const HighsLp& lp = highs.getLp();
 
-  REQUIRE(highs.setOptionValue("mip_feasibility_tolerance", 7e-08) ==
-          HighsStatus::kOk);
-  status = highs.run();
-  double objective_value = highs.getObjectiveValue();
-  double abs_gap = std::fabs(objective_value - optimal_objective_value);
-  double rel_gap = abs_gap / std::fabs(optimal_objective_value);
-  REQUIRE(rel_gap < 1e-4);
-  REQUIRE(status == HighsStatus::kOk);
-  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    // An optimal claim needs a point that respects the semi-variables, and the
+    // optimum
+    auto requireOptimum = [&]() {
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+      const std::vector<double>& value = highs.getSolution().col_value;
+      double max_semi_violation = 0;
+      for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+        if (lp.integrality_[iCol] != semi_continuous &&
+            lp.integrality_[iCol] != semi_integer)
+          continue;
+        const double from_range = std::max(lp.col_lower_[iCol] - value[iCol],
+                                           value[iCol] - lp.col_upper_[iCol]);
+        max_semi_violation =
+            std::max(max_semi_violation,
+                     std::min(std::fabs(value[iCol]), from_range));
+      }
+      REQUIRE(max_semi_violation <= 1e-6);
+      REQUIRE(std::fabs(info.objective_function_value -
+                        optimal_objective_value) < 1e-4);
+    };
 
-  highs.resetThreadScheduler(true);
+    // With the default tolerance, the point that the search ends with depends
+    // on the LP solutions that it meets. It can miss the bound of a
+    // semi-variable by 1.5e-5, and must then not be called optimal. That is
+    // what happens without the node LP kernel
+    HighsStatus status = highs.run();
+    if (status == HighsStatus::kError) {
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kSolveError);
+    } else {
+      REQUIRE(node_lp_kernel);
+      REQUIRE(status == HighsStatus::kOk);
+      requireOptimum();
+    }
+
+    REQUIRE(highs.setOptionValue("mip_feasibility_tolerance", 7e-08) ==
+            HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    requireOptimum();
+
+    highs.resetThreadScheduler(true);
+  }
 }
