@@ -122,6 +122,12 @@ void HPresolve::setInput(HighsMipSolver& mipsolver,
 
   setInput(mipsolver.mipdata_->presolvedModel, *mipsolver.options_mip_,
            presolve_reduction_limit, &mipsolver.timer_);
+
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  if (mipdata.aggregatorLosesSymmetry)
+    allow_rule_[kPresolveRuleAggregator] = false;
+  checkAggregatorSymmetry = mipdata.detectSymmetries && !mipsolver.submip &&
+                            mipdata.numRestarts == 0;
 }
 
 bool HPresolve::okSetupPresolveDataStructures() {
@@ -4705,8 +4711,9 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
       if (reducedToEmpty()) break;
 
       if (this->allow_rule_[kPresolveRuleAggregator]) {
-        HPRESOLVE_TIMED_CHECKED_CALL(kPresolveClockAggregator,
-                                     aggregator(postsolve_stack));
+        HPRESOLVE_TIMED_CHECKED_CALL(
+            kPresolveClockAggregator,
+            aggregatorCheckingSymmetry(postsolve_stack));
       }
 
       if (problemSizeReduction() > 0.05) continue;
@@ -5233,6 +5240,11 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
     case Result::kException:
       presolve_status_ = HighsPresolveStatus::kException;
       return HighsModelStatus::kSolveError;
+    case Result::kSymmetryLost:
+      aggregatorLostSymmetry_ = true;
+      presolve_status_ = HighsPresolveStatus::kNotPresolved;
+      reportProfiling();
+      return HighsModelStatus::kNotset;
   }
   assert(result == Result::kOk || result == Result::kStopped);
   // Result::kStopped corresponds to reaching the time or reduction

@@ -124,7 +124,7 @@ void HighsMipSolver::run(const bool again) {
 #endif
   profiling_->stop(kMipClockInit);
   profiling_->start(kMipClockRunPresolve);
-  mipdata_->runMipPresolve(options_mip_->presolve_reduction_limit);
+  presolveKeepingSymmetry(options_mip_->presolve_reduction_limit);
   profiling_->stop(kMipClockRunPresolve);
   profiling_->stop(kPresolveTime);
   if (profiling_->mip_ && !submip)
@@ -736,6 +736,22 @@ void HighsMipSolver::solvingReport(const std::string& solutionstatus) const {
 void HighsMipSolver::runMipPresolve(const HighsInt presolve_reduction_limit) {
   mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));
   mipdata_->init();
+  presolveKeepingSymmetry(presolve_reduction_limit);
+}
+
+void HighsMipSolver::presolveKeepingSymmetry(
+    const HighsInt presolve_reduction_limit) {
+  if (mipdata_->runMipPresolve(presolve_reduction_limit)) return;
+  highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
+               "Aggregator loses the symmetry of the model: presolving again "
+               "without it\n");
+  // Presolve changes the model, clique table, implications and domain, so
+  // start from the original model with new data
+  model_ = orig_model_;
+  mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));
+  for (HighsLpRelaxation& lp : mipdata_->lps) lp.setProfiling(profiling_);
+  mipdata_->init();
+  mipdata_->aggregatorLosesSymmetry = true;
   mipdata_->runMipPresolve(presolve_reduction_limit);
 }
 

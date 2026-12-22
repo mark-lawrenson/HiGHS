@@ -161,13 +161,20 @@ class HPresolve {
   HighsInt oldNumRow;
   bool probingEarlyAbort;
 
+  // whether to check that the aggregator does not lose the symmetry of the
+  // model, the work spent on that so far, and whether it did
+  bool checkAggregatorSymmetry = false;
+  int64_t aggregatorSymmetryWork = 0;
+  bool aggregatorLostSymmetry_ = false;
+
   enum class Result {
     kOk,
     kPrimalInfeasible,
     kDualInfeasible,
     kStopped,
     kOutOfMemory,
-    kException
+    kException,
+    kSymmetryLost
   };
 
   struct StatusResult {
@@ -690,6 +697,13 @@ class HPresolve {
 
   Result aggregator(HighsPostsolveStack& postsolve_stack);
 
+  // the model without the rows and columns deleted so far
+  HighsLp getCurrentModel() const;
+
+  // runs the aggregator, and returns kSymmetryLost if the model had
+  // interchangeable binary columns before it and has none after it
+  Result aggregatorCheckingSymmetry(HighsPostsolveStack& postsolve_stack);
+
   Result fourierMotzkin(HighsPostsolveStack& postsolve_stack,
                         HighsInt& numColsEliminated);
 
@@ -731,6 +745,10 @@ class HPresolve {
   }
 
   HighsPresolveStatus getPresolveStatus() const { return presolve_status_; }
+
+  /// whether presolve stopped because the aggregator lost all symmetry of the
+  /// binary columns. The model must then be presolved again without it.
+  bool aggregatorLostSymmetry() const { return aggregatorLostSymmetry_; }
 
   bool failed() const {
     return presolve_status_ == HighsPresolveStatus::kOutOfMemory ||

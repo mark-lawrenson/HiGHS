@@ -184,6 +184,9 @@ class HighsMipSolver {
   void solvingReport(const std::string& solutionstatus) const;
 
   void runMipPresolve(const HighsInt presolve_reduction_limit);
+
+  // presolves, again without the aggregator if that loses the symmetry
+  void presolveKeepingSymmetry(const HighsInt presolve_reduction_limit);
   const HighsLp& getPresolvedModel() const;
   HighsPresolveStatus getPresolveStatus() const;
   presolve::HighsPostsolveStack getPostsolveStack() const;
