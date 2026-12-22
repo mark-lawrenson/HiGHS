@@ -736,7 +736,7 @@ struct HighsOptionsStruct {
         mip_root_lp_handoff_work(1.25e10),
         mip_lifting_for_probing(-1),
         mip_search_simulate_concurrency(false),
-        mip_warm_install(false),
+        mip_warm_install(true),
         mip_opportunistic_search(false),
         mip_search_prepared_nodes(8),
         // clang-format off
@@ -1529,7 +1529,7 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_warm_install",
         "Start the LP of a node taken from the queue from the basis of its "
         "parent, with the parent's cut rows the basis needs",
-        advanced, &mip_warm_install, false);
+        advanced, &mip_warm_install, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
