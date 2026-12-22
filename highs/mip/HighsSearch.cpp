@@ -14,6 +14,7 @@
 #include "mip/HighsCutGeneration.h"
 #include "mip/HighsDomainChange.h"
 #include "mip/HighsMipSolverData.h"
+#include "util/HighsIntegers.h"
 
 HighsSearch::HighsSearch(HighsMipWorker& mipworker, HighsPseudocost& pseudocost)
     : mipworker(mipworker),
@@ -133,6 +134,84 @@ void HighsSearch::cutoffNode() { nodestack.back().opensubtrees = 0; }
 
 void HighsSearch::setMinReliable(HighsInt minreliable) {
   pseudocost.setMinReliable(minreliable);
+}
+
+bool HighsSearch::stripEmpty() {
+  // closing one side now and then is usual, so look only at long runs. Large
+  // coefficients would magnify the rounding errors of the right hand side
+  constexpr int64_t kMinClosed = 100;
+  constexpr double kMaxCoef = 1000;
+  if (++strip.numClosed <= kMinClosed) return false;
+
+  double rhs;
+  if (!lp->computeDualInfProof(getDomain(), inds, vals, rhs)) return false;
+
+  // the proof is a globally valid inequality. Within the bounds of this node,
+  // move all columns to the right hand side except for the integral ones that
+  // the node does not bound on both sides
+  HighsCDouble upper = rhs;
+  double magnitude = std::fabs(rhs);
+  size_t len = 0;
+  for (size_t i = 0; i != inds.size(); ++i) {
+    HighsInt col = inds[i];
+    double lb = localdom.col_lower_[col];
+    double ub = localdom.col_upper_[col];
+    if (mipsolver.isColIntegral(col) && (lb == -kHighsInf || ub == kHighsInf)) {
+      inds[len] = col;
+      vals[len++] = vals[i];
+      continue;
+    }
+    double bound = vals[i] > 0 ? lb : ub;
+    if (std::fabs(bound) == kHighsInf) return false;
+    upper -= HighsCDouble(vals[i]) * bound;
+    magnitude += std::fabs(vals[i] * bound);
+  }
+  if (len < 2) return false;
+  inds.resize(len);
+  vals.resize(len);
+
+  // divide by the first coefficient, since a proof comes with any factor, and
+  // scale to coprime integers. The columns have no bound, so that an error in
+  // the ratio of two coefficients is not covered by any change of the right
+  // hand side: accept rounding errors of the proof only
+  const double first = std::fabs(vals[0]);
+  for (double& val : vals) val /= first;
+  double scale = HighsIntegers::integralScale(vals, getEpsilon(), getEpsilon());
+  if (scale == 0.0) return false;
+  const double int0 = std::round(scale);
+  int64_t divisor = 0;
+  for (double& val : vals) {
+    double intval = std::round(val * scale);
+    if (intval == 0.0 || std::fabs(intval) > kMaxCoef ||
+        std::fabs(static_cast<double>(HighsCDouble(val) * int0 - intval)) >
+            kHighsTiny * std::fabs(intval))
+      return false;
+    val = intval;
+    divisor = HighsIntegers::gcd(divisor, static_cast<int64_t>(intval));
+  }
+  // the scale can leave a common divisor
+  for (double& val : vals) val /= static_cast<double>(divisor);
+  // the proof leaves out terms of up to epsilon and its side is rounded. Once
+  // scaled, these errors must stay within the tolerance of the rounding below
+  const double factor = int0 / (first * static_cast<double>(divisor));
+  if (factor * (getEpsilon() + kHighsTiny * magnitude) > getFeasTol())
+    return false;
+  upper =
+      floor(upper / first * int0 / static_cast<double>(divisor) + getFeasTol());
+
+  double sign = vals[0] > 0 ? 1.0 : -1.0;
+  for (double& val : vals) val *= sign;
+  if (inds != strip.inds || vals != strip.vals) {
+    strip.inds = inds;
+    strip.vals = vals;
+    strip.lower = -kHighsInf;
+    strip.upper = kHighsInf;
+  }
+  if (sign > 0)
+    strip.upper = std::min(strip.upper, static_cast<double>(upper));
+  else
+    strip.lower = std::max(strip.lower, -static_cast<double>(upper));
+  return strip.lower > strip.upper;
 }
 
 void HighsSearch::branchDownwards(HighsInt col, double newub,
@@ -537,6 +616,15 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       }
     };
 
+    auto pruneEmptyStrip = [&]() {
+      if (!stripEmpty()) return false;
+      mipsolver.mipdata_->debugSolution.nodePruned(localdom, getCutoffBound());
+      localdom.clearChangedCols();
+      treeweight += std::ldexp(1.0, 1 - getCurrentDepth());
+      nodestack.back().opensubtrees = 0;
+      return true;
+    };
+
     auto strongBranch = [&](bool upbranch) -> bool {
       int64_t inferences = -(int64_t)localdom.getDomainChangeStack().size() - 1;
       HighsBoundType boundtype =
@@ -563,6 +651,22 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
         pseudocost.addCutoffObservation(col, upbranch);
         localdom.backtrack();
         localdom.clearChangedCols();
+
+        if (!strip.inds.empty()) {
+          // propagation leaves no proof for this side of the strip, so get one
+          // from the LP
+          localdom.changeBound(domchg);
+          int64_t numiters = lp->getNumLpIterations();
+          HighsLpRelaxation::Status status = playground.solveLp(localdom);
+          numiters = lp->getNumLpIterations() - numiters;
+          lpiterations += numiters;
+          sblpiterations += numiters;
+          localdom.backtrack();
+          lp->flushDomain(localdom);
+          if (status == HighsLpRelaxation::Status::kInfeasible &&
+              pruneEmptyStrip())
+            return true;
+        }
 
         if (upbranch) {
           branchDownwards(col, downval, fracval);
@@ -673,6 +777,8 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
         pseudocost.addCutoffObservation(col, upbranch);
         localdom.backtrack();
         lp->flushDomain(localdom);
+
+        if (pruneEmptyStrip()) return true;
 
         if (upbranch) {
           branchDownwards(col, downval, fracval);
@@ -1107,6 +1213,8 @@ HighsSearch::NodeResult HighsSearch::branch() {
   assert(nodestack.back().opensubtrees == 2);
   nodestack.back().branchingdecision.column = -1;
   inbranching = true;
+  strip.numClosed = 0;
+  strip.inds.clear();
 
   HighsInt minrel = pseudocost.getMinReliable();
   double childLb = getCurrentLowerBound();
@@ -1334,6 +1442,11 @@ HighsSearch::NodeResult HighsSearch::branch() {
         }
       }
       result = NodeResult::kBranched;
+      break;
+    }
+
+    if (currnode.opensubtrees == 0) {
+      result = NodeResult::kLpInfeasible;
       break;
     }
 

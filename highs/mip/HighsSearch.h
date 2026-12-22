@@ -129,8 +129,24 @@ class HighsSearch {
     std::vector<double> downbound;
     std::vector<HighsInt> evalqueue;
   } sbBuffers;
+  // A node can have a feasible LP and no integral point in a strip
+  // lower <= sum vals_i * x_inds_i <= upper that is unbounded along its
+  // direction. Closing one side of a fractional column at a time then never
+  // ends. This is the strip that the infeasible LPs of branch() have proved for
+  // the current node, with integral coefficients and sides
+  struct {
+    int64_t numClosed;
+    std::vector<HighsInt> inds;
+    std::vector<double> vals;
+    double lower;
+    double upper;
+  } strip;
   StabilizerOrbitWorkspace stabilizerOrbitWorkspace;
   HighsHashTable<HighsInt, int> reliableatnode;
+
+  // add the proof of the last infeasible LP to the strip, and return whether
+  // the strip has no integral point
+  bool stripEmpty();
 
   int branchingVarReliableAtNodeFlags(HighsInt col) const {
     auto it = reliableatnode.find(col);

@@ -3407,3 +3407,51 @@ TEST_CASE("mip-presolve-integer-bound-from-small-coefficient",
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 500) < 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-strip-without-integral-point", "[highs_test_mip_solver]") {
+  // Some nodes have a feasible LP but no integral point in a strip that is
+  // unbounded along two integer columns. Strong branching then closes one side
+  // of a column after the other, and the LP solution moves along the strip at
+  // the same objective: 66,546 times in one node, with 100,637 simplex
+  // iterations in all
+  HighsLp lp;
+  lp.num_col_ = 17;
+  lp.num_row_ = 10;
+  lp.col_cost_ = {-24, 16,  22, 5,  4,  16, 1,   18, 18,
+                  -6,  -38, 2,  41, 17, 31, -27, 12};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, -7, -7.25, 3,          -15,
+                   -kHighsInf, -kHighsInf, -1, -9.5,  -kHighsInf, -kHighsInf,
+                   -kHighsInf, 3,          -8, -14,   -kHighsInf};
+  lp.col_upper_ = {kHighsInf, -2,   kHighsInf, kHighsInf, kHighsInf, -5,
+                   kHighsInf, 2.25, 0,         kHighsInf, kHighsInf, kHighsInf,
+                   -2,        5,    -2,        kHighsInf, 0};
+  lp.integrality_.assign(17, HighsVarType::kContinuous);
+  for (HighsInt i = 0; i < 10; ++i) lp.integrality_[i] = HighsVarType::kInteger;
+  lp.row_lower_ = {32,  322,   4,    51.25,   34,
+                   -22, -31.5, 49.5, -214.75, -kHighsInf};
+  lp.row_upper_ = {32,  322,   4,         58.25,   34,
+                   -22, -25.5, kHighsInf, -208.75, -60.75};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0,  1,  2,  4,  6,  7,  8,  9,  10,
+                         11, 12, 13, 15, 17, 19, 21, 22, 23};
+  lp.a_matrix_.index_ = {5, 8, 0, 6, 2, 7, 4, 1, 0, 7, 4, 4,
+                         9, 2, 5, 4, 5, 7, 9, 1, 5, 3, 6};
+  lp.a_matrix_.value_ = {4, 14, -10, 8,  -6,  -2, 8,  -16, 2,  8,  -14, -12,
+                         2, -2, 2,   12, -10, 10, 10, -18, -6, -6, -4};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // The path depends on the number of threads. Presolve solves the model
+  h.resetThreadScheduler(true);
+  h.setOptionValue("threads", 1);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 1555.26944444) <
+          1e-4);
+  REQUIRE(h.getInfo().simplex_iteration_count < 20000);
+  h.resetThreadScheduler(true);
+}
