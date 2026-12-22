@@ -28,6 +28,24 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
     HighsInt mark;
   };
 
+  // allowance for rounding errors in a row side or bound. it never exceeds the
+  // feasibility tolerance. a miss within that tolerance must not count as
+  // redundant or implied here: fixing or substituting a column on the strength
+  // of it can violate another row or bound by far more
+  auto roundingAllowance = [&](double value) {
+    return std::min(primal_feastol, 5e-15 * std::max(1.0, std::abs(value)));
+  };
+
+  // lambda that checks if a row is redundant, up to rounding errors
+  auto isRedundantUpToRounding = [&](HighsInt row) {
+    const double lower = model->row_lower_[row];
+    const double upper = model->row_upper_[row];
+    return (lower == -kHighsInf || impliedRowBounds.getSumLower(row) >=
+                                       lower - roundingAllowance(lower)) &&
+           (upper == kHighsInf || impliedRowBounds.getSumUpper(row) <=
+                                      upper + roundingAllowance(upper));
+  };
+
   // lambda for variable substitution
   auto substituteCol = [&](HighsInt col, HighsInt row, HighsInt direction,
                            double colBound, double otherColBound) {
@@ -106,10 +124,12 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
       // row redundant
       if ((rhsFinite && impliedRowBounds.getResidualSumUpperOrig(
                             row, rowNz.index(), rowNz.value()) >
-                            model->row_upper_[row] + primal_feastol) ||
+                            model->row_upper_[row] +
+                                roundingAllowance(model->row_upper_[row])) ||
           (lhsFinite && impliedRowBounds.getResidualSumLowerOrig(
                             row, rowNz.index(), rowNz.value()) <
-                            model->row_lower_[row] - primal_feastol))
+                            model->row_lower_[row] -
+                                roundingAllowance(model->row_lower_[row])))
         continue;
 
       // now compute the implied lower bound (direction = 1) or implied upper
@@ -123,7 +143,7 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
                                           model->col_upper_[rowNz.index()]);
 
       // check if lower / upper bound is implied
-      if (bestBound >= direction * colBound - primal_feastol) {
+      if (bestBound >= direction * colBound - roundingAllowance(colBound)) {
         // substitute variable
         double offset = otherColBound;
         double scale = colBound - otherColBound;
@@ -147,7 +167,7 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
       // adjustment performed by caller)
       if (colNz.index() == row) continue;
       // skip redundant rows
-      if (isRedundant(colNz.index())) continue;
+      if (isRedundantUpToRounding(colNz.index())) continue;
       // another ranged row blocks variable in both directions -> cannot be a
       // candidate for fixing
       if (isRanged(colNz.index())) return false;
@@ -248,14 +268,14 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
         break;
     }
     // fix variables
+    const double rowSide = model->row_lower_[row];
     if (numSMinus > 0 && activityTPlusFinite && activitySCPlusFinite &&
-        activityTPlus + activitySCPlus <=
-            model->row_lower_[row] + primal_feastol)
+        activityTPlus + activitySCPlus <= rowSide + roundingAllowance(rowSide))
       // fix all variables in S_-
       HPRESOLVE_CHECKED_CALL(fixCols(equationRowVector, HighsInt{1}));
     else if (numSPlus > 0 && activityTMinusFinite && activitySCMinusFinite &&
              activityTMinus + activitySCMinus >=
-                 model->row_lower_[row] - primal_feastol)
+                 rowSide - roundingAllowance(rowSide))
       // fix all variables in S_+
       HPRESOLVE_CHECKED_CALL(fixCols(equationRowVector, HighsInt{-1}));
     return Result::kOk;

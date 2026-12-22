@@ -2735,3 +2735,105 @@ TEST_CASE("singleton-column-implied-bound", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("dual-fixing-slack", "[highs_test_presolve]") {
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  // otherwise the heuristic solves the last model despite the wrong reduction
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  // min -10 x + 10 y, x - y - 0.01 z = -0.0095008, x <= 5e-4, z <= 1
+  // with a free-standing integer column. The largest x and the largest z miss
+  // the side by 8e-7. Fixing x at its upper bound then needs z = 1.00008. The
+  // optimum is -0.004992 at x = 4.992e-4 and z = 1.
+  HighsLp equation;
+  equation.num_col_ = 4;
+  equation.num_row_ = 1;
+  equation.col_cost_ = {-10, 10, 0, 0};
+  equation.col_lower_ = {0, 0, 0, 0};
+  equation.col_upper_ = {5e-4, kHighsInf, 1, kHighsInf};
+  equation.integrality_ = {
+      HighsVarType::kContinuous, HighsVarType::kContinuous,
+      HighsVarType::kContinuous, HighsVarType::kInteger};
+  equation.row_lower_ = {-0.0095008};
+  equation.row_upper_ = {-0.0095008};
+  equation.a_matrix_.format_ = MatrixFormat::kRowwise;
+  equation.a_matrix_.start_ = {0, 3};
+  equation.a_matrix_.index_ = {0, 1, 2};
+  equation.a_matrix_.value_ = {1, -1, -0.01};
+
+  // The same with a column w <= 2^27 in the row, and numbers that are exact in
+  // doubles: min -2^-20 (x + w) + 10 y, x - y - 2^-7 z + w = side, x <= 2^-11.
+  // The largest activity misses the side by 2^-20, 7e-15 of the
+  // side. The optimum is -128 up to 1e-9.
+  HighsLp largeTerm = equation;
+  largeTerm.col_cost_ = {-std::ldexp(1, -20), 10, 0, -std::ldexp(1, -20)};
+  largeTerm.col_upper_ = {std::ldexp(1, -11), kHighsInf, 1, std::ldexp(1, 27)};
+  largeTerm.integrality_[3] = HighsVarType::kContinuous;
+  largeTerm.num_col_ = 5;
+  largeTerm.col_cost_.push_back(0);
+  largeTerm.col_lower_.push_back(0);
+  largeTerm.col_upper_.push_back(kHighsInf);
+  largeTerm.integrality_.push_back(HighsVarType::kInteger);
+  largeTerm.row_lower_ = {std::ldexp(1, 27) + std::ldexp(1, -11) -
+                          std::ldexp(1, -7) - std::ldexp(1, -20)};
+  largeTerm.row_upper_ = largeTerm.row_lower_;
+  largeTerm.a_matrix_.start_ = {0, 4};
+  largeTerm.a_matrix_.index_ = {0, 1, 2, 3};
+  largeTerm.a_matrix_.value_ = {1, -1, -std::ldexp(1, -7), 1};
+
+  // min 1e-6 x - y - 1e-4 z, x + z <= 59999.99999998,
+  //   -x + 1e6 y + 100 z <= 940000.00000002, x <= 60000, y binary, z <= 1
+  // y = 1 implies x >= 59999.99999998. Substituting x = 60000 y instead
+  // violates the first row, which leaves y = 0 and -1e-4. The optimum is -0.94.
+  HighsLp substitution;
+  substitution.num_col_ = 3;
+  substitution.num_row_ = 2;
+  substitution.col_cost_ = {1e-6, -1, -1e-4};
+  substitution.col_lower_ = {0, 0, 0};
+  substitution.col_upper_ = {60000, 1, 1};
+  substitution.integrality_ = {HighsVarType::kContinuous,
+                               HighsVarType::kInteger,
+                               HighsVarType::kContinuous};
+  substitution.row_lower_ = {-kHighsInf, -kHighsInf};
+  substitution.row_upper_ = {59999.99999998, 940000.00000002};
+  substitution.a_matrix_.format_ = MatrixFormat::kRowwise;
+  substitution.a_matrix_.start_ = {0, 2, 5};
+  substitution.a_matrix_.index_ = {0, 2, 0, 1, 2};
+  substitution.a_matrix_.value_ = {1, 1, -1, 1e6, 100};
+
+  // min -1.25 x - 2^-10 y - 2^-16 z - 2^-12 w,
+  //   3.5 x - 3.5 y - 1.5 w >= -86016 + 35 * 2^-17,
+  //   81920 x - 2 y <= -49145.75, y - 4 z <= 24576 + 5 * 2^-22,
+  //   x <= 2, -3 <= z <= 0 integer, w <= 2^-8
+  // The third row misses redundancy by 5 * 2^-22 at z = 0.
+  HighsLp otherRow;
+  otherRow.num_col_ = 4;
+  otherRow.num_row_ = 3;
+  otherRow.col_cost_ = {-1.25, -std::ldexp(1, -10), -std::ldexp(1, -16),
+                        -std::ldexp(1, -12)};
+  otherRow.col_lower_ = {0, 0, -3, 0};
+  otherRow.col_upper_ = {2, kHighsInf, 0, std::ldexp(1, -8)};
+  otherRow.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                           HighsVarType::kInteger, HighsVarType::kContinuous};
+  otherRow.row_lower_ = {-86016 + std::ldexp(35, -17), -kHighsInf, -kHighsInf};
+  otherRow.row_upper_ = {kHighsInf, -49145.75, 24576 + std::ldexp(5, -22)};
+  otherRow.a_matrix_.format_ = MatrixFormat::kRowwise;
+  otherRow.a_matrix_.start_ = {0, 3, 5, 7};
+  otherRow.a_matrix_.index_ = {0, 1, 3, 0, 1, 1, 2};
+  otherRow.a_matrix_.value_ = {3.5, -3.5, -1.5, 81920, -2, 1, -4};
+
+  for (const auto& lpAndOptimum :
+       {std::make_pair(equation, -0.004992), std::make_pair(largeTerm, -128.0),
+        std::make_pair(substitution, -0.94), std::make_pair(otherRow, -24.00009536743164)}) {
+    for (const std::string presolve : {"off", "on"}) {
+      REQUIRE(h.passModel(lpAndOptimum.first) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value -
+                        lpAndOptimum.second) < 2e-5);
+    }
+  }
+  h.resetThreadScheduler(true);
+}
