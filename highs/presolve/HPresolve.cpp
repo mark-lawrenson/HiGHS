@@ -3319,7 +3319,12 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             // columns, however small coefDelta is: a bound can be large
             double lb = model->col_lower_[rowIndex[i]];
             double ub = model->col_upper_[rowIndex[i]];
-            if (lb == -kHighsInf || ub == kHighsInf) return false;
+            if (lb == -kHighsInf || ub == kHighsInf) {
+              if (HighsIntegers::isStorageError(static_cast<double>(coefDelta),
+                                                intCoefs[i]))
+                continue;
+              return false;
+            }
             minShift += coefDelta * (coefDelta > 0.0 ? lb : ub);
             maxShift += coefDelta * (coefDelta > 0.0 ? ub : lb);
           }

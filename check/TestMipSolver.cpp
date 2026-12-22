@@ -3612,13 +3612,23 @@ TEST_CASE("scale-row-to-integers", "[highs_test_mip_solver]") {
     lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0};
     lp.a_matrix_.value_ = {15, 21, -27, 4, -3, 7, -2, 9, 5, 7, 3, -5, 1};
 
-    Highs h;
-    h.setOptionValue("output_flag", dev_run);
-    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-    REQUIRE(h.presolve() == HighsStatus::kOk);
-    const std::vector<double>& upper = h.getPresolvedLp().row_upper_;
-    REQUIRE(std::count(upper.begin(), upper.end(), 47) == 1);
-    h.resetThreadScheduler(true);
+    // 0.5 x + 0.7 y - 0.9 z <= 4.76 gives the same row, although 0.7 and 0.9
+    // are not exact as doubles
+    for (const bool decimal : {false, true}) {
+      if (decimal) {
+        lp.row_upper_[0] = 4.76;
+        lp.a_matrix_.value_[0] = 0.5;
+        lp.a_matrix_.value_[1] = 0.7;
+        lp.a_matrix_.value_[2] = -0.9;
+      }
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.presolve() == HighsStatus::kOk);
+      const std::vector<double>& upper = h.getPresolvedLp().row_upper_;
+      REQUIRE(std::count(upper.begin(), upper.end(), 47) == 1);
+      h.resetThreadScheduler(true);
+    }
   }
 
   SECTION("integral row weaker than the original one") {
