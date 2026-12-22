@@ -3120,3 +3120,36 @@ TEST_CASE("feasibility-jump-crossed-bounds", "[highs_test_mip_solver]") {
           1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("propagation-snap-to-opposite-bound", "[highs_test_mip_solver]") {
+  // Propagation gives x2 and x3 lower bounds that are 7e-10 and 2e-11 below
+  // their upper bounds. They used to be moved to the upper bounds. The large
+  // coefficients of row 3 then leave it violated by at least 1.3e-6, so that
+  // the MIP was called infeasible. The optimum is computed in exact arithmetic
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {0, 0, -0.06, -2, 0, 4e-6, 0};
+  lp.col_lower_ = {0, -2, -0.09, -5, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, 0, kHighsInf, kHighsInf, kHighsInf, 1, kHighsInf};
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  lp.integrality_[6] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf,          -17625,    8000, 600366,
+                   0.18749999987499999, -kHighsInf};
+  lp.row_upper_ = {-1.2499999925, kHighsInf, kHighsInf,
+                   600366,        kHighsInf, -7.99998};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 10, 11, 13};
+  lp.a_matrix_.index_ = {1, 5, 2, 4, 3, 0, 1, 2, 3, 4, 4, 0, 5};
+  lp.a_matrix_.value_ = {-8,    -1.25,   -25000, -12500, -3200, 4, 2000,
+                         -8000, -240000, 4,      0.125,  30,    -8};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 5.00270399998002) <
+          1e-6);
+  h.resetThreadScheduler(true);
+}

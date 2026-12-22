@@ -1622,7 +1622,12 @@ double HighsDomain::adjustedUb(HighsInt col, HighsCDouble boundVal,
     accept = bound < col_upper_[col] &&
              col_upper_[col] - bound > 1000.0 * feastol() * std::fabs(bound);
   } else {
-    if (abs(boundVal - col_lower_[col]) <= epsilon())
+    // take the lower bound for a value just below it, or above it by no more
+    // than a rounding error. taking it for a value further above would cut off
+    // feasible points, and a row with a large coefficient can need them
+    if (boundVal >= col_lower_[col] - epsilon() &&
+        boundVal <= col_lower_[col] +
+                        kHighsTiny * std::max(1.0, std::fabs(col_lower_[col])))
       bound = col_lower_[col];
     else
       bound = static_cast<double>(boundVal);
@@ -1652,7 +1657,10 @@ double HighsDomain::adjustedLb(HighsInt col, HighsCDouble boundVal,
     accept = bound > col_lower_[col] &&
              bound - col_lower_[col] > 1000.0 * feastol() * std::fabs(bound);
   } else {
-    if (abs(col_upper_[col] - boundVal) <= epsilon())
+    // as in adjustedUb
+    if (boundVal <= col_upper_[col] + epsilon() &&
+        boundVal >= col_upper_[col] -
+                        kHighsTiny * std::max(1.0, std::fabs(col_upper_[col])))
       bound = col_upper_[col];
     else
       bound = static_cast<double>(boundVal);
