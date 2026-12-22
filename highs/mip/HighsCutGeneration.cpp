@@ -892,6 +892,10 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
 
         vals[i] = intval;
 
+        // an exactly integral coefficient needs no bound, so do not reject the
+        // cut if the column has none
+        if (delta == 0.0) continue;
+
         // if the coefficient would be strengthened by rounding, we add the
         // upperbound constraint to make it exactly integral instead and
         // therefore weaken the right hand side

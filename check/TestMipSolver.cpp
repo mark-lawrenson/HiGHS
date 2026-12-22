@@ -3153,3 +3153,40 @@ TEST_CASE("propagation-snap-to-opposite-bound", "[highs_test_mip_solver]") {
           1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("integral-cut-unbounded-column", "[highs_test_mip_solver]") {
+  // Row 1 gives the cut x0 + x2 >= 9, which closes the gap at the root. It used
+  // to be rejected since x2 has no lower bound, although its coefficient is
+  // exactly integral. Without the cut, each step of 9, -9 and 4 in the integer
+  // columns gives another LP solution of the same value, so that branching never
+  // raises the dual bound of -45.1875
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {5, -3, 1, -9, -9};
+  lp.col_lower_ = {3, 5.8194444444, -kHighsInf, 1, 3};
+  lp.col_upper_ = {kHighsInf, 6, 6, 2.5, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf, 23.375};
+  lp.row_upper_ = {4.484375, 24.375};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {0, 3, 4, 0, 1, 2};
+  lp.a_matrix_.value_ = {-0.5, 1.125, 1.125, 2, 1, 2};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // Presolve solves the model
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_max_nodes", 1000);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 44.875) < 1e-5);
+  REQUIRE(std::fabs(h.getInfo().mip_dual_bound + 44.875) < 1e-5);
+  h.resetThreadScheduler(true);
+}
