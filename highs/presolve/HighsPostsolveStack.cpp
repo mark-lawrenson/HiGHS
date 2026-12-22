@@ -1396,15 +1396,34 @@ void HighsPostsolveStack::undoFourierMotzkinBlock(
 
   HighsInt numSteps = static_cast<HighsInt>(steps.size());
 
+  // a limit on the eliminated column from a row side or a bound, with the
+  // absolute value of the column's coefficient (one for a bound)
+  struct Limit {
+    double value;
+    double absCoef;
+  };
+  std::vector<Limit> lowerLimits;
+  std::vector<Limit> upperLimits;
+
   // primal postsolve (Algorithm 3): process in reverse elimination order
   for (HighsInt s = numSteps - 1; s >= 0; --s) {
     const auto& step = steps[s];
     HighsInt col = step.header.col;
-    double lower = step.header.colLower;
-    double upper = step.header.colUpper;
+    double lower = -kHighsInf;
+    double upper = kHighsInf;
+    lowerLimits.clear();
+    upperLimits.clear();
 
-    auto tightenBounds = [&](const std::vector<FmeParentRow>& rows,
-                             double& lowerBound, double& upperBound) {
+    auto addLower = [&](double value, double absCoef) {
+      lowerLimits.push_back({value, absCoef});
+      lower = std::max(lower, value);
+    };
+    auto addUpper = [&](double value, double absCoef) {
+      upperLimits.push_back({value, absCoef});
+      upper = std::min(upper, value);
+    };
+
+    auto addRowLimits = [&](const std::vector<FmeParentRow>& rows) {
       for (const auto& row : rows) {
         double aij = row.coef;
         HighsCDouble sum = 0.0;
@@ -1416,21 +1435,38 @@ void HighsPostsolveStack::undoFourierMotzkinBlock(
             direction > 0 ? row.header.rowUpper : row.header.rowLower;
         double rhs_lower =
             direction > 0 ? row.header.rowLower : row.header.rowUpper;
-        if (direction * rhs_upper != kHighsInf) {
-          double bound = static_cast<double>((rhs_upper - sum) / aij);
-          upperBound = std::min(upperBound, bound);
-        }
-        if (direction * rhs_lower != -kHighsInf) {
-          double bound = static_cast<double>((rhs_lower - sum) / aij);
-          lowerBound = std::max(lowerBound, bound);
-        }
+        if (direction * rhs_upper != kHighsInf)
+          addUpper(static_cast<double>((rhs_upper - sum) / aij), std::abs(aij));
+        if (direction * rhs_lower != -kHighsInf)
+          addLower(static_cast<double>((rhs_lower - sum) / aij), std::abs(aij));
       }
     };
 
-    tightenBounds(step.plusRows, lower, upper);
-    tightenBounds(step.minusRows, lower, upper);
+    if (step.header.colLower != -kHighsInf) addLower(step.header.colLower, 1.0);
+    if (step.header.colUpper != kHighsInf) addUpper(step.header.colUpper, 1.0);
+    addRowLimits(step.plusRows);
+    addRowLimits(step.minusRows);
 
-    if (lower <= tol && upper >= -tol)
+    if (lower - upper > kHighsTiny * std::max(1.0, std::abs(lower))) {
+      // the limits cross, since a new row can be missed by up to the
+      // feasibility tolerance. a value at one limit would put the whole miss on
+      // the other side, multiplied by its coefficient. take the value that
+      // minimises the largest violation instead: two of the limits determine
+      // it, and it violates both by what their new row was missed by
+      double maxViolation = 0.0;
+      double value = lower;
+      for (const Limit& l : lowerLimits) {
+        for (const Limit& u : upperLimits) {
+          double shift =
+              (l.value - u.value) * l.absCoef / (l.absCoef + u.absCoef);
+          double violation = shift * u.absCoef;
+          if (violation <= maxViolation) continue;
+          maxViolation = violation;
+          value = u.value + shift;
+        }
+      }
+      solution.col_value[col] = value;
+    } else if (lower <= tol && upper >= -tol)
       solution.col_value[col] = 0.0;
     else if (lower > 0.0)
       solution.col_value[col] = lower;

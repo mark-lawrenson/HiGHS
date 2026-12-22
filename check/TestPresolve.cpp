@@ -3383,3 +3383,75 @@ TEST_CASE("dual-fix-probing-slack", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("fourier-motzkin-postsolve-slack", "[highs_test_presolve]") {
+  // Presolve removes a row that Fourier-Motzkin elimination made although it is
+  // missed by less than the feasibility tolerance. The limits on the eliminated
+  // column then cross. Postsolve used to take the lower one, which violated the
+  // other side by 8e-6 in the first MIP and by 6.4e-5 in the second, and both
+  // ended in a solve error. The optima without a tolerance are 19.000016 and
+  // -13, and points within it have 13.000016 and -9
+  HighsLp boundViolated;
+  boundViolated.num_col_ = 5;
+  boundViolated.num_row_ = 4;
+  boundViolated.col_cost_ = {0, 3, 1, 7, 2};
+  boundViolated.col_lower_ = {0, 0, 0, 0, 0};
+  boundViolated.col_upper_ = {9, 2, 1, 2, 9};
+  boundViolated.integrality_ = {
+      HighsVarType::kContinuous, HighsVarType::kInteger, HighsVarType::kInteger,
+      HighsVarType::kInteger, HighsVarType::kContinuous};
+  boundViolated.row_lower_ = {0.156250125, 0.1875005, -4, -kHighsInf};
+  boundViolated.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, 10};
+  boundViolated.a_matrix_.format_ = MatrixFormat::kRowwise;
+  boundViolated.a_matrix_.start_ = {0, 3, 5, 7, 10};
+  boundViolated.a_matrix_.index_ = {0, 2, 3, 1, 4, 2, 4, 0, 1, 2};
+  boundViolated.a_matrix_.value_ = {0.015625, 0.03125, 0.015625, 0.125, 0.0625,
+                                    -1,       -1,      1,        1,     3};
+
+  HighsLp rowViolated;
+  rowViolated.num_col_ = 5;
+  rowViolated.num_row_ = 2;
+  rowViolated.sense_ = ObjSense::kMaximize;
+  rowViolated.col_cost_ = {-1, -3, 0, -8, -4};
+  rowViolated.col_lower_ = {0, 0, 0, 0, 0};
+  rowViolated.col_upper_ = {2, 3, 9, 1, 3};
+  rowViolated.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                              HighsVarType::kContinuous, HighsVarType::kInteger,
+                              HighsVarType::kInteger};
+  rowViolated.row_lower_ = {1.4375005, -88};
+  rowViolated.row_upper_ = {kHighsInf, kHighsInf};
+  rowViolated.a_matrix_.format_ = MatrixFormat::kRowwise;
+  rowViolated.a_matrix_.start_ = {0, 3, 8};
+  rowViolated.a_matrix_.index_ = {1, 2, 4, 0, 1, 2, 3, 4};
+  rowViolated.a_matrix_.value_ = {0.375, 0.0625, 0.125, -8, -16, -8, -16, -8};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  for (const auto& lpAndOptimum : {std::make_pair(boundViolated, 19.000016),
+                                   std::make_pair(rowViolated, -13.0)}) {
+    const HighsLp& lp = lpAndOptimum.first;
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    // not worse than the optimum without a tolerance
+    REQUIRE(static_cast<int>(lp.sense_) *
+                (h.getInfo().objective_function_value - lpAndOptimum.second) <
+            1e-5);
+    const std::vector<double>& x = h.getSolution().col_value;
+    for (HighsInt col = 0; col < lp.num_col_; ++col) {
+      REQUIRE(x[col] >= lp.col_lower_[col] - 1e-6);
+      REQUIRE(x[col] <= lp.col_upper_[col] + 1e-6);
+    }
+    for (HighsInt row = 0; row < lp.num_row_; ++row) {
+      double activity = 0;
+      for (HighsInt k = lp.a_matrix_.start_[row];
+           k < lp.a_matrix_.start_[row + 1]; ++k)
+        activity += lp.a_matrix_.value_[k] * x[lp.a_matrix_.index_[k]];
+      REQUIRE(activity >= lp.row_lower_[row] - 1e-6);
+      REQUIRE(activity <= lp.row_upper_[row] + 1e-6);
+    }
+  }
+  h.resetThreadScheduler(true);
+}
