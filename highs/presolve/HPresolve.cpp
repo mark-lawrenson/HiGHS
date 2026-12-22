@@ -1932,6 +1932,17 @@ void HPresolve::changeImplRowDualLower(HighsInt row, double newLower,
 }
 
 HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
+  // power of two that scales maxAbsVal to about one. A coefficient that is
+  // scaled to small_matrix_value or less is dropped, here or when the LP is
+  // loaded, and a term that counts over a wide range is lost with it. So scale
+  // down only as far as minAbsVal stays above that value.
+  auto computeScale = [&](double minAbsVal, double maxAbsVal) {
+    double scale = std::exp2(std::round(-std::log2(maxAbsVal)));
+    while (scale < 1.0 && minAbsVal * scale <= options->small_matrix_value)
+      scale *= 2.0;
+    return scale;
+  };
+
   for (HighsInt i = 0; i < model->num_row_; ++i) {
     if (rowDeleted[i] || rowsize[i] < 1 ||
         rowsizeInteger[i] + rowsizeImplInt[i] == rowsize[i])
@@ -1939,10 +1950,12 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
 
     storeRow(i);
 
+    double minAbsVal = kHighsInf;
     double maxAbsVal = 0.0;
 
     for (size_t j = 0; j < rowpositions.size(); ++j) {
       HighsInt nzPos = rowpositions[j];
+      minAbsVal = std::min(std::abs(Avalue[nzPos]), minAbsVal);
       if (model->integrality_[Acol[nzPos]] != HighsVarType::kContinuous)
         continue;
 
@@ -1951,7 +1964,7 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
 
     assert(maxAbsVal != 0.0);
 
-    double scale = std::exp2(std::round(-std::log2(maxAbsVal)));
+    double scale = computeScale(minAbsVal, maxAbsVal);
     if (scale == 1.0) continue;
 
     if (model->row_upper_[i] == kHighsInf) scale = -scale;
@@ -1964,13 +1977,15 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
         model->integrality_[i] != HighsVarType::kContinuous)
       continue;
 
+    double minAbsVal = kHighsInf;
     double maxAbsVal = 0;
 
     for (const HighsSliceNonzero& nonz : getColumnVector(i)) {
+      minAbsVal = std::min(std::abs(nonz.value()), minAbsVal);
       maxAbsVal = std::max(std::abs(nonz.value()), maxAbsVal);
     }
 
-    double scale = std::exp2(std::round(-std::log2(maxAbsVal)));
+    double scale = computeScale(minAbsVal, maxAbsVal);
     if (scale == 1.0) continue;
 
     HPRESOLVE_CHECKED_CALL(transformColumn(postsolve_stack, i, scale, 0.0));

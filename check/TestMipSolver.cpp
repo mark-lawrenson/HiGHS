@@ -3245,3 +3245,37 @@ TEST_CASE("path-mixing-cut-small-coefficient", "[highs_test_mip_solver]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 75) < 1e-4);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-scaling-keeps-small-coefficients", "[highs_test_mip_solver]") {
+  // min z + 1500 s
+  // 1e-6 y + 1000 s - t = 5.5,  y <= 2e7 z,  z binary, s <= 0.02, t <= 10
+  // The optimum is 1, with z = 1 and y = 5.5e6. Scaling the first row by its
+  // largest coefficient used to push that of y below small_matrix_value. The
+  // term was lost, and the MIP was solved to 8.25 without y.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0, 1500, 0};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {1, kHighsInf, 0.02, 10};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {5.5, -kHighsInf};
+  lp.row_upper_ = {5.5, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 4, 5};
+  lp.a_matrix_.index_ = {1, 0, 1, 0, 0};
+  lp.a_matrix_.value_ = {-2e7, 1e-6, 1, 1000, -1};
+
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 1) < 1e-6);
+    h.resetThreadScheduler(true);
+  }
+}
