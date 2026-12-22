@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <functional>
+#include <set>
+
 #include "HCheckConfig.h"
 #include "Highs.h"
 #include "catch.hpp"
@@ -7,6 +11,7 @@
 #include "mip/HighsMipSolverData.h"
 #include "parallel/HighsTaskExecutor.h"
 #include "presolve/HighsSymmetry.h"
+#include "util/HighsRandom.h"
 
 const bool dev_run = false;
 
@@ -331,5 +336,121 @@ TEST_CASE("issue-3166", "[highs_test_symmetry]") {
 
   REQUIRE(symmetries.numGenerators >= 0);
 
+  HighsTaskExecutor::shutdown();
+}
+
+TEST_CASE("symmetry-orbitope-keeps-every-solution", "[highs_test_symmetry]") {
+  // Interchangeable blocks of binary items. An item is in at most one block,
+  // missing from at most one, or free, so that the orbitope has set packing
+  // rows, negated ones and ordinary ones. Branch at random with orbitopal
+  // fixing at every node: of every set of solutions that only differ in the
+  // order of the blocks, at least one has to be reached.
+  HighsTaskExecutor::initialize(1);
+  HighsRandom random(1);
+  for (HighsInt model = 0; model < 500; ++model) {
+    const HighsInt numBlocks = 2 + random.integer(3);
+    const HighsInt numItems = 2 + random.integer(2);
+    const HighsInt numCol = numBlocks * numItems;
+    enum : HighsInt { kMissingOnce, kInOnce, kFree };
+
+    HighsLp lp;
+    lp.num_col_ = numCol;
+    lp.num_row_ = numItems;
+    std::vector<HighsInt> kind;
+    for (HighsInt i = 0; i < numItems; ++i) {
+      kind.push_back(random.integer(3));
+      lp.row_lower_.push_back(kind[i] == kMissingOnce ? numBlocks - 1.0 : 0.0);
+      lp.row_upper_.push_back(kind[i] == kInOnce ? 1.0 : numBlocks);
+    }
+    lp.a_matrix_.start_.assign(1, 0);
+    for (HighsInt col = 0; col < numCol; ++col) {
+      lp.col_cost_.push_back(0.0);
+      lp.col_lower_.push_back(0.0);
+      lp.col_upper_.push_back(1.0);
+      lp.integrality_.push_back(HighsVarType::kInteger);
+      lp.a_matrix_.index_.push_back(col % numItems);
+      lp.a_matrix_.value_.push_back(1.0);
+      lp.a_matrix_.start_.push_back(col + 1);
+    }
+    lp.a_matrix_.num_col_ = lp.num_col_;
+    lp.a_matrix_.num_row_ = lp.num_row_;
+
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    HighsCallback callback(&highs);
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+    mipdata.feastol = 1e-6;
+    mipdata.epsilon = 1e-9;
+    mipdata.setupDomainPropagation();
+    mipdata.getDomain().computeRowActivities();
+    for (HighsInt i = 0; i < numItems; ++i) {
+      if (kind[i] == kFree) continue;
+      std::vector<HighsCliqueTable::CliqueVar> clique;
+      for (HighsInt block = 0; block < numBlocks; ++block)
+        clique.emplace_back(block * numItems + i, kind[i] == kInOnce);
+      mipdata.cliquetable.addClique(mipsolver, clique.data(), clique.size());
+    }
+
+    HighsOrbitopeMatrix orbitope;
+    orbitope.rowLength = numBlocks;
+    orbitope.numRows = numItems;
+    for (HighsInt col = 0; col < numCol; ++col) orbitope.matrix.push_back(col);
+    orbitope.determineOrbitopeType(mipdata.cliquetable);
+
+    // a solution as the sorted item sets of its blocks
+    using Family = std::vector<HighsInt>;
+    std::set<Family> families;
+    for (HighsInt x = 0; x < (HighsInt{1} << numCol); ++x) {
+      Family blocks;
+      for (HighsInt block = 0; block < numBlocks; ++block)
+        blocks.push_back(x >> (block * numItems) &
+                         ((HighsInt{1} << numItems) - 1));
+      bool feasible = true;
+      for (HighsInt i = 0; i < numItems; ++i) {
+        const HighsInt count =
+            std::count_if(blocks.begin(), blocks.end(),
+                          [&](HighsInt items) { return items >> i & 1; });
+        feasible =
+            feasible && count >= lp.row_lower_[i] && count <= lp.row_upper_[i];
+      }
+      std::sort(blocks.begin(), blocks.end());
+      if (feasible) families.insert(blocks);
+    }
+
+    std::set<Family> reached;
+    std::function<void(HighsDomain)> search = [&](HighsDomain domain) {
+      domain.propagate();
+      if (domain.infeasible()) return;
+      if (domain.getBranchDepth() > 0) orbitope.orbitalFixing(domain);
+      if (domain.infeasible()) return;
+      std::vector<HighsInt> unfixed;
+      Family blocks(numBlocks);
+      for (HighsInt col = 0; col < numCol; ++col) {
+        if (!domain.isFixed(col)) unfixed.push_back(col);
+        if (domain.col_lower_[col] == 1.0)
+          blocks[col / numItems] |= HighsInt{1} << (col % numItems);
+      }
+      if (unfixed.empty()) {
+        std::sort(blocks.begin(), blocks.end());
+        reached.insert(blocks);
+        return;
+      }
+      const HighsInt col = unfixed[random.integer(unfixed.size())];
+      HighsDomain up = domain;
+      up.changeBound(HighsBoundType::kLower, col, 1.0,
+                     HighsDomain::Reason::branching());
+      domain.changeBound(HighsBoundType::kUpper, col, 0.0,
+                         HighsDomain::Reason::branching());
+      search(up);
+      search(domain);
+    };
+    search(mipdata.getDomain());
+    CAPTURE(model, numBlocks, numItems, kind);
+    REQUIRE(reached == families);
+  }
   HighsTaskExecutor::shutdown();
 }

@@ -535,14 +535,22 @@ HighsInt HighsOrbitopeMatrix::orbitalFixingForFullOrbitope(
   HighsInt numDynamicRows = rows.size();
   std::vector<int8_t> Mminimal(numDynamicRows * rowLength, -1);
 
+  // Negated set packing rows are ordered by their negated columns, as in
+  // orbitalFixingForPackingOrbitope(). That was used higher up in the tree if
+  // all rows were set packing rows, and the order must not change on the way.
+  auto entryForBound = [&](HighsInt i, int8_t bound) {
+    return static_cast<int8_t>(
+        rowIsSetPacking[rows[i]] == kRowPackingNegated ? 1 - bound : bound);
+  };
+
   for (HighsInt j = 0; j < rowLength; ++j) {
     for (HighsInt i = 0; i < numDynamicRows; ++i) {
       HighsInt r = rows[i];
       HighsInt colij = matrix[r + j * numRows];
       if (domain.col_lower_[colij] == 1.0)
-        Mminimal[i + j * numDynamicRows] = 1;
+        Mminimal[i + j * numDynamicRows] = entryForBound(i, 1);
       else if (domain.col_upper_[colij] == 0.0)
-        Mminimal[i + j * numDynamicRows] = 0;
+        Mminimal[i + j * numDynamicRows] = entryForBound(i, 0);
     }
   }
 
@@ -632,7 +640,7 @@ HighsInt HighsOrbitopeMatrix::orbitalFixingForFullOrbitope(
       if (domain.isFixed(colrj)) continue;
 
       ++numFixed;
-      if (colMinimal[i] == 1)
+      if (colMinimal[i] == entryForBound(i, 1))
         domain.changeBound(HighsBoundType::kLower, colrj, 1.0,
                            HighsDomain::Reason::unspecified());
       else
