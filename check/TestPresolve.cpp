@@ -3,6 +3,7 @@
 #include "SpecialLps.h"
 #include "catch.hpp"
 #include "presolve/HPresolve.h"
+#include "presolve/HighsSymmetry.h"
 
 const bool dev_run = false;
 
@@ -532,6 +533,7 @@ HighsStatus twoColSingDoubletonInequality() {
 }
 
 // No commas in test case name.
+
 TEST_CASE("zero-cost", "[highs_test_presolve]") {
   if (dev_run) std::cout << "Presolve 1." << std::endl;
   HighsStatus status = zeroCostColSing();
@@ -2072,6 +2074,7 @@ TEST_CASE("doubleton-equations-reinserted-row", "[highs_test_presolve]") {
 }
 
 #ifdef HIPO
+
 TEST_CASE("hipo-ipx-pdlp-no-crossover", "[highs_test_presolve]") {
   auto setPresolveRuleOff = [&]() {
     // Allows more than one presolve rule to be switched off easily
@@ -3344,5 +3347,48 @@ TEST_CASE("implied-bound-tolerance", "[highs_test_presolve]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(std::fabs(h.getInfo().objective_function_value + 5.19051759439883) <
           1e-6);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("aggregator-keeps-symmetry", "[highs_test_presolve]") {
+  // Two identical blocks of a binary and three continuous columns, joined by
+  // two equations. The aggregator substitutes a column of one block, and then
+  // no symmetry is left, so presolve has to start again without it.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 10;
+  lp.col_cost_ = {1, 1, -4, -2, 1, 1, -4, -2};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {1, 1, 2, 5, 1, 1, 2, 5};
+  lp.integrality_.assign(8, HighsVarType::kContinuous);
+  lp.integrality_[0] = lp.integrality_[4] = HighsVarType::kInteger;
+  lp.row_lower_.assign(8, -kHighsInf);
+  lp.row_lower_.insert(lp.row_lower_.end(), {7, 9});
+  lp.row_upper_ = {6, 0, 1, 1, 6, 0, 1, 1, 7, 9};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 11, 15, 19, 23, 26, 30};
+  lp.a_matrix_.index_ = {0, 1, 2, 9, 0, 2, 8, 9, 0, 2, 8, 0, 1, 2, 9,
+                         4, 5, 6, 9, 4, 6, 8, 9, 4, 6, 8, 4, 5, 6, 9};
+  lp.a_matrix_.value_ = {1, 3, -4, 2, 2, 3, 3, 2, -3, 3, 2, 5, -4, -4, 1,
+                         1, 3, -4, 2, 2, 3, 3, 2, -3, 3, 2, 5, -4, -4, 1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.presolve() == HighsStatus::kOk);
+  HighsSymmetryDetection detection;
+  detection.loadModelAsGraph(h.getPresolvedLp(), 1e-9);
+  REQUIRE(detection.initializeDetection());
+  HighsSymmetries symmetries;
+  detection.run(symmetries);
+  REQUIRE(symmetries.numGenerators > 0);
+
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(doubleEqual(h.getInfo().objective_function_value, -55.0 / 7.0));
+  }
   h.resetThreadScheduler(true);
 }

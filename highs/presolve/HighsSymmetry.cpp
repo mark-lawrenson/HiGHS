@@ -758,6 +758,7 @@ bool HighsSymmetryDetection::updateCellMembership(HighsInt i, HighsInt cell,
 
     // update hashes of affected rows
     if (markForRefinement) {
+      work += Gend[vertex] - Gstart[vertex];
       for (HighsInt j = Gstart[vertex]; j != Gend[vertex]; ++j) {
         HighsInt edgeDestinationCell = vertexToCell[Gedge[j].first];
         if (cellSize(edgeDestinationCell) == 1) continue;
@@ -852,6 +853,7 @@ bool HighsSymmetryDetection::partitionRefinement() {
     if (cellSize(cellStart) == 1) continue;
     HighsInt cellEnd = currentPartitionLinks[cellStart];
     assert(cellEnd >= cellStart);
+    work += cellEnd - cellStart;
 
     const size_t startCreationStackSize = cellCreationStack.size();
     const size_t startCertificateSize = currNodeCertificate.size();
@@ -1645,6 +1647,12 @@ bool HighsSymmetryDetection::initializeDetection() {
   return true;
 }
 
+bool HighsSymmetryDetection::hasBinaryCandidates() const {
+  for (HighsInt i = 0; i < numActiveCols; ++i)
+    if (isFromBinaryColumn(i)) return true;
+  return false;
+}
+
 bool HighsSymmetryDetection::recordAutomorphism(
     const std::vector<HighsInt>& leavePartition, HighsSymmetries& symmetries,
     HighsInt maxPerms, HighsInt pathDepth, HighsInt& backtrackDepth) {
@@ -1686,6 +1694,10 @@ void HighsSymmetryDetection::run(HighsSymmetries& symmetries,
     // finishing symmetry detection, or if the time limit is reached
     workerDeque->checkInterrupt();
     if (timer && timer->read() >= timeLimit) break;
+    if (work >= workLimit) {
+      workLimitReached = true;
+      break;
+    }
     HighsInt targetCell = selectTargetCell();
     if (targetCell == -1) {
       if (firstLeavePartition.empty()) {
