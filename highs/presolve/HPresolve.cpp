@@ -260,8 +260,14 @@ bool HPresolve::isStrictlyImpliedForDual(HighsInt col,
   // the rows; then the bound is never active, the reduced cost of the column
   // cannot be positive (negative), and the dual constraint of the column has
   // the side sum_i a_ij y_i >= (<=) c_j. for singleton columns, a bound that
-  // is implied within the primal feasibility tolerance suffices.
-  double impliedMargin = colsize[col] != 1 ? primal_feastol : -primal_feastol;
+  // is implied up to rounding errors suffices.
+  const double bound =
+      isLowerBound ? model->col_lower_[col] : model->col_upper_[col];
+  double impliedMargin =
+      colsize[col] != 1
+          ? primal_feastol
+          : -std::min(primal_feastol,
+                      kHighsTiny * std::max(1.0, std::abs(bound)));
   return isLowerBound ? isLowerStrictlyImplied(col, &impliedMargin)
                       : isUpperStrictlyImplied(col, &impliedMargin);
 }
