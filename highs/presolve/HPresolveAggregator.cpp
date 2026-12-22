@@ -61,6 +61,16 @@ HPresolve::Result HPresolve::aggregator(HighsPostsolveStack& postsolve_stack) {
       continue;
     }
 
+    // the side of an inequality is used as an equation if the row dual has the
+    // right sign. there is no tolerance: a dual with the wrong sign costs its
+    // value times the slack of the row, which can be large
+    if (!isEquation(row) &&
+        (isDualImpliedLeq(row) ? implRowDualUpper[row]
+                               : -implRowDualLower[row]) > 0) {
+      substitutionOpportunities[i].first = -1;
+      continue;
+    }
+
     HighsInt nzPos = findNonzero(row, col);
     if (nzPos == -1) {
       substitutionOpportunities[i].first = -1;
@@ -229,10 +239,14 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs) {
       // printf("changing col cost to %g = %g + %g * %g\n",
       // double(model->col_cost_[Acol[rowiter]] + objscale * Avalue[rowiter]),
       // model->col_cost_[Acol[rowiter]], double(objscale), Avalue[rowiter]);
-      model->col_cost_[Acol[rowiter]] = static_cast<double>(
-          model->col_cost_[Acol[rowiter]] + objscale * Avalue[rowiter]);
+      const HighsCDouble costShift = objscale * Avalue[rowiter];
+      model->col_cost_[Acol[rowiter]] =
+          static_cast<double>(model->col_cost_[Acol[rowiter]] + costShift);
+      // drop the cost only if rounding errors may have left it. a small cost
+      // that is not zero can still add up over the range of the column
       if (std::abs(model->col_cost_[Acol[rowiter]]) <=
-          options->small_matrix_value)
+          std::min(options->small_matrix_value,
+                   1e-12 * std::abs(static_cast<double>(costShift))))
         model->col_cost_[Acol[rowiter]] = 0.0;
     }
     assert(std::abs(model->col_cost_[col]) <=

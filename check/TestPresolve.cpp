@@ -2929,3 +2929,69 @@ TEST_CASE("doubleton-equation-tolerances", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("aggregator-small-costs", "[highs_test_presolve]") {
+  // min -3 * 2^-34 x + 2^-35 y, 7 x + 7 y <= 7 * 2^21, 2 x + y >= 2^22,
+  //   x <= 2^21, and an integer column of its own
+  // Substituting y leaves x a cost of -7 * 2^-35, which matters at x = 2^21.
+  // The optimum is -3 * 2^-13.
+  HighsLp cost;
+  cost.num_col_ = 3;
+  cost.num_row_ = 2;
+  cost.col_cost_ = {-std::ldexp(3, -34), std::ldexp(1, -35), 0};
+  cost.col_lower_ = {0, 0, 0};
+  cost.col_upper_ = {std::ldexp(1, 21), kHighsInf, 2};
+  cost.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                       HighsVarType::kInteger};
+  cost.row_lower_ = {-kHighsInf, std::ldexp(1, 22)};
+  cost.row_upper_ = {std::ldexp(7, 21), kHighsInf};
+  cost.a_matrix_.format_ = MatrixFormat::kRowwise;
+  cost.a_matrix_.start_ = {0, 2, 4};
+  cost.a_matrix_.index_ = {0, 1, 0, 1};
+  cost.a_matrix_.value_ = {7, 7, 2, 1};
+
+  // min 3 * 2^-22 x + 0.046875 y + 2^-24 k - 2^-20 u,
+  //   1.5 x + 98304 y - 2 u >= 393216, 32 x + 262144 y - 24 v <= 6553600,
+  //   524288 y - 6144 k - 128 u >= 524288 - 2^-18,
+  //   y <= 1, k <= 3 integer, v <= 12288, u <= 1792
+  // The second row is slack at the optimum of 0.1875. It was taken as an
+  // equation, since its dual has the wrong sign by less than 1e-7.
+  HighsLp dual;
+  dual.num_col_ = 5;
+  dual.num_row_ = 3;
+  dual.col_cost_ = {std::ldexp(3, -22), 0.046875, std::ldexp(1, -24), 0,
+                    -std::ldexp(1, -20)};
+  dual.col_lower_ = {0, 0, 0, 0, 0};
+  dual.col_upper_ = {kHighsInf, 1, 3, 12288, 1792};
+  dual.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                       HighsVarType::kInteger, HighsVarType::kContinuous,
+                       HighsVarType::kContinuous};
+  dual.row_lower_ = {393216, -kHighsInf, 524288 - std::ldexp(1, -18)};
+  dual.row_upper_ = {kHighsInf, 6553600, kHighsInf};
+  dual.a_matrix_.format_ = MatrixFormat::kRowwise;
+  dual.a_matrix_.start_ = {0, 3, 6, 9};
+  dual.a_matrix_.index_ = {0, 1, 4, 0, 1, 3, 1, 2, 4};
+  dual.a_matrix_.value_ = {1.5, 98304, -2, 32, 262144, -24, 524288, -6144,
+                           -128};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  for (const auto& lpAndOptimum :
+       {std::make_pair(cost, -std::ldexp(3, -13)),
+        std::make_pair(dual, 0.1875)}) {
+    for (const std::string presolve : {"off", "on"}) {
+      REQUIRE(h.passModel(lpAndOptimum.first) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value -
+                        lpAndOptimum.second) < 1e-5);
+      REQUIRE(std::fabs(h.getInfo().mip_dual_bound - lpAndOptimum.second) <
+              1e-5);
+    }
+  }
+  h.resetThreadScheduler(true);
+}
