@@ -1422,19 +1422,55 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
     matrixNonZeroChanged(row, col, 0.0, val, false, false);
 
   } else {
-    double sum = Avalue[pos] + val;
-    Aerror[pos] += error;
-    if (isCancelled(sum, col, Aerror[pos])) {
-      unlink(pos);
-    } else {
-      // store the new coefficient before the activities are updated, since
-      // the resets in matrixNonZeroChanged may update implied bounds in a
-      // cascade, which requires the modified matrix
-      const double oldCoef = Avalue[pos];
-      Avalue[pos] = sum;
-      matrixNonZeroChanged(row, col, oldCoef, sum, false, false);
-    }
+    setNonzero(pos, Avalue[pos] + val, Aerror[pos] + error);
   }
+}
+
+void HPresolve::setNonzero(HighsInt pos, double val, double error) {
+  const HighsInt row = Arow[pos];
+  const HighsInt col = Acol[pos];
+
+  markChangedRow(row);
+  markChangedCol(col);
+
+  Aerror[pos] = error;
+  if (isCancelled(val, col, error)) {
+    unlink(pos);
+  } else {
+    // store the new coefficient before the activities are updated, since
+    // the resets in matrixNonZeroChanged may update implied bounds in a
+    // cascade, which requires the modified matrix
+    const double oldCoef = Avalue[pos];
+    Avalue[pos] = val;
+    matrixNonZeroChanged(row, col, oldCoef, val, false, false);
+  }
+}
+
+bool HPresolve::replaceNonzeros(HighsInt row, bool isUpper,
+                                const std::vector<NonzeroChange>& changes) {
+  if (changes.empty()) return false;
+
+  // shift the side by the coefficients as they will be stored
+  HighsCDouble side = isUpper ? model->row_upper_[row] : model->row_lower_[row];
+  for (const NonzeroChange& change : changes) {
+    double val = isCancelled(change.val, Acol[change.pos],
+                             kCoefficientError * std::abs(change.val))
+                     ? 0.0
+                     : change.val;
+    side +=
+        (static_cast<HighsCDouble>(val) - Avalue[change.pos]) * change.colBound;
+  }
+  const double newSide = static_cast<double>(side);
+  if (std::fabs(static_cast<double>(side - newSide)) > 0.1 * primal_feastol)
+    return false;
+
+  for (const NonzeroChange& change : changes)
+    setNonzero(change.pos, change.val);
+  if (isUpper)
+    changeRowUpper(row, newSide);
+  else
+    changeRowLower(row, newSide);
+  return true;
 }
 
 bool HPresolve::addToMatrix(
@@ -3300,19 +3336,19 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             };
 
         auto scaleRow = [&](HighsInt row, HighsCDouble roundedLhs,
-                            HighsCDouble roundedRhs, double scalar,
-                            bool checkDelta) {
+                            HighsCDouble roundedRhs, double scalar) {
           // scale the row
           if (roundedLhs != -kHighsInf)
             changeRowLower(row, static_cast<double>(roundedLhs / scalar));
           if (roundedRhs != kHighsInf)
             changeRowUpper(row, static_cast<double>(roundedRhs / scalar));
+          // store every coefficient that the sides were computed for: a small
+          // difference can count over the range of a column
           for (size_t i = 0; i < rowCoefs.size(); ++i) {
-            double delta = static_cast<double>(
-                static_cast<HighsCDouble>(rowCoefs[i]) / scalar -
-                Avalue[rowpositions[i]]);
-            if (!checkDelta || std::fabs(delta) > options->small_matrix_value)
-              addToMatrix(row, rowIndex[i], delta);
+            const double val = static_cast<double>(
+                static_cast<HighsCDouble>(rowCoefs[i]) / scalar);
+            if (Avalue[rowpositions[i]] != val)
+              setNonzero(rowpositions[i], val);
           }
         };
 
@@ -3323,7 +3359,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           if (maxVal > 1000.0 && intScale > 100.0) return false;
           // the scale value is reasonably small, change the row values to be
           // integral
-          scaleRow(row, roundedLhs, roundedRhs, 1.0, false);
+          scaleRow(row, roundedLhs, roundedRhs, 1.0);
           return true;
         };
 
@@ -3370,7 +3406,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
                   // constraint the scaled back constraint must be stronger
                   // than the original constraint for this to make sense with
                   // is checked with the condition above
-                  scaleRow(row, roundedLhs, roundedRhs, intScale, true);
+                  scaleRow(row, roundedLhs, roundedRhs, intScale);
                 }
               }
             }
@@ -3494,12 +3530,11 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               changeRowUpper(row, static_cast<double>(roundedRhs));
             else
               changeRowLower(row, static_cast<double>(roundedRhs));
-            for (size_t i = 0; i < rowCoefs.size(); ++i) {
-              double delta = static_cast<double>(
-                  static_cast<HighsCDouble>(roundedRowCoefs[i]) - rowCoefs[i]);
-              if (std::fabs(delta) > options->small_matrix_value)
-                addToMatrix(row, rowIndex[i], delta);
-            }
+            // store every coefficient that the side was computed for: a small
+            // difference can count over the range of a column
+            for (size_t i = 0; i < rowCoefs.size(); ++i)
+              if (roundedRowCoefs[i] != rowCoefs[i])
+                setNonzero(rowpositions[i], roundedRowCoefs[i]);
           };
 
           // convert to >= inequality
@@ -3552,37 +3587,38 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
       };
 
       // the bound on the activity of the row (direction = 1: upper, -1:
-      // lower) from the rounded bounds of its integer columns
+      // lower) from the rounded bounds of its integer columns. it is summed up
+      // here in extended precision, since the side of the row may cancel most
+      // of it
       auto integralActivityBound = [&](HighsInt direction) {
         double sum = direction > 0 ? impliedRowBounds.getSumUpper(row)
                                    : impliedRowBounds.getSumLower(row);
         HighsCDouble bound = sum;
         if (direction * sum == kHighsInf) return bound;
+        bound = 0.0;
         for (HighsInt rowiter : rowpositions) {
-          HighsInt col = Acol[rowiter];
           double val = Avalue[rowiter];
+          if (val == 0.0) continue;
           double lower, upper;
-          integralImplBounds(col, lower, upper);
-          double delta =
-              direction * val > 0
-                  ? upper - impliedRowBounds.getImplVarUpper(row, col)
-                  : lower - impliedRowBounds.getImplVarLower(row, col);
-          if (delta != 0) bound += static_cast<HighsCDouble>(val) * delta;
+          integralImplBounds(Acol[rowiter], lower, upper);
+          bound += static_cast<HighsCDouble>(val) *
+                   (direction * val > 0 ? upper : lower);
         }
         return bound;
       };
 
-      auto strengthenCoefs = [&](HighsCDouble& rhs, HighsInt direction,
+      auto strengthenCoefs = [&](HighsInt direction,
                                  HighsCDouble maxAbsCoefValue) {
-        // iterate over non-zero positions instead of iterating over the
-        // HighsMatrixSlice (provided by HPresolve::getStoredRow) because the
-        // latter contains pointers to Acol and Avalue that may be invalidated
-        // if these vectors are reallocated (see std::vector::push_back
-        // performed in HPresolve::addToMatrix).
-        for (HighsInt rowiter : rowpositions) {
-          // max. absolute coefficient should not be negative
-          assert(maxAbsCoefValue >= 0);
+        // max. absolute coefficient should not be negative
+        assert(maxAbsCoefValue >= 0);
 
+        const double newAbsCoef = static_cast<double>(maxAbsCoefValue);
+        if (std::fabs(static_cast<double>(maxAbsCoefValue - newAbsCoef)) >
+            0.1 * primal_feastol)
+          return;
+
+        std::vector<NonzeroChange> changes;
+        for (HighsInt rowiter : rowpositions) {
           // get column index and coefficient
           HighsInt col = Acol[rowiter];
           double val = direction * Avalue[rowiter];
@@ -3596,42 +3632,29 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
 
           if (val > maxAbsCoefValue + primal_feastol) {
             assert(col_upper != kHighsInf);
-            // new matrix coefficient is direction * maxAbsCoefValue; subtract
-            // existing matrix coefficient to get delta
-            HighsCDouble delta = direction * (maxAbsCoefValue - val);
-            addToMatrix(row, col, static_cast<double>(delta));
-            rhs += delta * col_upper;
+            changes.push_back({rowiter, direction * newAbsCoef, col_upper});
           } else if (val < -maxAbsCoefValue - primal_feastol) {
             assert(col_lower != -kHighsInf);
-            // new matrix coefficient is (-direction) * maxAbsCoefValue;
-            // subtract existing matrix coefficient to get delta
-            HighsCDouble delta = -direction * (maxAbsCoefValue + val);
-            addToMatrix(row, col, static_cast<double>(delta));
-            rhs += delta * col_lower;
+            changes.push_back({rowiter, -direction * newAbsCoef, col_lower});
           }
         }
+        replaceNonzeros(row, direction > 0, changes);
       };
 
       if (model->row_lower_[row] == -kHighsInf) {
         // <= constraint: try to strengthen coefficients
         HighsCDouble impliedRowUpper = integralActivityBound(HighsInt{1});
-        if (impliedRowUpper != kHighsInf) {
-          HighsCDouble rhs = model->row_upper_[row];
-          strengthenCoefs(rhs, HighsInt{1},
+        if (impliedRowUpper != kHighsInf)
+          strengthenCoefs(HighsInt{1},
                           impliedRowUpper - model->row_upper_[row]);
-          changeRowUpper(row, static_cast<double>(rhs));
-        }
       }
 
       if (model->row_upper_[row] == kHighsInf) {
         // >= constraint: try to strengthen coefficients
         HighsCDouble impliedRowLower = integralActivityBound(HighsInt{-1});
-        if (impliedRowLower != -kHighsInf) {
-          HighsCDouble rhs = model->row_lower_[row];
-          strengthenCoefs(rhs, HighsInt{-1},
+        if (impliedRowLower != -kHighsInf)
+          strengthenCoefs(HighsInt{-1},
                           model->row_lower_[row] - impliedRowLower);
-          changeRowLower(row, static_cast<double>(rhs));
-        }
       }
     }
   }  // if (rowsizeInteger[row] != 0 || rowsizeImplInt[row] != 0) {

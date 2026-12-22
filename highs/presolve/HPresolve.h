@@ -482,6 +482,28 @@ class HPresolve {
   void addToMatrix(const HighsInt row, const HighsInt col, const double val,
                    const double error);
 
+  // replaces the value of an existing nonzero. If the new value is known, use
+  // this instead of adding the difference to the old value: the sum has the
+  // rounding error of the old value, which can be far larger than the new one.
+  // A new value that the reduction chooses does not inherit the error bound of
+  // the old one
+  void setNonzero(HighsInt pos, double val) {
+    setNonzero(pos, val, kCoefficientError * std::abs(val));
+  }
+
+  void setNonzero(HighsInt pos, double val, double error);
+
+  // replaces nonzeros of a row and shifts the given row side, so that nothing
+  // changes for a column at the given bound. Leaves the row alone and returns
+  // false if the shifted side cannot be stored accurately.
+  struct NonzeroChange {
+    HighsInt pos;
+    double val;
+    double colBound;
+  };
+  bool replaceNonzeros(HighsInt row, bool isUpper,
+                       const std::vector<NonzeroChange>& changes);
+
   bool addToMatrix(HighsPostsolveStack& postsolve_stack,
                    const std::vector<double>& row_lower,
                    const std::vector<double>& row_upper,

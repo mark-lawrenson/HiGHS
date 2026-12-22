@@ -24,6 +24,7 @@ HPresolve::Result HPresolve::strengthenInequalities(
   std::vector<HighsInt> stack;
   std::vector<double> coefs;
   std::vector<HighsInt> cover;
+  std::vector<NonzeroChange> changes;
 
   num_strengthened = 0;
   // Check for timeout according to this frequency
@@ -252,35 +253,24 @@ HPresolve::Result HPresolve::strengthenInequalities(
                   indices.end());
     if (indices.empty()) continue;
 
-    auto updateNonZeros = [&](HighsInt row, HighsCDouble& rhs,
-                              HighsInt direction) {
-      for (HighsInt i : indices) {
-        assert(Arow[positions[i]] == row);
-        HighsCDouble coefdelta = direction * (reducedcost[i] - maxviolation);
-        HighsInt col = Acol[positions[i]];
-
-        if (complementation[i] == -1) {
-          rhs += coefdelta * model->col_lower_[col];
-          addToMatrix(row, col, static_cast<double>(coefdelta));
-        } else {
-          rhs -= coefdelta * model->col_upper_[col];
-          addToMatrix(row, col, static_cast<double>(-coefdelta));
-        }
-      }
-    };
-
-    // update / add non-zeros
-    if (scale < 0) {
-      HighsCDouble lhs = model->row_lower_[row];
-      updateNonZeros(row, lhs, HighsInt{-1});
-      changeRowLower(row, static_cast<double>(lhs));
-    } else {
-      HighsCDouble rhs = model->row_upper_[row];
-      updateNonZeros(row, rhs, HighsInt{1});
-      changeRowUpper(row, static_cast<double>(rhs));
+    // update non-zeros and the side of the row
+    changes.clear();
+    for (HighsInt i : indices) {
+      const HighsInt pos = positions[i];
+      assert(Arow[pos] == row);
+      // the absolute value of the coefficient is reduced by this amount
+      const HighsCDouble reduction = reducedcost[i] - maxviolation;
+      const HighsCDouble absval =
+          static_cast<HighsCDouble>(std::abs(Avalue[pos])) - reduction;
+      const HighsInt col = Acol[pos];
+      changes.push_back(
+          {pos, std::copysign(1.0, Avalue[pos]) * static_cast<double>(absval),
+           complementation[i] == -1 ? model->col_lower_[col]
+                                    : model->col_upper_[col]});
     }
 
-    num_strengthened += indices.size();
+    if (replaceNonzeros(row, scale > 0, changes))
+      num_strengthened += indices.size();
   }
 
   return Result::kOk;

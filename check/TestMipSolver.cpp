@@ -3455,3 +3455,107 @@ TEST_CASE("mip-strip-without-integral-point", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().simplex_iteration_count < 20000);
   h.resetThreadScheduler(true);
 }
+
+namespace {
+// solves the MIP with presolve on and off and checks its optimum
+void checkOptimumOfPresolve(const HighsLp& lp, const double optimum,
+                            const std::vector<std::string>& presolve_values = {
+                                kHighsOnString, kHighsOffString}) {
+  for (const std::string& presolve : presolve_values) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+    h.resetThreadScheduler(true);
+  }
+}
+}  // namespace
+
+TEST_CASE("strengthen-coefs-large-coefficient", "[highs_test_mip_solver]") {
+  // presolve replaces the coefficient 1e12 by 316.2465. It used to add the
+  // difference to 1e12, where doubles are 1.2e-4 apart, and stored
+  // 316.24646 in one model and lost the same digits in the activity of the row
+  // in the other
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.col_lower_ = {0, 0, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  // min y + 10 b
+  // x + 1e12 y >= 316.2465,  x <= 316.2465 b,  x >= 100 b
+  // The optimum is 1, with y = 1. It used to be 10: with y = 1 the first row
+  // still asked for x >= 4e-5, and so for b = 1.
+  lp.col_cost_ = {1, 10, 0};
+  lp.col_upper_ = {1, 1, 1000};
+  lp.row_lower_ = {316.2465, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 0, 0};
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 2, 1, 2, 1, 2};
+  lp.a_matrix_.value_ = {1e12, 1, -316.2465, 1, 100, -1};
+  checkOptimumOfPresolve(lp, 1);
+
+  // min -y + 10 w
+  // x + 1e12 y <= 1e12,  x + 500 w >= 316.2465,  x + w <= 316.2465
+  // The optimum is 0, with x = 316.2465. It used to be 9: with y = 0 the first
+  // row cut that x off.
+  lp.col_cost_ = {-1, 10, 0};
+  lp.col_upper_ = {1, 1, 316.2465};
+  lp.row_lower_ = {-kHighsInf, 316.2465, -kHighsInf};
+  lp.row_upper_ = {1e12, kHighsInf, 316.2465};
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 2, 1, 2, 1, 2};
+  lp.a_matrix_.value_ = {1e12, 1, 500, 1, 1, 1};
+  checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("strengthen-inequalities-large-coefficient",
+          "[highs_test_mip_solver]") {
+  // min 0.1 x - y + z - w
+  // x - 1e12 z <= 1e12,  -111.43 <= x + 100 y + 100 w <= 457.306,
+  // x + 124.386 z + 25.5 w >= -98.886
+  // The optimum is -4, with x = 0, y = 2, z = -1 and w = 1. The knapsack
+  // strengthening used to add the difference to 1e12, and ended at -3.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0.1, -1, 1, -1};
+  lp.col_lower_ = {0, 1, -2, -1};
+  lp.col_upper_ = {357.306, 2, 0, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf, -111.43, -98.886};
+  lp.row_upper_ = {1e12, 457.306, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 8};
+  lp.a_matrix_.index_ = {0, 2, 0, 1, 3, 0, 2, 3};
+  lp.a_matrix_.value_ = {1, -1e12, 1, 100, 100, 1, 124.386, 25.5};
+  checkOptimumOfPresolve(lp, -4);
+}
+
+TEST_CASE("round-row-small-coefficient-difference", "[highs_test_mip_solver]") {
+  // min -x + 8 y,  0.999999999 x + 5 y <= -19634.999980365
+  // Presolve rounds the row to x + 5 y <= -19635. It used to keep 0.999999999,
+  // which is only 1e-9 away, and that row cuts off the optimum x = -19635.
+  // With presolve off, the MIP solver itself still ends at 19636.
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-1, 8};
+  lp.col_lower_ = {-30000, 0};
+  lp.col_upper_ = {0, 4};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {-19634.999980365};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {0.999999999, 5};
+  checkOptimumOfPresolve(lp, 19635, {kHighsOnString});
+}

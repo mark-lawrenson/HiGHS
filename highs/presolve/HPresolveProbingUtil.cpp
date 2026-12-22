@@ -161,9 +161,8 @@ HPresolve::Result HPresolve::normaliseCliqueRows(
     HighsInt numComp = 0;
     for (HighsInt j = start; j < numBin; ++j) {
       HighsInt pos = nzs[perm[j]].position;
-      double delta =
-          static_cast<double>(nzs[perm[j]].complementation) - Avalue[pos];
-      if (delta != 0.0) addToMatrix(row, nzs[perm[j]].index, delta);
+      const double val = nzs[perm[j]].complementation;
+      if (Avalue[pos] != val) setNonzero(pos, val);
       if (nzs[perm[j]].complementation == -1) numComp++;
     }
 
