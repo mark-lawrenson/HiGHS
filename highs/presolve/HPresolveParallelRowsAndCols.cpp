@@ -343,14 +343,23 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
       bool parallel = true;
       // now check whether the coefficients are actually parallel
-      for (const HighsSliceNonzero& colNz : getColumnVector(col)) {
-        HighsInt duplicateColRowPos = findNonzero(colNz.index(), duplicateCol);
+      const double scaleError =
+          relativeError(findNonzero(colMax[col].second, col)) +
+          relativeError(findNonzero(colMax[duplicateCol].second, duplicateCol));
+      for (HighsInt coliter = colhead[col]; coliter != -1;
+           coliter = Anext[coliter]) {
+        HighsInt duplicateColRowPos = findNonzero(Arow[coliter], duplicateCol);
         parallel = duplicateColRowPos != -1;
         if (!parallel) break;
 
-        parallel = abs(Avalue[duplicateColRowPos] -
-                       static_cast<HighsCDouble>(colScale) * colNz.value()) <=
-                   options->small_matrix_value;
+        parallel = isCancelled(
+            static_cast<double>(Avalue[duplicateColRowPos] -
+                                static_cast<HighsCDouble>(colScale) *
+                                    Avalue[coliter]),
+            duplicateCol,
+            Aerror[duplicateColRowPos] +
+                std::abs(colScale) *
+                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError));
         if (!parallel) break;
       }
 
@@ -560,16 +569,25 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
       double rowScale = rowMax[parallelRowCand].first / rowMax[i].first;
       // check parallel case
       bool parallel = true;
-      for (const HighsSliceNonzero& rowNz : getStoredRow()) {
-        if (colsize[rowNz.index()] == 1)  // skip singletons
+      const double scaleError =
+          relativeError(findNonzero(i, rowMax[i].second)) +
+          relativeError(
+              findNonzero(parallelRowCand, rowMax[parallelRowCand].second));
+      for (HighsInt rowiter : rowpositions) {
+        if (colsize[Acol[rowiter]] == 1)  // skip singletons
           continue;
-        HighsInt nzPos = findNonzero(parallelRowCand, rowNz.index());
+        HighsInt nzPos = findNonzero(parallelRowCand, Acol[rowiter]);
         parallel = nzPos != -1;
         if (!parallel) break;
 
-        parallel = abs(Avalue[nzPos] -
-                       static_cast<HighsCDouble>(rowScale) * rowNz.value()) <=
-                   options->small_matrix_value;
+        parallel = isCancelled(
+            static_cast<double>(Avalue[nzPos] -
+                                static_cast<HighsCDouble>(rowScale) *
+                                    Avalue[rowiter]),
+            Acol[rowiter],
+            Aerror[nzPos] +
+                std::abs(rowScale) *
+                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError));
         if (!parallel) break;
       }
       if (!parallel) continue;
@@ -761,7 +779,8 @@ HPresolve::Result HPresolve::equalityRowAddition(
       unlink(pos);  // all common nonzeros are cancelled, as the rows are
                     // parallel
     else            // might introduce a singleton
-      addToMatrix(removerow, Acol[rowiter], scale * Avalue[rowiter]);
+      addToMatrix(removerow, Acol[rowiter], scale * Avalue[rowiter],
+                  std::abs(scale) * Aerror[rowiter]);
   }
 
   addToRowLower(removerow,

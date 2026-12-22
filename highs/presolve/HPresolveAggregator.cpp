@@ -189,6 +189,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs) {
   assert(Arow[pos] == row);
   assert(Acol[pos] == col);
   double substrowscale = -1.0 / Avalue[pos];
+  double pivotError = relativeError(pos);
   assert(isImpliedFree(col));
 
   markRowDeleted(row);
@@ -198,6 +199,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs) {
   for (HighsInt coliter = colhead[col]; coliter != -1;) {
     HighsInt colrow = Arow[coliter];
     double colval = Avalue[coliter];
+    double scaleError = pivotError + relativeError(coliter);
 
     // walk to the next position before doing any modifications, because
     // the current position will be deleted in the loop below
@@ -228,7 +230,9 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs) {
       assert(Arow[rowiter] == row);
 
       if (Acol[rowiter] != col)
-        addToMatrix(colrow, Acol[rowiter], scale * Avalue[rowiter]);
+        addToMatrix(colrow, Acol[rowiter], scale * Avalue[rowiter],
+                    std::abs(scale) * (Aerror[rowiter] +
+                                       std::abs(Avalue[rowiter]) * scaleError));
     }
 
     // check if this is an equation row and it now has a different size

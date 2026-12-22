@@ -3313,3 +3313,67 @@ TEST_CASE("domination-small-coefficient-difference",
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 1) < 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-presolve-keeps-cancelled-coefficients",
+          "[highs_test_mip_solver]") {
+  // min t - z
+  // x - 1000 t = 0,  x - 999.999999 t >= 5e-5,  0 <= t <= 100,  z binary
+  // The rows give 1e-6 t >= 5e-5, so the optimum is 49, with t = 50 and
+  // x = 50000. Substituting t leaves 1 - 0.999999999 = 1e-9 as the coefficient
+  // of x in the second row. The coefficient used to be dropped, although x can
+  // be 1e5, and the MIP was declared infeasible.
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 1, -1};
+  lp.col_lower_ = {-kHighsInf, 0, 0};
+  lp.col_upper_ = {kHighsInf, 100, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {0, 5e-5};
+  lp.row_upper_ = {0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1, 1, -1000, -999.999999};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 49) < 1e-3);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-presolve-drops-cancellation-noise", "[highs_test_mip_solver]") {
+  // min x + 0.5 w
+  // y0 = 6.6 x,  y1 = 0.19 x,  -380000 y0 - 52 y1 + 2508009.88 x <= 0,
+  // x + w >= -5,  x, y0, y1 free,  w binary
+  // The third row cancels to zero, so the optimum is -5.5. Its coefficient of
+  // x is left with a rounding error of the size of the largest term, which
+  // must not count as a coefficient when the smallest term is added last: the
+  // row then became the bound x >= 0 or x <= 0.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {1, 0, 0, 0.5};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {0, 0, -kHighsInf, -5};
+  lp.row_upper_ = {0, 0, 0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 4, 6, 8, 9};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 2, 1, 2, 3};
+  lp.a_matrix_.value_ = {-6.6, -0.19, 2508009.88, 1, 1, -380000, 1, -52, 1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 5.5) < 1e-6);
+  h.resetThreadScheduler(true);
+}

@@ -50,6 +50,9 @@ class HPresolve {
 
   // triplet storage
   std::vector<double> Avalue;
+  // bound on the absolute error of each value, from the rounding of the input
+  // and of the reductions that computed the value
+  std::vector<double> Aerror;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 
@@ -335,6 +338,8 @@ class HPresolve {
 
   HighsInt findNonzero(HighsInt row, HighsInt col);
 
+  bool okSetupErrors();
+
   bool okFromCSC(const std::vector<double>& Aval,
                  const std::vector<HighsInt>& Aindex,
                  const std::vector<HighsInt>& Astart);
@@ -458,13 +463,31 @@ class HPresolve {
 
   void shrinkProblem(HighsPostsolveStack& postsolve_stack);
 
-  void addToMatrix(const HighsInt row, const HighsInt col, const double val);
+  // relative error that is assumed for a value that is not computed from other
+  // coefficients. it is a multiple of the rounding error of a double, so that a
+  // coefficient that is kept although it is close to its error bound is still
+  // accurate to a few percent
+  static constexpr double kCoefficientError = 1e-14;
+
+  double relativeError(HighsInt pos) const {
+    return pos == -1 ? kCoefficientError : Aerror[pos] / std::abs(Avalue[pos]);
+  }
+
+  bool isCancelled(double val, HighsInt col, double error) const;
+
+  void addToMatrix(const HighsInt row, const HighsInt col, const double val) {
+    addToMatrix(row, col, val, kCoefficientError * std::abs(val));
+  }
+
+  void addToMatrix(const HighsInt row, const HighsInt col, const double val,
+                   const double error);
 
   bool addToMatrix(HighsPostsolveStack& postsolve_stack,
                    const std::vector<double>& row_lower,
                    const std::vector<double>& row_upper,
                    const std::vector<std::vector<HighsInt>>& row_indices,
-                   const std::vector<std::vector<double>>& row_values);
+                   const std::vector<std::vector<double>>& row_values,
+                   const std::vector<std::vector<double>>& row_errors = {});
 
   bool addToMatrix(HighsPostsolveStack& postsolve_stack, double row_lower,
                    double row_upper, const std::vector<HighsInt>& row_indices,

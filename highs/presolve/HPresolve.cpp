@@ -153,6 +153,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
   // Lambda for setting up the matrix
   auto okSetupMatrix = [&]() {
     PresolveTimerScope timer(analysis_, kPresolveClockSetupToCsc);
+    Aerror.clear();
     if (model->a_matrix_.isRowwise()) {
       // Does this even happen?
       assert(model->a_matrix_.isColwise());
@@ -1378,8 +1379,19 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   analysis_.resetNumDeleted();
 }
 
+bool HPresolve::isCancelled(double val, HighsInt col, double error) const {
+  // whether the coefficient val of column col can be taken as zero: rounding
+  // errors, which error bounds, may have left it, or its term is negligible for
+  // every value of the column. a coefficient that is only small in itself can
+  // still count over the range of the column
+  return std::abs(val) <= options->small_matrix_value &&
+         (std::abs(val) <= error ||
+          termIsZero(val, model->col_lower_[col], model->col_upper_[col],
+                     options->small_matrix_value));
+}
+
 void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
-                            const double val) {
+                            const double val, const double error) {
   HighsInt pos = findNonzero(row, col);
 
   markChangedRow(row);
@@ -1389,6 +1401,7 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
     if (freeslots.empty()) {
       pos = static_cast<HighsInt>(Avalue.size());
       Avalue.push_back(val);
+      Aerror.push_back(error);
       Arow.push_back(row);
       Acol.push_back(col);
       Anext.push_back(-1);
@@ -1399,6 +1412,7 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
       pos = freeslots.back();
       freeslots.pop_back();
       Avalue[pos] = val;
+      Aerror[pos] = error;
       Arow[pos] = row;
       Acol[pos] = col;
       Aprev[pos] = -1;
@@ -1409,7 +1423,8 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
 
   } else {
     double sum = Avalue[pos] + val;
-    if (std::abs(sum) <= options->small_matrix_value) {
+    Aerror[pos] += error;
+    if (isCancelled(sum, col, Aerror[pos])) {
       unlink(pos);
     } else {
       // store the new coefficient before the activities are updated, since
@@ -1426,7 +1441,8 @@ bool HPresolve::addToMatrix(
     HighsPostsolveStack& postsolve_stack, const std::vector<double>& row_lower,
     const std::vector<double>& row_upper,
     const std::vector<std::vector<HighsInt>>& row_indices,
-    const std::vector<std::vector<double>>& row_values) {
+    const std::vector<std::vector<double>>& row_values,
+    const std::vector<std::vector<double>>& row_errors) {
   // update number of rows
   HighsInt num_rows = static_cast<HighsInt>(row_indices.size());
   if (num_rows == 0) return true;
@@ -1500,7 +1516,10 @@ bool HPresolve::addToMatrix(
 
     // add non-zeros
     for (size_t j = 0; j < row_indices[i].size(); j++)
-      addToMatrix(row, row_indices[i][j], row_values[i][j]);
+      addToMatrix(row, row_indices[i][j], row_values[i][j],
+                  row_errors.empty()
+                      ? kCoefficientError * std::abs(row_values[i][j])
+                      : row_errors[i][j]);
 
     // add row singleton
     if (rowsize[row] == 1) singletonRows.push_back(row);
@@ -1944,27 +1963,34 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
   };
 
   for (HighsInt i = 0; i < model->num_row_; ++i) {
-    if (rowDeleted[i] || rowsize[i] < 1 ||
-        rowsizeInteger[i] + rowsizeImplInt[i] == rowsize[i])
-      continue;
+    if (rowDeleted[i] || rowsize[i] < 1) continue;
 
     storeRow(i);
 
     double minAbsVal = kHighsInf;
+    double minAbsValKept = kHighsInf;
     double maxAbsVal = 0.0;
 
     for (size_t j = 0; j < rowpositions.size(); ++j) {
       HighsInt nzPos = rowpositions[j];
       minAbsVal = std::min(std::abs(Avalue[nzPos]), minAbsVal);
+      if (!isCancelled(Avalue[nzPos], Acol[nzPos], Aerror[nzPos]))
+        minAbsValKept = std::min(std::abs(Avalue[nzPos]), minAbsValKept);
       if (model->integrality_[Acol[nzPos]] != HighsVarType::kContinuous)
         continue;
 
       maxAbsVal = std::max(std::abs(Avalue[nzPos]), maxAbsVal);
     }
 
-    assert(maxAbsVal != 0.0);
+    // rows without continuous columns are not scaled to one
+    double scale = maxAbsVal == 0.0 ? 1.0 : computeScale(minAbsVal, maxAbsVal);
 
-    double scale = computeScale(minAbsVal, maxAbsVal);
+    // the other reductions can leave a coefficient of small_matrix_value or
+    // less that still counts over the range of its column. scale the row up, so
+    // that it is not dropped when the LP is loaded
+    while (minAbsValKept * scale <= options->small_matrix_value &&
+           scale < 1024.0)
+      scale *= 2.0;
     if (scale == 1.0) continue;
 
     if (model->row_upper_[i] == kHighsInf) scale = -scale;
@@ -2009,6 +2035,15 @@ HighsTripletPositionSlice HPresolve::getStoredRow() const {
                                    rowpositions.data(), rowpositions.size());
 }
 
+bool HPresolve::okSetupErrors() {
+  // toCSC leaves the error bounds in the order of the matrix that it writes
+  if (Aerror.size() == Avalue.size()) return true;
+  if (!okResize(Aerror, Avalue.size())) return false;
+  for (size_t i = 0; i != Avalue.size(); ++i)
+    Aerror[i] = kCoefficientError * std::abs(Avalue[i]);
+  return true;
+}
+
 bool HPresolve::okFromCSC(const std::vector<double>& Aval,
                           const std::vector<HighsInt>& Aindex,
                           const std::vector<HighsInt>& Astart) {
@@ -2042,6 +2077,7 @@ bool HPresolve::okFromCSC(const std::vector<double>& Aval,
   HighsInt nnz = static_cast<HighsInt>(Aval.size());
 
   Avalue = Aval;
+  if (!okSetupErrors()) return false;
   if (!okReserve(Acol, nnz)) return false;
   if (!okReserve(Arow, nnz)) return false;
 
@@ -2113,6 +2149,7 @@ bool HPresolve::okFromCSR(const std::vector<double>& ARval,
   HighsInt nnz = static_cast<HighsInt>(ARval.size());
 
   Avalue = ARval;
+  if (!okSetupErrors()) return false;
   if (!okReserve(Acol, nnz)) return false;
   if (!okReserve(Arow, nnz)) return false;
   //  entries.reserve(nnz);
@@ -2236,6 +2273,7 @@ HPresolve::Result HPresolve::transformColumn(
        coliter = Anext[coliter]) {
     double val = Avalue[coliter];
     Avalue[coliter] *= scale;
+    Aerror[coliter] *= std::abs(scale);
     HighsInt row = Arow[coliter];
     double rowConstant = val * constant;
     if (model->row_lower_[row] != -kHighsInf)
@@ -2272,8 +2310,10 @@ void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
   rowDualLower[row] /= std::copysign(1.0, scale);
   rowDualUpper[row] /= std::copysign(1.0, scale);
 
-  for (size_t j = 0; j < rowpositions.size(); ++j)
+  for (size_t j = 0; j < rowpositions.size(); ++j) {
     Avalue[rowpositions[j]] *= scale;
+    Aerror[rowpositions[j]] *= std::abs(scale);
+  }
 
   impliedRowBounds.sumScaled(row, scale);
   if (scale < 0) {
@@ -2286,7 +2326,8 @@ void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
   // remove tiny coefficients only after the row is completely scaled, since
   // removing a non-zero updates the activities with the scaled coefficient
   for (size_t j = 0; j < rowpositions.size(); ++j)
-    if (std::abs(Avalue[rowpositions[j]]) <= options->small_matrix_value)
+    if (isCancelled(Avalue[rowpositions[j]], Acol[rowpositions[j]],
+                    Aerror[rowpositions[j]]))
       unlink(rowpositions[j]);
 
   // rounding the sides of a row with integral coefficients changes the row
@@ -2316,6 +2357,7 @@ void HPresolve::toCSC(std::vector<double>& Aval, std::vector<HighsInt>& Aindex,
   // we reuse the colsize array to count down to zero
   // for determining the position of each nonzero
   Aval.resize(nnz);
+  std::vector<double> error(nnz);
   Aindex.resize(nnz);
   size_t numslots = Avalue.size();
   assert(numslots - freeslots.size() == static_cast<size_t>(nnz));
@@ -2326,8 +2368,10 @@ void HPresolve::toCSC(std::vector<double>& Aval, std::vector<HighsInt>& Aindex,
     --colsize[Acol[i]];
     assert(colsize[Acol[i]] >= 0);
     Aval[pos] = Avalue[i];
+    error[pos] = Aerror[i];
     Aindex[pos] = Arow[i];
   }
+  Aerror = std::move(error);
 }
 
 HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
@@ -2530,7 +2574,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   unlink(nzPos);
 
   // zeros should not be linked in the matrix
-  assert(std::fabs(val) > options->small_matrix_value);
+  assert(val != 0.0);
 
   // check for simple redundancy, compute tightened bounds, and check
   // whether the bounds are equal in tolerances
@@ -4956,7 +5000,13 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
   HPRESOLVE_CHECKED_CALL(
       updateCliqueTableSubstituteCol(substcol, staycol, offset, scale));
   markColDeleted(substcol);
-  if (row != -1) removeRow(row);
+  double scaleError = kCoefficientError;
+  if (row != -1) {
+    // the scale is the ratio of the coefficients of the row
+    scaleError += relativeError(findNonzero(row, substcol)) +
+                  relativeError(findNonzero(row, staycol));
+    removeRow(row);
+  }
 
   // Preserve explicit integrality, i.e., upgrade implied integral
   // column if it is substituting an integral column
@@ -4973,6 +5023,8 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
   for (HighsInt coliter = colhead[substcol]; coliter != -1;) {
     HighsInt colrow = Arow[coliter];
     double colval = Avalue[coliter];
+    double error =
+        std::abs(scale) * (Aerror[coliter] + std::abs(colval) * scaleError);
     // walk to the next position before doing any modifications, because
     // the current position will be deleted in the loop below
     assert(Acol[coliter] == substcol);
@@ -4985,7 +5037,7 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     addToRowLower(colrow, -static_cast<HighsCDouble>(colval) * offset);
     addToRowUpper(colrow, -static_cast<HighsCDouble>(colval) * offset);
 
-    addToMatrix(colrow, staycol, scale * colval);
+    addToMatrix(colrow, staycol, scale * colval, error);
     // printf("after substitution: ");
     // debugPrintRow(colrow);
 

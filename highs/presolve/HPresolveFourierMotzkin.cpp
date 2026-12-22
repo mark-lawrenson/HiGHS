@@ -132,6 +132,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
   struct newRowEntry {
     HighsInt col;
     HighsCDouble val;
+    double error;
   };
 
   struct newRow {
@@ -346,33 +347,43 @@ HPresolve::Result HPresolve::fourierMotzkin(
   };
 
   auto getRowData = [&](HighsInt row, HighsInt col, HighsInt multiplier,
-                        double& absCoef, HighsInt& direction, double& bound) {
+                        double& absCoef, double& coefError, HighsInt& direction,
+                        double& bound) {
     if (row < 0) {
       // artificial lower / upper bound row
       direction = 1;
       absCoef = 1.0;
+      coefError = 0.0;
       bound = multiplier > 0 ? model->col_upper_[col] : -model->col_lower_[col];
     } else {
       HighsInt pPos = findNonzero(row, col);
       assert(pPos != -1);
       direction = multiplier * Avalue[pPos] > 0 ? HighsInt{1} : HighsInt{-1};
       absCoef = std::abs(Avalue[pPos]);
+      coefError = relativeError(pPos);
       bound = direction > 0 ? model->row_upper_[row] : -model->row_lower_[row];
     }
   };
 
   auto collectRowEntries = [&](HighsInt row, HighsInt col, double scale,
+                               double scaleError,
                                std::vector<newRowEntry>& newRowEntries,
                                std::vector<HighsInt>& newRowMark) {
     if (row < 0) return;
-    for (const auto& nz : getRowVector(row)) {
+    const auto rowVector = getRowVector(row);
+    for (auto it = rowVector.begin(); it != rowVector.end(); ++it) {
+      const auto& nz = *it;
       if (nz.index() == col) continue;
       double val = scale * nz.value();
+      double error = std::abs(scale) * (Aerror[it.position()] +
+                                        std::abs(nz.value()) * scaleError);
       if (newRowMark[nz.index()] == -1) {
         newRowMark[nz.index()] = static_cast<HighsInt>(newRowEntries.size());
-        newRowEntries.push_back({nz.index(), val});
+        newRowEntries.push_back({nz.index(), val, error});
       } else {
-        newRowEntries[newRowMark[nz.index()]].val += val;
+        newRowEntry& entry = newRowEntries[newRowMark[nz.index()]];
+        entry.val += val;
+        entry.error += error;
       }
     }
   };
@@ -613,6 +624,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
   std::vector<double> rowUpper;
   std::vector<std::vector<HighsInt>> rowIndices;
   std::vector<std::vector<double>> rowValues;
+  std::vector<std::vector<double>> rowErrors;
   std::vector<NewRowOrigin> newRowOrigins;
 
   // vector for saving affected candidates
@@ -681,15 +693,19 @@ HPresolve::Result HPresolve::fourierMotzkin(
     newRows.clear();
     for (HighsInt pRow : iPlus) {
       double pCoefAbs;
+      double pCoefError;
       double pBound;
       HighsInt pDirection;
-      getRowData(pRow, col, HighsInt{1}, pCoefAbs, pDirection, pBound);
+      getRowData(pRow, col, HighsInt{1}, pCoefAbs, pCoefError, pDirection,
+                 pBound);
 
       for (HighsInt mRow : iMinus) {
         double mCoefAbs;
+        double mCoefError;
         double mBound;
         HighsInt mDirection;
-        getRowData(mRow, col, HighsInt{-1}, mCoefAbs, mDirection, mBound);
+        getRowData(mRow, col, HighsInt{-1}, mCoefAbs, mCoefError, mDirection,
+                   mBound);
 
         // scale factor to preserve violation tolerances (see section 4.3):
         double s = (pCoefAbs * mCoefAbs) / (pCoefAbs + mCoefAbs);
@@ -697,19 +713,21 @@ HPresolve::Result HPresolve::fourierMotzkin(
         double mScale = s / mCoefAbs;
 
         // collect row entries
-        collectRowEntries(pRow, col, pDirection * pScale, newRowEntries,
-                          newRowMark);
-        collectRowEntries(mRow, col, mDirection * mScale, newRowEntries,
-                          newRowMark);
+        double scaleError = pCoefError + mCoefError;
+        collectRowEntries(pRow, col, pDirection * pScale, scaleError,
+                          newRowEntries, newRowMark);
+        collectRowEntries(mRow, col, mDirection * mScale, scaleError,
+                          newRowEntries, newRowMark);
 
         // reset marker before removing near-zeros
         for (const auto& e : newRowEntries) newRowMark[e.col] = -1;
 
-        // remove near-zero entries
+        // remove zero entries
         newRowEntries.erase(
             std::remove_if(newRowEntries.begin(), newRowEntries.end(),
                            [&](const newRowEntry& e) {
-                             return abs(e.val) <= options->small_matrix_value;
+                             return isCancelled(static_cast<double>(e.val),
+                                                e.col, e.error);
                            }),
             newRowEntries.end());
 
@@ -730,6 +748,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
     rowUpper.clear();
     rowIndices.clear();
     rowValues.clear();
+    rowErrors.clear();
     newRowOrigins.clear();
 
     for (const auto& nr : newRows) {
@@ -744,16 +763,20 @@ HPresolve::Result HPresolve::fourierMotzkin(
 
       std::vector<HighsInt> indices;
       std::vector<double> values;
+      std::vector<double> errors;
       indices.reserve(nr.entries.size());
       values.reserve(nr.entries.size());
+      errors.reserve(nr.entries.size());
       for (const auto& e : nr.entries) {
         indices.push_back(e.col);
         values.push_back(static_cast<double>(e.val));
+        errors.push_back(e.error);
       }
       rowLower.push_back(-kHighsInf);
       rowUpper.push_back(nr.upper);
       rowIndices.push_back(std::move(indices));
       rowValues.push_back(std::move(values));
+      rowErrors.push_back(std::move(errors));
       newRowOrigins.push_back(
           {nr.plusIndex, nr.minusIndex, nr.plusScale, nr.minusScale});
     }
@@ -774,8 +797,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
 
     // add new rows to matrix
     HighsInt firstNewRow = model->num_row_;
-    if (!addToMatrix(postsolve_stack, rowLower, rowUpper, rowIndices,
-                     rowValues))
+    if (!addToMatrix(postsolve_stack, rowLower, rowUpper, rowIndices, rowValues,
+                     rowErrors))
       return finalise();
     numRowsAdded += static_cast<HighsInt>(rowIndices.size());
 
