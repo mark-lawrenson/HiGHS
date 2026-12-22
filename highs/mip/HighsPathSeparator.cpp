@@ -520,8 +520,11 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
                   cutVals[j] *= scale;
                 }
 
+                // drop only zeros: a tiny coefficient can still matter on a
+                // column or slack with a large range. The calls below relax
+                // small coefficients with the bounds of the column.
                 for (HighsInt j = numInds - 1; j >= 0; --j) {
-                  if (std::abs(cutVals[j]) <= mip.mipdata_->epsilon) {
+                  if (cutVals[j] == 0.0) {
                     --numInds;
                     std::swap(cutVals[j], cutVals[numInds]);
                     std::swap(inds[j], inds[numInds]);

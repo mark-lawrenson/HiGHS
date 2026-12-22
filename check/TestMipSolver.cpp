@@ -3190,3 +3190,58 @@ TEST_CASE("integral-cut-unbounded-column", "[highs_test_mip_solver]") {
   REQUIRE(std::fabs(h.getInfo().mip_dual_bound + 44.875) < 1e-5);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("path-mixing-cut-small-coefficient", "[highs_test_mip_solver]") {
+  // Columns 3 to 6 are produced in units of 1.3e-9, so they range beyond
+  // 1e10. A path mixing cut used to lose their coefficients of 1e-9 or less
+  // without a change of its right-hand side. It then cut off the optimum of 75,
+  // which is computed in exact arithmetic, and the MIP was solved to 86.75.
+  HighsLp lp;
+  lp.num_col_ = 13;
+  lp.num_row_ = 9;
+  lp.col_cost_ = {34, 44, 58, 0, 2.6e-09, 0, 0, 1, 0, 1, 0, 1, 1};
+  lp.col_lower_.assign(13, 0);
+  lp.col_upper_ = {6,         6,         6,        kHighsInf, kHighsInf,
+                   kHighsInf, kHighsInf, 32,       32,        kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(13, HighsVarType::kContinuous);
+  for (HighsInt i = 0; i < 3; ++i) lp.integrality_[i] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, -kHighsInf, 1.5,        -kHighsInf, 4.25,
+                   0, 6.5,        -kHighsInf, 6.5};
+  lp.row_upper_ = {0, 0, 1.5, 0, 4.25, 0, 6.5, 0, 6.5};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 2, 3, 5, 7, 9, 10, 12, 14, 16, 18, 20, 22};
+  lp.a_matrix_.index_ = {1, 3, 7, 0, 1, 2, 3, 6, 7, 8, 0,
+                         2, 2, 4, 2, 0, 5, 4, 6, 5, 8, 6};
+  lp.a_matrix_.value_ = {-7692307692.31,
+                         -15384615384.6,
+                         -11538461538.5,
+                         1.3e-09,
+                         1,
+                         1.3e-09,
+                         1,
+                         1.3e-09,
+                         1,
+                         1.3e-09,
+                         -1,
+                         1,
+                         -1,
+                         1,
+                         1,
+                         -1,
+                         1,
+                         -1,
+                         1,
+                         -1,
+                         1,
+                         -1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 75) < 1e-4);
+  h.resetThreadScheduler(true);
+}
