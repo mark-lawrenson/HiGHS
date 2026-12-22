@@ -896,6 +896,50 @@ TEST_CASE("test-parallel-cols-merge-ceil-rounding",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-parallel-cols-merge-integer-negative-scale",
+          "[highs_test_presolve_rules]") {
+  // Merges integer columns with a negative scale, where rounding
+  // duplicateCol down in DuplicateColumn::undo puts col below its bound.
+  //
+  //   min  x1 - 3x2 +  x3 + x4
+  //   s.t. x1 - 3x2 + 3x3 + x4 >= -88
+  //                    x3 + x4 <= 6
+  //        x1 integer in [1059, inf), x2 integer in [387, inf),
+  //        x3 integer in [0   , 5], x4 continuous in [0, 5]
+  //
+  // Merge y := x1 - 3x2, free. Optimal: x3 = 5, x4 = 0, y = -103, obj = -98.
+  // Postsolve: x1 = 1059 gives x2 = 387.33. With x2 = 387, x1 = 1058 < 1059;
+  // with x2 = 388, x1 = 1061.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMinimize;
+  lp.col_cost_ = {1, -3, 1, 1};
+  lp.col_lower_ = {1059, 387, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 5, 5};
+  lp.row_lower_ = {-88, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 6};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 2, 3};
+  lp.a_matrix_.value_ = {1, -3, 3, 1, 1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.setOptionValue("presolve_rule_test", kPresolveRuleParallelRowsAndCols);
+  h.presolve();
+  REQUIRE(h.getPresolvedLp().num_col_ == 3);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().num_primal_infeasibilities == 0);
+  REQUIRE(std::abs(h.getObjectiveValue() + 98) < 1e-8);
+
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-clique-extract-origin", "[highs_test_presolve_rules]") {
   // normaliseCliqueRows flips >= rows to <= form so that extractCliques
   // recognises them as set packing constraints with a row origin.

@@ -670,8 +670,8 @@ void HighsPostsolveStack::DuplicateColumn::undo(const HighsOptions& options,
   // - case 1.1: duplicateCol is continuous -> accept value, make col nonbasic
   // at lower and duplicateCol basic
   // - case 1.2: duplicateCol is integer -> accept value if integer feasible,
-  // otherwise round down and compute value of col as
-  // col = z - colScale * duplicateCol
+  // otherwise round so that col moves into its range and compute value of col
+  // as col = z - colScale * duplicateCol
   // - case 2: the value for duplicateCol violates the column bounds: make it
   // sit at the bound that is violated
   //           and compute the value of col as col = z - colScale *
@@ -711,10 +711,13 @@ void HighsPostsolveStack::DuplicateColumn::undo(const HighsOptions& options,
     assert(!basis.valid);
     if (fractionality(solution.col_value[duplicateCol]) >
         options.mip_feasibility_tolerance) {
-      // Prospective value is not integer, so trim it to the integer
-      // value and force recalculation of col_value[col]
+      // Prospective value is not integer, so round it in the direction
+      // that moves col_value[col] from its bound into its range, and
+      // force recalculation of col_value[col]
+      const bool round_up = (colScale < 0) == (colLower != -kHighsInf);
       solution.col_value[duplicateCol] =
-          std::floor(solution.col_value[duplicateCol]);
+          round_up ? std::ceil(solution.col_value[duplicateCol])
+                   : std::floor(solution.col_value[duplicateCol]);
       recomputeCol = true;
     }
   }
