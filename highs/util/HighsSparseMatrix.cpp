@@ -1334,6 +1334,28 @@ void HighsSparseMatrix::productTransposeQuad(
   }
 }
 
+void HighsSparseMatrix::repartitionRow(const HighsSparseMatrix& ordered_matrix,
+                                       const HighsInt iRow,
+                                       const int8_t* in_partition) {
+  // Form a row of a partitioned row-wise matrix as createRowwisePartitioned()
+  // would, from the same matrix held row-wise with the columns of each row
+  // in order
+  const HighsInt from_el = ordered_matrix.start_[iRow];
+  const HighsInt to_el = ordered_matrix.start_[iRow + 1];
+  assert(this->start_[iRow] == from_el && this->start_[iRow + 1] == to_el);
+  HighsInt num_in = 0;
+  for (HighsInt iEl = from_el; iEl < to_el; iEl++)
+    num_in += in_partition[ordered_matrix.index_[iEl]] != 0;
+  HighsInt to[2] = {from_el + num_in, from_el};
+  this->p_end_[iRow] = from_el + num_in;
+  for (HighsInt iEl = from_el; iEl < to_el; iEl++) {
+    const HighsInt iCol = ordered_matrix.index_[iEl];
+    const HighsInt iToEl = to[in_partition[iCol] != 0]++;
+    this->index_[iToEl] = iCol;
+    this->value_[iToEl] = ordered_matrix.value_[iEl];
+  }
+}
+
 void HighsSparseMatrix::createRowwisePartitioned(
     const HighsSparseMatrix& matrix, const int8_t* in_partition) {
   assert(matrix.formatOk());

@@ -131,6 +131,8 @@ class HighsSparseMatrix {
       const HVector& x, const HighsInt debug_report = kDebugReportOff) const;
   // Methods for PRICE, including the creation and updating of the
   // partitioned row-wise matrix
+  void repartitionRow(const HighsSparseMatrix& ordered_matrix,
+                      const HighsInt iRow, const int8_t* in_partition);
   void createRowwisePartitioned(const HighsSparseMatrix& matrix,
                                 const int8_t* in_partition = NULL);
   bool debugPartitionOk(const int8_t* in_partition) const;

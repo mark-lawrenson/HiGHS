@@ -259,22 +259,27 @@ void HighsLp::applyScale() {
     return;
   }
   // No scaling currently applied
-  this->is_scaled_ = false;
   if (scale.has_scaling) {
-    // Apply the scaling to the bounds, costs and matrix, and record
-    // that it has been applied
-    for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
-      this->col_lower_[iCol] /= scale.col[iCol];
-      this->col_upper_[iCol] /= scale.col[iCol];
-      this->col_cost_[iCol] *= scale.col[iCol];
-    }
-    for (HighsInt iRow = 0; iRow < this->num_row_; iRow++) {
-      this->row_lower_[iRow] *= scale.row[iRow];
-      this->row_upper_[iRow] *= scale.row[iRow];
-    }
+    this->applyScaleToCostsAndBounds();
     this->a_matrix_.applyScale(scale);
-    this->is_scaled_ = true;
   }
+}
+
+void HighsLp::applyScaleToCostsAndBounds() {
+  const HighsScale& scale = this->scale_;
+  assert(scale.has_scaling && !this->is_scaled_);
+  // Apply the scaling to the bounds and costs, and record that it has
+  // been applied
+  for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
+    this->col_lower_[iCol] /= scale.col[iCol];
+    this->col_upper_[iCol] /= scale.col[iCol];
+    this->col_cost_[iCol] *= scale.col[iCol];
+  }
+  for (HighsInt iRow = 0; iRow < this->num_row_; iRow++) {
+    this->row_lower_[iRow] *= scale.row[iRow];
+    this->row_upper_[iRow] *= scale.row[iRow];
+  }
+  this->is_scaled_ = true;
 }
 
 void HighsLp::unapplyScale() {
@@ -286,8 +291,15 @@ void HighsLp::unapplyScale() {
   }
   // Already scaled - so check that there is scaling
   assert(scale.has_scaling);
-  // Unapply the scaling to the bounds, costs and matrix, and record
-  // that it has been unapplied
+  this->unapplyScaleToCostsAndBounds();
+  this->a_matrix_.unapplyScale(scale);
+}
+
+void HighsLp::unapplyScaleToCostsAndBounds() {
+  const HighsScale& scale = this->scale_;
+  assert(scale.has_scaling && this->is_scaled_);
+  // Unapply the scaling to the bounds and costs, and record that it has
+  // been unapplied
   for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
     this->col_lower_[iCol] *= scale.col[iCol];
     this->col_upper_[iCol] *= scale.col[iCol];
@@ -297,7 +309,6 @@ void HighsLp::unapplyScale() {
     this->row_lower_[iRow] /= scale.row[iRow];
     this->row_upper_[iRow] /= scale.row[iRow];
   }
-  this->a_matrix_.unapplyScale(scale);
   this->is_scaled_ = false;
 }
 

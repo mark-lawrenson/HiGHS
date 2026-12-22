@@ -91,6 +91,10 @@ class HighsLp {
   void clearScale();
   void applyScale();
   void unapplyScale();
+  // The same for the costs and bounds alone, and the record of whether the
+  // LP is scaled. The caller must deal with the matrix
+  void applyScaleToCostsAndBounds();
+  void unapplyScaleToCostsAndBounds();
   void moveBackLpAndUnapplyScaling(HighsLp& lp);
   void exactResize();
   bool okNames() const;

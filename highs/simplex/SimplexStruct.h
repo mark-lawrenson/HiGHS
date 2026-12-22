@@ -109,7 +109,6 @@ struct HighsSimplexInfo {
   // column indices for permuting the columns
   std::vector<double> numTotRandomValue_;
   std::vector<HighsInt> numTotPermutation_;
-  std::vector<HighsInt> numColPermutation_;
 
   std::vector<HighsInt> devex_index_;
 

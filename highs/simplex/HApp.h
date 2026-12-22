@@ -169,6 +169,8 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
   // Consider scaling the LP - either with any existing scaling, or by
   // considering computing scaling factors if there are none - and
   // then move to EKK
+  ekk_instance.checkMatrixVersion(incumbent_lp.a_matrix_);
+  ekk_instance.applyKeptScaling(options, incumbent_lp);
   considerScaling(options, incumbent_lp);
   //
   const bool was_scaled = incumbent_lp.is_scaled_;
@@ -293,7 +295,7 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
       basis = ekk_instance.getHighsBasis(ekk_lp);
       assert(basis.valid);
       highs_info.basis_validity = kBasisValidityValid;
-      incumbent_lp.moveBackLpAndUnapplyScaling(ekk_lp);
+      ekk_instance.moveBackLpAndUnapplyScaling(incumbent_lp);
       // Now that the incumbent LP is unscaled, to use the simplex NLA
       // requires scaling to be applied
       ekk_instance.setNlaPointersForLpAndScale(incumbent_lp);

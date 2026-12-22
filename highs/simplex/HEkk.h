@@ -96,6 +96,15 @@ class HEkk {
   void btran(HVector& rhs, const double expected_density);
   void ftran(HVector& rhs, const double expected_density);
 
+  // Count a change to the matrix if that of the incumbent LP, which must be
+  // unscaled, isn't that of the last solve
+  void checkMatrixVersion(const HighsSparseMatrix& matrix);
+  // Scale the incumbent LP by any factors that it has, as considerScaling()
+  // would, and unscale it after moving it back, but swapping the values of
+  // the matrix for those kept from last time if nothing they depend on has
+  // changed
+  void applyKeptScaling(const HighsOptions& options, HighsLp& incumbent_lp);
+  void moveBackLpAndUnapplyScaling(HighsLp& incumbent_lp);
   void moveLp(HighsLpSolverObject& solver_object);
   void setPointers(HighsCallback* callback, HighsOptions* options,
                    HighsTimer* timer);
@@ -199,6 +208,13 @@ class HEkk {
   SimplexBasis basis_;
   HighsHashTable<uint64_t> visited_basis_;
   HighsRandom random_;
+  // The generators that the random vectors of the current solve are drawn
+  // from, their dimension, and whether they have been drawn
+  HighsRandom permutation_random_;
+  HighsRandom value_random_;
+  HighsInt random_vector_dim_ = 0;
+  bool permutation_drawn_ = true;
+  bool values_drawn_ = true;
   std::vector<double> dual_edge_weight_;
   std::vector<double> scattered_dual_edge_weight_;
 
@@ -219,10 +235,36 @@ class HEkk {
   // it, with no basis change since, and what it was built for
   bool ar_matrix_as_built_ = false;
   std::vector<int8_t> ar_matrix_nonbasic_flag_;
+  // The columns that have entered or left the basis since then, once for
+  // each time, which are those whose rows are no longer as they were built
+  std::vector<HighsInt> ar_matrix_moved_col_;
+  // What the matrix was when ar_matrix_ was built, and the same matrix
+  // row-wise with the columns of each row in order. The latter is formed
+  // when ar_matrix_ is built a second time from one matrix. From it, only the
+  // rows with an entry in a column that has moved need to be built again
+  bool ar_matrix_version_ok_ = false;
+  uint64_t ar_matrix_version_ = 0;
+  bool ordered_ar_matrix_ok_ = false;
+  HighsSparseMatrix ordered_ar_matrix_;
+  std::vector<int8_t> ar_matrix_row_moved_;
+  bool rebuildPartitionedRowwiseMatrix();
   void checkRowwiseMatrixReuse() const;
   // The scaling that kept solves and the row-wise matrix were made with
   bool kept_is_scaled_ = false;
   HighsScale kept_scale_{};
+  bool keptScaleIs(const HighsScale& scale) const;
+  // The values of the matrix of the LP with the scaling kept_scale_ if the
+  // LP is unscaled, or without it if it's scaled. The LP swaps its values for
+  // these to change from one to the other. They belong to one version of the
+  // matrix
+  struct KeptMatrixValue {
+    bool valid = false;
+    bool is_scaled = false;
+    uint64_t matrix_version = 0;
+    std::vector<double> value;
+  };
+  KeptMatrixValue kept_matrix_value_;
+  bool swapKeptMatrixValue(HighsLp& lp);
   HighsSparseMatrix scaled_a_matrix_;
   HSimplexNla simplex_nla_;
 
@@ -307,6 +349,19 @@ class HEkk {
   // LP, so that computePrimal() and computeDual() can tell that they solve
   // with the factor and matrix of their last call
   uint64_t factor_version_ = 0;
+  // Counts changes to the matrix or dimensions of the LP alone, so not to
+  // its basis, so that data formed from the matrix can be kept until it
+  // changes. checkMatrixVersion() finds the changes that updateStatus() isn't
+  // told of, by comparing the unscaled matrix with this copy of it
+  uint64_t matrix_version_ = 0;
+  struct MatrixRecord {
+    bool valid = false;
+    uint64_t version = 0;
+    std::vector<HighsInt> start;
+    std::vector<HighsInt> index;
+    std::vector<double> value;
+  };
+  MatrixRecord matrix_record_;
   // computePrimal() and computeDual() keep what decided the result of
   // their solve with the factor, and the result, from one call to the
   // next, within a solve and across solves
@@ -344,6 +399,8 @@ class HEkk {
   void setSimplexOptions();
   void updateSimplexOptions();
   void initialiseSimplexLpRandomVectors();
+  const std::vector<HighsInt>& simplexLpPermutation();
+  void drawSimplexLpRandomValues();
   void setNonbasicMove();
   bool getNonsingularInverse(const HighsInt solve_phase = 0);
   bool getBacktrackingBasis();

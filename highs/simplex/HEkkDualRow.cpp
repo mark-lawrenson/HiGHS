@@ -46,7 +46,6 @@ void HEkkDualRow::setup() {
   const HighsInt numTot =
       ekk_instance_.lp_.num_col_ + ekk_instance_.lp_.num_row_;
   setupSlice(numTot);
-  workNumTotPermutation = ekk_instance_.info_.numTotPermutation_.data();
 
   // deleteFreelist() is being called in Phase 1 and Phase 2 since
   // it's in updatePivots(), but create_Freelist() is only called in
@@ -531,7 +530,9 @@ void HEkkDualRow::chooseFinalLargeAlpha(
       } else if (dMaxFinal == pass_workData[i].second) {
         HighsInt jCol = pass_workData[iMaxFinal].first;
         HighsInt iCol = pass_workData[i].first;
-        if (workNumTotPermutation[iCol] < workNumTotPermutation[jCol]) {
+        const std::vector<HighsInt>& permutation =
+            ekk_instance_.simplexLpPermutation();
+        if (permutation[iCol] < permutation[jCol]) {
           iMaxFinal = i;
         }
       }

@@ -82,6 +82,110 @@ void getLpKktFailures(const HighsOptions& options, const HighsLp& lp,
   }
 }
 
+// Whether getEffectiveCosts() would change any cost: it starts from the free
+// column singletons with nonzero cost in rows that are equations
+static bool hasSubstitutableCost(const HighsLp& lp) {
+  assert(lp.a_matrix_.isColwise());
+  for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+    if (lp.col_lower_[iCol] != -kHighsInf || lp.col_upper_[iCol] != kHighsInf ||
+        !lp.col_cost_[iCol])
+      continue;
+    const HighsInt iEl = lp.a_matrix_.start_[iCol];
+    if (lp.a_matrix_.start_[iCol + 1] - iEl != 1) continue;
+    const HighsInt iRow = lp.a_matrix_.index_[iEl];
+    if (lp.row_lower_[iRow] == lp.row_upper_[iRow]) return true;
+  }
+  return false;
+}
+
+// What one pass over the variables of an LP gives getKktFailures()
+struct LpKktPass {
+  double active_bound_norm = 0;
+  double active_cost_norm = 0;
+  HighsInt num_complementarity_violation = 0;
+  double max_complementarity_violation = 0;
+  double dual_objective_value = 0;
+  // The variables with a primal or dual infeasibility
+  std::vector<HighsInt> infeasible_var;
+};
+
+// The first pass of getKktFailures(), getComplementarityViolations() and
+// computeDualObjectiveValue() in one, for an LP with primal and dual values,
+// no semi-variables and no residuals. Gives the same values as they do, to
+// the last bit, by doing the same operations in the same order, less those
+// that a zero dual makes additions of zero
+static LpKktPass lpKktPass(const HighsLp& lp, const HighsSolution& solution,
+                           const std::vector<double>& effective_costs,
+                           const double primal_feasibility_tolerance,
+                           const double dual_feasibility_tolerance,
+                           const double mip_feasibility_tolerance,
+                           const double optimality_tolerance) {
+  LpKktPass result;
+  HighsCDouble dual_objective = lp.offset_;
+  const double sense = (HighsInt)lp.sense_;
+  auto visit = [&](const HighsInt iVar, const double lower, const double upper,
+                   const double value, const double solution_dual) {
+    uint8_t at_status;
+    if (solution_dual == 0 && value >= lower && value <= upper) {
+      // Feasible, with no complementarity violation, and adding nothing to
+      // the dual objective
+      const double lower_residual = lower - value;
+      const double upper_residual = value - upper;
+      at_status = lower_residual * lower_residual <= primal_feasibility_tolerance
+                      ? kHighsSolutionLo
+                  : upper_residual * upper_residual <=
+                          primal_feasibility_tolerance
+                      ? kHighsSolutionUp
+                      : kHighsSolutionNo;
+    } else {
+      double primal_infeasibility;
+      double dual_infeasibility;
+      double semi_infeasibility;
+      uint8_t mid_status;
+      getVariableKktFailures(
+          primal_feasibility_tolerance, dual_feasibility_tolerance,
+          mip_feasibility_tolerance, lower, upper, value, solution_dual * sense,
+          HighsVarType::kContinuous, primal_infeasibility, dual_infeasibility,
+          semi_infeasibility, at_status, mid_status);
+      if (primal_infeasibility > 0 || dual_infeasibility > 0)
+        result.infeasible_var.push_back(iVar);
+      double primal_residual = 1;
+      double bound = 1;
+      if (lower > -kHighsInf || upper < kHighsInf) {
+        const double mid = (lower + upper) * 0.5;
+        bound = value < mid ? lower : upper;
+        primal_residual = std::fabs(bound - value);
+      }
+      const double violation = primal_residual * std::fabs(solution_dual);
+      if (violation > optimality_tolerance)
+        result.num_complementarity_violation++;
+      result.max_complementarity_violation =
+          std::max(violation, result.max_complementarity_violation);
+      dual_objective += HighsCDouble(bound) * solution_dual;
+    }
+    if (at_status == kHighsSolutionLo) {
+      result.active_bound_norm =
+          std::max(std::fabs(lower), result.active_bound_norm);
+    } else if (at_status == kHighsSolutionUp) {
+      result.active_bound_norm =
+          std::max(std::fabs(upper), result.active_bound_norm);
+    }
+  };
+  for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+    const double dual = solution.col_dual[iCol];
+    if (dual * dual < dual_feasibility_tolerance)
+      result.active_cost_norm = std::max(std::fabs(effective_costs[iCol]),
+                                         result.active_cost_norm);
+    visit(iCol, lp.col_lower_[iCol], lp.col_upper_[iCol],
+          solution.col_value[iCol], dual);
+  }
+  for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++)
+    visit(lp.num_col_ + iRow, lp.row_lower_[iRow], lp.row_upper_[iRow],
+          solution.row_value[iRow], solution.row_dual[iRow]);
+  result.dual_objective_value = double(dual_objective);
+  return result;
+}
+
 // Inner method
 void getKktFailures(const HighsOptions& options, const bool is_qp,
                     const HighsLp& lp, const std::vector<double>& gradient,
@@ -166,7 +270,11 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
   // Invalidate all the KKT measures
   highs_info.invalidateKkt();
 
-  std::vector<double> effective_costs = getEffectiveCosts(lp, options);
+  const bool substitute_costs = hasSubstitutableCost(lp);
+  std::vector<double> substituted_costs;
+  if (substitute_costs) substituted_costs = getEffectiveCosts(lp, options);
+  const std::vector<double>& effective_costs =
+      substitute_costs ? substituted_costs : lp.col_cost_;
 
   if (have_primal_solution) {
     // There's a primal solution, so check its size and initialise the
@@ -287,7 +395,21 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
     max_relative_primal_infeasibility = 0;
     max_relative_dual_infeasibility = 0;
   };
-  for (HighsInt pass = 0; pass < 2; pass++) {
+  // With no residuals, the first pass of an LP is made with those for the
+  // complementarity violations and dual objective
+  const bool single_pass =
+      !is_qp && !get_residuals && have_dual_solution && !have_integrality;
+  LpKktPass lp_pass;
+  if (single_pass) {
+    lp_pass =
+        lpKktPass(lp, solution, effective_costs, primal_feasibility_tolerance,
+                  dual_feasibility_tolerance, mip_feasibility_tolerance,
+                  optimality_tolerance);
+    active_bound_norm = lp_pass.active_bound_norm;
+    active_cost_norm = lp_pass.active_cost_norm;
+    infeasible_var = std::move(lp_pass.infeasible_var);
+  }
+  for (HighsInt pass = single_pass ? 1 : 0; pass < 2; pass++) {
     const bool listed = pass == 1 && second_pass_listed;
     const HighsInt num_visit = listed ? (HighsInt)infeasible_var.size()
                                       : lp.num_col_ + lp.num_row_;
@@ -501,7 +623,10 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
   max_relative_dual_infeasibility = std::max(
       max_relative_col_dual_infeasibility, max_relative_row_dual_infeasibility);
 
-  if (have_dual_solution) {
+  if (single_pass) {
+    num_complementarity_violation = lp_pass.num_complementarity_violation;
+    max_complementarity_violation = lp_pass.max_complementarity_violation;
+  } else if (have_dual_solution) {
     // Determine the sum of complementarity violations
     const bool have_values = getComplementarityViolations(
         lp, solution, optimality_tolerance, num_complementarity_violation,
@@ -526,10 +651,13 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
     // gradient data if this is necessary
     const double* gradient_p = is_qp ? gradient.data() : nullptr;
     const double primal_objective_value = highs_info.objective_function_value;
-    double dual_objective_value;
-    bool dual_objective_status = computeDualObjectiveValue(
-        gradient_p, lp, solution, dual_objective_value);
-    assert(dual_objective_status);
+    double dual_objective_value = lp_pass.dual_objective_value;
+    if (!single_pass) {
+      const bool dual_objective_status = computeDualObjectiveValue(
+          gradient_p, lp, solution, dual_objective_value);
+      assert(dual_objective_status);
+      (void)dual_objective_status;
+    }
     const double abs_objective_difference =
         std::fabs(primal_objective_value - dual_objective_value);
     primal_dual_objective_error = abs_objective_difference;
@@ -1350,7 +1478,9 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
     // At a limit the basic point is reported as it stands, judged above by
     // the row values the solver updated. Error in its solves can leave A*x
     // violating a row bound by far more than the tolerance, so hold the row
-    // activities recomputed from x to the tolerance as well.
+    // activities recomputed from x to the tolerance as well. At a limit the
+    // violation only decides whether the point is feasible, so there is
+    // nothing to add if the infeasibilities above have decided that it isn't
     const bool at_limit = model_status == HighsModelStatus::kTimeLimit ||
                           model_status == HighsModelStatus::kIterationLimit ||
                           model_status == HighsModelStatus::kInterrupt ||
@@ -1358,7 +1488,9 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
                           model_status == HighsModelStatus::kObjectiveTarget ||
                           model_status == HighsModelStatus::kSolutionLimit ||
                           model_status == HighsModelStatus::kMemoryLimit;
-    if (at_limit && lp.num_row_ > 0) {
+    if (at_limit && lp.num_row_ > 0 &&
+        max_primal_tolerance_relative_violation <=
+            max_allowed_primal_tolerance_relative_violation) {
       std::vector<double> activity;
       lp.a_matrix_.productQuad(activity, solution.col_value);
       double max_activity_infeasibility = 0;

@@ -154,8 +154,6 @@ class HEkkDualRow {
 
   HighsInt workSize = -1;  //!< Size of the HEkkDualRow slice: Initialise it
                            //!< here to avoid compiler warning
-  const HighsInt* workNumTotPermutation =
-      nullptr;  //!< Pointer to ekk_instance_.numTotPermutation();
   const int8_t* workMove =
       nullptr;  //!< Pointer to ekk_instance_.basis_.nonbasicMove_;
   const double* workDual =

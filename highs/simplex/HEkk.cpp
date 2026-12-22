@@ -40,6 +40,7 @@ void HEkk::clear() {
   this->basis_.clear();
   this->simplex_nla_.clear();
   this->factor_version_++;
+  this->matrix_version_++;
   this->clearEkkAllStatus();
   this->clearRayRecords();
 }
@@ -187,7 +188,6 @@ void HEkk::clearEkkDataInfo() {
   info.baseValue_.clear();
   info.numTotRandomValue_.clear();
   info.numTotPermutation_.clear();
-  info.numColPermutation_.clear();
   info.devex_index_.clear();
   info.pivot_.clear();
   info.index_chosen_.clear();
@@ -294,6 +294,7 @@ void HEkk::invalidateBasisMatrix() {
   // When the constraint matrix changes - dimensions or just (basic)
   // values, the simplex NLA becomes invalid, the simplex basis is
   // no longer valid, and
+  this->matrix_version_++;
   this->status_.has_nla = false;
   invalidateBasis();
 }
@@ -323,8 +324,11 @@ void HEkk::updateStatus(LpAction action) {
   // The solves that computePrimal() and computeDual() keep depend on the
   // matrix and dimensions of the LP, but not on its costs or bounds,
   // which reach them only through the right-hand sides they compare
-  if (action != LpAction::kNewCosts && action != LpAction::kNewBounds)
+  if (action != LpAction::kNewCosts && action != LpAction::kNewBounds) {
     factor_version_++;
+    if (action != LpAction::kNewBasis && action != LpAction::kBacktracking)
+      matrix_version_++;
+  }
   switch (action) {
     case LpAction::kScale:
       this->invalidateBasisMatrix();
@@ -417,6 +421,100 @@ void HEkk::ftran(HVector& rhs, const double expected_density) {
   simplex_nla_.ftran(rhs, expected_density);
 }
 
+template <typename T>
+static bool sameBits(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() &&
+         (a.empty() ||
+          std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+
+void HEkk::checkMatrixVersion(const HighsSparseMatrix& matrix) {
+  // Not every change to the matrix of the incumbent LP is reported to
+  // updateStatus(): a change of format and back leaves the entries of a column
+  // in another order, often at the same addresses. So compare the matrix with
+  // that of the last solve
+  MatrixRecord& record = matrix_record_;
+  if (record.valid && record.version == matrix_version_) {
+    if (sameBits(record.start, matrix.start_) &&
+        sameBits(record.index, matrix.index_) &&
+        sameBits(record.value, matrix.value_))
+      return;
+    matrix_version_++;
+  }
+  record.valid = true;
+  record.version = matrix_version_;
+  record.start = matrix.start_;
+  record.index = matrix.index_;
+  record.value = matrix.value_;
+}
+
+bool HEkk::keptScaleIs(const HighsScale& scale) const {
+  return scale.has_scaling == kept_scale_.has_scaling &&
+         scale.strategy == kept_scale_.strategy &&
+         scale.cost == kept_scale_.cost &&
+         sameBits(scale.col, kept_scale_.col) &&
+         sameBits(scale.row, kept_scale_.row);
+}
+
+bool HEkk::swapKeptMatrixValue(HighsLp& lp) {
+  // Swap the matrix values of the LP for those kept, if they are what
+  // scaling or unscaling the LP would give
+  KeptMatrixValue& kept = kept_matrix_value_;
+  std::vector<double>& value = lp.a_matrix_.value_;
+  if (!(kept.valid && kept.is_scaled != lp.is_scaled_ &&
+        kept.matrix_version == matrix_version_ && keptScaleIs(lp.scale_)))
+    return false;
+  assert(kept.value.size() == value.size());
+#ifdef HIGHS_CHECK_SOLVE_REUSE
+  HighsSparseMatrix check = lp.a_matrix_;
+  if (lp.is_scaled_) {
+    check.unapplyScale(lp.scale_);
+  } else {
+    check.applyScale(lp.scale_);
+  }
+  if (std::memcmp(check.value_.data(), kept.value.data(),
+                  value.size() * sizeof(double)) != 0) {
+    fprintf(stderr, "KEPT_MATRIX_VALUE_MISMATCH\n");
+    std::abort();
+  }
+#endif
+  value.swap(kept.value);
+  kept.is_scaled = lp.is_scaled_;
+  return true;
+}
+
+void HEkk::applyKeptScaling(const HighsOptions& options,
+                            HighsLp& incumbent_lp) {
+  // Only when considerScaling() would apply the factors that the LP has,
+  // rather than clear them or find others
+  const HighsInt strategy = options.simplex_scale_strategy;
+  if (strategy == kSimplexScaleStrategyOff ||
+      (strategy != kSimplexScaleStrategyChoose &&
+       strategy != incumbent_lp.scale_.strategy))
+    return;
+  if (!incumbent_lp.is_scaled_ && incumbent_lp.scale_.has_scaling &&
+      swapKeptMatrixValue(incumbent_lp))
+    incumbent_lp.applyScaleToCostsAndBounds();
+}
+
+void HEkk::moveBackLpAndUnapplyScaling(HighsLp& incumbent_lp) {
+  assert(incumbent_lp.is_moved_);
+  incumbent_lp = std::move(lp_);
+  assert(!incumbent_lp.is_moved_);
+  if (!incumbent_lp.is_scaled_) return;
+  if (swapKeptMatrixValue(incumbent_lp)) {
+    incumbent_lp.unapplyScaleToCostsAndBounds();
+    return;
+  }
+  // Keep the scaled values for the next solve
+  KeptMatrixValue& kept = kept_matrix_value_;
+  kept.value = incumbent_lp.a_matrix_.value_;
+  incumbent_lp.unapplyScale();
+  kept.valid = keptScaleIs(incumbent_lp.scale_);
+  kept.is_scaled = true;
+  kept.matrix_version = matrix_version_;
+}
+
 void HEkk::moveLp(HighsLpSolverObject& solver_object) {
   // Move the incumbent LP to EKK
   HighsLp& incumbent_lp = solver_object.lp_;
@@ -428,20 +526,12 @@ void HEkk::moveLp(HighsLpSolverObject& solver_object) {
   // a solve kept by computePrimal() or computeDual() and the row-wise
   // matrix are kept only for the scaling they were made with
   const HighsScale& scale = lp_.scale_;
-  auto same_bits = [](const std::vector<double>& a,
-                      const std::vector<double>& b) {
-    return a.size() == b.size() &&
-           (a.empty() ||
-            std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
-  };
-  if (lp_.is_scaled_ != kept_is_scaled_ ||
-      scale.has_scaling != kept_scale_.has_scaling ||
-      scale.strategy != kept_scale_.strategy ||
-      scale.cost != kept_scale_.cost ||
-      !same_bits(scale.col, kept_scale_.col) ||
-      !same_bits(scale.row, kept_scale_.row)) {
+  const bool same_scale = keptScaleIs(scale);
+  if (!same_scale) kept_matrix_value_.valid = false;
+  if (lp_.is_scaled_ != kept_is_scaled_ || !same_scale) {
     factor_version_++;
     status_.has_ar_matrix = false;
+    ar_matrix_version_ok_ = false;
     kept_is_scaled_ = lp_.is_scaled_;
     kept_scale_ = scale;
   }
@@ -497,6 +587,7 @@ HighsSparseMatrix* HEkk::getScaledAMatrixPointer() {
 
 HighsStatus HEkk::dualize() {
   factor_version_++;
+  matrix_version_++;
   assert(lp_.a_matrix_.isColwise());
   original_num_col_ = lp_.num_col_;
   original_num_row_ = lp_.num_row_;
@@ -805,6 +896,7 @@ HighsStatus HEkk::dualize() {
 HighsStatus HEkk::undualize() {
   if (!this->status_.is_dualized) return HighsStatus::kOk;
   factor_version_++;
+  matrix_version_++;
   HighsInt dual_num_col = lp_.num_col_;
   HighsInt primal_num_tot = original_num_col_ + original_num_row_;
   // These two aren't used (yet)
@@ -1731,39 +1823,44 @@ void HEkk::updateSimplexOptions() {
 }
 
 void HEkk::initialiseSimplexLpRandomVectors() {
+  // Many solves use neither the permutation nor the random values, so just
+  // record the generator that each is drawn from, and leave random_ as
+  // drawing them would. They are drawn by simplexLpPermutation() and
+  // drawSimplexLpRandomValues()
   const HighsInt num_col = lp_.num_col_;
   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
   if (!num_tot) return;
-  // Instantiate and (re-)initialise the random number generator
-  //  HighsRandom random;
-  HighsRandom& random = random_;
-  //  random.initialise();
+  random_vector_dim_ = num_tot;
+  // hsol drew a permutation of the columns first. It is not used, but
+  // passing over its draws maintains repeatable performance
+  random_.skipShuffle(num_col);
 
-  if (num_col) {
-    // Generate a random permutation of the column indices
-    vector<HighsInt>& numColPermutation = info_.numColPermutation_;
-    numColPermutation.resize(num_col);
-    for (HighsInt i = 0; i < num_col; i++) numColPermutation[i] = i;
-    random.shuffle(numColPermutation.data(), num_col);
+  permutation_random_ = random_;
+  permutation_drawn_ = false;
+  random_.skipShuffle(num_tot);
+
+  value_random_ = random_;
+  values_drawn_ = false;
+  random_.skipFractions(num_tot);
+}
+
+const vector<HighsInt>& HEkk::simplexLpPermutation() {
+  vector<HighsInt>& permutation = info_.numTotPermutation_;
+  if (!permutation_drawn_) {
+    permutation.resize(random_vector_dim_);
+    for (HighsInt i = 0; i < random_vector_dim_; i++) permutation[i] = i;
+    permutation_random_.shuffle(permutation.data(), random_vector_dim_);
+    permutation_drawn_ = true;
   }
+  return permutation;
+}
 
-  // Re-initialise the random number generator and generate the
-  // random vectors in the same order as hsol to maintain repeatable
-  // performance
-  // random.initialise();
-
-  // Generate a random permutation of all the indices
-  vector<HighsInt>& numTotPermutation = info_.numTotPermutation_;
-  numTotPermutation.resize(num_tot);
-  for (HighsInt i = 0; i < num_tot; i++) numTotPermutation[i] = i;
-  random.shuffle(numTotPermutation.data(), num_tot);
-
-  // Generate a vector of random reals
-  info_.numTotRandomValue_.resize(num_tot);
-  vector<double>& numTotRandomValue = info_.numTotRandomValue_;
-  for (HighsInt i = 0; i < num_tot; i++) {
-    numTotRandomValue[i] = random.fraction();
-  }
+void HEkk::drawSimplexLpRandomValues() {
+  if (values_drawn_) return;
+  info_.numTotRandomValue_.resize(random_vector_dim_);
+  for (double& value : info_.numTotRandomValue_)
+    value = value_random_.fraction();
+  values_drawn_ = true;
 }
 
 void HEkk::chooseSimplexStrategyThreads(const HighsOptions& options,
@@ -2431,8 +2528,9 @@ void HEkk::resetSyntheticClock() {
 void HEkk::initialisePartitionedRowwiseMatrix() {
   if (status_.has_ar_matrix) return;
   analysis_.simplexTimerStart(matrixSetupClock);
-  ar_matrix_.createRowwisePartitioned(lp_.a_matrix_,
-                                      basis_.nonbasicFlag_.data());
+  if (!rebuildPartitionedRowwiseMatrix())
+    ar_matrix_.createRowwisePartitioned(lp_.a_matrix_,
+                                        basis_.nonbasicFlag_.data());
   ar_matrix_.name_ = "partitioned row-wise constraint";
   // The partitioned row-wise matrix is generated from an accepted
   // constraint matrix, so it is OK so long as it's been constructed
@@ -2448,6 +2546,45 @@ void HEkk::initialisePartitionedRowwiseMatrix() {
   status_.has_ar_matrix = true;
   ar_matrix_as_built_ = true;
   ar_matrix_nonbasic_flag_ = basis_.nonbasicFlag_;
+  ar_matrix_moved_col_.clear();
+#ifdef HIGHS_CHECK_SOLVE_REUSE
+  checkRowwiseMatrixReuse();
+#endif
+}
+
+bool HEkk::rebuildPartitionedRowwiseMatrix() {
+  // Build ar_matrix_ for the current basis from what it was for an earlier
+  // one, if the matrix of the LP and its scaling are still the same
+  const HighsSparseMatrix& a_matrix = lp_.a_matrix_;
+  const std::vector<int8_t>& flag = basis_.nonbasicFlag_;
+  const bool same_matrix = ar_matrix_version_ok_ &&
+                           ar_matrix_version_ == matrix_version_ &&
+                           ar_matrix_.num_col_ == lp_.num_col_ &&
+                           ar_matrix_.num_row_ == lp_.num_row_ &&
+                           ar_matrix_.numNz() == a_matrix.numNz() &&
+                           ar_matrix_nonbasic_flag_.size() == flag.size();
+  if (!same_matrix) {
+    ar_matrix_version_ok_ = true;
+    ar_matrix_version_ = matrix_version_;
+    ordered_ar_matrix_ok_ = false;
+    return false;
+  }
+  if (!ordered_ar_matrix_ok_) {
+    ordered_ar_matrix_.createRowwisePartitioned(a_matrix);
+    ordered_ar_matrix_ok_ = true;
+  }
+  for (HighsInt iCol = 0; iCol < lp_.num_col_; iCol++)
+    if (flag[iCol] != ar_matrix_nonbasic_flag_[iCol])
+      ar_matrix_moved_col_.push_back(iCol);
+  ar_matrix_row_moved_.assign(lp_.num_row_, 0);
+  for (const HighsInt iCol : ar_matrix_moved_col_)
+    for (HighsInt iEl = a_matrix.start_[iCol]; iEl < a_matrix.start_[iCol + 1];
+         iEl++)
+      ar_matrix_row_moved_[a_matrix.index_[iEl]] = 1;
+  for (HighsInt iRow = 0; iRow < lp_.num_row_; iRow++)
+    if (ar_matrix_row_moved_[iRow])
+      ar_matrix_.repartitionRow(ordered_ar_matrix_, iRow, flag.data());
+  return true;
 }
 
 // With HIGHS_CHECK_SOLVE_REUSE defined, moveLp() builds the row-wise
@@ -2712,6 +2849,7 @@ void HEkk::initialiseCost(const SimplexAlgorithm algorithm,
               "   Perturbation column base = %g\n", cost_perturbation_base_);
 
   // Now do the perturbation
+  drawSimplexLpRandomValues();
   for (HighsInt i = 0; i < lp_.num_col_; i++) {
     double lower = lp_.col_lower_[i];
     double upper = lp_.col_upper_[i];
@@ -2781,6 +2919,7 @@ void HEkk::initialiseBound(const SimplexAlgorithm algorithm,
 
     const double base =
         info_.primal_simplex_bound_perturbation_multiplier * 5e-7;
+    drawSimplexLpRandomValues();
     for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
       double lower = info_.workLower_[iVar];
       double upper = info_.workUpper_[iVar];
@@ -3561,6 +3700,15 @@ void HEkk::updateMatrix(const HighsInt variable_in,
   analysis_.simplexTimerStart(UpdateMatrixClock);
   ar_matrix_.update(variable_in, variable_out, lp_.a_matrix_);
   ar_matrix_as_built_ = false;
+  // Once as many columns have moved as there are, forget them and build the
+  // whole matrix next time
+  if (ar_matrix_moved_col_.size() < static_cast<size_t>(lp_.num_col_)) {
+    if (variable_in < lp_.num_col_) ar_matrix_moved_col_.push_back(variable_in);
+    if (variable_out < lp_.num_col_)
+      ar_matrix_moved_col_.push_back(variable_out);
+  } else {
+    ar_matrix_version_ok_ = false;
+  }
   //  assert(ar_matrix_.debugPartitionOk(basis_.nonbasicFlag_.data()));
   analysis_.simplexTimerStop(UpdateMatrixClock);
 }

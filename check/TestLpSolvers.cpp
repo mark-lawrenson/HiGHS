@@ -995,3 +995,177 @@ TEST_CASE("infeasibility-proof-rounded-multipliers", "[highs_lp_solver]") {
   basis.row_status.push_back(HighsBasisStatus::kBasic);
   requireNotInfeasible();
 }
+
+TEST_CASE("kkt-check-wrong-result", "[highs_lp_solver]") {
+  // A right LP result with a basis is found optimal, and each result that is
+  // wrong in one way is not
+  HighsOptions options;
+  options.output_flag = dev_run;
+  // min -x0 - 2x1 + 10 st x0 + x1 <= 4; 0 <= x0, x1 <= 3
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.offset_ = 10;
+  lp.col_cost_ = {-1, -2};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {3, 3};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {4};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, 1};
+  lp.a_matrix_.num_col_ = 2;
+  lp.a_matrix_.num_row_ = 1;
+  HighsBasis basis;
+  basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kUpper};
+  basis.row_status = {HighsBasisStatus::kUpper};
+  basis.valid = true;
+  HighsSolution right;
+  right.col_value = {1, 3};
+  right.row_value = {4};
+  right.col_dual = {0, -1};
+  right.row_dual = {-1};
+  right.value_valid = true;
+  right.dual_valid = true;
+
+  HighsInfo info;
+  auto check = [&](const HighsSolution& solution,
+                   HighsModelStatus model_status) {
+    info.invalidate();
+    lpKktCheck(model_status, info, lp, solution, basis, options, "");
+    return model_status;
+  };
+  const HighsModelStatus kUnknown = HighsModelStatus::kUnknown;
+  const HighsModelStatus kOptimal = HighsModelStatus::kOptimal;
+  const HighsModelStatus kLimit = HighsModelStatus::kIterationLimit;
+
+  REQUIRE(check(right, kUnknown) == kOptimal);
+  REQUIRE(check(right, kOptimal) == kOptimal);
+  REQUIRE(info.objective_function_value == 3);
+  REQUIRE(info.primal_dual_objective_error == 0);
+  REQUIRE(info.num_complementarity_violations == 0);
+
+  // Column value above its bound, with a zero dual
+  HighsSolution wrong = right;
+  wrong.col_value[0] = 5;
+  REQUIRE(check(wrong, kUnknown) == kUnknown);
+  REQUIRE(info.num_primal_infeasibilities == 1);
+  REQUIRE(info.max_primal_infeasibility == 2);
+  REQUIRE(info.primal_solution_status == kSolutionStatusInfeasible);
+
+  // Row value above its bound
+  wrong = right;
+  wrong.row_value[0] = 4.5;
+  REQUIRE(check(wrong, kUnknown) == kUnknown);
+  REQUIRE(info.max_primal_infeasibility == 0.5);
+  REQUIRE(info.primal_solution_status == kSolutionStatusInfeasible);
+
+  // Column dual of the wrong sign for a column at its upper bound
+  wrong = right;
+  wrong.col_dual[1] = 1;
+  REQUIRE(check(wrong, kUnknown) == kUnknown);
+  REQUIRE(info.num_dual_infeasibilities == 1);
+  REQUIRE(info.max_dual_infeasibility == 1);
+  REQUIRE(info.dual_solution_status == kSolutionStatusInfeasible);
+
+  // Row dual of the right sign and wrong size, so that only the dual
+  // objective is wrong: 10 - 2*4 - 3 = -1 rather than 3
+  wrong = right;
+  wrong.row_dual[0] = -2;
+  REQUIRE(check(wrong, kUnknown) == kUnknown);
+  REQUIRE(info.num_primal_infeasibilities == 0);
+  REQUIRE(info.num_dual_infeasibilities == 0);
+  REQUIRE(info.primal_dual_objective_error > 0.1);
+
+  // Column dual of the right sign for a value strictly between its bounds
+  wrong = right;
+  wrong.col_value = {2, 2};
+  REQUIRE(check(wrong, kUnknown) == kUnknown);
+  REQUIRE(info.num_complementarity_violations == 1);
+  REQUIRE(info.max_complementarity_violation == 1);
+
+  // At a limit, a row value within its bound and an activity that isn't, then
+  // a column value that is wrong already
+  wrong = right;
+  wrong.col_value[0] = 2;
+  REQUIRE(check(right, kLimit) == kLimit);
+  REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
+  check(wrong, kLimit);
+  REQUIRE(info.num_primal_infeasibilities == 0);
+  REQUIRE(info.primal_solution_status == kSolutionStatusInfeasible);
+  wrong.col_value[0] = -1;
+  check(wrong, kLimit);
+  REQUIRE(info.primal_solution_status == kSolutionStatusInfeasible);
+}
+
+TEST_CASE("resolve-reordered-matrix", "[highs_lp_solver]") {
+  // A change of matrix format and back sorts the entries of each column, often
+  // at the same addresses. A solve after it must not use matrix values that
+  // the simplex solver has kept in the old order
+  HighsRandom random;
+  HighsInt num_reordered = 0;
+  for (HighsInt k = 0; k < 200; k++) {
+    HighsLp lp;
+    lp.num_col_ = random.integer(6, 66);
+    lp.num_row_ = random.integer(5, 55);
+    std::vector<HighsInt> rows(lp.num_row_);
+    for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) rows[iRow] = iRow;
+    std::vector<double> activity(lp.num_row_, 0);
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+      random.shuffle(rows.data(), lp.num_row_);
+      const double x = random.real(0, 5);
+      const HighsInt num_nz =
+          random.integer(2, std::min(HighsInt{8}, lp.num_row_));
+      for (HighsInt iEl = 0; iEl < num_nz; iEl++) {
+        const double value = std::pow(10.0, random.real(-2, 3));
+        lp.a_matrix_.index_.push_back(rows[iEl]);
+        lp.a_matrix_.value_.push_back(value);
+        activity[rows[iEl]] += value * x;
+      }
+      lp.a_matrix_.start_.push_back(
+          static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+      lp.col_cost_.push_back(random.real(-1, 10));
+      lp.col_lower_.push_back(0);
+      lp.col_upper_.push_back(10);
+    }
+    for (const double value : activity) {
+      lp.row_lower_.push_back(0.9 * value);
+      lp.row_upper_.push_back(kHighsInf);
+    }
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("solver", kSimplexString);
+    highs.setOptionValue("simplex_scale_strategy",
+                         kSimplexScaleStrategyMaxValue);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    // The second solve uses the scaled values kept by the first
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    if (k % 2) {
+      highs.ensureRowwise();
+      highs.ensureColwise();
+    } else {
+      highs.setMatrixFormat(MatrixFormat::kRowwise);
+      highs.setMatrixFormat(MatrixFormat::kColwise);
+    }
+    num_reordered += highs.getLp().a_matrix_.index_ != lp.a_matrix_.index_;
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol += 3) {
+      lp.col_upper_[iCol] = 1.5 + iCol % 4;
+      highs.changeColBounds(iCol, 0, lp.col_upper_[iCol]);
+    }
+    highs.run();
+    Highs fresh;
+    fresh.setOptionValue("output_flag", dev_run);
+    fresh.setOptionValue("presolve", kHighsOffString);
+    fresh.setOptionValue("solver", kSimplexString);
+    REQUIRE(fresh.passModel(lp) == HighsStatus::kOk);
+    fresh.run();
+    REQUIRE(highs.getModelStatus() == fresh.getModelStatus());
+    if (fresh.getModelStatus() != HighsModelStatus::kOptimal) continue;
+    const double objective = fresh.getInfo().objective_function_value;
+    REQUIRE(std::fabs(highs.getInfo().objective_function_value - objective) <=
+            1e-5 * std::max(1.0, std::fabs(objective)));
+  }
+  REQUIRE(num_reordered == 200);
+}

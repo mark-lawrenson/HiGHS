@@ -136,9 +136,14 @@ class HighsRandom {
     // advance state with simple xorshift the outputs are produced by applying
     // strongly universal hash functions to the state so that the least
     // significant bits are as well distributed as the most significant bits.
-    state ^= state >> 12;
-    state ^= state << 25;
-    state ^= state >> 27;
+    state = advanced(state);
+  }
+
+  static uint64_t advanced(uint64_t from) {
+    from ^= from >> 12;
+    from ^= from << 25;
+    from ^= from >> 27;
+    return from;
   }
 
   /**
@@ -233,6 +238,85 @@ class HighsRandom {
       HighsInt pos = integer(i);
       std::swap(data[pos], data[i - 1]);
     }
+  }
+
+  /**
+   * @brief Leave the generator as shuffle() of an array of size N would
+   */
+  void skipShuffle(HighsInt N) {
+    HighsInt i = N;
+    while (i > 1) {
+      // The draws that need the same number of bits as this one
+      const int nbits = HighsHashHelpers::log2i(HighsUInt(i - 1)) + 1;
+      const HighsInt end = HighsInt{1} << (nbits - 1);
+      if (nbits > 32) {
+        for (; i > end; --i) integer(i);
+        continue;
+      }
+      // An output is in [0, i) if its hash is less than i shifted to the top
+      // nbits bits, a limit that is zero if i is 2^nbits, when all are
+      const uint64_t step = uint64_t{1} << (64 - nbits);
+      if (static_cast<uint64_t>(i) == uint64_t{1} << nbits) {
+        advance();
+        --i;
+      }
+      uint64_t limit = static_cast<uint64_t>(i) << (64 - nbits);
+      // Held in a register, as storing the state for each draw takes longer
+      // than the draw
+      uint64_t current = state;
+      for (; i > end; --i, limit -= step) {
+        // A draw advances the state once, unless every output of the new
+        // state is out of range. Test some of the outputs that
+        // drawUniform() tries without branching on each, and draw if they
+        // are all out
+        const uint64_t next = advanced(current);
+        const uint32_t lo = static_cast<uint32_t>(next);
+        const uint32_t hi = next >> 32;
+        const bool in_range = (HighsHashHelpers::pair_hash<0>(lo, hi) < limit) |
+                              (HighsHashHelpers::pair_hash<1>(lo, hi) < limit) |
+                              (HighsHashHelpers::pair_hash<2>(lo, hi) < limit) |
+                              (HighsHashHelpers::pair_hash<3>(lo, hi) < limit);
+        if (in_range) {
+          current = next;
+        } else {
+          state = current;
+          integer(i);
+          current = state;
+        }
+      }
+      state = current;
+    }
+  }
+
+  /**
+   * @brief Leave the generator as n calls of fraction() would
+   */
+  void skipFractions(HighsInt n) {
+    // Each call advances the state once. An advance is linear over GF(2), so
+    // 2^k of them are a matrix, held by its action on each bit of the state
+    struct Powers {
+      uint64_t image[8 * sizeof(HighsInt)][64];
+      Powers() {
+        for (int bit = 0; bit < 64; bit++) {
+          HighsRandom unit;
+          unit.state = uint64_t{1} << bit;
+          unit.advance();
+          image[0][bit] = unit.state;
+        }
+        for (size_t k = 1; k < 8 * sizeof(HighsInt); k++)
+          for (int bit = 0; bit < 64; bit++)
+            image[k][bit] = apply(image[k - 1], image[k - 1][bit]);
+      }
+      static uint64_t apply(const uint64_t* matrix, uint64_t from) {
+        uint64_t to = 0;
+        for (int bit = 0; bit < 64; bit++)
+          to ^= matrix[bit] & (uint64_t{0} - ((from >> bit) & 1));
+        return to;
+      }
+    };
+    static const Powers powers;
+    for (int k = 0; n > 0; k++, n >>= 1)
+      if (n & 1) state = Powers::apply(powers.image[k], state);
   }
 
  private:

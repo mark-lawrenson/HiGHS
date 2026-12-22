@@ -385,6 +385,7 @@ void HEkkPrimal::initialiseInstance() {
 }
 
 void HEkkPrimal::initialiseSolve() {
+  ekk_instance_.drawSimplexLpRandomValues();
   // Copy values of simplex solver options to primal simplex options
   primal_feasibility_tolerance =
       ekk_instance_.options_->primal_feasibility_tolerance;

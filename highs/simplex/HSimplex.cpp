@@ -186,6 +186,13 @@ void getUnscaledInfeasibilities(const HighsOptions& options,
     if (basis.nonbasicFlag_[iVar] == kNonbasicFlagFalse) continue;
     // No dual infeasibility for fixed rows and columns
     if (info.workLower_[iVar] == info.workUpper_[iVar]) continue;
+    // Scaling factors are positive, so the scaled dual has the sign that
+    // decides whether there is an infeasibility to measure
+    const bool free = highs_isInfinity(-info.workLower_[iVar]) &&
+                      highs_isInfinity(info.workUpper_[iVar]);
+    if (free ? info.workDual_[iVar] == 0
+             : -basis.nonbasicMove_[iVar] * info.workDual_[iVar] <= 0)
+      continue;
     bool col = iVar < scale.num_col;
     HighsInt iCol = 0;
     HighsInt iRow = 0;
@@ -199,12 +206,10 @@ void getUnscaledInfeasibilities(const HighsOptions& options,
       scale_mu = scale.row[iRow] * scale.cost;
     }
     const double dual = info.workDual_[iVar];
-    const double lower = info.workLower_[iVar];
-    const double upper = info.workUpper_[iVar];
     const double unscaled_dual = dual * scale_mu;
 
     double dual_infeasibility;
-    if (highs_isInfinity(-lower) && highs_isInfinity(upper)) {
+    if (free) {
       // Free: any nonzero dual value is infeasible
       dual_infeasibility = fabs(unscaled_dual);
     } else {
@@ -222,6 +227,10 @@ void getUnscaledInfeasibilities(const HighsOptions& options,
   }
   // Look at the primal infeasibilities of basic variables
   for (HighsInt ix = 0; ix < scale.num_row; ix++) {
+    // A value within its scaled bounds is within its unscaled bounds
+    if (info.baseValue_[ix] >= info.baseLower_[ix] &&
+        info.baseValue_[ix] <= info.baseUpper_[ix])
+      continue;
     HighsInt iVar = basis.basicIndex_[ix];
     bool col = iVar < scale.num_col;
     HighsInt iCol = 0;
