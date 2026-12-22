@@ -2016,27 +2016,24 @@ void HighsCliqueTable::extractCliques(HighsMipSolver& mipsolver,
         HighsInt col = entry.key();
         double val = direction * entry.value();
 
+        if (val == 0.0) continue;
+
+        const double bound =
+            val < 0 ? globaldom.col_upper_[col] : globaldom.col_lower_[col];
+        freevar = std::abs(bound) == kHighsInf;
+        if (freevar) break;
+
+        rhs -= val * bound;
+
+        // a small coefficient is dropped only after the right-hand side was
+        // relaxed by the least value of its term, which can be large
         if (std::abs(val) < mipsolver.mipdata_->epsilon) continue;
 
         if (globaldom.isBinary(col)) ++nbin;
 
-        if (val < 0) {
-          freevar = globaldom.col_upper_[col] == kHighsInf;
-          if (freevar) break;
-
-          vals.push_back(-val);
-          inds.push_back(col);
-          complementation.push_back(-1);
-          rhs -= val * globaldom.col_upper_[col];
-        } else {
-          freevar = globaldom.col_lower_[col] == -kHighsInf;
-          if (freevar) break;
-
-          vals.push_back(val);
-          inds.push_back(col);
-          complementation.push_back(1);
-          rhs -= val * globaldom.col_lower_[col];
-        }
+        vals.push_back(std::abs(val));
+        inds.push_back(col);
+        complementation.push_back(val < 0 ? -1 : 1);
       }
 
       if (!freevar && nbin != 0) {
