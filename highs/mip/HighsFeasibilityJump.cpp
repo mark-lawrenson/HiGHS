@@ -52,6 +52,11 @@ HighsModelStatus HighsMipSolverData::feasibilityJump() {
       upper = std::floor(upper + feastol);
     }
 
+    // presolve and domain propagation accept bounds that cross by up to
+    // feastol, since rounding errors in an implied bound can make them cross:
+    // then the column is fixed, and the MIP need not be infeasible
+    if (lower > upper && lower - upper <= feastol) upper = lower;
+
     const bool legal_bounds = lower <= upper && lower < kHighsInf &&
                               upper > -kHighsInf && !std::isnan(lower) &&
                               !std::isnan(upper);

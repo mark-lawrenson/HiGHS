@@ -3079,3 +3079,44 @@ TEST_CASE("implied-bound-cut-infinite-bound", "[highs_test_mip_solver]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("feasibility-jump-crossed-bounds", "[highs_test_mip_solver]") {
+  // Presolve leaves a column with bounds that cross by a rounding error of
+  // 1e-13. Feasibility Jump used to call the MIP infeasible because of that.
+  // The optimum in exact arithmetic is near (1, 0, 4, 640, 1, 0, 65536, 0).
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {0, 0, 0, 0, 0, 0, -1e-4, 0.08};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {1,         kHighsInf, kHighsInf, 640,
+                   kHighsInf, kHighsInf, 65536,     kHighsInf};
+  lp.integrality_.assign(8, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.integrality_[2] = HighsVarType::kInteger;
+  lp.integrality_[4] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, 1310800, 131720.99999996647,
+                   -kHighsInf, 1469190, 918784.0000000447};
+  lp.row_upper_ = {-14336.874991414836, kHighsInf, 131720.99999996647,
+                   -4963735.998718172,  kHighsInf, 918784.0000000447};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 8, 14, 21, 28, 32};
+  lp.a_matrix_.index_ = {0, 1, 4, 6, 7, 0, 2, 6, 0, 2, 3, 4, 5, 6, 0, 2,
+                         3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 6, 7, 1, 3, 5, 6};
+  lp.a_matrix_.value_ = {-0.875, 512,    -8192,  -0.09375, 0.094, 10,  20,
+                         20,     9,      -64,    2,        -384,  -3,  2,
+                         -24,    -57344, -24,    -384,     8,     -72, 60000,
+                         18432,  -30000, 262144, 14,       8,     6,   -100000,
+                         4,      2,      -2,     14};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 6.553599998291) <
+          1e-6);
+  h.resetThreadScheduler(true);
+}
