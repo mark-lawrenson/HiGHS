@@ -49,17 +49,23 @@ SingletonRowResult computeSingletonRowBounds(
   const double boundTol = std::max(primalFeastol / std::max(1.0, std::abs(val)),
                                    std::numeric_limits<double>::epsilon());
 
+  // a rounding error in a small coefficient moves the bound by the error
+  // divided by the coefficient, so an integer that is this close to the bound
+  // and misses the row by at most 1e-9 must not be cut off
+  const double integralTol =
+      std::max(boundTol, std::min(1e-9 / std::abs(val), 1e-2));
+
   lowerTightened = newColLower > colLower + boundTol;
   upperTightened = newColUpper < colUpper - boundTol;
 
   if (lowerTightened) {
-    if (isIntegral) newColLower = std::ceil(newColLower - boundTol);
+    if (isIntegral) newColLower = std::ceil(newColLower - integralTol);
     lb = newColLower;
   } else
     lb = colLower;
 
   if (upperTightened) {
-    if (isIntegral) newColUpper = std::floor(newColUpper + boundTol);
+    if (isIntegral) newColUpper = std::floor(newColUpper + integralTol);
     ub = newColUpper;
   } else
     ub = colUpper;

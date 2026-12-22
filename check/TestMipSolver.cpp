@@ -3377,3 +3377,33 @@ TEST_CASE("mip-presolve-drops-cancellation-noise", "[highs_test_mip_solver]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value + 5.5) < 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-presolve-integer-bound-from-small-coefficient",
+          "[highs_test_mip_solver]") {
+  // min t
+  // x - 3 t = 0,  3 x - 8.9999999 t >= 5e-5,  0 <= t <= 1000,  t integer
+  // The rows give 1e-7 t >= 5e-5, so the optimum is t = 500. The coefficient
+  // 9 - 8.9999999 has a rounding error that puts the bound at 500.000003, and
+  // it used to be rounded up to 501.
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 1};
+  lp.col_lower_ = {-kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, 1000};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {0, 5e-5};
+  lp.row_upper_ = {0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1, 3, -3, -8.9999999};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 500) < 1e-6);
+  h.resetThreadScheduler(true);
+}
