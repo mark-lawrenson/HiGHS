@@ -5685,6 +5685,51 @@ TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   checkSolution({1, 0, 1});
 }
 
+TEST_CASE("repair-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
+  // min 5 x + 6 y + c w,  3.999999 x + y + 9 z + w >= 13
+  // x <= 2 integer,  y, z binary,  w <= 1 continuous
+  // With w = 0, x = z = 1 misses the row by the tolerance of 1e-6 and a
+  // rounding error. That is allowed, but w = 1e-6 repairs the row, and that
+  // solution is preferred unless it is worse
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 1;
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {2, 1, 1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {13};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4};
+  lp.a_matrix_.index_ = {0, 1, 2, 3};
+  lp.a_matrix_.value_ = {3.999999, 1, 9, 1};
+  const std::vector<double> without_repair = {1, 0, 1, 0};
+  for (const double sign : {1.0, -1.0}) {
+    lp.sense_ = sign > 0 ? ObjSense::kMinimize : ObjSense::kMaximize;
+    for (const double cost : {1.0, 100.0}) {
+      lp.col_cost_ = {5 * sign, 6 * sign, 0, cost * sign};
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      const double objective = sign * h.getInfo().objective_function_value;
+      if (cost == 1) {
+        REQUIRE(h.getInfo().max_primal_infeasibility <= 1e-6);
+        REQUIRE(std::fabs(objective - 5.000001) < 1e-9);
+      } else {
+        // The repair makes the objective worse by 1e-4, so the solution stays
+        // as it is
+        REQUIRE(h.getInfo().max_primal_infeasibility > 1e-6);
+        REQUIRE(h.getSolution().col_value == without_repair);
+        REQUIRE(objective == 5);
+      }
+      h.resetThreadScheduler(true);
+    }
+  }
+}
+
 TEST_CASE("mip-violating-solution-in-hand", "[highs_test_mip_solver]") {
   // 13.0000006 x + 13 y = 13.0000006,  26.0000012 x + 26 y = 26.0000012
   // x binary,  y <= 2

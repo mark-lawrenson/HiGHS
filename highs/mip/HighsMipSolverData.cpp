@@ -1470,6 +1470,20 @@ bool HighsMipSolverData::feasibleInOriginalSpace(
       calculateRowValuesQuad(*mipsolver.orig_model_, original_space_solution);
   if (kAllowDeveloperAssert) assert(return_status == HighsStatus::kOk);
   bool allow_try_again = true;
+  // A row may miss its side by the tolerance and a rounding error. Such a point
+  // is repaired like one that is not feasible, but kept if the repair fails or
+  // makes the objective worse
+  auto needsRoom = [&]() {
+    const HighsLp& lp = *mipsolver.orig_model_;
+    const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      if (original_space_solution.row_value[i] < lp.row_lower_[i] - tolerance ||
+          original_space_solution.row_value[i] > lp.row_upper_[i] + tolerance)
+        return true;
+    return false;
+  };
+  HighsSolution point_with_room;
+  HighsCDouble objective_with_room = 0;
 try_again:
 
   // compute the objective value in the original space
@@ -1478,13 +1492,34 @@ try_again:
       mipsolver.orig_model_, original_space_solution.col_value,
       &original_space_solution.row_value, original_space_violation,
       original_space_quad_objective_value);
+  if (point_with_room.value_valid) {
+    const double sense = static_cast<HighsInt>(mipsolver.orig_model_->sense_);
+    const double loss =
+        sense * static_cast<double>(original_space_quad_objective_value -
+                                    objective_with_room);
+    if (!feasible ||
+        loss > feastol * std::max(1.0, std::fabs(static_cast<double>(
+                                           objective_with_room)))) {
+      original_space_solution = std::move(point_with_room);
+      feasible = mipsolver.solutionFeasible(
+          mipsolver.orig_model_, original_space_solution.col_value,
+          &original_space_solution.row_value, original_space_violation,
+          original_space_quad_objective_value);
+    }
+    point_with_room.value_valid = false;
+  }
   double bound_violation_ = 0;
   double row_violation_ = 0;
   double integrality_violation_ = 0;
   original_space_violation.copy(bound_violation_, row_violation_,
                                 integrality_violation_);
   original_space_objective_value = double(original_space_quad_objective_value);
-  if (!feasible && allow_try_again) {
+  const bool with_room = feasible && allow_try_again && needsRoom();
+  if (with_room) {
+    point_with_room = original_space_solution;
+    objective_with_room = original_space_quad_objective_value;
+  }
+  if ((!feasible || with_room) && allow_try_again) {
     // printf(
     //     "trying to repair sol that is violated by %.12g bounds, %.12g rows,
     //     %.12g "integrality\n", bound_violation_, row_violation_,
