@@ -2768,6 +2768,11 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   if (ub == lb) {
     postsolve_stack.removedFixedCol(col, lb, model->col_cost_[col],
                                     getColumnVector(col));
+    // unless the value is a bound of the column or an integer, it comes with
+    // the rounding error of the row
+    if (lowerTightened && upperTightened &&
+        model->integrality_[col] == HighsVarType::kContinuous)
+      passOnSideError(row, col, val);
     HPRESOLVE_CHECKED_CALL(removeFixedCol(col));
   } else if (upperTightened)
     HPRESOLVE_CHECKED_CALL(changeColUpper(col, ub));

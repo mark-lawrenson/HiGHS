@@ -5377,3 +5377,26 @@ TEST_CASE("doubleton-equation-fixes-both-columns", "[highs_test_mip_solver]") {
                          -3, -10, 3,      3,     -8.082, -2.822};
   checkOptimumOfPresolve(lp, 0);
 }
+
+TEST_CASE("singleton-row-rounding-error", "[highs_test_mip_solver]") {
+  // min w,  y + 40 b = 315,  0.9 x + 9000 y = 2475015.3,  7000 x + w = 119005
+  // x <= 53,  y <= 275 integer,  b binary,  2 <= w <= 6 integer
+  // The first row fixes y at 275. The second one then gives x the value 17 with
+  // the rounding error of its side, and 7000 x misses by more than the
+  // tolerance for it. The model used to end as infeasible
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 0, 1};
+  lp.col_lower_ = {0, 0, 0, 2};
+  lp.col_upper_ = {53, 275, 1, 6};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.integrality_[0] = HighsVarType::kContinuous;
+  lp.row_lower_ = {315, 2475015.3, 119005};
+  lp.row_upper_ = {315, 2475015.3, 119005};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {1, 2, 0, 1, 0, 3};
+  lp.a_matrix_.value_ = {1, 40, 0.9, 9000, 7000, 1};
+  checkOptimumOfPresolve(lp, 5);
+}
