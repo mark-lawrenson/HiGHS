@@ -3859,3 +3859,74 @@ TEST_CASE("mip-cut-drops-small-coefficient", "[highs_test_mip_solver]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("strengthen-keeps-side-of-row", "[highs_test_mip_solver]") {
+  // Strengthening a row stores new coefficients. One that is rounded down, or
+  // dropped because it is negligible, makes the row tighter unless the side
+  // allows for it. In small models with other tiny coefficients this cut off
+  // the optimum.
+  HighsLp lp;
+  auto checkRange = [&](const double lower, const double upper) {
+    lp.num_col_ = static_cast<HighsInt>(lp.col_cost_.size());
+    lp.num_row_ = static_cast<HighsInt>(lp.row_lower_.size());
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", kHighsOnString) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value > lower - 1e-4);
+    REQUIRE(h.getInfo().objective_function_value < upper + 1e-4);
+    h.resetThreadScheduler(true);
+  };
+
+  // a coefficient was rounded down. It used to be 25
+  lp.col_cost_ = {4, 5, 4, 2, 7, 5, 4, 9, 9};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 1, 1, 1, 1, 1, 4};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  lp.row_lower_ = {-0.8599989998, 14.1300000009, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, -15.6600009996};
+  lp.a_matrix_.start_ = {0, 9, 16, 25};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 3, 4, 5, 7, 8, 0, 1,
+      2, 3, 4, 5, 6, 7, 8};
+  lp.a_matrix_.value_ = {-5.6399999998, -8.31, 2.080001, 8.92, 3.95, 7.06,
+      3.999999, -8.9199999993, 8.57, 6.21, 6.82, 8.8199999991, 0.54,
+      0.5600000009, 5.54, -5.6699999992, -11.2799999996, -16.620001, 8.6, 17.84,
+      7.9, -4.51, -0.5500000006, -17.8399999986, 17.14};
+  checkRange(20, 20);
+
+  // a term was dropped. It used to be 43
+  lp.col_cost_ = {5, 7, 8, 7, 7, 3, 8, 5, 5};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 1, 4, 2, 1, 1, 1};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  lp.row_lower_ = {36.9999970028, -kHighsInf, 41.9999940028, 6.7499999958,
+      -12.000004};
+  lp.row_upper_ = {kHighsInf, 74.2500000056, kHighsInf, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 7, 14, 20, 23, 27};
+  lp.a_matrix_.index_ = {1, 2, 3, 4, 5, 6, 8, 1, 2, 3, 4, 5, 6, 8, 2, 3, 4, 5,
+      6, 7, 1, 5, 7, 2, 3, 4, 6};
+  lp.a_matrix_.value_ = {1, 7.0000000003, 9, 9.0000000007, 1, 1, 9, 2,
+      14.0000000006, 18, 18.0000000014, 2, 2, 6, 7.0000000003, 9, 9.0000000007,
+      0.999994, 8, 6, -8, 6.0000000008, 0.999999995, 14.0000000006, 18,
+      -3.000001, 1.9999999999};
+  checkRange(36, 36);
+
+  // a term was dropped. It used to be 42.6
+  lp.col_cost_ = {7, 6, 5, 1, 8, 4};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 1, 3, 9};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-35, 38.5000000004, 10.9804970052, 11.7565000038,
+      -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, 58.500008};
+  lp.a_matrix_.start_ = {0, 3, 6, 11, 14, 17};
+  lp.a_matrix_.index_ = {2, 4, 5, 2, 4, 5, 0, 1, 2, 3, 5, 2, 4, 5, 0, 4, 5};
+  lp.a_matrix_.value_ = {6, -2.000005, -6, 6.0000000004, 3, 5, 7.0000000004, 6,
+      4.999997, 1, -0.0029999993, 12.0000000038, 6, 0.001, 4, -4, 9};
+  checkRange(36.9999992, 38);
+}

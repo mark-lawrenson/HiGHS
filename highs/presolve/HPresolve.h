@@ -493,6 +493,9 @@ class HPresolve {
 
   void setNonzero(HighsInt pos, double val, double error);
 
+  // rounds to the nearest double, or to the next one if that is smaller
+  static double roundUp(const HighsCDouble& val);
+
   // replaces nonzeros of a row and shifts the given row side, so that nothing
   // changes for a column at the given bound. Leaves the row alone and returns
   // false if the shifted side cannot be stored accurately.

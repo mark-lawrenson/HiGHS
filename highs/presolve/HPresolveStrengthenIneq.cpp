@@ -267,7 +267,7 @@ HPresolve::Result HPresolve::strengthenInequalities(
           static_cast<HighsCDouble>(std::abs(Avalue[pos])) - reduction;
       const HighsInt col = Acol[pos];
       changes.push_back(
-          {pos, std::copysign(1.0, Avalue[pos]) * static_cast<double>(absval),
+          {pos, std::copysign(1.0, Avalue[pos]) * roundUp(absval),
            complementation[i] == -1 ? model->col_lower_[col]
                                     : model->col_upper_[col]});
     }

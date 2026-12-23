@@ -1446,21 +1446,36 @@ void HPresolve::setNonzero(HighsInt pos, double val, double error) {
   }
 }
 
+double HPresolve::roundUp(const HighsCDouble& val) {
+  const double rounded = static_cast<double>(val);
+  // a difference that is much smaller than the spacing of doubles comes from
+  // the extended precision itself
+  return static_cast<double>(val - rounded) > 1e-22 * std::fabs(rounded)
+             ? std::nextafter(rounded, kHighsInf)
+             : rounded;
+}
+
 bool HPresolve::replaceNonzeros(HighsInt row, bool isUpper,
                                 const std::vector<NonzeroChange>& changes) {
   if (changes.empty()) return false;
 
-  // shift the side by the coefficients as they will be stored
+  // shift the side by the coefficients as they will be stored, and round it so
+  // that the row does not become tighter
   HighsCDouble side = isUpper ? model->row_upper_[row] : model->row_lower_[row];
   for (const NonzeroChange& change : changes) {
-    double val = isCancelled(change.val, Acol[change.pos],
-                             kCoefficientError * std::abs(change.val))
-                     ? 0.0
-                     : change.val;
-    side +=
-        (static_cast<HighsCDouble>(val) - Avalue[change.pos]) * change.colBound;
+    const HighsInt col = Acol[change.pos];
+    side += (static_cast<HighsCDouble>(change.val) - Avalue[change.pos]) *
+            change.colBound;
+    // a negligible term is dropped. the row must still allow for the value of
+    // the term that helps most to satisfy it
+    if (change.val != 0.0 &&
+        isCancelled(change.val, col,
+                    kCoefficientError * std::abs(change.val)))
+      side -= static_cast<HighsCDouble>(change.val) *
+              (isUpper == (change.val > 0.0) ? model->col_lower_[col]
+                                             : model->col_upper_[col]);
   }
-  const double newSide = static_cast<double>(side);
+  const double newSide = isUpper ? roundUp(side) : -roundUp(-side);
   if (std::fabs(static_cast<double>(side - newSide)) > 0.1 * primal_feastol)
     return false;
 
@@ -3659,7 +3674,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
         // max. absolute coefficient should not be negative
         assert(maxAbsCoefValue >= 0);
 
-        const double newAbsCoef = static_cast<double>(maxAbsCoefValue);
+        const double newAbsCoef = roundUp(maxAbsCoefValue);
         if (std::fabs(static_cast<double>(maxAbsCoefValue - newAbsCoef)) >
             0.1 * primal_feastol)
           return;
