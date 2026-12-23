@@ -851,16 +851,13 @@ HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
 
     // a small coefficient magnifies the rounding errors of the row side and the
     // activity. they must not move the bound of an integer column past an
-    // integer
-    if (model->integrality_[col] != HighsVarType::kContinuous) {
-      const double error =
-          kHighsTiny *
-          std::max({1.0, std::abs(rowBnd), std::abs(residualAct),
-                    rowMagnitude[row]}) /
-          std::abs(val);
-      if (error > primal_feastol)
-        impliedBound += direction * val > 0 ? error : -error;
-    }
+    // integer, or that of any column past a feasible value
+    const double error = kHighsTiny *
+                         std::max({1.0, std::abs(rowBnd), std::abs(residualAct),
+                                   rowMagnitude[row]}) /
+                         std::abs(val);
+    if (error > primal_feastol)
+      impliedBound += direction * val > 0 ? error : -error;
 
     // do not use the implied bound if this a not a model row, since the
     // row can be removed and should not be used, e.g., to identify a

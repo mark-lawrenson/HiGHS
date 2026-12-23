@@ -5447,3 +5447,27 @@ TEST_CASE("implied-bound-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1.5e-9, -870.2, 564.3, 305.9, 1, 1, 1};
   checkOptimumOfPresolve(lp, 0);
 }
+
+TEST_CASE("root-lp-implied-bound-small-coefficient",
+          "[highs_test_mip_solver]") {
+  // min y,  2 x + 2 z + 4 w <= 14,  10 z + 10 w >= 40
+  // 4 x + 3.999999999 y + 2 z + 4.0000000015 w = 25.9999999995
+  // x, y <= 2,  z, w <= 3
+  // The only solution is (2, 2, 3, 1). Presolve of the root LP substitutes w,
+  // which leaves 7.5e-10 z in the first row, and a rounding error of 2.7e-15 in
+  // its side. It used to conclude z <= 2.9999964, and the MIP was infeasible
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 1, 0, 0};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {2, 2, 3, 3};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, 25.9999999995, 40};
+  lp.row_upper_ = {14, 25.9999999995, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7, 9};
+  lp.a_matrix_.index_ = {0, 2, 3, 0, 1, 2, 3, 2, 3};
+  lp.a_matrix_.value_ = {2, 2, 4, 4, 3.999999999, 2, 4.0000000015, 10, 10};
+  checkOptimumOfPresolve(lp, 2);
+}
