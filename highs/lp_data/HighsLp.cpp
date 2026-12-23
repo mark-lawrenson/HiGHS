@@ -442,6 +442,39 @@ void HighsLp::deleteRows(const HighsIndexCollection& index_collection) {
   this->num_row_ = new_num_row;
 }
 
+// Removes all rows from new_num_row on, for use when an exception is thrown.
+// Allocates nothing, and allows for rows that were only partly added
+void HighsLp::truncateRows(const HighsInt new_num_row) {
+  this->num_row_ = new_num_row;
+  this->row_lower_.resize(new_num_row);
+  this->row_upper_.resize(new_num_row);
+  if (this->row_names_.size()) this->row_names_.resize(new_num_row);
+  this->row_hash_.clear();
+  // The scaling factors may be for more rows
+  this->clearScale();
+  HighsSparseMatrix& matrix = this->a_matrix_;
+  matrix.num_row_ = new_num_row;
+  if (matrix.isColwise()) {
+    HighsInt num_nz = 0;
+    HighsInt from_el = 0;
+    for (HighsInt iCol = 0; iCol < matrix.num_col_; iCol++) {
+      const HighsInt to_el = matrix.start_[iCol + 1];
+      for (HighsInt iEl = from_el; iEl < to_el; iEl++) {
+        if (matrix.index_[iEl] >= new_num_row) continue;
+        matrix.index_[num_nz] = matrix.index_[iEl];
+        matrix.value_[num_nz] = matrix.value_[iEl];
+        num_nz++;
+      }
+      matrix.start_[iCol + 1] = num_nz;
+      from_el = to_el;
+    }
+  } else {
+    matrix.start_.resize(new_num_row + 1);
+  }
+  matrix.index_.resize(matrix.numNz());
+  matrix.value_.resize(matrix.numNz());
+}
+
 bool HighsLp::legalDimensions(const std::string& message,
                               const HighsLogOptions& log_options) const {
   bool ok = true;

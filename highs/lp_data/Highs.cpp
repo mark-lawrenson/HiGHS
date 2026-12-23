@@ -1367,8 +1367,24 @@ HighsStatus Highs::optimizeHighs() {
   //
   // Any "mods" are applied in calledOptimizeModel(), since they
   // depend on the objective of each optimization
-  return this->multi_linear_objective_.size() ? this->multiobjectiveSolve()
-                                              : this->optimizeModel();
+  if (!this->multi_linear_objective_.size()) return this->optimizeModel();
+  // Lexicographic optimization adds rows to the incumbent model. An
+  // exception must leave neither them, nor results that are for only
+  // some of the objectives
+  const HighsInt num_row = this->model_.lp_.num_row_;
+  try {
+    return this->multiobjectiveSolve();
+  } catch (...) {
+    // Memory may be out, so what subsequent calls rely on comes first,
+    // and allocates nothing
+    this->model_.lp_.truncateRows(num_row);
+    invalidateSolverData();
+    try {
+      clearDerivedModelProperties();
+    } catch (const std::bad_alloc&) {
+    }
+    throw;
+  }
 }
 
 HighsStatus Highs::optimizeLp() {

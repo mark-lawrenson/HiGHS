@@ -106,6 +106,7 @@ class HighsLp {
                              const HighsIndexCollection& index_collection);
   void deleteCols(const HighsIndexCollection& index_collection);
   void deleteRows(const HighsIndexCollection& index_collection);
+  void truncateRows(const HighsInt new_num_row);
   void unapplyMods();
   void clearAllNameHash() {
     this->col_hash_.clear();

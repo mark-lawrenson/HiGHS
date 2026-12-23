@@ -196,3 +196,106 @@ TEST_CASE("multi-objective", "[util]") {
 
   h.resetThreadScheduler(true);
 }
+
+// Lexicographic optimization adds a row to the model for each objective but
+// the last. An exception in the second solve must not leave the row there
+TEST_CASE("lexicographic-exception-removes-rows", "[util]") {
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-10, -1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {18, 8, 14};
+  lp.row_names_ = {"r0", "r1", "r2"};
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {3, 1, 1, 1, 1, 2};
+  // Maximizing x + y, then x, gives (5, 3)
+  HighsLinearObjective objective;
+  objective.offset = 0;
+  objective.abs_tolerance = 0;
+  objective.rel_tolerance = 0;
+  std::vector<HighsLinearObjective> objectives(2, objective);
+  objectives[0].weight = -1;
+  objectives[0].coefficients = {1, 1};
+  objectives[0].priority = 2;
+  objectives[1].weight = -1;
+  objectives[1].coefficients = {1, 0};
+  objectives[1].priority = 1;
+
+  struct Throw {
+    // Throw from the line that announces the second solve, when the row has
+    // just been added, or from the first line of the solve itself
+    bool in_solver;
+    // Throw std::bad_alloc from this line on, or an int once
+    bool out_of_memory;
+    HighsInt num_line;
+    bool active;
+  };
+  for (const bool mip : {false, true}) {
+    if (mip) lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+    for (Throw when :
+         {Throw{false, false, 0, true}, Throw{false, true, 0, true},
+          Throw{true, false, 0, true}, Throw{true, true, 0, true}}) {
+      INFO("mip " << mip << ", in solver " << when.in_solver
+                  << ", out of memory " << when.out_of_memory);
+      Highs h;
+      h.setOptionValue("log_to_console", dev_run);
+      h.setOptionValue("presolve", kHighsOffString);
+      h.setOptionValue("blend_multi_objectives", false);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.passLinearObjectives(2, objectives.data()) == HighsStatus::kOk);
+      h.setCallback(
+          [](int callback_type, const std::string& message,
+             const HighsCallbackOutput* data_out, HighsCallbackInput* data_in,
+             void* user_callback_data) {
+            Throw& when = *static_cast<Throw*>(user_callback_data);
+            if (!when.active) return;
+            // Count from the line of the second solve
+            if (when.num_line ||
+                message.find("Solving with objective 1") != std::string::npos)
+              when.num_line++;
+            const HighsInt first_line = when.in_solver ? 2 : 1;
+            if (when.num_line < first_line) return;
+            if (when.out_of_memory) throw std::bad_alloc();
+            if (when.num_line == first_line) throw 1;
+          },
+          &when);
+      h.startCallback(kCallbackLogging);
+      if (!when.out_of_memory) {
+        REQUIRE_THROWS_AS(h.run(), int);
+      } else if (!when.in_solver) {
+        REQUIRE_THROWS_AS(h.run(), std::bad_alloc);
+      } else {
+        REQUIRE(h.run() == HighsStatus::kError);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kMemoryLimit);
+      }
+      when.active = false;
+      REQUIRE(when.num_line > 0);
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kOptimal);
+      REQUIRE(h.getNumRow() == lp.num_row_);
+      REQUIRE(h.getLp().row_lower_ == lp.row_lower_);
+      REQUIRE(h.getLp().row_upper_ == lp.row_upper_);
+      REQUIRE(h.getLp().row_names_ == lp.row_names_);
+      REQUIRE(h.getLp().a_matrix_.start_ == lp.a_matrix_.start_);
+      REQUIRE(h.getLp().a_matrix_.index_ == lp.a_matrix_.index_);
+      REQUIRE(h.getLp().a_matrix_.value_ == lp.a_matrix_.value_);
+
+      // The same object must still solve with the objectives, and with costs
+      // for which the row would cut off the optimal solution (6, 0)
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(smallDoubleDifference(h.getSolution().col_value[0], 5));
+      REQUIRE(smallDoubleDifference(h.getSolution().col_value[1], 3));
+      REQUIRE(h.clearLinearObjectives() == HighsStatus::kOk);
+      REQUIRE(h.changeColsCost(0, 1, lp.col_cost_.data()) == HighsStatus::kOk);
+      REQUIRE(h.changeObjectiveSense(ObjSense::kMinimize) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(smallDoubleDifference(h.getInfo().objective_function_value, -60));
+
+      h.resetThreadScheduler(true);
+    }
+  }
+}
