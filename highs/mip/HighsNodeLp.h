@@ -631,8 +631,12 @@ class HighsNodeLp {
     int* sb = sbuf.data();
     int ns = 0, nk = 0;
     const bool dense = useStream(dens);
+    // A column of A meets few columns of L, however dense the result gets. So L
+    // goes by nonzeros in a dense solve too if the right-hand side is sparse.
+    // Only zeros are left out then, no tiny values: that has the stream's bits
+    const bool sparseL = !dense || 16 * (size_t)v.nz < SL.size();
     uint64_t* b = B.data();
-    if (!dense) {
+    if (sparseL) {
       for (int k = 0; k < v.nz; k++) {
         const int p = ix[k];
         if (p >= CAP)
@@ -644,7 +648,8 @@ class HighsNodeLp {
       for (int k = 0; k < v.nz; k++)
         if (ix[k] >= CAP) sb[ns++] = ix[k];
     const int nw = (k0 >> 6) + 1;
-    if (!dense) {
+    if (sparseL) {
+      const double drop = dense ? 0 : TINY;
       for (int wd = 0; wd < nw; wd++) {
         uint64_t done = 0;
         for (;;) {
@@ -654,7 +659,7 @@ class HighsNodeLp {
           done |= (uint64_t{2} << s) - 1;
           const int t = wd * 64 + s;
           const double xv = a[t];
-          if (std::fabs(xv) <= TINY) continue;
+          if (std::fabs(xv) <= drop) continue;
           for (int e = ls[t]; e < ls[t + 1]; e++) {
             const int i = li[e];
             a[i] -= lv[e] * xv;
@@ -662,6 +667,8 @@ class HighsNodeLp {
           }
         }
       }
+    }
+    if (!dense) {
       for (int wd = nw - 1; wd >= 0; wd--)
         while (b[wd]) {
           const int s = 63 - __builtin_clzll(b[wd]);
@@ -682,14 +689,18 @@ class HighsNodeLp {
           }
         }
     } else {
-      const Ent* p = SL.data();
-      for (const Ent *e = p, *z_ = p + SL.size(); e < z_; e++)
-        a[e->i] -= e->v * a[e->t];
-      p = SU.data();
-      for (const Ent* e = p + SU.size(); e-- > p;) a[e->i] -= e->v * a[e->t];
+      int end = k0;  // the values from here to k0 are zero
+      if (sparseL) {
+        int wd = nw;
+        while (wd && !b[wd - 1]) wd--;
+        end = wd ? 64 * wd - __builtin_clzll(b[wd - 1]) : 0;
+        std::fill_n(b, wd, 0);
+      } else
+        for (const Ent& e : SL) a[e.i] -= e.v * a[e.t];
+      for (int k = us[end] - 1; k >= 0; k--) a[SU[k].i] -= SU[k].v * a[SU[k].t];
       const double* un = uinv.data();
 #pragma GCC ivdep
-      for (int t = 0; t < k0; t++) a[t] *= un[t];
+      for (int t = 0; t < end; t++) a[t] *= un[t];
     }
     const int ne = (int)er.size();
     const bool denseUpdates =

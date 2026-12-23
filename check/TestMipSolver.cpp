@@ -7365,6 +7365,90 @@ TEST_CASE("node-lp-inverse-rows-same-bits", "[highs_test_mip_solver]") {
   REQUIRE(std::min(num_path[0], num_path[1]) > 10000);
 }
 
+TEST_CASE("node-lp-sparse-right-hand-side-same-bits",
+          "[highs_test_mip_solver]") {
+  // A dense solve of the node LP kernel goes through L by nonzeros if its
+  // right-hand side is sparse. The search path stays the same only if that
+  // gives the bits of plain loops over all of L and U
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  bool few_values = false;
+  auto value = [&]() {
+    // Few values, so that terms cancel, or sizes from 1e-9 to 1, so that
+    // products are tiny and still count
+    const double sign = below(2) ? 1 : -1;
+    if (few_values) return sign * (1 + below(2));
+    return sign *
+           std::ldexp(static_cast<double>(random() >> 11) + 1, -53 - below(30));
+  };
+  int num_sparse = 0;
+  for (int trial = 0; trial < 500; trial++) {
+    few_values = trial % 4 == 0;
+    const int num_row =
+        trial < 100 ? 1 + trial : 64 * (1 + below(4)) - below(3);
+    const int num_joined = below(3);
+    const int num_slack = 5;
+    const int num_all = num_row + num_joined + num_slack;
+    nodelp::HighsNodeLp kernel;
+    kernel.load(0, num_all, {0}, {}, {}, {}, {}, {},
+                std::vector<double>(num_all, 0.0),
+                std::vector<double>(num_all, 0.0), 0.0);
+    kernel.k0 = num_row;
+    kernel.na = num_row + num_joined;
+    const int one_in = 1 + below(num_row);
+    kernel.ls.assign(1, 0);
+    kernel.us.assign(1, 0);
+    for (int t = 0; t < num_row; t++) {
+      for (int i = t + 1; i < num_row; i++) {
+        if (below(one_in) > 1) continue;
+        kernel.li.push_back(i);
+        kernel.lv.push_back(value());
+        kernel.SL.push_back({i, t, kernel.lv.back()});
+        nodelp::HighsNodeLp::setb(kernel.Lm.data(), t);
+      }
+      for (int i = 0; i < t; i++)
+        if (below(one_in) <= 1) kernel.SU.push_back({i, t, value()});
+      kernel.ls.push_back(static_cast<int>(kernel.SL.size()));
+      kernel.us.push_back(static_cast<int>(kernel.SU.size()));
+      kernel.uinv.push_back(std::ldexp(value(), below(30)));
+    }
+    for (int solve = 0; solve < 8; solve++) {
+      nodelp::Vec& v = kernel.aq;
+      const int num_entry = below(3) ? below(4) : below(num_row + 1);
+      for (int k = 0; k < num_entry; k++) {
+        const int p = below(8)   ? below(num_row)
+                      : below(2) ? kernel.CAP + below(num_slack)
+                                 : below(kernel.na);
+        if (v.a[p] == 0) v.ix[v.nz++] = p;
+        v.a[p] = value();
+      }
+      num_sparse += 16 * v.nz < static_cast<int>(kernel.SL.size());
+      std::vector<double> expected = v.a;
+      for (const auto& e : kernel.SL) expected[e.i] -= e.v * expected[e.t];
+      for (size_t k = kernel.SU.size(); k-- > 0;)
+        expected[kernel.SU[k].i] -= kernel.SU[k].v * expected[kernel.SU[k].t];
+      for (int t = 0; t < num_row; t++) expected[t] *= kernel.uinv[t];
+      std::vector<int> index;
+      for (int p = 0; p < kernel.na; p++) {
+        if (std::fabs(expected[p]) > nodelp::TINY)
+          index.push_back(p);
+        else
+          expected[p] = 0;
+      }
+      double density = 1e9;  // the solve is dense
+      kernel.ftran(v, density);
+      REQUIRE(std::memcmp(v.a.data(), expected.data(),
+                          expected.size() * sizeof(double)) == 0);
+      REQUIRE(std::vector<int>(v.ix.begin(), v.ix.begin() + v.nz) == index);
+      // Nothing is left behind for the next solve
+      for (const uint64_t word : kernel.B) REQUIRE(word == 0);
+      std::fill(v.a.begin(), v.a.end(), 0.0);
+      v.nz = v.nk = 0;
+    }
+  }
+  REQUIRE(num_sparse > 1000);
+}
+
 TEST_CASE("network-cut-dropped-term", "[highs_test_mip_solver]") {
   // a fixed-charge network of five node pairs a, b. a column x runs from b to a
   // with coefficient 1 at a and -0.9999999991 at b, and has a bound of 1e9.
