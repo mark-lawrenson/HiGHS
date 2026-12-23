@@ -483,6 +483,24 @@ class HPresolve {
       rowMagnitude[row] = std::max(rowMagnitude[row], std::abs(value));
   }
 
+  // bound on the rounding error of the sides of a row
+  double sideError(HighsInt row) const {
+    double magnitude = std::max(1.0, rowMagnitude[row]);
+    if (model->row_lower_[row] != -kHighsInf)
+      magnitude = std::max(magnitude, std::abs(model->row_lower_[row]));
+    if (model->row_upper_[row] != kHighsInf)
+      magnitude = std::max(magnitude, std::abs(model->row_upper_[row]));
+    return kHighsTiny * magnitude;
+  }
+
+  // tolerance for rounding a side of a row to an integer after multiplying it
+  // by scale, which magnifies the rounding error of the side. it moves a side
+  // to the nearest integer at most
+  double roundingTolerance(HighsInt row, double scale = 1.0) const {
+    return std::min(0.5,
+                    std::max(primal_feastol, sideError(row) * std::abs(scale)));
+  }
+
   double relativeError(HighsInt pos) const {
     return pos == -1 ? kCoefficientError : Aerror[pos] / std::abs(Avalue[pos]);
   }

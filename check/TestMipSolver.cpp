@@ -5118,3 +5118,43 @@ TEST_CASE("simple-probing-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1e-5, 1.0001e-5, 1.5e-9};
   checkOptimumOfPresolve(lp, -2);
 }
+
+TEST_CASE("scaled-side-rounding-error", "[highs_test_mip_solver]") {
+  // min x + y + 3 z
+  // w <= z,  2 x + y + 6 z >= 9,  1e-8 x + 1e-6 y + 70 w >= 70.00000101
+  // x, y binary,  z, w <= 2
+  // With w = 1 the last row asks for x = y = 1. Presolve scales what is left of
+  // it by a large factor, and used to round the side past an integer because of
+  // its rounding error. It then ended at 6
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, 1, 3, 0};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {1, 1, 2, 2};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, 9, 70.00000101};
+  lp.row_upper_ = {0, kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 8};
+  lp.a_matrix_.index_ = {2, 3, 0, 1, 2, 0, 1, 3};
+  lp.a_matrix_.value_ = {-1, 1, 2, 1, 6, 1e-8, 1e-6, 70};
+  checkOptimumOfPresolve(lp, 5);
+
+  // min x,  90 z + 0.8 x = 9000.8,  2.83 a + b + 6000 x = 6000
+  // a = b = 0,  x <= 500,  z <= 100,  a, b and z integer
+  // The only solution is x = 1 and z = 100. Presolve substitutes x, which
+  // leaves an error of 1.5e-8 in the side of the second row. A factor of 100
+  // makes the coefficients integral. The side was then not integral within the
+  // tolerance, and the model ended as infeasible
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 0, 1};
+  lp.col_upper_ = {0, 0, 100, 500};
+  lp.integrality_[3] = HighsVarType::kContinuous;
+  lp.row_lower_ = {9000.8, 6000};
+  lp.row_upper_ = {9000.8, 6000};
+  lp.a_matrix_.start_ = {0, 2, 5};
+  lp.a_matrix_.index_ = {2, 3, 0, 1, 3};
+  lp.a_matrix_.value_ = {90, 0.8, 2.83, 1, 6000};
+  checkOptimumOfPresolve(lp, 1);
+}

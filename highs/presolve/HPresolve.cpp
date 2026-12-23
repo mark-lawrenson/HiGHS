@@ -2439,10 +2439,19 @@ void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
   // bounds of the scaled row (and may relax them within the tolerance), which
   // is done using the utilities to keep the implied bounds consistent
   if (integral) {
+    if (isEquation(row)) {
+      // the side is integral within its rounding error. both sides must get the
+      // same value, since an equation has to stay one
+      const double side = std::round(model->row_upper_[row]);
+      changeRowUpper(row, side);
+      changeRowLower(row, side);
+      return;
+    }
+    const double tolerance = roundingTolerance(row);
     if (model->row_upper_[row] != kHighsInf)
-      changeRowUpper(row, std::floor(model->row_upper_[row] + primal_feastol));
+      changeRowUpper(row, std::floor(model->row_upper_[row] + tolerance));
     if (model->row_lower_[row] != -kHighsInf)
-      changeRowLower(row, std::ceil(model->row_lower_[row] - primal_feastol));
+      changeRowLower(row, std::ceil(model->row_lower_[row] - tolerance));
   }
 }
 
@@ -3227,8 +3236,9 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               options->small_matrix_value);
 
           if (intScale != 0.0 && intScale <= 1e3) {
+            // the scale magnifies the rounding error of the side as well
             double rhs = rowUpper * intScale;
-            if (fractionality(rhs) > primal_feastol)
+            if (fractionality(rhs) > roundingTolerance(row, intScale))
               return Result::kPrimalInfeasible;
 
             rhs = std::round(rhs);
@@ -3325,7 +3335,11 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               intScale /= d;
             }
 
-            if (intScale != 1.0) scaleStoredRow(row, intScale, true);
+            // also round the side if it is integral only within its rounding
+            // error. integral points would miss it by more than the tolerance
+            if (intScale != 1.0 ||
+                fractionality(model->row_upper_[row]) > primal_feastol)
+              scaleStoredRow(row, intScale, true);
           }
         }
       }
@@ -3355,9 +3369,10 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
         auto roundRhs = [&](HighsCDouble rhs, HighsCDouble& roundedRhs,
                             HighsCDouble& fractionRhs,
                             HighsCDouble minRhsTightening, bool& rhsTightened,
-                            HighsInt direction, double tolerance) {
+                            HighsInt direction, double tolerance,
+                            double roundingTol) {
           // round rhs
-          roundedRhs = direction * floor(direction * rhs + primal_feastol);
+          roundedRhs = direction * floor(direction * rhs + roundingTol);
           // compute fractional part
           fractionRhs = direction * (rhs - roundedRhs);
           // check if tightened
@@ -3440,17 +3455,22 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           // the scaled row holds in turn wherever the integral one does if
           // rounding tightens a side by the whole range of the change. what
           // is missing must be within the feasibility tolerance of the row
-          // before scaling
+          // before scaling, or within the rounding error of its sides if that
+          // is larger. such a side would cut off points of the integral row
           const HighsCDouble minTightening = maxShift - minShift;
-          const double tolerance =
-              std::min(options->small_matrix_value, primal_feastol * intScale);
+          const double roundingTol =
+              roundingTolerance(row, static_cast<double>(scale));
+          const double tolerance = sideError(row) > primal_feastol
+                                       ? roundingTol
+                                       : std::min(options->small_matrix_value,
+                                                  primal_feastol * intScale);
           // round left-hand and right-hand sides
           if (lhsFinite)
             roundRhs(lhs, roundedLhs, fractionLhs, minTightening, lhsTightened,
-                     HighsInt{-1}, tolerance);
+                     HighsInt{-1}, tolerance, roundingTol);
           if (rhsFinite)
             roundRhs(rhs, roundedRhs, fractionRhs, minTightening, rhsTightened,
-                     HighsInt{1}, tolerance);
+                     HighsInt{1}, tolerance, roundingTol);
           // check for infeasibility
           isInfeasible =
               lhsFinite && rhsFinite && roundedRhs < roundedLhs - 0.5;
@@ -3611,7 +3631,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             bool accept = false;
             // round rhs (using feasibility tolerance)
             HighsCDouble scalar = static_cast<HighsCDouble>(s);
-            roundedRhs = ceil(rhs * scalar - primal_feastol);
+            roundedRhs = ceil(rhs * scalar - roundingTolerance(row, s));
             if (roundedRhs <= primal_feastol) return false;
             HighsCDouble rhsRatio = rhs / roundedRhs;
             // the most that a point of the rounded row can violate the original
