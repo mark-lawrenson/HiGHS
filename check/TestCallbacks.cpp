@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <thread>
 
 #include "HCheckConfig.h"
@@ -941,6 +942,72 @@ TEST_CASE("highs-callback-mip-user-set-solution", "[highs-callback]") {
 
 TEST_CASE("highs-callback-mip-user-set-partial-solution", "[highs-callback]") {
   runMipUserSolutionTest(userkMipUserSetPartialSolution);
+}
+
+// A user solution given before a dive can prune every node, so that there is
+// none left to take. The dual bound must then hold for the optimal objective,
+// even if the solution is only within the gap of it
+TEST_CASE("highs-user-solution-prunes-all-nodes", "[highs_callback]") {
+  const double optimum = 21166.0;
+  struct Test {
+    double gap;
+    // The least objective of the solution given
+    double objective;
+  };
+  for (const Test& test : {Test{0.0, optimum}, Test{0.1, 1.05 * optimum}}) {
+    INFO(test.gap);
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(highs.readModel(std::string(HIGHS_DIR) +
+                            "/check/instances/gt2.mps") == HighsStatus::kOk);
+    // Find the solution to give
+    const HighsLp lp = highs.getLp();
+    std::vector<HighsInt> index(lp.num_col_);
+    std::iota(index.begin(), index.end(), 0);
+    highs.addRow(test.objective, kHighsInf, lp.num_col_, index.data(),
+                 lp.col_cost_.data());
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    std::vector<double> solution = highs.getSolution().col_value;
+    REQUIRE(highs.getInfo().objective_function_value >= test.objective - 1e-3);
+
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    // Leave open nodes at the first query before a dive
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("mip_rel_gap", test.gap);
+    // A search that goes on without a node need not end
+    highs.setOptionValue("time_limit", 10.0);
+    highs.setOptionValue("mip_heuristic_effort", 0.0);
+    for (const char* heuristic : {"feasibility_jump", "rins", "rens",
+                                  "root_reduced_cost", "shifting", "zi_round"})
+      highs.setOptionValue(std::string("mip_heuristic_run_") + heuristic,
+                           false);
+    highs.setCallback(
+        [](int callback_type, const std::string& message,
+           const HighsCallbackOutput* data_out, HighsCallbackInput* data_in,
+           void* user_callback_data) {
+          std::vector<double>& solution =
+              *static_cast<std::vector<double>*>(user_callback_data);
+          if (solution.empty() || data_out->external_solution_query_origin !=
+                                      kExternalMipSolutionQueryOriginBeforeDive)
+            return;
+          data_in->user_has_solution = true;
+          data_in->user_solution = solution;
+          solution.clear();
+        },
+        &solution);
+    highs.startCallback(kCallbackMipUserSolution);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(solution.empty());
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    const HighsInfo& info = highs.getInfo();
+    REQUIRE(info.objective_function_value <= optimum * (1 + test.gap));
+    REQUIRE(info.mip_dual_bound <= optimum + 1e-3);
+    REQUIRE(info.mip_gap <= test.gap + 1e-9);
+
+    highs.resetThreadScheduler(true);
+  }
 }
 
 // HighsCCallbackType

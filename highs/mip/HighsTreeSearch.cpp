@@ -956,10 +956,18 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
   HighsInt nodeLim = max_num_workers > 1 ? 1 : maxNodesPerWorkerLim;  // ramp-up
   while (!mipdata_->nodequeue.empty()) {
     // Possibly query existence of an external solution
-    if (!submip)
+    if (!submip) {
       mipdata_->queryExternalSolution(
           mipsolver.solution_objective_,
           kExternalMipSolutionQueryOriginBeforeDive);
+      if (mipdata_->nodequeue.empty()) {
+        // The solution has pruned every node. Those pruned as suboptimal
+        // within the gap still limit the dual bound
+        mipdata_->updateLowerBound(std::min(
+            mipdata_->upper_bound, mipdata_->nodequeue.getBestLowerBound()));
+        break;
+      }
+    }
 
     // Update global pseudo-cost with worker information
     syncGlobalPseudoCost();
