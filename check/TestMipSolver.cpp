@@ -3047,6 +3047,7 @@ TEST_CASE("strengthen-coefs-fractional-bound", "[highs_test_mip_solver]") {
   REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 239.25) < 1e-6);
   h.resetThreadScheduler(true);
 }
@@ -3276,6 +3277,7 @@ TEST_CASE("mip-scaling-keeps-small-coefficients", "[highs_test_mip_solver]") {
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().mip_solved_again == 0);
     REQUIRE(std::fabs(h.getInfo().objective_function_value - 1) < 1e-6);
     h.resetThreadScheduler(true);
   }
@@ -3311,6 +3313,7 @@ TEST_CASE("domination-small-coefficient-difference",
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 1) < 1e-6);
   h.resetThreadScheduler(true);
 }
@@ -3343,6 +3346,7 @@ TEST_CASE("mip-presolve-keeps-cancelled-coefficients",
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 49) < 1e-3);
   h.resetThreadScheduler(true);
 }
@@ -3375,6 +3379,7 @@ TEST_CASE("mip-presolve-drops-cancellation-noise", "[highs_test_mip_solver]") {
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
   REQUIRE(std::fabs(h.getInfo().objective_function_value + 5.5) < 1e-6);
   h.resetThreadScheduler(true);
 }
@@ -3405,6 +3410,7 @@ TEST_CASE("mip-presolve-integer-bound-from-small-coefficient",
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 500) < 1e-6);
   h.resetThreadScheduler(true);
 }
@@ -3495,8 +3501,11 @@ TEST_CASE("mip-forcing-row-against-clique", "[highs_test_mip_solver]") {
 }
 
 namespace {
-// solves the MIP with presolve on and off and checks its optimum
-void checkOptimumOfPresolve(const HighsLp& lp, const double optimum) {
+// solves the MIP with presolve on and off and checks its optimum. A second
+// solve without presolve would hide an error of presolve, so none is allowed
+// unless solved_again is true
+void checkOptimumOfPresolve(const HighsLp& lp, const double optimum,
+                            const bool solved_again = false) {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
@@ -3506,6 +3515,8 @@ void checkOptimumOfPresolve(const HighsLp& lp, const double optimum) {
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
     REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+    const bool again = h.getInfo().mip_solved_again == 1;
+    REQUIRE(again == (solved_again && presolve == kHighsOnString));
     h.resetThreadScheduler(true);
   }
 }
@@ -3751,24 +3762,24 @@ TEST_CASE("strengthen-inequalities-unreachable-cover",
 }
 
 TEST_CASE("chvatal-gomory-row-weaker", "[highs_test_mip_solver]") {
-  // 2.9999994 x + 5 y <= -26973.9946042 was rounded to 3 x + 5 y <= -26974.
+  // 2.9999994 x + 5 y <= -79995.98402 was rounded to 3 x + 5 y <= -79996.
   // Next to the side, a coefficient of the new row is weaker by less than 1e-9,
-  // but x is about -9000, and the new row allowed points that violate the
-  // original one by 3e-6. It used to end at 8979.
+  // but x is about -27000, and the new row allowed points that violate the
+  // original one by 2.3e-5. It used to end at 26653.
   HighsLp lp;
   lp.num_col_ = 2;
   lp.num_row_ = 1;
   lp.col_cost_ = {-1, -6};
-  lp.col_lower_ = {-10000, 0};
+  lp.col_lower_ = {-30000, 0};
   lp.col_upper_ = {0, 4};
   lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
   lp.row_lower_ = {-kHighsInf};
-  lp.row_upper_ = {-26973.9946042};
+  lp.row_upper_ = {-79995.98402};
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   lp.a_matrix_.start_ = {0, 2};
   lp.a_matrix_.index_ = {0, 1};
   lp.a_matrix_.value_ = {2.9999994, 5};
-  checkOptimumOfPresolve(lp, 8975);
+  checkOptimumOfPresolve(lp, 26649);
 }
 
 TEST_CASE("dual-fixing-worst-case-bound-rounding", "[highs_test_mip_solver]") {
@@ -3795,6 +3806,7 @@ TEST_CASE("dual-fixing-worst-case-bound-rounding", "[highs_test_mip_solver]") {
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().mip_solved_again == 0);
     REQUIRE(h.getInfo().objective_function_value > lower - 1e-4);
     REQUIRE(h.getInfo().objective_function_value < upper + 1e-4);
     h.resetThreadScheduler(true);
@@ -3844,6 +3856,7 @@ TEST_CASE("aggregator-side-rounding", "[highs_test_mip_solver]") {
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
   // the optimum is 69, and 65 is feasible within the tolerance
   REQUIRE(std::isfinite(h.getInfo().objective_function_value));
   REQUIRE(h.getInfo().objective_function_value > 65 - 1e-4);
@@ -3906,6 +3919,7 @@ TEST_CASE("strengthen-keeps-side-of-row", "[highs_test_mip_solver]") {
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().mip_solved_again == 0);
     REQUIRE(h.getInfo().objective_function_value > lower - 1e-4);
     REQUIRE(h.getInfo().objective_function_value < upper + 1e-4);
     h.resetThreadScheduler(true);
@@ -3976,6 +3990,7 @@ TEST_CASE("small-coefficient-magnifies-side-error", "[highs_test_mip_solver]") {
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().mip_solved_again == 0);
     REQUIRE(h.getInfo().objective_function_value > lower - 1e-4);
     REQUIRE(h.getInfo().objective_function_value < upper + 1e-4);
     h.resetThreadScheduler(true);
@@ -4213,6 +4228,7 @@ TEST_CASE("clique-of-row-within-tolerance", "[highs_test_mip_solver]") {
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
       REQUIRE(h.run() == HighsStatus::kOk);
       REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(h.getInfo().mip_solved_again == 0);
       REQUIRE(h.getInfo().objective_function_value > 7 - 1e-4);
       REQUIRE(h.getInfo().objective_function_value < 9 + 1e-4);
       h.resetThreadScheduler(true);
@@ -4239,6 +4255,7 @@ TEST_CASE("merge-nearly-parallel", "[highs_test_mip_solver]") {
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
       REQUIRE(h.run() == HighsStatus::kOk);
       REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(h.getInfo().mip_solved_again == 0);
       REQUIRE(h.getInfo().objective_function_value > lower - 1e-4);
       REQUIRE(h.getInfo().objective_function_value < upper + 1e-4);
       h.resetThreadScheduler(true);
@@ -5861,13 +5878,7 @@ TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {-6,         7,  6,  -6, 5, -9, 4.999999,
                          -17.999995, 20.9999999999, 18.0000000002, 2.9999999993,
                          -8,         15, 9,  -5};
-  Highs h;
-  h.setOptionValue("output_flag", dev_run);
-  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  h.run();
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolveError);
-  h.resetGlobalScheduler(true);
+  checkOptimumOfPresolve(lp, 3.7499964, true);
 }
 
 TEST_CASE("repair-lp-small-coefficient", "[highs_test_mip_solver]") {
@@ -5891,4 +5902,220 @@ TEST_CASE("repair-lp-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {1, 2};
   lp.a_matrix_.value_ = {5e-10, -5e-10};
   checkOptimumOfPresolve(lp, 2);
+}
+
+TEST_CASE("mip-solve-again-without-presolve", "[highs_test_mip_solver]") {
+  // min x,  13.0000006 x + 13 y = 13.0000006,  26.0000012 x + 26 y = 26.0000012
+  // x binary,  y <= 2
+  // The only solution has x = 1. For x = 0 and y = 1 the first row misses by
+  // 6e-7, which is within the tolerance, and the second one by 1.2e-6. Presolve
+  // removes the second row as a multiple of the first one. The point then
+  // violates the model, and HiGHS used to end with a solve error
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 2};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {13.0000006, 26.0000012};
+  lp.row_upper_ = {13.0000006, 26.0000012};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26};
+  checkOptimumOfPresolve(lp, 1, true);
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getOptions().presolve == kHighsChooseString);
+
+  // Add a column, to have a feasible solution that is not optimal. If a limit
+  // stops the second solve, then the model status is that of the limit
+  REQUIRE(h.addCol(1, 0, 1, 0, nullptr, nullptr) == HighsStatus::kOk);
+  REQUIRE(h.changeColIntegrality(2, HighsVarType::kInteger) ==
+          HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_max_nodes", 0) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kWarning);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusNone);
+  // A feasible start solution is not lost
+  HighsSolution start;
+  start.col_value = {1, 0, 1};
+  h.setOptionValue("mip_improving_solution_save", true);
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kWarning);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().mip_dual_bound <= 1);
+  REQUIRE(h.getSolution().col_value == start.col_value);
+  REQUIRE(h.getSavedMipSolutions().size() == 1);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-solve-again-from-start", "[highs_test_mip_solver]") {
+  // The two rows of the last test, and
+  // min x + 7 a + 12 b + 6 c + 11 d
+  // 6 a + 2 b + 6 c + 2 d >= 8,  3 a + 4 b + 3 c + 9 d >= 9
+  // 4 a + 6 b + 9 c + d >= 10,  a, b, c, d binary
+  // The optimum is 18, and the start solution has 37. The first solve finds
+  // better solutions of the reduced model only with x = 0. They violate the
+  // model, and HiGHS used to drop them and end as optimal at 37
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {1, 0, 7, 12, 6, 11};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {1, 2, 1, 1, 1, 1};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.row_lower_ = {13.0000006, 26.0000012, 8, 9, 10};
+  lp.row_upper_ = {13.0000006, 26.0000012, kHighsInf, kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 8, 12, 16};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5};
+  lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26, 6, 2, 6, 2,
+                         3,          4,  3,          9,  4, 6, 9, 1};
+  HighsSolution start;
+  start.col_value = {1, 0, 1, 1, 1, 1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_improving_solution_save", true);
+  const std::vector<HighsObjectiveSolution>& saved = h.getSavedMipSolutions();
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 18) < 1e-6);
+  // Both solves start from that solution, but only the first one reports it
+  REQUIRE(saved.size() >= 2);
+  REQUIRE(saved[0].objective == 37);
+  REQUIRE(saved[1].objective < 37);
+
+  // If a limit stops the first solve, then its dual bound must be no better
+  // than the solutions that it dropped. It used to be 25
+  REQUIRE(h.setOptionValue("mip_max_nodes", 3) == HighsStatus::kOk);
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kWarning);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+  REQUIRE(h.getInfo().objective_function_value == 37);
+  REQUIRE(h.getInfo().mip_dual_bound <= 18);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-dropped-solution-ties", "[highs_test_mip_solver]") {
+  // The two rows of the last test, and
+  // min x + y + 5 a + b + 3 c
+  // x - y + 8 a + 7 b + 3 c >= 9,  -2 x + y + 4 a + 5 b + 7 c >= 8
+  // a, b, c binary
+  // The solution that violates the model, with x = 0 and y = 1, is no better
+  // than the optimum of 5. So the model is not solved again
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {1, 1, 5, 1, 3};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 2, 1, 1, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {13.0000006, 26.0000012, 9, 8};
+  lp.row_upper_ = {13.0000006, 26.0000012, kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 9, 14};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26, 1, -1, 8,
+                         7,          3,  -2,         1,  4, 5,  7};
+  Highs h;
+  h.setOptionValue("log_to_console", dev_run);
+  bool dropped = false;
+  h.setCallback([&](int, const std::string& message, const HighsCallbackOutput*,
+                    HighsCallbackInput*, void*) {
+    if (message.find("untransformed violations") != std::string::npos)
+      dropped = true;
+  });
+  REQUIRE(h.startCallback(kCallbackLogging) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getInfo().objective_function_value == 5);
+  REQUIRE(dropped);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-solve-again-after-repair", "[highs_test_mip_solver]") {
+  // min x + 10000 s,  13.0000006 x + 13 y = 13.0000006
+  // 13000.0006 x + 13000 y + s = 13000.0006,  x binary,  y <= 2,  s <= 10
+  // The optimum is 1, with x = 1. Presolve subtracts 1000 times the first row
+  // from the second one, which fixes s at 0. Then it takes x = 0 and y = 1,
+  // because the first row misses by 6e-7 only. The second row now misses by
+  // 6e-4, and s = 0.0006 repairs that at a cost of 6. HiGHS used to end as
+  // optimal at 6
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0, 10000};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_ = {1, 2, 10};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {13.0000006, 13000.0006};
+  lp.row_upper_ = {13.0000006, 13000.0006};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2};
+  lp.a_matrix_.value_ = {13.0000006, 13, 13000.0006, 13000, 1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().objective_function_value <= 1 + 1e-6);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
+  // min 1.005 x + 1.002 y + 400000 z + 10 s,  x + y + 100000 z >= 1.05
+  // 2 a b + s = 729,  x, y, s and the 12 columns b binary,  z <= 1
+  // The optimum is 11.202, with y = s = 1 and z = 5e-7. Presolve scales the
+  // first row, and the search then finds z = 0 as well, which misses the row by
+  // 0.05. The repaired solution is optimal, but clearly worse, so the MIP is
+  // solved again. Presolve knows that s = 1, because the other coefficients are
+  // even. Without it, the search takes thousands of nodes to find that no
+  // solution has s = 0
+  HighsLp lp;
+  lp.num_col_ = 16;
+  lp.num_row_ = 2;
+  lp.col_cost_.assign(16, 0);
+  lp.col_cost_[0] = 1.005;
+  lp.col_cost_[1] = 1.002;
+  lp.col_cost_[2] = 400000;
+  lp.col_cost_[3] = 10;
+  lp.col_lower_.assign(16, 0);
+  lp.col_upper_.assign(16, 1);
+  lp.integrality_.assign(16, HighsVarType::kInteger);
+  lp.integrality_[2] = HighsVarType::kContinuous;
+  lp.row_lower_ = {1.05, 729};
+  lp.row_upper_ = {kHighsInf, 729};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 16};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  lp.a_matrix_.value_ = {1,  1,   100000, 1,   150, 98,  164, 118,
+                         66, 126, 32,     124, 152, 100, 146, 182};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // Several workers explore more nodes before the solve gives up
+  REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 11.202) < 1e-6);
+  REQUIRE(h.getInfo().mip_gap == 0);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().mip_node_count < 250);
+  h.resetThreadScheduler(true);
 }

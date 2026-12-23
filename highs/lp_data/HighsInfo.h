@@ -139,6 +139,7 @@ struct HighsInfoStruct {
   int64_t mip_discarded_lp_iterations;
   int64_t mip_discarded_heuristic_lp_iterations;
   int64_t mip_discarded_sepa_lp_iterations;
+  HighsInt mip_solved_again;
 };
 
 class HighsInfo : public HighsInfoStruct {
@@ -436,6 +437,12 @@ class HighsInfo : public HighsInfoStruct {
                             "at early termination",
                             advanced, &mip_discarded_sepa_lp_iterations, 0);
     records.push_back(record_int64);
+
+    record_int = new InfoRecordInt(
+        "mip_solved_again",
+        "MIP solved again without presolve: 0 => No; 1 => Yes", advanced,
+        &mip_solved_again, 0);
+    records.push_back(record_int);
   }
 
  public:

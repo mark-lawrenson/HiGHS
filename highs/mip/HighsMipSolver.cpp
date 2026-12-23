@@ -72,7 +72,8 @@ HighsMipSolver::HighsMipSolver(HighsCallback& callback,
 
 HighsMipSolver::~HighsMipSolver() = default;
 
-void HighsMipSolver::run() {
+void HighsMipSolver::run(const bool again) {
+  const HighsModelStatus last_status = modelstatus_;
   modelstatus_ = HighsModelStatus::kNotset;
   max_submip_level = std::max(submip_level, max_submip_level);
   // Start the timer local to HighsMipSolver - independent of the
@@ -81,9 +82,25 @@ void HighsMipSolver::run() {
   this->timer_.start();
   improving_solution_file_ = nullptr;
   if (!submip && options_mip_->mip_improving_solution_file != "")
-    improving_solution_file_ =
-        fopen(options_mip_->mip_improving_solution_file.c_str(), "w");
+    improving_solution_file_ = fopen(
+        options_mip_->mip_improving_solution_file.c_str(), again ? "a" : "w");
 
+  std::unique_ptr<HighsMipSolverData> last_run;
+  if (again) {
+    last_run = std::move(mipdata_);
+    model_ = orig_model_;
+    if (!haveFeasibleSolution()) {
+      solution_.clear();
+      solution_objective_ = kHighsInf;
+    }
+    last_objective_ = solution_objective_;
+    if (last_status != HighsModelStatus::kSolveError)
+      max_nodes_without_better_ =
+          last_run->num_nodes + std::max(int64_t{100}, last_run->num_nodes);
+    // A restart that solves the model leaves pointers to its own data
+    rootbasis = nullptr;
+    pscostinit = nullptr;
+  }
   mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));
   for (HighsInt iLp = 0; iLp < static_cast<HighsInt>(mipdata_->lps.size());
        iLp++)
@@ -94,6 +111,8 @@ void HighsMipSolver::run() {
   profiling_->start(kPresolveTime);
   profiling_->start(kMipClockInit);
   mipdata_->init();
+  if (last_run) mipdata_->continueCounts(*last_run);
+  last_run.reset();
 #ifdef HIGHS_DEBUGSOL
   mipdata_->debugSolution.activate();
   bool debugSolActive = false;
@@ -148,8 +167,8 @@ void HighsMipSolver::run() {
       // has been deduced
       mipdata_->lower_bound = 0;
       mipdata_->upper_bound = 0;
-      double solution_objective =
-          mipdata_->transformNewIntegerFeasibleSolution(std::vector<double>());
+      double solution_objective = mipdata_->transformNewIntegerFeasibleSolution(
+          std::vector<double>(), 0);
       if (solution_objective == kHighsInf) {
         // Solution is not feasible (due to an error in presolve) so
         // don't return a model status of HighsModelStatus::kOptimal!
@@ -275,6 +294,24 @@ bool HighsMipSolver::haveFeasibleSolution() const {
          integrality_violation_ <= tolerance && row_violation_ <= tolerance;
 }
 
+bool HighsMipSolver::improvedOnLastRun() const {
+  return haveFeasibleSolution() && solution_objective_ != last_objective_;
+}
+
+bool HighsMipSolver::droppedBetterSolution() const {
+  return mipdata_->clearlyBetter(mipdata_->dropped_objective - model_->offset_,
+                                 mipdata_->upper_bound);
+}
+
+bool HighsMipSolver::resultInDoubt() const {
+  if (options_mip_->presolve == kHighsOffString || !mipdata_->numDroppedSols)
+    return false;
+  return modelstatus_ == HighsModelStatus::kSolveError ||
+         modelstatus_ == HighsModelStatus::kInfeasible ||
+         (modelstatus_ == HighsModelStatus::kOptimal &&
+          droppedBetterSolution());
+}
+
 void HighsMipSolver::cleanupSolve() {
   for (HighsMipWorker& worker : mipdata_->workers) {
     assert(worker.solutions_.empty());
@@ -351,6 +388,16 @@ void HighsMipSolver::cleanupSolve() {
     dual_bound_ = std::max(dual_bound_, rounded_lower_bound);
   }
   dual_bound_ += model_->offset_;
+  const bool optimal =
+      feasible && (modelstatus_ == HighsModelStatus::kNotset ||
+                   modelstatus_ == HighsModelStatus::kInfeasible);
+  // The lower bound leaves out the part of the reduced model in which a
+  // solution was dropped, but the model may have solutions there. They are no
+  // better than the dropped one. If that makes it doubtful whether the
+  // incumbent is optimal, then solveMip looks for a better one
+  if (!submip && options_mip_->presolve != kHighsOffString &&
+      !(optimal && droppedBetterSolution()))
+    dual_bound_ = std::min(dual_bound_, mipdata_->dropped_objective);
   primal_bound_ = mipdata_->upper_bound + model_->offset_;
   node_count_ = mipdata_->num_nodes;
   total_lp_iterations_ = mipdata_->total_lp_iterations;
@@ -368,13 +415,10 @@ void HighsMipSolver::cleanupSolve() {
     primal_bound_ = -primal_bound_;
   }
 
-  if (modelstatus_ == HighsModelStatus::kNotset ||
-      modelstatus_ == HighsModelStatus::kInfeasible) {
-    if (feasible && havesolution)
-      modelstatus_ = HighsModelStatus::kOptimal;
-    else
-      modelstatus_ = HighsModelStatus::kInfeasible;
-  }
+  if (optimal)
+    modelstatus_ = HighsModelStatus::kOptimal;
+  else if (modelstatus_ == HighsModelStatus::kNotset)
+    modelstatus_ = HighsModelStatus::kInfeasible;
 
   profiling_->stop(kPostsolveTime);
   timer_.stop();

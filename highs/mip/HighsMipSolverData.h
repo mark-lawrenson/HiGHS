@@ -158,6 +158,11 @@ struct HighsMipSolverData {
   int64_t num_disp_lines;
 
   HighsInt numImprovingSols;
+  // Solutions of the reduced model that would improve on the incumbent, but
+  // violate the model, or are clearly worse once that is repaired: their
+  // number, and the best objective of one (including the offset)
+  HighsInt numDroppedSols;
+  double dropped_objective;
   double lower_bound;
   double upper_bound;
   double upper_limit;
@@ -208,6 +213,7 @@ struct HighsMipSolverData {
   bool moreHeuristicsAllowed() const;
   void removeFixedIndices();
   void init();
+  void continueCounts(const HighsMipSolverData& last_run);
   void basisTransfer();
   void checkObjIntegrality();
   void runMipPresolve(const HighsInt presolve_reduction_limit);
@@ -220,8 +226,11 @@ struct HighsMipSolverData {
                                HighsSolution& original_space_solution,
                                double& mipsolver_objective_value,
                                MipViolation& violation);
+  // Whether an objective value (as used by the MIP solver in the reduced space)
+  // is better than another one by more than the gap
+  bool clearlyBetter(const double objective, const double other) const;
   double transformNewIntegerFeasibleSolution(
-      const std::vector<double>& sol,
+      const std::vector<double>& sol, const double solobj,
       const bool possibly_store_as_new_incumbent = true);
   double percentageInactiveIntegers() const;
   void performRestart();

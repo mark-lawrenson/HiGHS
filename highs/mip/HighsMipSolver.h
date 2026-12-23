@@ -91,7 +91,11 @@ class HighsMipSolver {
   HighsModelStatus termination_status_;
   HighsTerminator terminator_;
 
-  void run();
+  // With again, continue the time and counts of the last run, and start from
+  // its solution if that is feasible. Unless the last run ended with an error,
+  // give up after 100 nodes, or as many as it took if that is more, without a
+  // better solution. The model status is then kUnknown
+  void run(const bool again = false);
 
   HighsInt numCol() const { return model_->num_col_; }
 
@@ -144,10 +148,24 @@ class HighsMipSolver {
 
   mutable HighsTimer timer_;
   HighsProfiling* profiling_ = nullptr;
+  // Objective of the last improving solution that was reported
+  double reported_objective_ = kHighsInf;
+  // Objective of the feasible solution of the last run, and the number of nodes
+  // at which this run gives up without a better one
+  double last_objective_ = kHighsInf;
+  int64_t max_nodes_without_better_ = std::numeric_limits<int64_t>::max();
 
   void cleanupSolve();
   // Whether there is a solution, and it does not violate the model
   bool haveFeasibleSolution() const;
+  // Whether that is better than the solution of the last run
+  bool improvedOnLastRun() const;
+  // Whether a solution of the reduced model that violates the model was
+  // dropped, although it is better than the incumbent by more than the gap
+  bool droppedBetterSolution() const;
+  // Whether such a solution leaves the model status in doubt. An error is in
+  // doubt even if the solution is no better
+  bool resultInDoubt() const;
   void solvingReport(const std::string& solutionstatus) const;
 
   void runMipPresolve(const HighsInt presolve_reduction_limit);

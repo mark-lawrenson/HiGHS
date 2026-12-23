@@ -817,6 +817,8 @@ void HighsMipSolverData::init() {
   numRestarts = 0;
   numRestartsRoot = 0;
   numImprovingSols = 0;
+  numDroppedSols = 0;
+  dropped_objective = kHighsInf;
   pruned_treeweight = 0;
   avgrootlpiters = 0;
   num_nodes = 0;
@@ -860,6 +862,34 @@ void HighsMipSolverData::init() {
     dispfreq = 2000;
   else
     dispfreq = 100;
+}
+
+void HighsMipSolverData::continueCounts(const HighsMipSolverData& last_run) {
+  numImprovingSols = last_run.numImprovingSols;
+  num_nodes = last_run.num_nodes;
+  num_nodes_before_run = num_nodes;
+  num_leaves = last_run.num_leaves;
+  num_leaves_before_run = num_leaves;
+  total_repair_lp = last_run.total_repair_lp;
+  total_repair_lp_feasible = last_run.total_repair_lp_feasible;
+  total_repair_lp_iterations = last_run.total_repair_lp_iterations;
+  total_lp_iterations = last_run.total_lp_iterations;
+  total_lp_iterations_before_run = total_lp_iterations;
+  heuristic_lp_iterations = last_run.heuristic_lp_iterations;
+  heuristic_lp_iterations_before_run = heuristic_lp_iterations;
+  sepa_lp_iterations = last_run.sepa_lp_iterations;
+  sepa_lp_iterations_before_run = sepa_lp_iterations;
+  sb_lp_iterations = last_run.sb_lp_iterations;
+  sb_lp_iterations_before_run = sb_lp_iterations;
+  discarded_nodes = last_run.discarded_nodes;
+  discarded_lp_iterations = last_run.discarded_lp_iterations;
+  discarded_heuristic_lp_iterations =
+      last_run.discarded_heuristic_lp_iterations;
+  discarded_sepa_lp_iterations = last_run.discarded_sepa_lp_iterations;
+  primal_dual_integral.value = last_run.primal_dual_integral.value;
+  primal_dual_integral.prev_lb = -kHighsInf;
+  primal_dual_integral.prev_ub = kHighsInf;
+  primal_dual_integral.prev_gap = kHighsInf;
 }
 
 void HighsMipSolverData::runMipPresolve(
@@ -1560,8 +1590,18 @@ try_again:
   return feasible;
 }
 
+bool HighsMipSolverData::clearlyBetter(const double objective,
+                                       const double other) const {
+  if (other == kHighsInf) return objective < kHighsInf;
+  const double size = std::fabs(other + mipsolver.model_->offset_);
+  return objective <
+         other - std::max({mipsolver.options_mip_->mip_abs_gap,
+                           mipsolver.options_mip_->mip_rel_gap * size,
+                           feastol * std::max(size, 1.0)});
+}
+
 double HighsMipSolverData::transformNewIntegerFeasibleSolution(
-    const std::vector<double>& sol,
+    const std::vector<double>& sol, const double solobj,
     const bool possibly_store_as_new_incumbent) {
   double original_space_objective_value;
   MipViolation original_space_violation;
@@ -1587,6 +1627,27 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
     assert(!interrupt);
   }
 
+  // The search relies on solobj for this part of the reduced model. That is
+  // wrong if the solution violates the model, or if it is clearly worse once
+  // that is repaired. A solution that is only integral within the tolerance may
+  // get worse for that reason, and then the search goes on to branch on it
+  auto integral = [&]() {
+    return sol.empty() ||
+           std::all_of(integer_cols.begin(), integer_cols.end(),
+                       [&](const HighsInt col) {
+                         return fractionality(sol[col]) <= epsilon;
+                       });
+  };
+  const bool dropped =
+      possibly_store_as_new_incumbent &&
+      (!feasible || (clearlyBetter(solobj, mipsolver_reduced_objective_value) &&
+                     integral()));
+  if (dropped) {
+    ++numDroppedSols;
+    dropped_objective =
+        std::min(dropped_objective, solobj + mipsolver.model_->offset_);
+  }
+
   // Catch the case where the repaired solution now has worse
   // objective (as used by the MIP solver in the reduced space) than
   // the current stored solution
@@ -1596,8 +1657,9 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
 
   if (possibly_store_as_new_incumbent) {
     // Store the solution as incumbent in the original space if there
-    // is no solution or if it is feasible
-    if (feasible) {
+    // is no solution or if it is feasible. If presolve has solved the
+    // reduced model, then a dropped solution is an error
+    if (feasible && !(dropped && sol.empty())) {
       // if (!allow_try_again)
       //   printf("repaired solution with value %g\n",
       //   original_space_objective_value);
@@ -1616,8 +1678,10 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
               mipsolver.options_mip_->mip_feasibility_tolerance &&
           mipsolver.row_violation_ <=
               mipsolver.options_mip_->mip_feasibility_tolerance;
-      original_space_violation.log(mipsolver.options_mip_->log_options,
-                                   original_space_objective_value, "Solution");
+      if (!feasible)
+        original_space_violation.log(mipsolver.options_mip_->log_options,
+                                     original_space_objective_value,
+                                     "Solution");
       if (!currentFeasible) {
         // if the current incumbent is non existent or also not feasible we
         // still store the new one
@@ -1750,7 +1814,7 @@ void HighsMipSolverData::performRestart() {
       const double previous_upper_bound = upper_bound;
       mipsolver.mipdata_->upper_bound = 0;
       if (mipsolver.mipdata_->transformNewIntegerFeasibleSolution(
-              std::vector<double>()) == kHighsInf) {
+              std::vector<double>(), 0) == kHighsInf) {
         // Solution is not feasible (due to an error in presolve), as in
         // HighsMipSolver::run(). Its bound is then wrong as well, so keep the
         // bounds and any incumbent from before the restart
@@ -1860,9 +1924,10 @@ bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
   // Get the objective used by the MIP solver in the reduced space and
   // solution if required
   const double mipsolver_reduced_objective_value =
-      get_transformed_solution ? transformNewIntegerFeasibleSolution(
-                                     sol, possibly_store_as_new_incumbent)
-                               : 0;
+      get_transformed_solution
+          ? transformNewIntegerFeasibleSolution(sol, solobj,
+                                                possibly_store_as_new_incumbent)
+          : 0;
   const bool highs_solution_report = false;
   if (solution_source == kSolutionSourceHighsSolution && highs_solution_report
       //&& possibly_store_as_new_incumbent
@@ -2958,6 +3023,26 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
     }
   }
 
+  // The search branches on after it has dropped an integral LP solution. If the
+  // better solutions of the reduced model all violate the model, then it drops
+  // them one by one. So give up after 100, and leave it to solveMip to solve
+  // the model again without presolve
+  if (!mipsolver.submip && options.presolve != kHighsOffString &&
+      numDroppedSols >= 100 && mipsolver.droppedBetterSolution()) {
+    if (mipsolver.modelstatus_ == HighsModelStatus::kNotset)
+      mipsolver.modelstatus_ = HighsModelStatus::kSolveError;
+    return true;
+  }
+
+  // The MIP is solved again to find a solution that the last run missed. The
+  // last run has a result without it, so do not search for it for long
+  if (num_nodes + nodeOffset >= mipsolver.max_nodes_without_better_ &&
+      !mipsolver.improvedOnLastRun()) {
+    if (mipsolver.modelstatus_ == HighsModelStatus::kNotset)
+      mipsolver.modelstatus_ = HighsModelStatus::kUnknown;
+    return true;
+  }
+
   if (options.mip_max_nodes != kHighsIInf &&
       num_nodes + nodeOffset >= options.mip_max_nodes) {
     if (mipsolver.modelstatus_ == HighsModelStatus::kNotset) {
@@ -3041,6 +3126,10 @@ void HighsMipSolverData::saveReportMipSolution(const double new_upper_limit) {
   const bool non_improving = new_upper_limit >= upper_limit;
   if (mipsolver.submip) return;
   if (non_improving) return;
+  // If the MIP is solved again, the first solve may have reported the solution
+  // that the second one starts from
+  if (mipsolver.solution_objective_ == mipsolver.reported_objective_) return;
+  mipsolver.reported_objective_ = mipsolver.solution_objective_;
 
   if (mipsolver.callback_->user_callback) {
     if (mipsolver.callback_->active[kCallbackMipImprovingSolution]) {
