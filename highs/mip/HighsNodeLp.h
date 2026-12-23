@@ -39,6 +39,12 @@
 #include "mip/HighsWorkClock.h"
 #include "mip/HighsNodeLu.h"
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 namespace nodelp {
 static const double INF = std::numeric_limits<double>::infinity();
 static const double TINY = 1e-14, MARK = 1e-50;
@@ -716,14 +722,9 @@ class HighsNodeLp {
           }
       }
     int k2 = 0;
-    if (dense) {
-      for (int p = 0; p < na; p++) {
-        const bool keep = std::fabs(a[p]) > TINY;
-        ix[k2] = p;
-        k2 += keep;
-        if (!keep) a[p] = 0;
-      }
-    } else
+    if (dense)
+      k2 = listNonzeros(a, na, ix);
+    else
       for (int k = 0; k < nk; k++) {
         const int p = ix[k];
         if (std::fabs(a[p]) > TINY)
@@ -776,6 +777,57 @@ class HighsNodeLp {
       const double f = -a[p];  // t + s * -x has the bits of t - s * x
       for (int e = ss[p], end = se[p]; e < end; e++) a[row[e]] += val[e] * f;
     }
+  }
+
+  // zeroes the values of a[0..num) with |value| <= TINY and lists the other
+  // positions in ascending order; returns how many. ix has room for num
+  static int listNonzeros(double* a, int num, int* ix) {
+    size_t nz = 0;
+    int p = 0;
+#if defined(__SSE2__)
+    // four values at a time, without a branch on them: the places of the set
+    // bits of the comparison, and how many are set
+    alignas(16) static const int place[16][4] = {
+        {0, 0, 0, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0},
+        {2, 0, 0, 0}, {0, 2, 0, 0}, {1, 2, 0, 0}, {0, 1, 2, 0},
+        {3, 0, 0, 0}, {0, 3, 0, 0}, {1, 3, 0, 0}, {0, 1, 3, 0},
+        {2, 3, 0, 0}, {0, 2, 3, 0}, {1, 2, 3, 0}, {0, 1, 2, 3}};
+    static const size_t count[16] = {0, 1, 1, 2, 1, 2, 2, 3,
+                                     1, 2, 2, 3, 2, 3, 3, 4};
+    __m128i first = _mm_setzero_si128();
+    for (; p + 4 <= num; p += 4) {
+#if defined(__AVX2__)
+      const __m256d v = _mm256_loadu_pd(a + p);
+      const __m256d keep =
+          _mm256_cmp_pd(_mm256_andnot_pd(_mm256_set1_pd(-0.0), v),
+                        _mm256_set1_pd(TINY), _CMP_GT_OQ);
+      _mm256_storeu_pd(a + p, _mm256_and_pd(v, keep));
+      const size_t bits = _mm256_movemask_pd(keep);
+#else
+      const __m128d sign = _mm_set1_pd(-0.0), tiny = _mm_set1_pd(TINY);
+      const __m128d v = _mm_loadu_pd(a + p), w = _mm_loadu_pd(a + p + 2);
+      const __m128d keepv = _mm_cmpgt_pd(_mm_andnot_pd(sign, v), tiny);
+      const __m128d keepw = _mm_cmpgt_pd(_mm_andnot_pd(sign, w), tiny);
+      _mm_storeu_pd(a + p, _mm_and_pd(v, keepv));
+      _mm_storeu_pd(a + p + 2, _mm_and_pd(w, keepw));
+      const size_t bits = _mm_movemask_ps(
+          _mm_shuffle_ps(_mm_castpd_ps(keepv), _mm_castpd_ps(keepw), 0x88));
+#endif
+      // nz <= p, so all four stay inside ix, also those that don't count
+      _mm_storeu_si128(
+          (__m128i*)(ix + nz),
+          _mm_add_epi32(first, _mm_load_si128((const __m128i*)place[bits])));
+      nz += count[bits];
+      first = _mm_add_epi32(first, _mm_set1_epi32(4));
+    }
+#endif
+    for (; p < num; p++) {
+      const bool keep = std::fabs(a[p]) > TINY;
+      ix[nz] = p;
+      nz += keep;
+      if (!keep) a[p] = 0;
+    }
+    return (int)nz;
   }
 
   // row p of B^{-1} by position (= by row); returns its squared norm
@@ -911,6 +963,15 @@ class HighsNodeLp {
         a[e->t] -= e->v * a[e->i];
       p = SL.data();
       for (const Ent* e = p + SL.size(); e-- > p;) a[e->t] -= e->v * a[e->i];
+#if defined(__SSE2__)
+      kk = listNonzeros(a, k0, ix);
+#pragma GCC unroll 4
+      for (int k = 0; k < kk; k++) {
+        const double v = a[ix[k]];
+        nrm += v * v;
+      }
+#else
+      // without vectors, listing and summing in one loop is quicker
       for (int t = 0; t < k0; t++) {
         const double v = a[t];
         const bool keep = std::fabs(v) > TINY;
@@ -921,6 +982,7 @@ class HighsNodeLp {
         else
           a[t] = 0;
       }
+#endif
     }
     for (int k = 0; k < out; k++) ix[kk++] = sbuf[k];
     rho.nk = kk;
