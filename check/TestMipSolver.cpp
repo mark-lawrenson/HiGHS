@@ -3704,3 +3704,49 @@ TEST_CASE("chvatal-gomory-row-weaker", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {2.9999994, 5};
   checkOptimumOfPresolve(lp, 8975);
 }
+
+TEST_CASE("dual-fixing-worst-case-bound-rounding", "[highs_test_mip_solver]") {
+  // Dual fixing rounded the bound 3.0000002 of y to 3 in the first model, and
+  // 564.99999928 of x to 565 in the second. The points at these bounds miss the
+  // row within the tolerance, and a later reduction cut them off. The optimum,
+  // on the other side of the bound, had been given up for them.
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+
+  // presolve may end at the exact optimum or at a point that is better and
+  // feasible within the tolerance
+  auto checkRange = [&](const double lower, const double upper) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", kHighsOnString) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value > lower - 1e-4);
+    REQUIRE(h.getInfo().objective_function_value < upper + 1e-4);
+    h.resetThreadScheduler(true);
+  };
+
+  // min -9 x + 4 y,  3.0000002 x - 2 y <= -2841.0001894.  It used to be 8522
+  lp.col_cost_ = {-9, 4};
+  lp.col_lower_ = {-1000, 0};
+  lp.col_upper_ = {0, 4};
+  lp.row_upper_ = {-2841.0001894};
+  lp.a_matrix_.value_ = {3.0000002, -2};
+  checkRange(8517, 8521);
+
+  // min -2 x + 6 y,  0.99999991 x - 2 y <= 564.99994843.  It used to be -1126
+  lp.col_cost_ = {-2, 6};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1000, 4};
+  lp.row_upper_ = {564.99994843};
+  lp.a_matrix_.value_ = {0.99999991, -2};
+  checkRange(-1130, -1128);
+}
