@@ -5737,3 +5737,71 @@ TEST_CASE("mip-violating-solution-in-hand", "[highs_test_mip_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("integral-objective-with-large-steps", "[highs_test_mip_solver]") {
+  // The objective of each solution is a multiple of a step. The search ends
+  // once its lower bound exceeds the last multiple before the incumbent
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  auto solve = [&](const HighsInt max_nodes) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_max_nodes", max_nodes) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() != HighsStatus::kError);
+    h.resetThreadScheduler(true);
+    return h.getInfo();
+  };
+  auto checkOptimum = [&](const double optimum) {
+    const HighsInfo info = solve(kHighsIInf);
+    REQUIRE(info.objective_function_value == optimum);
+    REQUIRE(info.mip_dual_bound == optimum);
+  };
+  // min 1e8 a x,  a x >= side,  x binary
+  auto coverModel = [&](const std::vector<double>& a, const double side) {
+    lp.num_col_ = a.size();
+    lp.num_row_ = 1;
+    lp.a_matrix_.start_ = {0, lp.num_col_};
+    lp.a_matrix_.index_.clear();
+    lp.a_matrix_.value_ = a;
+    lp.col_cost_.clear();
+    for (HighsInt col = 0; col < lp.num_col_; ++col) {
+      lp.a_matrix_.index_.push_back(col);
+      lp.col_cost_.push_back(1e8 * a[col]);
+    }
+    lp.col_lower_.assign(lp.num_col_, 0);
+    lp.col_upper_.assign(lp.num_col_, 1);
+    lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+    lp.row_lower_ = {side};
+    lp.row_upper_ = {kHighsInf};
+  };
+
+  // Both models have a solution with a x = side. The LP bounds exceed its
+  // objective by more than feastol, but only by a rounding error. HiGHS used to
+  // return 1.96e10 as optimal for the first one
+  coverModel({90, 13, 60, 45, 62, 78, 82}, 195);
+  checkOptimum(1.95e10);
+  // The error must not raise the dual bound by a step
+  coverModel({81, 33, 42, 37, 92, 70, 17, 66, 70, 25}, 385);
+  REQUIRE(solve(1).mip_dual_bound < 3.85e10 + 1);
+
+  // min 2 a + 2 b,  9 a + 8 b + s >= 9.000008,  a + s <= 1
+  // b + t >= 0.000008,  a + t <= 1,  a and b binary,  s, t >= 0
+  // The optimum is 4 and the bound of the root LP is 2.000002. The search used
+  // to end at that bound, which is within feastol of 2 after scaling the
+  // objective to steps of 1. So HiGHS returned it as the dual bound
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.a_matrix_.start_ = {0, 3, 5, 7, 9};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 2, 1, 3, 0, 3};
+  lp.a_matrix_.value_ = {9, 8, 1, 1, 1, 1, 1, 1, 1};
+  lp.col_cost_ = {2, 2, 0, 0};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {1, 1, 9, 9};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {9.000008, -kHighsInf, 0.000008, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 1, kHighsInf, 1};
+  checkOptimum(4);
+}

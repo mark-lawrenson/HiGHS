@@ -690,8 +690,12 @@ double HighsMipSolverData::computeNewUpperLimit(double ub, double mip_abs_gap,
                    objectiveFunction.integralScale());
 
     // add feasibility tolerance so that the next best integer feasible solution
-    // is definitely included in the remaining search
-    new_upper_limit += feastol;
+    // is definitely included in the remaining search. With steps above 1 it is
+    // relative to the step: the LP bounds of large costs have rounding errors
+    // above feastol, and cleanupSolve rounds the dual bound with the same
+    // tolerance
+    new_upper_limit +=
+        feastol * std::max(1.0, 1.0 / objectiveFunction.integralScale());
   } else {
     new_upper_limit = std::min(ub - feastol, std::nextafter(ub, -kHighsInf));
 
