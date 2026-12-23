@@ -15,6 +15,7 @@
 #include "Highs.h"
 #include "mip/HighsConflictPool.h"
 #include "mip/HighsMipSolver.h"
+#include "parallel/HighsParallel.h"
 
 class HighsDomain;
 struct HighsCutSet;
@@ -156,11 +157,17 @@ class HighsLpRelaxation {
     Playground(const Playground& other) = delete;
     Playground& operator=(const Playground& other) = delete;
 
-    ~Playground() {
-      if (iterateStored) {
+    // Restoring the iterate can run out of memory. If an exception is already
+    // on its way, a second one would end the process, so it is dropped
+    ~Playground() noexcept(false) {
+      if (!iterateStored) return;
+      const bool unwinding = highs::parallel::exceptionUnwinding();
+      try {
         lp->getLpSolver().getIterate();
         lp->run();
         // If desired, here is the place to clear the stored iterate
+      } catch (...) {
+        if (!unwinding) throw;
       }
     }
   };

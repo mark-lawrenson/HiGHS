@@ -76,23 +76,21 @@ inline void sync(HighsSplitDeque* localDeque) {
 
 inline void sync() { sync(HighsTaskExecutor::getThisWorkerDeque()); }
 
+// True if an exception is currently propagating
+inline bool exceptionUnwinding() {
+#if __cplusplus >= 201703L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
+  return std::uncaught_exceptions() > 0;
+#else
+  return std::uncaught_exception();
+#endif
+}
+
 // Every exit from the scope of a TaskGroup, other than by an exception, must
 // sync all its tasks, with sync() or taskWait(). To drop the remaining tasks,
 // call cancel() and then taskWait().
 class TaskGroup {
   HighsSplitDeque* workerDeque;
   int dequeHead;
-
-#ifndef NDEBUG
-  // True if an exception is currently propagating
-  static bool exceptionUnwinding() {
-#if __cplusplus >= 201703L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
-    return std::uncaught_exceptions() > 0;
-#else
-    return std::uncaught_exception();
-#endif
-  }
-#endif
 
  public:
   TaskGroup() {
