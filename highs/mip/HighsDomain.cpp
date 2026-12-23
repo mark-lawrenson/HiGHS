@@ -1682,14 +1682,16 @@ double HighsDomain::adjustedLb(HighsInt col, HighsCDouble boundVal,
 }
 
 double HighsDomain::integralBoundError(HighsInt col, double side,
-                                       const HighsCDouble& activity,
-                                       double val) const {
+                                       const HighsCDouble& activity, double val,
+                                       bool isCut) const {
   // a small coefficient magnifies the rounding errors of the row side and the
   // activity. they must not move the bound of an integer column past an integer
   if (!mipsolver->isColIntegral(col)) return 0.0;
-  return kHighsTiny *
-         std::max({1.0, std::fabs(side),
-                   std::fabs(static_cast<double>(activity))}) /
+  const double error =
+      kHighsTiny * std::max({1.0, std::fabs(side),
+                             std::fabs(static_cast<double>(activity))});
+  // the slack of a cut already covers this much
+  return std::max(0.0, error - (isCut ? cutSlack(col, val) : 0.0)) /
          std::fabs(val);
 }
 
@@ -1699,12 +1701,22 @@ bool HighsDomain::withinRowTolerance(HighsInt col, double colBound,
          std::fabs(val) * std::fabs(boundVal - colBound) <= feastol();
 }
 
-HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
-                                        const double* Rvalue, HighsInt Rlen,
-                                        double Rupper,
-                                        const HighsCDouble& minactivity,
-                                        HighsInt ninfmin,
-                                        HighsDomainChange* boundchgs) const {
+double HighsDomain::cutSlack(HighsInt col, double val) const {
+  if (!mipsolver->isColIntegral(col)) return 0.0;
+  return feastol() * std::max(0.0, 1.0 - std::fabs(val));
+}
+
+double HighsDomain::explanationSlack(HighsInt col, double side, double activity,
+                                     double val, bool isCut) const {
+  const double error = integralBoundError(col, side, activity, val, isCut);
+  return (isCut ? cutSlack(col, val) : 0.0) +
+         (error > feastol() ? error * std::fabs(val) : 0.0);
+}
+
+HighsInt HighsDomain::propagateRowUpper(
+    const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen, double Rupper,
+    const HighsCDouble& minactivity, HighsInt ninfmin,
+    HighsDomainChange* boundchgs, bool isCut) const {
   assert(std::isfinite(static_cast<double>(minactivity)));
   if (ninfmin > 1) return 0;
   HighsInt numchgs = 0;
@@ -1720,7 +1732,9 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
       minresact = minactivity - actcontribution;
     }
 
-    HighsCDouble boundVal = (Rupper - minresact) / Rvalue[i];
+    HighsCDouble boundVal = Rupper - minresact;
+    if (isCut) boundVal += cutSlack(Rindex[i], Rvalue[i]);
+    boundVal /= Rvalue[i];
     if (abs(boundVal) * kHighsTiny > feastol()) continue;
 
     if (Rvalue[i] > 0) {
@@ -1732,7 +1746,7 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
-            integralBoundError(Rindex[i], Rupper, minresact, Rvalue[i]);
+            integralBoundError(Rindex[i], Rupper, minresact, Rvalue[i], isCut);
         if (error > feastol())
           bound = adjustedUb(Rindex[i], boundVal + error, accept);
       }
@@ -1748,7 +1762,7 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
-            integralBoundError(Rindex[i], Rupper, minresact, Rvalue[i]);
+            integralBoundError(Rindex[i], Rupper, minresact, Rvalue[i], isCut);
         if (error > feastol())
           bound = adjustedLb(Rindex[i], boundVal - error, accept);
       }
@@ -2808,7 +2822,7 @@ bool HighsDomain::propagate() {
             activitymin_[i].renormalize();
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, mipsolver->rowUpper(i), activitymin_[i],
-                activitymininf_[i], &changedbounds[2 * start]);
+                activitymininf_[i], &changedbounds[2 * start], false);
 
             recomputeCapThreshold = true;
           }
@@ -2889,8 +2903,8 @@ bool HighsDomain::propagate() {
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, cutpoolprop.cutpool->getRhs()[i],
                 cutpoolprop.activitycuts_[i], cutpoolprop.activitycutsinf_[i],
-                &changedbounds[cutpoolprop.cutpool->getMatrix().getRowStart(
-                    i)]);
+                &changedbounds[cutpoolprop.cutpool->getMatrix().getRowStart(i)],
+                true);
 
             cutpoolprop.recomputeCapacityThreshold(i);
           };
@@ -3240,6 +3254,9 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
 
   // compute the lower bound of M that is necessary
   double Mupper = rhs - b0;
+  // as in propagateRowLower
+  Mupper -= localdom.explanationSlack(domchg.domchg.column, rhs, maxAct,
+                                      domchgVal, false);
 
   // M is the current residual activity initially
   if (domchgVal < 0)
@@ -3255,7 +3272,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
 bool HighsDomain::ConflictSet::explainBoundChangeLeq(
     const std::set<LocalDomChg>& currentFrontier, const LocalDomChg& domchg,
     const HighsInt* inds, const double* vals, HighsInt len, double rhs,
-    double minAct) {
+    double minAct, bool isCut) {
   if (minAct == -kHighsInf || std::abs(minAct) > kHighsInvMacheps) return false;
   // get the coefficient value of the column for which we want to explain
   // the bound change
@@ -3353,6 +3370,9 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
 
   // compute the lower bound of M that is necessary
   double Mlower = rhs - b0;
+  // as in propagateRowUpper
+  Mlower += localdom.explanationSlack(domchg.domchg.column, rhs, minAct,
+                                      domchgVal, isCut);
 
   // M is the global residual activity initially
   if (domchgVal < 0)
@@ -3952,7 +3972,7 @@ bool HighsDomain::ConflictSet::explainBoundChange(
         return explainBoundChangeLeq(currentFrontier, domchg, inds, vals, len,
                                      localdom.cutpoolpropagation[cutpoolIndex]
                                          .cutpool->getRhs()[cutIndex],
-                                     minAct);
+                                     minAct, true);
       } else {
         HighsInt conflictPoolIndex = localdom.domchgreason_[domchg.pos].type -
                                      localdom.cutpoolpropagation.size();

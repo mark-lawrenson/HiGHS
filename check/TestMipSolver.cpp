@@ -4322,3 +4322,65 @@ TEST_CASE("mip-aggregated-row-drops-small-coefficient",
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-propagate-slightly-violated-cut", "[highs_test_mip_solver]") {
+  // The only feasible point is (2, 0, 2, 1, 2, 1). A conflict cut misses it by
+  // 3.4e-7, and its coefficient for the second column is 0.113. Propagating the
+  // cut used to give x1 >= 3e-6, and so x1 >= 1, and the model was called
+  // infeasible, depending on the seed
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {1, 3, 3, 3, 2, 4};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {2, 4, 3, 3, 4, 1};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, 18.1600240104, 27.9299919935, -kHighsInf,
+                   -kHighsInf};
+  lp.row_upper_ = {25.5799910019, kHighsInf, kHighsInf, 18.1599980028,
+                   39.4200020188};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 6, 11, 16, 21, 25};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 0, 1, 3, 4, 5, 0, 1,
+                         2, 4, 5, 0, 1, 3, 4, 5, 0, 2, 3, 4};
+  lp.a_matrix_.value_ = {8.980000007,
+                         -1.875002,
+                         6.8199999999,
+                         7.809998989,
+                         -7.125,
+                         0.4199919991,
+                         6.3500000001,
+                         8.7599820024,
+                         15.6199999998,
+                         -5.499987999,
+                         0.8400000084,
+                         8.9999959998,
+                         17.5199660008,
+                         1,
+                         5.75,
+                         4.6799999999,
+                         6.35,
+                         8.7599820005,
+                         15.6199979996,
+                         -5.4999999982,
+                         0.8399999996,
+                         17.9600010059,
+                         -8.06,
+                         15.620000007,
+                         2};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.resetThreadScheduler(true);
+  h.setOptionValue("threads", 1);
+  h.setOptionValue("presolve", kHighsOffString);
+  for (HighsInt seed = 0; seed < 10; seed++) {
+    h.clearSolver();
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 19) < 1e-6);
+  }
+  h.resetThreadScheduler(true);
+}

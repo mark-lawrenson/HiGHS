@@ -151,7 +151,7 @@ class HighsDomain {
     bool explainBoundChangeLeq(const std::set<LocalDomChg>& currentFrontier,
                                const LocalDomChg& domChg, const HighsInt* inds,
                                const double* vals, HighsInt len, double rhs,
-                               double minActivity);
+                               double minActivity, bool isCut = false);
 
     bool explainBoundChangeGeq(const std::set<LocalDomChg>& currentFrontier,
                                const LocalDomChg& domChg, const HighsInt* inds,
@@ -629,7 +629,20 @@ class HighsDomain {
   // the error that the rounding of a row can cause in the bound of an integer
   // column derived from it
   double integralBoundError(HighsInt col, double side,
-                            const HighsCDouble& activity, double val) const;
+                            const HighsCDouble& activity, double val,
+                            bool isCut = false) const;
+
+  // How much more than its right-hand side a cut must allow for a column with
+  // this coefficient. A cut holds to feastol in its own units. The bound of an
+  // integer column taken from it is rounded with feastol in the units of the
+  // column, which is less if the coefficient is below 1. The bound of a
+  // continuous column is not rounded and stays as it is.
+  double cutSlack(HighsInt col, double val) const;
+
+  // What the propagation of a row allowed beyond its side for this column, in
+  // the units of the row. Conflict analysis must allow the same.
+  double explanationSlack(HighsInt col, double side, double activity,
+                          double val, bool isCut) const;
 
   // whether to keep the bound of an integer column although a row implies
   // boundVal, because the row is then violated by no more than feastol
@@ -639,7 +652,7 @@ class HighsDomain {
   HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rupper,
                              const HighsCDouble& minactivity, HighsInt ninfmin,
-                             HighsDomainChange* boundchgs) const;
+                             HighsDomainChange* boundchgs, bool isCut) const;
 
   HighsInt propagateRowLower(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rlower,
