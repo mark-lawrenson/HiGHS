@@ -1132,7 +1132,10 @@ class HighsNodeLp {
           a[e->t] -= e->v * a[e->i];
       p = SL.data();
       if (!byPairs(kBtranL, a))
-        for (const Ent* e = p + SL.size(); e-- > p;) a[e->t] -= e->v * a[e->i];
+        for (const Ent* e = p + SL.size(); e != p;) {  // L can be empty
+          e--;
+          a[e->t] -= e->v * a[e->i];
+        }
 #if defined(__SSE2__)
       kk = listNonzeros(a, k0, ix);
 #pragma GCC unroll 4
