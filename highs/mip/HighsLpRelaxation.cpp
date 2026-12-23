@@ -278,8 +278,13 @@ bool HighsLpRelaxation::solveNodeLp() {
       lpsolver.getOptions().simplex_strategy == kSimplexStrategyPrimal ||
       !lpsolver.getBasis().valid)
     return false;
-  if (!nodeLp) nodeLp = std::make_shared<NodeLpHook>();
-  nodeLpSolved = nodeLp->solve(lpsolver, nodeLpVersion, inStrongBranching);
+  // An exception, such as std::bad_alloc, can leave the kernel half changed,
+  // and ~Playground solves the LP again while it passes. So the kernel is put
+  // back only after a solve that ends
+  std::shared_ptr<NodeLpHook> kernel = std::move(nodeLp);
+  if (!kernel) kernel = std::make_shared<NodeLpHook>();
+  nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching);
+  nodeLp = std::move(kernel);
   return nodeLpSolved;
 }
 
