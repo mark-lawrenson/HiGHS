@@ -30,6 +30,10 @@ class HighsLpAggregator {
   HighsSparseVectorSum vectorsum;
   /// scratch for the columns an added row touches first
   std::vector<HighsInt> touched;
+  /// the most that the terms dropped since the last clear() can add to the
+  /// right-hand side of the aggregation, and to that of its negation
+  double dropped;
+  double droppedNegated;
 
  public:
   HighsLpAggregator(const HighsLpRelaxation& lprelaxation);
@@ -37,10 +41,13 @@ class HighsLpAggregator {
   /// add an LP row to the aggregation using the given weight
   void addRow(HighsInt row, double weight);
 
-  /// returns the current aggregation of LP rows. The aggregation includes slack
-  /// variables so that it is always an equation with right hand side 0.
+  /// returns the current aggregation of LP rows, or its negation, as an
+  /// inequality with an upper side of rhs. The aggregation includes slack
+  /// variables, so it is an equation with right hand side 0 until terms that
+  /// are almost zero are dropped. rhs makes up for those.
   void getCurrentAggregation(std::vector<HighsInt>& inds,
-                             std::vector<double>& vals, bool negate);
+                             std::vector<double>& vals, double& rhs,
+                             bool negate);
 
   /// clear the current aggregation
   void clear();

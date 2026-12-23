@@ -200,7 +200,8 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     for (const auto& rowWeight : fracvar.row_ep)
       lpAggregator.addRow(rowWeight.first, rowWeight.second);
 
-    lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, false);
+    double rhs;
+    lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, false);
 
     if (10 * (baseRowInds.size() - fracvar.row_ep.size()) >
         10000 + static_cast<size_t>(mip.numCol())) {
@@ -228,12 +229,10 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         lpSolver.getLp(), baseRowInds.data(), baseRowVals.data(),
         baseRowInds.size());
 
-    double rhs = 0;
     cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
     if (transLp.getGlobaldom().infeasible()) break;
 
-    lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, true);
-    rhs = 0;
+    lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, true);
     cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
     if (transLp.getGlobaldom().infeasible()) break;
 

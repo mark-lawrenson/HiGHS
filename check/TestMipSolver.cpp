@@ -4265,3 +4265,60 @@ TEST_CASE("merge-nearly-parallel", "[highs_test_mip_solver]") {
                          2.7e-6, 47.9999999973, 2.9999976, 42.0000000011};
   checkRange(29, 60);
 }
+
+TEST_CASE("mip-aggregated-row-drops-small-coefficient",
+          "[highs_test_mip_solver]") {
+  // Aggregated rows lose coefficients whose terms are at most 1e-9. The cuts
+  // from them used to allow nothing for that, and one removed the optimum 50.
+  // It used to end at 52, depending on the seed
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {9, 8, 2, 4, 2, 5};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {4, 3, 3, 4, 2, 3};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.row_lower_ = {32.9999949967, 12.2450000049, -kHighsInf, 50.9999980131,
+                   -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, -4.875, kHighsInf, -3.4099960003};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 11, 15, 21};
+  lp.a_matrix_.index_ = {0, 2, 3, 5, 2, 3, 4, 5, 0, 4, 5,
+                         0, 1, 3, 5, 0, 1, 2, 3, 4, 5};
+  lp.a_matrix_.value_ = {7.9999999993,
+                         2,
+                         0.9999999993,
+                         3.0000000002,
+                         5.9999999987,
+                         3.0000000031,
+                         2.3699999993,
+                         9.0000000051,
+                         -5.5000099998,
+                         -7.999998,
+                         3.1250000003,
+                         6.000000001,
+                         6,
+                         7.5000010037,
+                         4.9999980021,
+                         -7.7500000008,
+                         3.9999999994,
+                         5.17,
+                         -2.9999990005,
+                         9.0000009993,
+                         -5.749999994};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.resetThreadScheduler(true);
+  h.setOptionValue("threads", 1);
+  h.setOptionValue("presolve", kHighsOffString);
+  for (HighsInt seed = 0; seed < 10; seed++) {
+    h.clearSolver();
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 50) < 1e-6);
+  }
+  h.resetThreadScheduler(true);
+}

@@ -171,6 +171,7 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   HighsInt currentPath[maxPathLen];
   std::vector<std::pair<std::vector<HighsInt>, std::vector<double>>>
       aggregatedPath;
+  std::vector<double> aggregatedPathRhs;
   std::array<double, 2> scales;
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
     switch (rowtype[i]) {
@@ -294,9 +295,12 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
           };
 
       aggregatedPath.clear();
+      aggregatedPathRhs.clear();
 
       while (currPathLen != maxPathLen) {
-        lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, false);
+        double rhs;
+        lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs,
+                                           false);
         HighsInt baseRowLen = baseRowInds.size();
         bool addedSubstitutionRows = false;
 
@@ -349,16 +353,16 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         if (addedSubstitutionRows) continue;
 
         // generate cut
-        double rhs = 0;
         success = cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
 
-        lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, true);
+        lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, true);
         if (!aggregatedPath.empty() || bestOutArcCol != -1 ||
-            bestInArcCol != -1)
+            bestInArcCol != -1) {
           aggregatedPath.emplace_back(baseRowInds, baseRowVals);
+          aggregatedPathRhs.push_back(rhs);
+        }
 
         // generate reverse cut
-        rhs = 0;
         success |= cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
 
         if (success || (bestOutArcCol == -1 && bestInArcCol == -1)) break;
@@ -406,7 +410,7 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         upper.reserve(lp.num_col_ + lp.num_row_);
         isIntegral.reserve(lp.num_col_ + lp.num_row_);
 
-        std::vector<double> rhs(pathLen);
+        std::vector<double> rhs(aggregatedPathRhs);
         std::vector<double> tmpUpper;
         std::vector<double> tmpSolval;
 

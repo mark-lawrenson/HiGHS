@@ -12,7 +12,7 @@
 #include "mip/HighsMipSolverData.h"
 
 HighsLpAggregator::HighsLpAggregator(const HighsLpRelaxation& lprelaxation)
-    : lprelaxation(lprelaxation) {
+    : lprelaxation(lprelaxation), dropped(0.0), droppedNegated(0.0) {
   vectorsum.setDimension(lprelaxation.getLp().num_row_ +
                          lprelaxation.getLp().num_col_);
 }
@@ -47,7 +47,7 @@ void HighsLpAggregator::addRow(HighsInt row, double weight) {
 
 void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
                                               std::vector<double>& vals,
-                                              bool negate) {
+                                              double& rhs, bool negate) {
   const double droptol =
       lprelaxation.getMipSolver().options_mip_->small_matrix_value;
   const HighsDomain& domain = lprelaxation.getMipSolver().mipdata_->getDomain();
@@ -62,10 +62,22 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
     // (assuming that separators only add each row once). Also all the
     // separators will only allow rows that do have meaningful coefficient
     // contributions with the used weight
-    return col < numCol && std::abs(val) <= maxZero &&
-           termIsZero(val, domain.col_lower_[col], domain.col_upper_[col],
-                      droptol);
+    if (col >= numCol || std::abs(val) > maxZero ||
+        !termIsZero(val, domain.col_lower_[col], domain.col_upper_[col],
+                    droptol))
+      return false;
+    // A value this small marks a sum that cancelled, so there is no term.
+    // Otherwise termIsZero keeps the term unless both bounds are finite.
+    if (std::abs(val) > std::numeric_limits<double>::min()) {
+      const double atLower = val * domain.col_lower_[col];
+      const double atUpper = val * domain.col_upper_[col];
+      dropped += std::max(0.0, -std::min(atLower, atUpper));
+      droppedNegated += std::max(0.0, std::max(atLower, atUpper));
+    }
+    return true;
   });
+  // The entries are gone for later calls, so both sides are kept until clear()
+  rhs = negate ? droppedNegated : dropped;
 
   inds = vectorsum.getNonzeros();
   HighsInt len = inds.size();
@@ -77,4 +89,8 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
     for (HighsInt i = 0; i != len; ++i) vals[i] = vectorsum.getValue(inds[i]);
 }
 
-void HighsLpAggregator::clear() { vectorsum.clear(); }
+void HighsLpAggregator::clear() {
+  vectorsum.clear();
+  dropped = 0.0;
+  droppedNegated = 0.0;
+}
