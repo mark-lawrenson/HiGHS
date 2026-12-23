@@ -23,6 +23,14 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
 
   const double minNonzeroVal = std::sqrt(primal_feastol);
 
+  // whether adding scale times the equation leaves a coefficient that
+  // addToMatrix takes as zero. a coefficient that is only small would stay in
+  // the row, and its column would then have to make up for rounding errors
+  auto cancels = [&](HighsInt pos, HighsInt eqPos, double scale) {
+    return isCancelled(Avalue[pos] + scale * Avalue[eqPos], Acol[eqPos],
+                       Aerror[pos] + std::abs(scale) * Aerror[eqPos]);
+  };
+
   for (const auto& eq : equations) tmpEquations.emplace_back(eq.second);
   for (HighsInt eqrow : tmpEquations) {
     if (rowDeleted[eqrow]) continue;
@@ -58,8 +66,9 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
     std::map<double, HighsInt> possibleScales;
     sparsifyRows.clear();
 
-    for (const HighsSliceNonzero& colNz : getColumnVector(sparsestCol)) {
-      HighsInt candRow = colNz.index();
+    for (HighsInt coliter = colhead[sparsestCol]; coliter != -1;
+         coliter = Anext[coliter]) {
+      HighsInt candRow = Arow[coliter];
       if (candRow == eqrow) continue;
 
       possibleScales.clear();
@@ -71,18 +80,14 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
       HighsInt maxMisses = 1;
       if (rowsizeInteger[eqrow] == 0 && rowsizeInteger[candRow] != 0)
         --maxMisses;
-      for (const HighsSliceNonzero& nonzero : getStoredRow()) {
-        double candRowVal;
-        if (nonzero.index() == sparsestCol) {
-          candRowVal = colNz.value();
-        } else {
-          HighsInt nzPos = findNonzero(candRow, nonzero.index());
+      for (HighsInt eqPos : rowpositions) {
+        const HighsInt eqCol = Acol[eqPos];
+        HighsInt nzPos = coliter;
+        if (eqCol != sparsestCol) {
+          nzPos = findNonzero(candRow, eqCol);
           if (nzPos == -1) {
-            if (model->integrality_[nonzero.index()] ==
-                    HighsVarType::kInteger &&
-                model->col_upper_[nonzero.index()] -
-                        model->col_lower_[nonzero.index()] >
-                    1.5) {
+            if (model->integrality_[eqCol] == HighsVarType::kInteger &&
+                model->col_upper_[eqCol] - model->col_lower_[eqCol] > 1.5) {
               // do not allow fillin of general integers
               misses = 2;
               break;
@@ -91,13 +96,12 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
             if (misses > maxMisses) break;
             continue;
           }
-          candRowVal = Avalue[nzPos];
         }
 
-        double scale = -candRowVal / nonzero.value();
+        double scale = -Avalue[nzPos] / Avalue[eqPos];
         if (std::abs(scale) > 1e3) continue;
 
-        double scaleTolerance = minNonzeroVal / std::abs(nonzero.value());
+        double scaleTolerance = minNonzeroVal / std::abs(Avalue[eqPos]);
         auto it = possibleScales.lower_bound(scale - scaleTolerance);
         if (it != possibleScales.end() &&
             std::abs(it->first - scale) <= scaleTolerance) {
@@ -112,8 +116,7 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
           // scale is already marked to be numerically bad
           if (it->second == -1) continue;
 
-          if (std::abs(it->first * nonzero.value() + candRowVal) <=
-              options->small_matrix_value)
+          if (cancels(nzPos, eqPos, it->first))
             it->second += 1;
           else
             it->second = -1;
@@ -148,9 +151,9 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
             1.5) {
       // now check for rows which do not contain the sparsest column but all
       // other columns by scanning the second sparsest column
-      for (const HighsSliceNonzero& colNz :
-           getColumnVector(secondSparsestCol)) {
-        HighsInt candRow = colNz.index();
+      for (HighsInt coliter = colhead[secondSparsestCol]; coliter != -1;
+           coliter = Anext[coliter]) {
+        HighsInt candRow = Arow[coliter];
         if (candRow == eqrow) continue;
 
         if (rowsizeInteger[eqrow] == 0 && rowsizeInteger[candRow] != 0)
@@ -164,24 +167,20 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
 
         possibleScales.clear();
         bool skip = false;
-        for (const HighsSliceNonzero& nonzero : getStoredRow()) {
-          double candRowVal;
-          if (nonzero.index() == secondSparsestCol) {
-            candRowVal = colNz.value();
-          } else {
-            HighsInt nzPos = findNonzero(candRow, nonzero.index());
+        for (HighsInt eqPos : rowpositions) {
+          HighsInt nzPos = coliter;
+          if (Acol[eqPos] != secondSparsestCol) {
+            nzPos = findNonzero(candRow, Acol[eqPos]);
             // we already have a miss for the sparsest column, so with another
             // one we want to skip the row
             skip = nzPos == -1;
             if (skip) break;
-
-            candRowVal = Avalue[nzPos];
           }
 
-          double scale = -candRowVal / nonzero.value();
+          double scale = -Avalue[nzPos] / Avalue[eqPos];
           if (std::abs(scale) > 1e3) continue;
 
-          double scaleTolerance = minNonzeroVal / std::abs(nonzero.value());
+          double scaleTolerance = minNonzeroVal / std::abs(Avalue[eqPos]);
           auto it = possibleScales.lower_bound(scale - scaleTolerance);
           if (it != possibleScales.end() &&
               std::abs(it->first - scale) <= scaleTolerance) {
@@ -197,8 +196,7 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
             // scale is already marked to be numerically bad
             if (it->second == -1) continue;
 
-            if (std::abs(it->first * nonzero.value() + candRowVal) <=
-                options->small_matrix_value) {
+            if (cancels(nzPos, eqPos, it->first)) {
               it->second += 1;
             } else {
               // mark scale to be numerically bad

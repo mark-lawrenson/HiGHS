@@ -4107,3 +4107,26 @@ TEST_CASE("tiny-pivot-in-equation", "[highs_test_mip_solver]") {
     checkOptimumOfPresolve(lp, 7);
   }
 }
+
+TEST_CASE("sparsify-small-coefficient-difference", "[highs_test_mip_solver]") {
+  // min 9 x + y + 7 z + 9 w
+  // 15.9999999993 x + 13 y + 7.0000000015 z + 16 w  = 60.0000000045
+  //             16 x + 14 y +             16 z + 16 w >= 90
+  // The optimum is 24, with y = z = 3. Presolve subtracted the first row from
+  // the second one to cancel x and w, but kept w with a coefficient of -7e-10.
+  // Its bounds then followed from rounding errors, and the optimum became 46.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {9, 1, 7, 9};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {1, 4, 4, 4};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {60.0000000045, 90};
+  lp.row_upper_ = {60.0000000045, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {15.9999999993, 13, 7.0000000015, 16, 16, 14, 16, 16};
+  checkOptimumOfPresolve(lp, 24);
+}
