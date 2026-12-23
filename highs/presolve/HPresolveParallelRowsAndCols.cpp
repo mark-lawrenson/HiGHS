@@ -96,6 +96,13 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
   // parallel/dominated column reduction.
   std::unordered_multimap<std::uint64_t, HighsInt> buckets;
 
+  // merging columns or rows that are not quite parallel makes a row miss by up
+  // to the difference of two coefficients times the range of the column. in a
+  // MIP a later reduction can divide that by a small coefficient and round the
+  // bound of an integer column past an integer, so allow only rounding errors
+  const double maxMiss =
+      mipsolver == nullptr ? options->small_matrix_value : kHighsTiny;
+
   const bool debug_report = false;
   for (HighsInt i = 0; i != model->num_col_; ++i) {
     if (colDeleted[i]) continue;
@@ -359,7 +366,8 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
             duplicateCol,
             Aerror[duplicateColRowPos] +
                 std::abs(colScale) *
-                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError));
+                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError),
+            maxMiss);
         if (!parallel) break;
       }
 
@@ -587,7 +595,8 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
             Acol[rowiter],
             Aerror[nzPos] +
                 std::abs(rowScale) *
-                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError));
+                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError),
+            maxMiss);
         if (!parallel) break;
       }
       if (!parallel) continue;

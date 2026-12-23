@@ -1395,7 +1395,8 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   analysis_.resetNumDeleted();
 }
 
-bool HPresolve::isCancelled(double val, HighsInt col, double error) const {
+bool HPresolve::isCancelled(double val, HighsInt col, double error,
+                            double maxTerm) const {
   // whether the coefficient val of column col can be taken as zero: rounding
   // errors, which error bounds, may have left it, or its term is negligible for
   // every value of the column. a coefficient that is only small in itself can
@@ -1403,7 +1404,7 @@ bool HPresolve::isCancelled(double val, HighsInt col, double error) const {
   return std::abs(val) <= options->small_matrix_value &&
          (std::abs(val) <= error ||
           termIsZero(val, model->col_lower_[col], model->col_upper_[col],
-                     options->small_matrix_value));
+                     maxTerm));
 }
 
 void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,

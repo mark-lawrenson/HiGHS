@@ -4197,3 +4197,50 @@ TEST_CASE("clique-of-row-within-tolerance", "[highs_test_mip_solver]") {
     }
   }
 }
+
+TEST_CASE("merge-nearly-parallel", "[highs_test_mip_solver]") {
+  // Presolve merged two columns or two rows whose coefficients differ by less
+  // than 1e-9. The merged row missed by that much, a later step divided the
+  // miss by a small coefficient, and both models ended as infeasible.
+  HighsLp lp;
+  auto checkRange = [&](const double lower, const double upper) {
+    lp.num_col_ = static_cast<HighsInt>(lp.col_cost_.size());
+    lp.num_row_ = static_cast<HighsInt>(lp.row_lower_.size());
+    lp.col_lower_.assign(lp.num_col_, 0);
+    lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(h.getInfo().objective_function_value > lower - 1e-4);
+      REQUIRE(h.getInfo().objective_function_value < upper + 1e-4);
+      h.resetThreadScheduler(true);
+    }
+  };
+
+  // the first and the last column. The optimum is 9
+  lp.col_cost_ = {6, 9, 3, 6};
+  lp.col_upper_ = {3, 1, 4, 4};
+  lp.row_lower_ = {19.0000000008};
+  lp.row_upper_ = {19.0000000008};
+  lp.a_matrix_.start_ = {0, 4};
+  lp.a_matrix_.index_ = {0, 1, 2, 3};
+  lp.a_matrix_.value_ = {15.0000000001, -1e-7, 4, 15.0000000008};
+  checkRange(9, 9);
+
+  // the two rows. The optimum is 60, or 29 within the feasibility tolerance
+  lp.col_cost_ = {6, 7, 9, 8};
+  lp.col_upper_ = {3, 2, 3, 3};
+  lp.row_lower_ = {33.0000002988, 99.0000008984};
+  lp.row_upper_ = {kHighsInf, 99.0000008984};
+  lp.a_matrix_.start_ = {0, 4, 8};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {9e-7,   15.9999999991, 0.9999992, 13.9999999997,
+                         2.7e-6, 47.9999999973, 2.9999976, 42.0000000011};
+  checkRange(29, 60);
+}

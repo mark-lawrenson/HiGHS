@@ -478,7 +478,13 @@ class HPresolve {
     return pos == -1 ? kCoefficientError : Aerror[pos] / std::abs(Avalue[pos]);
   }
 
-  bool isCancelled(double val, HighsInt col, double error) const;
+  bool isCancelled(double val, HighsInt col, double error) const {
+    return isCancelled(val, col, error, options->small_matrix_value);
+  }
+
+  // maxTerm is the largest term val * col that is negligible
+  bool isCancelled(double val, HighsInt col, double error,
+                   double maxTerm) const;
 
   // relaxes the sides of a row by what the term val * col can contribute, so
   // that dropping the term does not cut off a point. The row would be too tight
