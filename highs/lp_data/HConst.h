@@ -314,7 +314,8 @@ enum PresolveRuleType : int {
   kPresolveRuleInitialSweep,
   kPresolveRuleFourierMotzkin,
   kPresolveRuleWeaklyDominatedCol,
-  kPresolveRuleMax = kPresolveRuleWeaklyDominatedCol,
+  kPresolveRuleMergeColumns,
+  kPresolveRuleMax = kPresolveRuleMergeColumns,
   kPresolveRuleLastAllowOff = kPresolveRuleMax,
   kPresolveRuleCount
 };

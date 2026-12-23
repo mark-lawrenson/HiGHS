@@ -101,16 +101,16 @@ HighsPseudocostInitialization::HighsPseudocostInitialization(
       conflict_avg_score(pscost.conflict_avg_score),
       nsamplestotal(std::min(int64_t{1}, pscost.nsamplestotal)),
       ninferencestotal(std::min(int64_t{1}, pscost.ninferencestotal)) {
-  pseudocostup.resize(postsolveStack.getOrigNumCol());
-  pseudocostdown.resize(postsolveStack.getOrigNumCol());
-  nsamplesup.resize(postsolveStack.getOrigNumCol());
-  nsamplesdown.resize(postsolveStack.getOrigNumCol());
-  inferencesup.resize(postsolveStack.getOrigNumCol());
-  inferencesdown.resize(postsolveStack.getOrigNumCol());
-  ninferencesup.resize(postsolveStack.getOrigNumCol());
-  ninferencesdown.resize(postsolveStack.getOrigNumCol());
-  conflictscoreup.resize(postsolveStack.getOrigNumCol());
-  conflictscoredown.resize(postsolveStack.getOrigNumCol());
+  pseudocostup.resize(postsolveStack.getNextColIndex());
+  pseudocostdown.resize(postsolveStack.getNextColIndex());
+  nsamplesup.resize(postsolveStack.getNextColIndex());
+  nsamplesdown.resize(postsolveStack.getNextColIndex());
+  inferencesup.resize(postsolveStack.getNextColIndex());
+  inferencesdown.resize(postsolveStack.getNextColIndex());
+  ninferencesup.resize(postsolveStack.getNextColIndex());
+  ninferencesdown.resize(postsolveStack.getNextColIndex());
+  conflictscoreup.resize(postsolveStack.getNextColIndex());
+  conflictscoredown.resize(postsolveStack.getNextColIndex());
 
   HighsInt ncols = pscost.pseudocostup.size();
   conflict_avg_score /= ncols * pscost.conflict_weight;

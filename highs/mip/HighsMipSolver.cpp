@@ -124,6 +124,7 @@ void HighsMipSolver::run(const bool again) {
 #endif
   profiling_->stop(kMipClockInit);
   profiling_->start(kMipClockRunPresolve);
+  mipdata_->mergeColumns = !submip && options_mip_->mip_merge_columns;
   presolveKeepingSymmetry(options_mip_->presolve_reduction_limit);
   profiling_->stop(kMipClockRunPresolve);
   profiling_->stop(kPresolveTime);
@@ -768,10 +769,12 @@ void HighsMipSolver::presolveKeepingSymmetry(
   // Presolve changes the model, clique table, implications and domain, so
   // start from the original model with new data
   model_ = orig_model_;
+  const bool merge_columns = mipdata_->mergeColumns;
   mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));
   for (HighsLpRelaxation& lp : mipdata_->lps) lp.setProfiling(profiling_);
   mipdata_->init();
   mipdata_->aggregatorLosesSymmetry = true;
+  mipdata_->mergeColumns = merge_columns;
   mipdata_->runMipPresolve(presolve_reduction_limit);
 }
 

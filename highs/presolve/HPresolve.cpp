@@ -27,6 +27,7 @@
 #include "mip/MipTimer.h"
 #include "presolve/HPresolveInitialSweep.h"
 #include "presolve/HPresolveUtils.h"
+#include "presolve/HighsColumnMerging.h"
 #include "presolve/HighsPostsolveStack.h"
 #include "presolve/PresolveTimer.h"
 #include "util/HFactor.h"
@@ -1402,22 +1403,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   }
 
   if (mipsolver != nullptr) {
-    mipsolver->mipdata_->rowMatrixSet = false;
-    mipsolver->mipdata_->objectiveFunction = HighsObjectiveFunction(*mipsolver);
-    mipsolver->mipdata_->getDomain() = HighsDomain(*mipsolver);
-    mipsolver->mipdata_->cliquetable.rebuild(model->num_col_, postsolve_stack,
-                                             mipsolver->mipdata_->getDomain(),
-                                             newColIndex, newRowIndex);
-    presolveCliqueTable.rebuild(mipsolver->mipdata_->cliquetable);
-    mipsolver->mipdata_->implications.rebuild(model->num_col_, newColIndex,
-                                              newRowIndex);
-    mipsolver->mipdata_->getCutPool() =
-        HighsCutPool(mipsolver->model_->num_col_,
-                     mipsolver->options_mip_->mip_pool_age_limit,
-                     mipsolver->options_mip_->mip_pool_soft_limit, 0);
-    mipsolver->mipdata_->getConflictPool() =
-        HighsConflictPool(5 * mipsolver->options_mip_->mip_pool_age_limit,
-                          mipsolver->options_mip_->mip_pool_soft_limit);
+    rebuildMipData(postsolve_stack, newColIndex, newRowIndex);
 
     for (HighsInt i = 0; i != oldNumCol; ++i)
       if (newColIndex[i] != -1) numProbes[newColIndex[i]] = numProbes[i];
@@ -1429,6 +1415,46 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   model->setMatrixDimensions();
   // Need to reset current number of deleted rows and columns in logging
   analysis_.resetNumDeleted();
+}
+
+void HPresolve::rebuildMipData(const HighsPostsolveStack& postsolve_stack,
+                               const std::vector<HighsInt>& newColIndex,
+                               const std::vector<HighsInt>& newRowIndex) {
+  mipsolver->mipdata_->rowMatrixSet = false;
+  mipsolver->mipdata_->objectiveFunction = HighsObjectiveFunction(*mipsolver);
+  mipsolver->mipdata_->getDomain() = HighsDomain(*mipsolver);
+  mipsolver->mipdata_->cliquetable.rebuild(model->num_col_, postsolve_stack,
+                                           mipsolver->mipdata_->getDomain(),
+                                           newColIndex, newRowIndex);
+  presolveCliqueTable.rebuild(mipsolver->mipdata_->cliquetable);
+  mipsolver->mipdata_->implications.rebuild(model->num_col_, newColIndex,
+                                            newRowIndex);
+  mipsolver->mipdata_->getCutPool() =
+      HighsCutPool(mipsolver->model_->num_col_,
+                   mipsolver->options_mip_->mip_pool_age_limit,
+                   mipsolver->options_mip_->mip_pool_soft_limit, 0);
+  mipsolver->mipdata_->getConflictPool() =
+      HighsConflictPool(5 * mipsolver->options_mip_->mip_pool_age_limit,
+                        mipsolver->options_mip_->mip_pool_soft_limit);
+}
+
+void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
+  // merging changes the whole search, so it has to remove a good part of the
+  // columns
+  const double kMinReduction = 0.05;
+  const HighsInt num_col = model->num_col_;
+  const HighsInt num_row = model->num_row_;
+  HighsColumnMerging merging(*model);
+  if (!merging.findClasses(kMinReduction, options->small_matrix_value)) return;
+  merging.mergeModel(*model);
+  merging.addReduction(postsolve_stack);
+  rebuildMipData(postsolve_stack, merging.newColIndex(), merging.newRowIndex());
+  mipsolver->mipdata_->debugSolution.shrink(merging.newColIndex());
+  highsLogUser(options->log_options, HighsLogType::kInfo,
+               "Merging %d classes of interchangeable columns: columns %d -> "
+               "%d, rows %d -> %d\n",
+               int(merging.numClasses()), int(num_col), int(model->num_col_),
+               int(num_row), int(model->num_row_));
 }
 
 bool HPresolve::isCancelled(double val, HighsInt col, double error,
@@ -5253,8 +5279,23 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
   reportReductions();
   shrinkProblem(postsolve_stack);
 
+  // Interchangeable columns are merged once, in the main MIP solve. The
+  // presolve data structures are not needed any more after that
+  const bool allow_merge = mipsolver != nullptr &&
+                           mipsolver->mipdata_->mergeColumns &&
+                           mipsolver->mipdata_->numRestarts == 0 &&
+                           allow_rule_[kPresolveRuleMergeColumns] &&
+                           options->presolve != kHighsOffString &&
+                           result == Result::kOk && hasPresolveDataStructures();
+  if (allow_merge) {
+    toCSC(model->a_matrix_.value_, model->a_matrix_.index_,
+          model->a_matrix_.start_);
+    mergeColumns(postsolve_stack);
+  }
+
   if (mipsolver != nullptr) {
-    mipsolver->mipdata_->cliquetable.setMaxEntries(numNonzeros());
+    mipsolver->mipdata_->cliquetable.setMaxEntries(
+        allow_merge ? model->a_matrix_.numNz() : numNonzeros());
     mipsolver->mipdata_->getDomain().addCutpool(
         mipsolver->mipdata_->getCutPool());
     mipsolver->mipdata_->getDomain().addConflictPool(
@@ -5265,7 +5306,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
 
   // Possibly populate the model matrix from the presolve matrix data
   // structure
-  if (hasPresolveDataStructures())
+  if (hasPresolveDataStructures() && !allow_merge)
     toCSC(model->a_matrix_.value_, model->a_matrix_.index_,
           model->a_matrix_.start_);
 

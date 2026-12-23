@@ -1816,4 +1816,212 @@ void HighsPostsolveStack::ZeroObjSingletonContinuousCol::undo(
   solution.col_value[col] = col_value;
 }
 
+void HighsPostsolveStack::mergedColumns(
+    HighsInt numNode, std::vector<MergedClass> classes,
+    std::vector<MergedMember> members, const std::vector<HighsInt>& newRowIndex,
+    const std::vector<HighsInt>& newColIndex) {
+  assert(numMergedCol == 0);
+  firstMergedCol = nextColIndex;
+  for (MergedClass& merged : classes) {
+    if (merged.integral) {
+      merged.col = firstMergedCol + numMergedCol++;
+    } else {
+      merged.col = origColIndex[merged.col];
+      linearlyTransformable[merged.col] = false;
+    }
+  }
+  for (MergedMember& member : members) member.col = origColIndex[member.col];
+  reductionValues.push(members);
+  reductionValues.push(classes);
+  reductionValues.push(MergedColumns{numNode});
+  reductionAdded(ReductionType::kMergedColumns);
+
+  compressIndexMaps(newRowIndex, newColIndex);
+  for (HighsInt i = 0; i != numMergedCol; ++i) appendColToModel();
+}
+
+void HighsPostsolveStack::MergedColumns::transformToPresolvedSpace(
+    const std::vector<MergedClass>& classes,
+    const std::vector<MergedMember>& members, std::vector<double>& primalSol) {
+  auto member = members.begin();
+  for (const MergedClass& merged : classes) {
+    HighsCDouble sum = 0.0;
+    for (HighsInt i = 0; i != merged.size; ++i, ++member) {
+      const double value = primalSol[member->col];
+      sum += merged.integral ? std::round(value) : value;
+    }
+    primalSol[merged.col] =
+        static_cast<double>(merged.integral ? sum : sum / merged.size);
+  }
+}
+
+void HighsPostsolveStack::MergedColumns::undo(
+    const HighsOptions& options, const std::vector<MergedClass>& classes,
+    const std::vector<MergedMember>& members, HighsSolution& solution) const {
+  // Equal values for the members of a class satisfy all rows that the merged
+  // columns satisfy, at the same cost. The members of an integer class are arcs
+  // of a network, in which every node has a whole net flow, or a row that also
+  // holds if its activity is rounded in either direction. So the fractional
+  // parts can be moved around cycles of arcs that are not whole, always in the
+  // direction that costs no more, and at least one arc becomes whole each time.
+  struct Arc {
+    double part;  // fractional part of the value, 0 or 1 if it is whole
+    double cost;
+    HighsInt tail;
+    HighsInt head;
+    HighsInt col;  // -1 for the slack of a row
+  };
+  // parts this close to 0 or 1 are rounding errors
+  const double kPartTolerance = 1e-9;
+  std::vector<Arc> arcs;
+  std::vector<HighsCDouble> netFlow(numNode + 1, HighsCDouble{0.0});
+
+  auto member = members.begin();
+  for (const MergedClass& merged : classes) {
+    const auto end = member + merged.size;
+    const double value = solution.col_value[merged.col];
+    const double sum = std::round(value);
+    if (!merged.integral ||
+        std::fabs(value - sum) > options.mip_feasibility_tolerance) {
+      // a fractional sum only occurs in a solution of the relaxation
+      const double share = merged.integral ? value / merged.size : value;
+      for (; member != end; ++member) solution.col_value[member->col] = share;
+      continue;
+    }
+    const double whole = std::floor(sum / merged.size);
+    const double part = (sum - whole * merged.size) / merged.size;
+    // what the sum misses the whole number by, within the tolerance, is shared
+    // equally, so that the rows are not violated by more than before
+    const double error = (value - sum) / merged.size;
+    for (; member != end; ++member) {
+      solution.col_value[member->col] = whole + error;
+      if (part == 0.0) continue;
+      if (member->tail == member->head) {
+        // the member is in no row of the network
+        if (merged.cost < 0.0) solution.col_value[member->col] += 1.0;
+        continue;
+      }
+      arcs.push_back(
+          {part, merged.cost, member->tail, member->head, member->col});
+      netFlow[member->tail] += part;
+      netFlow[member->head] -= part;
+    }
+  }
+  if (arcs.empty()) return;
+
+  for (HighsInt node = 1; node <= numNode; ++node) {
+    const double flow = static_cast<double>(netFlow[node]);
+    const double part = std::ceil(flow) - flow;
+    if (part > kPartTolerance && part < 1.0 - kPartTolerance)
+      arcs.push_back({part, 0.0, node, 0, -1});
+  }
+
+  // the arcs of each node, of which the first ones up to nodeEnd may not be
+  // whole
+  const HighsInt numArc = static_cast<HighsInt>(arcs.size());
+  std::vector<HighsInt> nodeStart(numNode + 2, 0);
+  for (const Arc& arc : arcs) {
+    ++nodeStart[arc.tail + 1];
+    ++nodeStart[arc.head + 1];
+  }
+  std::partial_sum(nodeStart.begin(), nodeStart.end(), nodeStart.begin());
+  std::vector<HighsInt> nodeEnd(nodeStart.begin(), nodeStart.end() - 1);
+  std::vector<HighsInt> nodeArcs(2 * numArc);
+  for (HighsInt i = 0; i != numArc; ++i) {
+    nodeArcs[nodeEnd[arcs[i].tail]++] = i;
+    nodeArcs[nodeEnd[arcs[i].head]++] = i;
+  }
+
+  auto isWhole = [&](HighsInt arc) {
+    return arcs[arc].part == 0.0 || arcs[arc].part == 1.0;
+  };
+
+  // an arc of the node that isn't whole, other than the given one
+  auto nextArc = [&](HighsInt node, HighsInt lastArc) -> HighsInt {
+    const HighsInt start = nodeStart[node];
+    HighsInt& end = nodeEnd[node];
+    while (end != start && isWhole(nodeArcs[end - 1])) --end;
+    if (end == start) return -1;
+    if (nodeArcs[end - 1] != lastArc) return nodeArcs[end - 1];
+    while (end - 1 != start) {
+      if (!isWhole(nodeArcs[end - 2])) return nodeArcs[end - 2];
+      nodeArcs[end - 2] = lastArc;
+      --end;
+    }
+    return -1;
+  };
+
+  // a path of arcs that are not whole, until it closes a cycle
+  std::vector<HighsInt> pathArcs;
+  std::vector<HighsInt> pathNodes;
+  std::vector<HighsInt> pathPosition(numNode + 1, -1);
+  auto shortenPath = [&](size_t length) {
+    while (pathArcs.size() > length) {
+      pathArcs.pop_back();
+      pathPosition[pathNodes.back()] = -1;
+      pathNodes.pop_back();
+    }
+  };
+  for (HighsInt start = 0; start <= numNode; ++start) {
+    pathNodes.assign(1, start);
+    pathPosition[start] = 0;
+    while (true) {
+      const HighsInt node = pathNodes.back();
+      const HighsInt arc =
+          nextArc(node, pathArcs.empty() ? -1 : pathArcs.back());
+      if (arc == -1) {
+        if (pathArcs.empty()) break;
+        // the last arc is alone, so only rounding errors keep it from being
+        // whole
+        double& part = arcs[pathArcs.back()].part;
+        assert(std::fabs(part - std::round(part)) <= 1e-6);
+        part = std::round(part);
+        shortenPath(pathArcs.size() - 1);
+        continue;
+      }
+      const HighsInt next =
+          arcs[arc].tail == node ? arcs[arc].head : arcs[arc].tail;
+      if (pathPosition[next] == -1) {
+        pathPosition[next] = static_cast<HighsInt>(pathNodes.size());
+        pathArcs.push_back(arc);
+        pathNodes.push_back(next);
+        continue;
+      }
+      // more flow along the cycle increases the arcs that point along it, and
+      // decreases the others
+      const size_t first = pathPosition[next];
+      const size_t length = pathArcs.size();
+      pathArcs.push_back(arc);
+      auto pointsAlong = [&](size_t i) {
+        return arcs[pathArcs[i]].tail == pathNodes[i];
+      };
+      double cost = 0.0;
+      for (size_t i = first; i <= length; ++i)
+        cost +=
+            pointsAlong(i) ? arcs[pathArcs[i]].cost : -arcs[pathArcs[i]].cost;
+      const bool along = cost <= 0.0;
+      double step = 1.0;
+      for (size_t i = first; i <= length; ++i) {
+        const double part = arcs[pathArcs[i]].part;
+        step = std::min(step, pointsAlong(i) == along ? 1.0 - part : part);
+      }
+      size_t firstWhole = length + 1;
+      for (size_t i = length + 1; i-- > first;) {
+        double& part = arcs[pathArcs[i]].part;
+        part += pointsAlong(i) == along ? step : -step;
+        if (part <= kPartTolerance) part = 0.0;
+        if (part >= 1.0 - kPartTolerance) part = 1.0;
+        if (isWhole(pathArcs[i])) firstWhole = i;
+      }
+      assert(firstWhole <= length);
+      pathArcs.pop_back();
+      shortenPath(std::min(firstWhole, length));
+    }
+    pathPosition[start] = -1;
+  }
+
+  for (const Arc& arc : arcs)
+    if (arc.col != -1) solution.col_value[arc.col] += arc.part;
+}
+
 }  // namespace presolve

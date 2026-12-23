@@ -479,6 +479,16 @@ class HPresolve {
 
   void shrinkProblem(HighsPostsolveStack& postsolve_stack);
 
+  // set up the data of the MIP solver for the model again, after its rows and
+  // columns have been renumbered
+  void rebuildMipData(const HighsPostsolveStack& postsolve_stack,
+                      const std::vector<HighsInt>& newColIndex,
+                      const std::vector<HighsInt>& newRowIndex);
+
+  // merge each class of interchangeable columns into one column. the model has
+  // to have its matrix, and the presolve data structures are not updated
+  void mergeColumns(HighsPostsolveStack& postsolve_stack);
+
   // relative error that is assumed for a value that is not computed from other
   // coefficients. it is a multiple of the rounding error of a double, so that a
   // coefficient that is kept although it is close to its error bound is still

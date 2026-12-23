@@ -54,6 +54,21 @@ class HighsPostsolveStack {
     kLeq,
     kEq,
   };
+  // columns of the presolved model that became one column: the sum of the
+  // members if they are integer, and their common value otherwise
+  struct MergedClass {
+    double cost;  // of each member
+    HighsInt col;
+    HighsInt size;
+    bool integral;
+  };
+  // member of a merged class. in a class of integer columns it is an arc of the
+  // network that splits the sums, with node 0 for the outside
+  struct MergedMember {
+    HighsInt col;
+    HighsInt tail;
+    HighsInt head;
+  };
   struct Nonzero {
     HighsInt index;
     double value;
@@ -300,6 +315,19 @@ class HighsPostsolveStack {
               HighsBasis& basis);
   };
 
+  struct MergedColumns {
+    HighsInt numNode;
+
+    void undo(const HighsOptions& options,
+              const std::vector<MergedClass>& classes,
+              const std::vector<MergedMember>& members,
+              HighsSolution& solution) const;
+    static void transformToPresolvedSpace(
+        const std::vector<MergedClass>& classes,
+        const std::vector<MergedMember>& members,
+        std::vector<double>& primalSol);
+  };
+
   /// tags for reduction
   enum class ReductionType : uint8_t {
     kLinearTransform,
@@ -319,6 +347,7 @@ class HighsPostsolveStack {
     kZeroObjSingletonContinuousCol,
     kFourierMotzkinBlock,
     kFourierMotzkinObjCol,
+    kMergedColumns,
   };
 
   struct FmeParentRow {
@@ -355,6 +384,9 @@ class HighsPostsolveStack {
   HighsInt numAppendedRows = 0;
   HighsInt nextRowIndex = -1;
   HighsInt nextColIndex = -1;
+  // the columns that mergedColumns added have these indices
+  HighsInt firstMergedCol = 0;
+  HighsInt numMergedCol = 0;
 
   void reductionAdded(ReductionType type) {
     size_t position = reductionValues.getCurrentDataSize();
@@ -414,6 +446,9 @@ class HighsPostsolveStack {
       case ReductionType::kFourierMotzkinObjCol: {
         return "Fourier-Motzkin obj col";
       }
+      case ReductionType::kMergedColumns: {
+        return "Merged columns";
+      }
       default:
         return "Unknown";
     }
@@ -428,11 +463,18 @@ class HighsPostsolveStack {
 
   bool isOrigCol(HighsInt col) const { return origColIndex[col] < origNumCol; }
 
-  // Returns presolved-space indices of columns from the original model
+  bool isMergedCol(HighsInt col) const {
+    return origColIndex[col] >= firstMergedCol &&
+           origColIndex[col] < firstMergedCol + numMergedCol;
+  }
+
+  // Returns presolved-space indices of the columns that a restart keeps what it
+  // has learned for: those from the original model and those that stand for the
+  // sum of some of them
   std::vector<HighsInt> getOrigCols() const {
     std::vector<HighsInt> cols;
     for (HighsInt i = 0; i < static_cast<HighsInt>(origColIndex.size()); ++i)
-      if (isOrigCol(i)) cols.push_back(i);
+      if (isOrigCol(i) || isMergedCol(i)) cols.push_back(i);
     return cols;
   }
 
@@ -957,6 +999,14 @@ class HighsPostsolveStack {
     return true;
   }
 
+  /// classes of interchangeable columns became one column each: a new one if
+  /// the class is integral, or its first member. the index maps give the new
+  /// index of each row and column, or -1 if it is gone. new columns come last
+  void mergedColumns(HighsInt numNode, std::vector<MergedClass> classes,
+                     std::vector<MergedMember> members,
+                     const std::vector<HighsInt>& newRowIndex,
+                     const std::vector<HighsInt>& newColIndex);
+
   std::vector<double> getReducedPrimalSolution(
       const std::vector<double>& origPrimalSolution) {
     std::vector<double> reducedSolution = origPrimalSolution;
@@ -977,6 +1027,18 @@ class HighsPostsolveStack {
           LinearTransform linearTransform;
           reductionValues.pop(linearTransform);
           linearTransform.transformToPresolvedSpace(reducedSolution);
+          break;
+        }
+        case ReductionType::kMergedColumns: {
+          reductionValues.setPosition(primalColTransformation.second);
+          MergedColumns mergedColumns;
+          std::vector<MergedClass> classes;
+          std::vector<MergedMember> members;
+          reductionValues.pop(mergedColumns);
+          reductionValues.pop(classes);
+          reductionValues.pop(members);
+          mergedColumns.transformToPresolvedSpace(classes, members,
+                                                  reducedSolution);
           break;
         }
         default:
@@ -1284,6 +1346,16 @@ class HighsPostsolveStack {
           FourierMotzkinObjCol reduction;
           reductionValues_.pop(reduction);
           reduction.undo(costEntries, solution);
+          break;
+        }
+        case ReductionType::kMergedColumns: {
+          MergedColumns reduction;
+          std::vector<MergedClass> classes;
+          std::vector<MergedMember> members;
+          reductionValues_.pop(reduction);
+          reductionValues_.pop(classes);
+          reductionValues_.pop(members);
+          reduction.undo(options, classes, members, solution);
           break;
         }
         default:

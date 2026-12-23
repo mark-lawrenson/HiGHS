@@ -536,6 +536,7 @@ struct HighsOptionsStruct {
   bool mip_improving_solution_report_sparse;
   std::string mip_improving_solution_file;
   bool mip_root_presolve_only;
+  bool mip_merge_columns;
   bool mip_root_lp_handoff;
   double mip_root_lp_handoff_work;
   HighsInt mip_lifting_for_probing;
@@ -736,6 +737,7 @@ struct HighsOptionsStruct {
         mip_improving_solution_report_sparse(false),
         mip_improving_solution_file(""),
         mip_root_presolve_only(false),
+        mip_merge_columns(true),
         mip_root_lp_handoff(true),
         mip_root_lp_handoff_work(1.25e10),
         mip_lifting_for_probing(-1),
@@ -1267,6 +1269,13 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_root_presolve_only",
         "Whether MIP presolve is only applied at the root node", advanced,
         &mip_root_presolve_only, false);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_merge_columns",
+        "Whether MIP presolve merges each class of interchangeable columns "
+        "into one column",
+        advanced, &mip_merge_columns, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(

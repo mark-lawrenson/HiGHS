@@ -104,6 +104,9 @@ struct HighsMipSolverData {
   // set when presolve found that the aggregator loses the symmetry of the
   // model, and keeps the aggregator off, also after restarts
   bool aggregatorLosesSymmetry = false;
+  // whether presolve may merge interchangeable columns: not in a sub-MIP, and
+  // not in Highs::presolve, since dual values and a basis can't be postsolved
+  bool mergeColumns = false;
   HighsInt numRestarts;
   HighsInt numRestartsRoot;
   HighsInt numCliqueEntriesAfterPresolve;

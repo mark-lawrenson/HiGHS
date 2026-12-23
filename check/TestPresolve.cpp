@@ -3,6 +3,7 @@
 #include "SpecialLps.h"
 #include "catch.hpp"
 #include "presolve/HPresolve.h"
+#include "presolve/HighsColumnMerging.h"
 #include "presolve/HighsSymmetry.h"
 
 const bool dev_run = false;
@@ -3525,4 +3526,250 @@ TEST_CASE("aggregator-removes-all-columns", "[highs_test_presolve]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().objective_function_value == 4);
   h.resetThreadScheduler(true);
+}
+
+// Items of two kinds go into three bins, which cost something to open. All
+// items have to be packed. Columns 0, 1, 2 open the bins, and column 3 + 3 * i
+// + b puts item i into bin b. The items 0 and 1 are of the first kind
+static HighsLp itemsInBins() {
+  const std::vector<double> fixed = {9, 29, 8};
+  const std::vector<double> capacity = {28, 34, 27};
+  const std::vector<double> size = {11, 10};
+  const std::vector<std::vector<double>> cost = {{8, 4, 3}, {6, 9, 5}};
+  HighsLp lp;
+  lp.num_col_ = 21;
+  lp.num_row_ = 9;
+  lp.col_cost_ = fixed;
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt b = 0; b < 3; b++) {
+    lp.a_matrix_.index_.push_back(6 + b);
+    lp.a_matrix_.value_.push_back(-capacity[b]);
+    lp.a_matrix_.start_.push_back(b + 1);
+  }
+  for (HighsInt i = 0; i < 6; i++) {
+    const HighsInt kind = i < 2 ? 0 : 1;
+    for (HighsInt b = 0; b < 3; b++) {
+      lp.col_cost_.push_back(cost[kind][b]);
+      lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {i, 6 + b});
+      lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {1, size[kind]});
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    }
+  }
+  lp.col_lower_.assign(21, 0);
+  lp.col_upper_.assign(21, 1);
+  lp.integrality_.assign(21, HighsVarType::kInteger);
+  lp.row_lower_ = {1, 1, 1, 1, 1, 1, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {1, 1, 1, 1, 1, 1, 0, 0, 0};
+  lp.setMatrixDimensions();
+  return lp;
+}
+
+// The violation of the rows, and the objective
+static std::pair<double, double> evaluate(const HighsLp& lp,
+                                          const std::vector<double>& x) {
+  HighsSolution solution;
+  solution.col_value = x;
+  calculateRowValuesQuad(lp, solution);
+  double violation = 0;
+  double objective = lp.offset_;
+  for (HighsInt row = 0; row < lp.num_row_; row++)
+    violation =
+        std::max({violation, lp.row_lower_[row] - solution.row_value[row],
+                  solution.row_value[row] - lp.row_upper_[row]});
+  for (HighsInt col = 0; col < lp.num_col_; col++)
+    objective += lp.col_cost_[col] * x[col];
+  return {violation, objective};
+}
+
+TEST_CASE("merge-columns-model", "[highs_test_presolve]") {
+  // The items of a kind are interchangeable, so for each bin and kind there is
+  // one column left, the number of items
+  const HighsLp lp = itemsInBins();
+  HighsLp merged = lp;
+  presolve::HighsColumnMerging merging(merged);
+  REQUIRE(merging.findClasses(0.5, 1e-9));
+  REQUIRE(merging.numClasses() == 6);
+  merging.mergeModel(merged);
+  presolve::HighsPostsolveStack stack;
+  stack.initializeIndexMaps(lp.num_row_, lp.num_col_);
+  merging.addReduction(stack);
+  REQUIRE(merged.num_col_ == 9);
+  REQUIRE(merged.num_row_ == 5);
+  const std::vector<double> size = {2, 2, 2, 4, 4, 4};
+  for (HighsInt col = 3; col < 9; col++) {
+    REQUIRE(merged.integrality_[col] == HighsVarType::kInteger);
+    REQUIRE(merged.col_upper_[col] == size[col - 3]);
+  }
+
+  // a point of the model: items 0, 2 into bin 0, items 1, 3 into bin 1, and
+  // items 4, 5 into bin 2
+  std::vector<double> x(21, 0);
+  x[0] = x[1] = x[2] = 1;
+  for (HighsInt col : {3 + 0, 3 + 4, 3 + 6, 3 + 10, 3 + 14, 3 + 17}) x[col] = 1;
+  const std::pair<double, double> before = evaluate(lp, x);
+  REQUIRE(before.first == 0);
+  const std::vector<double> y = stack.getReducedPrimalSolution(x);
+  REQUIRE(y == std::vector<double>{1, 1, 1, 1, 1, 0, 1, 1, 2});
+  REQUIRE(evaluate(merged, y) == before);
+
+  // the point can come back as another order of the items
+  HighsOptions options;
+  HighsSolution solution;
+  solution.value_valid = true;
+  solution.col_value = y;
+  solution.row_value.assign(merged.num_row_, 0);
+  stack.undoPrimal(options, solution);
+  REQUIRE(solution.col_value.size() == 21);
+  for (double value : solution.col_value) REQUIRE((value == 0 || value == 1));
+  REQUIRE(evaluate(lp, solution.col_value) == before);
+  REQUIRE(stack.getReducedPrimalSolution(solution.col_value) == y);
+}
+
+TEST_CASE("merge-columns-solve", "[highs_test_presolve]") {
+  const HighsLp lp = itemsInBins();
+  const double optimal_objective = 76;
+  // feasible, and not optimal
+  std::vector<double> given(21, 0);
+  given[0] = given[1] = given[2] = 1;
+  for (HighsInt col : {3 + 0, 3 + 4, 3 + 6, 3 + 10, 3 + 14, 3 + 17})
+    given[col] = 1;
+
+  Highs h;
+  h.setOptionValue("output_flag", true);
+  h.setOptionValue("log_to_console", dev_run);
+  bool merged;
+  bool restarted;
+  bool give_solution = false;
+  h.setCallback([&](int type, const std::string& message,
+                    const HighsCallbackOutput*, HighsCallbackInput* data_in,
+                    void*) {
+    if (type == kCallbackMipUserSolution) {
+      if (give_solution) data_in->setSolution(given.size(), given.data());
+      return;
+    }
+    if (message.find("Merging 6 classes") == 0) merged = true;
+    if (message.find("Model after restart") == 0) restarted = true;
+  });
+  h.startCallback(kCallbackLogging);
+  h.startCallback(kCallbackMipUserSolution);
+  auto solve = [&]() {
+    merged = false;
+    restarted = false;
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value == optimal_objective);
+    REQUIRE(evaluate(lp, h.getSolution().col_value).first <= 1e-6);
+  };
+
+  // it is on by default
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  solve();
+  REQUIRE(merged);
+  REQUIRE(restarted);
+
+  REQUIRE(h.setOptionValue("mip_merge_columns", false) == HighsStatus::kOk);
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  solve();
+  REQUIRE(!merged);
+  REQUIRE(h.setOptionValue("mip_merge_columns", true) == HighsStatus::kOk);
+
+  // a start solution, and one from the callback
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  HighsSolution start;
+  start.col_value = given;
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+  solve();
+  REQUIRE(merged);
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  give_solution = true;
+  solve();
+  REQUIRE(merged);
+  give_solution = false;
+
+  // the rule can be switched off, and Highs::presolve does not merge
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  merged = false;
+  REQUIRE(h.presolve() == HighsStatus::kOk);
+  REQUIRE(!merged);
+  REQUIRE(h.setOptionValue("presolve_rule_off",
+                           1 << kPresolveRuleMergeColumns) == HighsStatus::kOk);
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  solve();
+  REQUIRE(!merged);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("merge-columns-unsound", "[highs_test_presolve]") {
+  // Models with columns that look interchangeable and are not. Merging them
+  // would change the optimum
+  auto findsClasses = [](HighsLp lp) {
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.setMatrixDimensions();
+    lp.a_matrix_.ensureColwise();
+    return presolve::HighsColumnMerging(lp).findClasses(0, 1e-9);
+  };
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {1, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {3000, 3000};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_.assign(2, -kHighsInf);
+  lp.row_upper_ = {3000, 3000};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1, 1, 1, 1};
+  REQUIRE(findsClasses(lp));
+  // The sum of the columns can be 3000 and not be split. The optimum is 2999
+  lp.a_matrix_.value_ = {1, 1.0000000009, 1.0000000009, 1};
+  REQUIRE(!findsClasses(lp));
+
+  // Columns 2 and 3 are interchangeable, but the sum of their coefficients
+  // isn't a double. It is 2^61 - 1 in units of 1e-9, so it was zero for a
+  // partition that rounds to nine decimals. Rows 1 and 2 then looked like row 0
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, 2, 1e9, 1e9};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {8, 8, 1, 1};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.row_lower_.assign(3, -kHighsInf);
+  lp.row_upper_.assign(3, 10);
+  lp.a_matrix_.start_ = {0, 2, 6, 10};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {1,           3, 1, 3,           2305843009,
+                         0.213693951, 1, 3, 0.213693951, 2305843009};
+  REQUIRE(!findsClasses(lp));
+
+  // The columns are the edges of two triangles, and the rows say that each
+  // vertex has one of its edges. The sum of all columns has to be 3, but there
+  // is no point with integers
+  lp.num_col_ = 6;
+  lp.num_row_ = 6;
+  lp.col_cost_.assign(6, 1);
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_.assign(6, 1);
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.row_lower_.assign(6, 1);
+  lp.row_upper_.assign(6, 1);
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10, 12};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 0, 3, 4, 4, 5, 5, 3};
+  lp.a_matrix_.value_.assign(12, 1);
+  REQUIRE(!findsClasses(lp));
+  // The edges of two squares can be chosen
+  lp.num_col_ = 8;
+  lp.num_row_ = 8;
+  lp.col_cost_.assign(8, 1);
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_.assign(8, 1);
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.row_lower_.assign(8, 1);
+  lp.row_upper_.assign(8, 1);
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10, 12, 14, 16};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4};
+  lp.a_matrix_.value_.assign(16, 1);
+  REQUIRE(findsClasses(lp));
 }

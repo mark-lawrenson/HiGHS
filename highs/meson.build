@@ -320,6 +320,7 @@ _srcs = [
     'presolve/HPresolveVarBndAggregation.cpp',
     'presolve/HPresolveZeroCostSingleton.cpp',
     'presolve/HPresolveTest.cpp',
+    'presolve/HighsColumnMerging.cpp',
     'presolve/HighsPostsolveStack.cpp',
     'presolve/HighsSymmetry.cpp',
     'presolve/ICrash.cpp',
