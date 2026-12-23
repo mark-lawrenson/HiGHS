@@ -942,11 +942,86 @@ bool HighsSymmetryDetection::partitionRefinement() {
     }
 
     assert(currentPartitionLinks[cellStart] == cellEnd);
+    if (cellCreationStack.size() != startCreationStackSize)
+      updateDisplaced(firstCellStart, refineStart, cellEnd);
   }
 
   vertexHash.clear();
 
   return true;
+}
+
+void HighsSymmetryDetection::updateDisplaced(HighsInt cellStart,
+                                             HighsInt refineStart,
+                                             HighsInt cellEnd) {
+  // the vertices from refineStart on have left the cell from cellStart to
+  // cellEnd for new cells, and the ones before refineStart have stayed
+  if (firstLeavePosition.empty()) return;
+  auto isOutside = [&](HighsInt vertex, HighsInt start, HighsInt end) {
+    return firstLeavePosition[vertex] < start ||
+           firstLeavePosition[vertex] >= end;
+  };
+
+  for (HighsInt i = refineStart; i < cellEnd; ++i) {
+    HighsInt vertex = currentPartition[i];
+    HighsInt cell = vertexToCell[vertex];
+    numDisplaced -= isOutside(vertex, cellStart, cellEnd);
+    if (cellSize(cell) > 1)
+      numDisplaced += isOutside(vertex, cell, currentPartitionLinks[cell]);
+  }
+
+  if (refineStart == cellStart + 1)
+    numDisplaced -= isOutside(currentPartition[cellStart], cellStart, cellEnd);
+  else if (refineStart > cellStart)
+    for (HighsInt i = refineStart; i < cellEnd; ++i)
+      numDisplaced += vertexToCell[firstLeavePartition[i]] == cellStart;
+}
+
+bool HighsSymmetryDetection::findEarlyAutomorphism() {
+  // When every cell with more than one vertex holds the same vertices as on the
+  // way to the first leave, the search below this node repeats the choices made
+  // there. If the map that takes the single vertices to those of the first
+  // leave and leaves all others in place is an automorphism, the leave below
+  // this node yields the same map. So it can be recorded here, and it suffices
+  // to look at the edges of the vertices that it moves.
+  movedVertices.clear();
+  auto checkCell = [&](HighsInt cell) {
+    if (cellSize(cell) != 1) return;
+    HighsInt vertex = currentPartition[cell];
+    if (vertex == firstLeavePartition[cell] || isMoved[vertex]) return;
+    isMoved[vertex] = true;
+    movedVertices.push_back(vertex);
+  };
+  // all cells that changed since the search left the first path are next to one
+  // that was created since
+  for (size_t i = nodeStack[firstPathDepth - 1].stackStart;
+       i < cellCreationStack.size(); ++i) {
+    HighsInt cell = cellCreationStack[i];
+    checkCell(cell);
+    checkCell(vertexToCell[currentPartition[cell - 1]]);
+  }
+
+  auto keepsEdges = [&](HighsInt vertex) {
+    HighsInt cell = vertexToCell[vertex];
+    // the map is one to one when it takes the moved vertices to each other
+    if (!isMoved[firstLeavePartition[cell]]) return false;
+    for (HighsInt j = Gstart[vertex]; j != Gstart[vertex + 1]; ++j) {
+      // edges from Gend on lead to vertices that are fixed and hold their cell
+      HighsInt other = Gedge[j].first;
+      if (j < Gend[vertex])
+        other = cellSize(vertexToCell[other]) == 1 ? vertexToCell[other]
+                                                   : firstLeavePosition[other];
+      if (!firstLeaveGraph.find(
+              vertex < numCol ? std::make_tuple(other, cell, Gedge[j].second)
+                              : std::make_tuple(cell, other, Gedge[j].second)))
+        return false;
+    }
+    return true;
+  };
+  bool isAutomorphism =
+      std::all_of(movedVertices.begin(), movedVertices.end(), keepsEdges);
+  for (HighsInt vertex : movedVertices) isMoved[vertex] = false;
+  return isAutomorphism;
 }
 
 HighsInt HighsSymmetryDetection::selectTargetCell() const {
@@ -1034,6 +1109,7 @@ bool HighsSymmetryDetection::distinguishVertex(HighsInt targetCell) {
   if (!splitCell(targetCell, newCell)) return false;
 
   updateCellMembership(newCell, newCell);
+  updateDisplaced(targetCell, newCell, targetCellEnd);
 
   return true;
 }
@@ -1103,6 +1179,7 @@ void HighsSymmetryDetection::createNode() {
   nodeStack.back().certificateEnd = currNodeCertificate.size();
   nodeStack.back().targetCell = -1;
   nodeStack.back().lastDistiguished = -1;
+  nodeStack.back().numDisplaced = numDisplaced;
 }
 
 struct MatrixColumn {
@@ -1298,6 +1375,7 @@ void HighsSymmetryDetection::switchToNextNode(HighsInt backtrackDepth) {
         std::min(currNode.certificateEnd, firstLeavePrefixLen);
     bestLeavePrefixLen = std::min(currNode.certificateEnd, bestLeavePrefixLen);
     currNodeCertificate.resize(currNode.certificateEnd);
+    numDisplaced = currNode.numDisplaced;
     if (!determineNextToDistinguish()) {
       nodeStack.pop_back();
       continue;
@@ -1680,6 +1758,27 @@ bool HighsSymmetryDetection::recordAutomorphism(
   return false;
 }
 
+bool HighsSymmetryDetection::recordMovedVertices(HighsSymmetries& symmetries,
+                                                 HighsInt maxPerms) {
+  HighsInt k = (numAutomorphisms++) & 63;
+  HighsInt* permutation = automorphisms.data() + k * numVertices;
+  std::copy(vertexGroundSet.begin(), vertexGroundSet.begin() + numVertices,
+            permutation);
+
+  bool report = false;
+  for (HighsInt vertex : movedVertices) {
+    HighsInt image = firstLeavePartition[vertexToCell[vertex]];
+    permutation[vertexPosition[vertex]] = image;
+    if (mergeOrbits(image, vertex) && vertex < numCol) report = true;
+  }
+
+  if (!report) return false;
+  symmetries.permutations.insert(symmetries.permutations.end(), permutation,
+                                 permutation + numActiveCols);
+  ++symmetries.numPerms;
+  return symmetries.numPerms == maxPerms;
+}
+
 void HighsSymmetryDetection::run(HighsSymmetries& symmetries,
                                  const HighsTimer* timer, double timeLimit) {
   assert(numActiveCols != 0);
@@ -1699,9 +1798,22 @@ void HighsSymmetryDetection::run(HighsSymmetries& symmetries,
       break;
     }
     HighsInt targetCell = selectTargetCell();
+    if (numDisplaced == 0 && !firstLeavePosition.empty() &&
+        static_cast<HighsInt>(nodeStack.size()) > firstPathDepth &&
+        firstLeavePrefixLen ==
+            static_cast<HighsInt>(currNodeCertificate.size()) &&
+        findEarlyAutomorphism()) {
+      if (recordMovedVertices(symmetries, maxPerms)) break;
+      switchToNextNode(firstPathDepth);
+      continue;
+    }
     if (targetCell == -1) {
       if (firstLeavePartition.empty()) {
         firstLeavePartition = currentPartition;
+        firstLeavePosition.resize(vertexToCell.size());
+        for (HighsInt i = 0; i < numVertices; ++i)
+          firstLeavePosition[currentPartition[i]] = i;
+        isMoved.assign(vertexToCell.size(), false);
         firstLeaveCertificate = currNodeCertificate;
         bestLeaveCertificate = currNodeCertificate;
         firstLeaveGraph = dumpCurrentGraph();

@@ -199,6 +199,13 @@ class HighsSymmetryDetection {
   std::vector<HighsInt> firstLeavePartition;
   std::vector<HighsInt> bestLeavePartition;
 
+  // position of each vertex in the first leave, and the number of vertices in
+  // cells with more than one vertex whose position there is outside their cell
+  std::vector<HighsInt> firstLeavePosition;
+  HighsInt numDisplaced = 0;
+  std::vector<HighsInt> movedVertices;
+  std::vector<HighsBool> isMoved;
+
   HighsHashTable<HighsInt, u64> vertexHash;
   HighsHashTable<std::tuple<HighsInt, HighsInt, HighsUInt>> firstLeaveGraph;
   HighsHashTable<std::tuple<HighsInt, HighsInt, HighsUInt>> bestLeaveGraph;
@@ -220,6 +227,7 @@ class HighsSymmetryDetection {
     HighsInt certificateEnd;
     HighsInt targetCell;
     HighsInt lastDistiguished;
+    HighsInt numDisplaced;
   };
 
   std::vector<Node> nodeStack;
@@ -265,6 +273,10 @@ class HighsSymmetryDetection {
 
   bool isFromBinaryColumn(HighsInt vertex) const;
 
+  void updateDisplaced(HighsInt cellStart, HighsInt refineStart,
+                       HighsInt cellEnd);
+  bool findEarlyAutomorphism();
+
   struct ComponentData {
     HighsDisjointSets<> components;
     std::vector<HighsInt> componentStarts;
@@ -303,6 +315,7 @@ class HighsSymmetryDetection {
   bool recordAutomorphism(const std::vector<HighsInt>& leavePartition,
                           HighsSymmetries& symmetries, HighsInt maxPerms,
                           HighsInt pathDepth, HighsInt& backtrackDepth);
+  bool recordMovedVertices(HighsSymmetries& symmetries, HighsInt maxPerms);
 
  public:
   // Vertices refined and edges touched by the search, a deterministic count,
