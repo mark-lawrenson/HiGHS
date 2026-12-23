@@ -206,7 +206,20 @@ class HighsSymmetryDetection {
   std::vector<HighsInt> movedVertices;
   std::vector<HighsBool> isMoved;
 
-  HighsHashTable<HighsInt, u64> vertexHash;
+  // where each vertex stands in currentPartition
+  std::vector<HighsInt> partitionPosition;
+
+  // The vertices touched by the current refinement, which have a neighbour in a
+  // new cell, and their hash values, which are zero for all others. Each cell
+  // counts its touched vertices. It also links them, so that they are found
+  // without a scan, unless all of its vertices are touched.
+  std::vector<u64> vertexHash;
+  std::vector<HighsBool> isTouched;
+  std::vector<HighsInt> touchedVertices;
+  std::vector<HighsInt> numTouched;
+  std::vector<HighsInt> firstTouched;
+  std::vector<HighsInt> nextTouched;
+
   HighsHashTable<std::tuple<HighsInt, HighsInt, HighsUInt>> firstLeaveGraph;
   HighsHashTable<std::tuple<HighsInt, HighsInt, HighsUInt>> bestLeaveGraph;
 
@@ -252,6 +265,9 @@ class HighsSymmetryDetection {
 
   void initializeHashValues();
   void clearRefinementState();
+  void swapInPartition(HighsInt i, HighsInt j);
+  void clearTouched();
+  u64& touchVertex(HighsInt vertex);
   bool isomorphicToFirstLeave();
   bool partitionRefinement();
   bool checkStoredAutomorphism(HighsInt vertex) const;

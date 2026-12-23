@@ -82,6 +82,7 @@ void HighsSymmetryDetection::removeFixPoints() {
       // correct the vertexToCell array to store the start index of the
       // cell, not its number
       updateCellMembership(i, cellStart, false);
+      partitionPosition[vertex] = i;
     }
 
     // set the column partition link of the last started cell to point past the
@@ -741,7 +742,7 @@ void HighsSymmetryDetection::initializeHashValues() {
   for (HighsInt i = 0; i != numVertices; ++i) {
     HighsInt cell = vertexToCell[i];
     for (HighsInt j = Gstart[i]; j != Gend[i]; ++j) {
-      HighsHashHelpers::sparse_combine(vertexHash[Gedge[j].first], cell,
+      HighsHashHelpers::sparse_combine(touchVertex(Gedge[j].first), cell,
                                        Gedge[j].second);
     }
     markCellForRefinement(cell);
@@ -762,7 +763,7 @@ bool HighsSymmetryDetection::updateCellMembership(HighsInt i, HighsInt cell,
       for (HighsInt j = Gstart[vertex]; j != Gend[vertex]; ++j) {
         HighsInt edgeDestinationCell = vertexToCell[Gedge[j].first];
         if (cellSize(edgeDestinationCell) == 1) continue;
-        HighsHashHelpers::sparse_combine(vertexHash[Gedge[j].first], cell,
+        HighsHashHelpers::sparse_combine(touchVertex(Gedge[j].first), cell,
                                          Gedge[j].second);
         markCellForRefinement(edgeDestinationCell);
       }
@@ -831,13 +832,40 @@ void HighsSymmetryDetection::markCellForRefinement(HighsInt cell) {
 void HighsSymmetryDetection::clearRefinementState() {
   for (HighsInt c : refinementQueue) cellInRefinementQueue[c] = false;
   refinementQueue.clear();
-  vertexHash.clear();
+  clearTouched();
+}
+
+HighsSymmetryDetection::u64& HighsSymmetryDetection::touchVertex(
+    HighsInt vertex) {
+  if (!isTouched[vertex]) {
+    isTouched[vertex] = true;
+    touchedVertices.push_back(vertex);
+    HighsInt cell = vertexToCell[vertex];
+    nextTouched[vertex] = firstTouched[cell];
+    firstTouched[cell] = vertex;
+    ++numTouched[cell];
+  }
+  return vertexHash[vertex];
+}
+
+void HighsSymmetryDetection::swapInPartition(HighsInt i, HighsInt j) {
+  std::swap(currentPartition[i], currentPartition[j]);
+  partitionPosition[currentPartition[i]] = i;
+  partitionPosition[currentPartition[j]] = j;
+}
+
+void HighsSymmetryDetection::clearTouched() {
+  for (HighsInt vertex : touchedVertices) {
+    isTouched[vertex] = false;
+    vertexHash[vertex] = 0;
+    numTouched[vertexToCell[vertex]] = 0;
+    firstTouched[vertexToCell[vertex]] = -1;
+  }
+  touchedVertices.clear();
 }
 
 HighsSymmetryDetection::u64 HighsSymmetryDetection::getVertexHash(HighsInt v) {
-  const u64* h = vertexHash.find(v);
-  if (h) return *h;
-  return 0;
+  return vertexHash[v];
 }
 
 bool HighsSymmetryDetection::partitionRefinement() {
@@ -858,23 +886,27 @@ bool HighsSymmetryDetection::partitionRefinement() {
     const size_t startCreationStackSize = cellCreationStack.size();
     const size_t startCertificateSize = currNodeCertificate.size();
 
-    // first check which vertices do have updated hash values and put them to
-    // the end of the partition
-    HighsInt refineStart =
-        std::partition(
-            currentPartition.begin() + cellStart,
-            currentPartition.begin() + cellEnd,
-            [&](HighsInt v) { return vertexHash.find(v) == nullptr; }) -
-        currentPartition.begin();
-
-    // if there are none there is nothing to refine
+    // if no vertex has an updated hash value there is nothing to refine
+    HighsInt refineStart = cellEnd - numTouched[cellStart];
     if (refineStart == cellEnd) continue;
+
+    // put the vertices that have updated hash values to the end of the cell
+    if (refineStart != cellStart) {
+      HighsInt pos = cellEnd;
+      for (HighsInt v = firstTouched[cellStart]; v != -1; v = nextTouched[v])
+        swapInPartition(partitionPosition[v], --pos);
+      assert(pos == refineStart);
+    }
+    numTouched[cellStart] = 0;
+    firstTouched[cellStart] = -1;
 
     // sort the vertices that have updated hash values by their hash values
     pdqsort(currentPartition.begin() + refineStart,
             currentPartition.begin() + cellEnd, [&](HighsInt v1, HighsInt v2) {
               return vertexHash[v1] < vertexHash[v2];
             });
+    for (HighsInt j = refineStart; j < cellEnd; ++j)
+      partitionPosition[currentPartition[j]] = j;
 
     // if not all vertices have updated hash values directly create the first
     // new cell at the start of the range that we want to refine
@@ -894,7 +926,7 @@ bool HighsSymmetryDetection::partitionRefinement() {
     // now update the remaining vertices
     bool prune = false;
     HighsInt i;
-    assert(vertexHash.find(currentPartition[cellStart]) != nullptr);
+    assert(isTouched[currentPartition[cellStart]]);
     // store value of first hash
     u64 lastHash = vertexHash[currentPartition[cellStart]];
     for (i = cellStart + 1; i < cellEnd; ++i) {
@@ -942,11 +974,15 @@ bool HighsSymmetryDetection::partitionRefinement() {
     }
 
     assert(currentPartitionLinks[cellStart] == cellEnd);
+    // all vertices of the cells from refineStart on have hash values
+    for (HighsInt cell = refineStart; cell != cellEnd;
+         cell = currentPartitionLinks[cell])
+      numTouched[cell] = cellSize(cell);
     if (cellCreationStack.size() != startCreationStackSize)
       updateDisplaced(firstCellStart, refineStart, cellEnd);
   }
 
-  vertexHash.clear();
+  clearTouched();
 
   return true;
 }
@@ -1103,7 +1139,7 @@ bool HighsSymmetryDetection::distinguishVertex(HighsInt targetCell) {
   assert(distinguishCands.size() == 1u);
   HighsInt targetCellEnd = currentPartitionLinks[targetCell];
   HighsInt newCell = targetCellEnd - 1;
-  std::swap(*distinguishCands[0], currentPartition[newCell]);
+  swapInPartition(distinguishCands[0] - currentPartition.data(), newCell);
   nodeStack.back().lastDistiguished = currentPartition[newCell];
 
   if (!splitCell(targetCell, newCell)) return false;
@@ -1342,6 +1378,15 @@ void HighsSymmetryDetection::loadModelAsGraph(const HighsLp& model,
   // set the column partition link of the last started cell to point past the
   // end
   currentPartitionLinks[cellStart] = numVertices;
+
+  partitionPosition.resize(numVertices);
+  for (HighsInt i = 0; i < numVertices; ++i)
+    partitionPosition[currentPartition[i]] = i;
+  vertexHash.assign(numVertices, 0);
+  isTouched.assign(numVertices, false);
+  numTouched.assign(numVertices, 0);
+  firstTouched.assign(numVertices, -1);
+  nextTouched.resize(numVertices);
 }
 
 HighsHashTable<std::tuple<HighsInt, HighsInt, HighsUInt>>
