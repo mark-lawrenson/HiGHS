@@ -43,6 +43,20 @@
 #include "lp_data/HConst.h"
 #include "util/HFactorConst.h"
 
+#if !defined(__GNUC__) && !defined(__clang__)
+#include "util/HighsHash.h"
+// GCC's builtins for compilers without them, such as MSVC, as far as the kernel
+// uses them. The word is never zero
+namespace nodelp {
+inline int __builtin_clzll(const uint64_t word) {
+  return 63 - HighsHashHelpers::log2i(word);
+}
+inline int __builtin_ctzll(const uint64_t word) {
+  return HighsHashHelpers::log2i(word & (~word + 1));
+}
+}  // namespace nodelp
+#endif
+
 namespace nodelp {
 
 // Memory that keeps its size and is only cleared when it grows
