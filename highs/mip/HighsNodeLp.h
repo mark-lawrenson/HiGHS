@@ -719,6 +719,19 @@ class HighsNodeLp {
     }
     v.nz = nz;
   }
+  // slackCols for a caller that knows which rows it reads: there is no list of
+  // the rows, values up to TINY stay, and the caller zeroes the slack rows. An
+  // exact zero is not marked either, since the next term would round MARK away.
+  void scatterSlack(Vec& v) const {
+    double* a = v.a.data();
+    const int *ix = v.ix.data(), *row = si.data();
+    const double* val = sv.data();
+    for (int k = 0; k < v.nk; k++) {
+      const int p = ix[k];
+      const double f = -a[p];  // t + s * -x has the bits of t - s * x
+      for (int e = ss[p], end = se[p]; e < end; e++) a[row[e]] += val[e] * f;
+    }
+  }
 
   // row p of B^{-1} by position (= by row); returns its squared norm
   double btran(int p) {
@@ -1696,8 +1709,18 @@ class HighsNodeLp {
       }
       for (int k = 0; k < nsl; k++) t[sbuf[k]] = 0;
     } else {
-      slackCols(tau);
-      for (int k = aq.nk; k < aq.nz; k++) upd(ix[k], t[ix[k]]);
+      // zeroing all slack rows costs less than a list of the rows, unless the
+      // columns have few entries
+      const bool list = m >= 4 * byCol;
+      if (list)
+        slackCols(tau);
+      else
+        scatterSlack(tau);
+      for (int k = aq.nk; k < aq.nz; k++) {
+        const double v = t[ix[k]];
+        upd(ix[k], std::fabs(v) > TINY ? v : 0.0);
+      }
+      if (!list) std::fill_n(t + CAP, m, 0.0);
     }
     tau.clear();
   }
