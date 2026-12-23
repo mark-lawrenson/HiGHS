@@ -688,6 +688,10 @@ double HPresolve::getMaxAbsRowVal(HighsInt row) const {
   return maxVal;
 }
 
+bool HPresolve::isTinyInRow(HighsInt row, double val) const {
+  return std::abs(val) <= primal_feastol * getMaxAbsRowVal(row);
+}
+
 bool HPresolve::checkUpdateRowDualImpliedBounds(HighsInt col,
                                                 double* dualRowLower,
                                                 double* dualRowUpper) const {
@@ -2546,6 +2550,13 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     staycoef = Avalue[nzPos1];
   }
 
+  if (isTinyInRow(row, substcoef)) {
+    analysis_.logging_on_ = logging_on;
+    if (logging_on)
+      analysis_.stopPresolveRuleLog(kPresolveRuleDoubletonEquation);
+    return Result::kOk;
+  }
+
   double rhs = model->row_upper_[row];
   if (model->integrality_[substcol] == HighsVarType::kInteger &&
       model->integrality_[staycol] == HighsVarType::kInteger) {
@@ -2778,6 +2789,7 @@ HPresolve::Result HPresolve::singletonCol(HighsPostsolveStack& postsolve_stack,
     PresolveTimerScope timer(analysis_,
                              kPresolveClockSingletonColDualImpliedFree, timing);
     if (isDualImpliedFree(row) && isImpliedFree(col) &&
+        !isTinyInRow(row, colCoef) &&
         this->allow_rule_[kPresolveRuleFreeColSubstitution]) {
       if (model->integrality_[col] == HighsVarType::kInteger) {
         StatusResult impliedIntegral = isImpliedIntegral(col);
@@ -3036,6 +3048,16 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             binCoef = nonz.value();
             break;
           }
+        }
+
+        if (binCol != -1) {
+          // the row does not fix a column whose coefficient is tiny
+          double minCoef = kHighsInf;
+          for (const HighsSliceNonzero& nonz : getStoredRow())
+            if (model->col_lower_[nonz.index()] !=
+                model->col_upper_[nonz.index()])
+              minCoef = std::min(minCoef, std::abs(nonz.value()));
+          if (isTinyInRow(row, minCoef)) binCol = -1;
         }
 
         if (binCol != -1) {

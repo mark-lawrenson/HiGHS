@@ -211,6 +211,11 @@ class HPresolve {
 
   double getMaxAbsRowVal(HighsInt row) const;
 
+  // whether the row cannot determine a column with this coefficient. A miss of
+  // the feasibility tolerance in the row then moves the column by one or more,
+  // and substituting the column magnifies the rounding errors of the row
+  bool isTinyInRow(HighsInt row, double val) const;
+
   bool checkUpdateColImpliedBounds(HighsInt row, double* rowLower = nullptr,
                                    double* rowUpper = nullptr) const;
 

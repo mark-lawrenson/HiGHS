@@ -4043,3 +4043,67 @@ TEST_CASE("substitution-drops-small-coefficient", "[highs_test_mip_solver]") {
                          23.9999999985};
   checkOptimumOfPresolve(lp, 24);
 }
+
+TEST_CASE("tiny-pivot-in-equation", "[highs_test_mip_solver]") {
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  SECTION("substitution") {
+    // Sparsify leaves -6.62 x1 - 4.3e-10 x2 = -13.24 of the last two rows, and
+    // x2 was substituted in the second row with a coefficient of 6e10. The
+    // rounding errors made the model infeasible.
+    lp.num_col_ = 5;
+    lp.num_row_ = 3;
+    lp.col_cost_ = {9, 3, 6, 7, 7};
+    lp.col_lower_.assign(5, 0);
+    lp.col_upper_ = {2, 2, 3, 1, 1};
+    lp.row_lower_ = {-kHighsInf, 7.9500000014, -5.29};
+    lp.row_upper_ = {10.25, 7.9500000014, -5.29};
+    lp.a_matrix_.start_ = {0, 4, 8, 12};
+    lp.a_matrix_.index_ = {1, 2, 3, 4, 0, 1, 2, 3, 0, 1, 2, 3};
+    lp.a_matrix_.value_ = {0.98,         2.33,         1.14,  5.96,
+                           7.54,         6.0100000007, -4.07, 5.48,
+                           7.5399999992, -0.61,        -4.07, 5.48};
+    lp.integrality_.assign(5, HighsVarType::kInteger);
+    checkOptimumOfPresolve(lp, 12);
+  }
+
+  SECTION("binary column that fixes all others") {
+    // Sparsify leaves 5 x1 + 5 x3 + 9e-10 x6 - 10 x8 = 5.0000000009 of the
+    // second and third row. Either value of x1 was taken to fix all others,
+    // x6 to 0 or 2, but x6 has to be 1. It used to end as infeasible.
+    lp.num_col_ = 9;
+    lp.num_row_ = 4;
+    lp.col_cost_ = {6, 4, 8, 6, 3, 9, 1, 3, 1};
+    lp.col_lower_.assign(9, 0);
+    lp.col_upper_ = {1, 1, 1, 1, 4, 1, 2, 1, 1};
+    lp.row_lower_ = {1, 2.000000005, 7.000000001, -kHighsInf};
+    lp.row_upper_ = {1, 2.000000005, 7.000000001, 3};
+    lp.a_matrix_.start_ = {0, 4, 9, 15, 21};
+    lp.a_matrix_.index_ = {2, 5, 6, 8, 1, 2, 5, 6, 8, 1, 2,
+                           3, 5, 6, 8, 0, 1, 4, 6, 7, 8};
+    lp.a_matrix_.value_ = {5.0000000007,
+                           -9,
+                           1,
+                           8,
+                           5,
+                           10.0000000019,
+                           -18,
+                           2.000000005,
+                           6,
+                           5,
+                           10.0000000019,
+                           5,
+                           -18,
+                           2.000000001,
+                           6,
+                           4,
+                           2.999999997,
+                           4,
+                           3,
+                           2,
+                           -4};
+    lp.integrality_.assign(9, HighsVarType::kInteger);
+    checkOptimumOfPresolve(lp, 7);
+  }
+}
