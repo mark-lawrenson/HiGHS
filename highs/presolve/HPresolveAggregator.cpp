@@ -215,6 +215,8 @@ HPresolve::Result HPresolve::aggregatorCheckingSymmetry(
 
   if (postsolve_stack.numReductions() != numReductions) {
     const HighsLp modelAfter = getCurrentModel();
+    // nothing is left to search if no columns are
+    if (modelAfter.num_col_ == 0) return Result::kOk;
     HighsSymmetryDetection detectionAfter;
     if (!refine(detectionAfter, modelAfter)) {
       // The refinement may only have failed to tell the columns apart before,

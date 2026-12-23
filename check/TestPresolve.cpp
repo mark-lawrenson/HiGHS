@@ -3499,3 +3499,30 @@ TEST_CASE("aggregator-keeps-symmetry", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("aggregator-removes-all-columns", "[highs_test_presolve]") {
+  // Columns 0 and 3 are interchangeable, and the aggregator leaves no column at
+  // all, so there is no model to look for the remaining symmetry in
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {-2, 2, 2, -2, -3};
+  lp.col_lower_ = {1, 1, 1, 1, 0};
+  lp.col_upper_ = {2, 8, 8, 2, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, 6};
+  lp.row_upper_ = {4, 4, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 12};
+  lp.a_matrix_.index_ = {0, 2, 3, 4, 0, 1, 3, 4, 0, 1, 2, 3};
+  lp.a_matrix_.value_.assign(12, 1);
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == 4);
+  h.resetThreadScheduler(true);
+}
