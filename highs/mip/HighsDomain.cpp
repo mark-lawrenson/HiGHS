@@ -2776,14 +2776,13 @@ bool HighsDomain::propagate() {
 
   if (!havePropagationRows()) return false;
 
-  size_t changedboundsize = 2 * mipsolver->mipdata_->ARvalue_.size();
-
-  for (const auto& cutpoolprop : cutpoolpropagation)
-    changedboundsize = std::max(
-        changedboundsize, cutpoolprop.cutpool->getMatrix().nonzeroCapacity());
-
-  std::unique_ptr<HighsDomainChange[]> changedbounds(
-      new HighsDomainChange[changedboundsize]);
+  // Gives room for up to maxNum more bound changes in propChangedBounds_
+  size_t numChangedBounds = 0;
+  auto newChangedBounds = [&](HighsInt maxNum) {
+    if (propChangedBounds_.size() < numChangedBounds + maxNum)
+      propChangedBounds_.resize(numChangedBounds + maxNum);
+    return propChangedBounds_.data() + numChangedBounds;
+  };
 
   while (havePropagationRows()) {
     if (objProp_.isActive()) objProp_.propagate();
@@ -2847,6 +2846,7 @@ bool HighsDomain::propagate() {
       if (!infeasible_) {
         propRowNumChangedBounds_.assign(
             numproprows, std::make_pair(HighsInt{0}, HighsInt{0}));
+        numChangedBounds = 0;
 
         auto propagateIndex = [&](HighsInt k) {
           // for (HighsInt k = 0; k != numproprows; ++k) {
@@ -2866,7 +2866,8 @@ bool HighsDomain::propagate() {
             activitymin_[i].renormalize();
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, mipsolver->rowUpper(i), activitymin_[i],
-                activitymininf_[i], &changedbounds[2 * start], false);
+                activitymininf_[i], newChangedBounds(Rlen), false);
+            numChangedBounds += propRowNumChangedBounds_[k].first;
 
             recomputeCapThreshold = true;
           }
@@ -2878,8 +2879,8 @@ bool HighsDomain::propagate() {
             activitymax_[i].renormalize();
             propRowNumChangedBounds_[k].second = propagateRowLower(
                 Rindex, Rvalue, Rlen, mipsolver->rowLower(i), activitymax_[i],
-                activitymaxinf_[i],
-                &changedbounds[2 * start + propRowNumChangedBounds_[k].first]);
+                activitymaxinf_[i], newChangedBounds(Rlen));
+            numChangedBounds += propRowNumChangedBounds_[k].second;
 
             recomputeCapThreshold = true;
           }
@@ -2891,23 +2892,23 @@ bool HighsDomain::propagate() {
 
         for (HighsInt k = 0; k != numproprows; ++k) propagateIndex(k);
 
+        const HighsDomainChange* changedbound = propChangedBounds_.data();
         for (HighsInt k = 0; k != numproprows; ++k) {
           HighsInt i = propagateinds[k];
 
           if (propRowNumChangedBounds_[k].first != 0) {
-            HighsInt start = 2 * mipsolver->mipdata_->ARstart_[i];
-            HighsInt end = start + propRowNumChangedBounds_[k].first;
-            for (HighsInt j = start; j != end && !infeasible_; ++j)
-              changeBound(changedbounds[j], Reason::modelRowUpper(i));
+            const HighsDomainChange* end =
+                changedbound + propRowNumChangedBounds_[k].first;
+            for (; changedbound != end && !infeasible_; ++changedbound)
+              changeBound(*changedbound, Reason::modelRowUpper(i));
 
             if (infeasible_) break;
           }
           if (propRowNumChangedBounds_[k].second != 0) {
-            HighsInt start = 2 * mipsolver->mipdata_->ARstart_[i] +
-                             propRowNumChangedBounds_[k].first;
-            HighsInt end = start + propRowNumChangedBounds_[k].second;
-            for (HighsInt j = start; j != end && !infeasible_; ++j)
-              changeBound(changedbounds[j], Reason::modelRowLower(i));
+            const HighsDomainChange* end =
+                changedbound + propRowNumChangedBounds_[k].second;
+            for (; changedbound != end && !infeasible_; ++changedbound)
+              changeBound(*changedbound, Reason::modelRowLower(i));
 
             if (infeasible_) break;
           }
@@ -2932,6 +2933,7 @@ bool HighsDomain::propagate() {
         if (!infeasible_) {
           propRowNumChangedBounds_.assign(
               numproprows, std::make_pair(HighsInt{0}, HighsInt{0}));
+          numChangedBounds = 0;
 
           auto propagateIndex = [&](HighsInt k) {
             HighsInt i = propagateinds[k];
@@ -2948,8 +2950,9 @@ bool HighsDomain::propagate() {
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, cutpoolprop.cutpool->getRhs()[i],
                 cutpoolprop.activitycuts_[i], cutpoolprop.activitycutsinf_[i],
-                &changedbounds[cutpoolprop.cutpool->getMatrix().getRowStart(i)],
+                newChangedBounds(Rlen),
                 cutpoolprop.cutpool->cutIsConflict(i));
+            numChangedBounds += propRowNumChangedBounds_[k].first;
 
             cutpoolprop.recomputeCapacityThreshold(i);
           };
@@ -2958,15 +2961,16 @@ bool HighsDomain::propagate() {
 
           for (HighsInt k = 0; k != numproprows; ++k) propagateIndex(k);
 
+          const HighsDomainChange* changedbound = propChangedBounds_.data();
           for (HighsInt k = 0; k != numproprows; ++k) {
             HighsInt i = propagateinds[k];
             if (propRowNumChangedBounds_[k].first != 0) {
               cutpoolprop.cutpool->resetAge(
                   i, mipsolver->mipdata_->parallelLockActive());
-              HighsInt start = cutpoolprop.cutpool->getMatrix().getRowStart(i);
-              HighsInt end = start + propRowNumChangedBounds_[k].first;
-              for (HighsInt j = start; j != end && !infeasible_; ++j)
-                changeBound(changedbounds[j], Reason::cut(cutpool, i));
+              const HighsDomainChange* end =
+                  changedbound + propRowNumChangedBounds_[k].first;
+              for (; changedbound != end && !infeasible_; ++changedbound)
+                changeBound(*changedbound, Reason::cut(cutpool, i));
             }
 
             if (infeasible_) break;

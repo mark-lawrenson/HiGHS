@@ -488,6 +488,9 @@ class HighsDomain {
   std::vector<HighsInt> changedcols_;
 
   std::vector<std::pair<HighsInt, HighsInt>> propRowNumChangedBounds_;
+  // Bound changes that propagate has found but not yet applied. Keeps its
+  // memory between calls, and is not copied with the domain.
+  std::vector<HighsDomainChange> propChangedBounds_;
 
   std::vector<HighsDomainChange> domchgstack_;
   std::vector<Reason> domchgreason_;
