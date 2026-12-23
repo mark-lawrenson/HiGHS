@@ -5471,3 +5471,31 @@ TEST_CASE("root-lp-implied-bound-small-coefficient",
   lp.a_matrix_.value_ = {2, 2, 4, 4, 3.999999999, 2, 4.0000000015, 10, 10};
   checkOptimumOfPresolve(lp, 2);
 }
+
+TEST_CASE("mip-integral-row-coefficient-rounding", "[highs_test_mip_solver]") {
+  // min z + v + w
+  // -3.0000000001 x + 9 w + 14 b + 5 c = 16.9999999998
+  // -9 x + 27 w + 42 b + 15.0000002 c <= 51.0000002
+  // 80 u - 100 x + 3e-9 z + 40 v - 2 b = -40
+  // u, z, w, c <= 2,  x, v <= 3,  b binary
+  // The optimum is 2, with u = x = w = 2 and c = 1. The MIP setup used to round
+  // the side of the first row to 17 and to keep the coefficient of x. Three
+  // times that row and the second one then left 2e-7 c + 3e-10 x <= 2e-7, which
+  // the optimum misses. The search ended at 4
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 3;
+  // u, x, z, v, w, b, c
+  lp.col_cost_ = {0, 0, 1, 1, 1, 0, 0};
+  lp.col_lower_.assign(7, 0);
+  lp.col_upper_ = {2, 3, 2, 3, 2, 1, 2};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.row_lower_ = {16.9999999998, -kHighsInf, -40};
+  lp.row_upper_ = {16.9999999998, 51.0000002, -40};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 13};
+  lp.a_matrix_.index_ = {1, 4, 5, 6, 1, 4, 5, 6, 0, 1, 2, 3, 5};
+  lp.a_matrix_.value_ = {-3.0000000001, 9,  14,   5,    -9, 27, 42,
+                         15.0000002,    80, -100, 3e-9, 40, -2};
+  checkOptimumOfPresolve(lp, 2);
+}

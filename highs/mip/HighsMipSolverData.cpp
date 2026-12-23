@@ -1187,6 +1187,7 @@ void HighsMipSolverData::runSetup() {
 
   // compute the maximal absolute coefficients to filter propagation
   maxAbsRowCoef.resize(mipsolver.numRow());
+  bool roundCoefs = false;
   for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
     double maxabsval = 0.0;
 
@@ -1199,8 +1200,9 @@ void HighsMipSolverData::runSetup() {
     for (HighsInt j = start; j != end; ++j) {
       HighsInt col = ARindex_[j];
       double fraction = fractionality(ARvalue_[j]);
-      integral =
-          integral && mipsolver.isColIntegral(col) && fraction <= epsilon;
+      // a row with a term that rounding would take out stays as it is
+      integral = integral && mipsolver.isColIntegral(col) &&
+                 fraction <= epsilon && fraction < std::abs(ARvalue_[j]);
       if (integral && fraction != 0.0) {
         double maxabscol = std::max(std::fabs(model.col_lower_[col]),
                                     std::fabs(model.col_upper_[col]));
@@ -1212,35 +1214,38 @@ void HighsMipSolverData::runSetup() {
       maxabsval = std::max(maxabsval, std::abs(ARvalue_[j]));
     }
 
-    // the rounded sides hold for the integral part of the activity, which is
-    // off by maxfraction at most. a feasible point can miss a side by that
-    // much, so leave most of the tolerance to rounding errors
+    // replace a row that is integral but for fractions far below the tolerance
+    // by the integral row. the activities of the two differ by maxfraction at
+    // most, so the integral row holds at every integral point that is feasible
+    // for the row, and its own integral points miss the row by feastol at most.
     //
-    // the coefficients keep their fractions, so a side that is rounded alone
-    // can cut off a point by maxfraction. the LP solver can divide that by a
-    // small coefficient that is left when it combines two rows, and then finds
-    // the LP infeasible. so beyond rounding errors, move a side only as far as
-    // the row holds with the fractions
-    if (integral && maxfraction <= 0.1 * feastol) {
-      const bool exact = maxfraction <= epsilon;
+    // the coefficients must be rounded with the sides. rounded sides alone cut
+    // off a feasible point by the fractions, and the LP solver can divide that
+    // by a small coefficient that is left when it combines two rows
+    rowintegral[i] = integral && maxfraction <= 0.1 * feastol;
+    if (rowintegral[i]) {
       double& lower = presolvedModel.row_lower_[i];
       double& upper = presolvedModel.row_upper_[i];
-      if (lower != -kHighsInf) {
-        const double rounded = std::ceil(lower - feastol);
-        lower = exact ? rounded : std::max(lower, rounded - maxfraction);
+      if (lower != -kHighsInf)
+        lower = std::ceil(lower - (feastol - maxfraction));
+      if (upper != kHighsInf)
+        upper = std::floor(upper + (feastol - maxfraction));
+      for (HighsInt j = start; j != end; ++j) {
+        const double rounded = std::round(ARvalue_[j]);
+        roundCoefs = roundCoefs || rounded != ARvalue_[j];
+        ARvalue_[j] = rounded;
       }
-
-      if (upper != kHighsInf) {
-        const double rounded = std::floor(upper + feastol);
-        upper = exact ? rounded : std::min(upper, rounded + maxfraction);
-      }
+      maxabsval = std::round(maxabsval);
     }
-
-    // separators take the slack of an integral row as an integer. rounding its
-    // coefficient in a cut can multiply what the slack is off by about 200 (see
-    // f0max in HighsCutGeneration), so allow much less here
-    rowintegral[i] = integral && maxfraction <= epsilon;
     maxAbsRowCoef[i] = maxabsval;
+  }
+
+  // round the same coefficients in the column-wise matrix
+  if (roundCoefs) {
+    HighsSparseMatrix& matrix = presolvedModel.a_matrix_;
+    for (HighsInt j = 0; j != matrix.start_[model.num_col_]; ++j)
+      if (rowintegral[matrix.index_[j]])
+        matrix.value_[j] = std::round(matrix.value_[j]);
   }
 
   // compute row activities and propagate all rows once
@@ -2837,8 +2842,9 @@ restart:
         profiling->stop(kMipClockFinishAnalyticCentreComputation);
       }
       double fixingRate = percentageInactiveIntegers();
-      if (fixingRate >= mipsolver.options_mip_->mip_restart_end_root_fixing_rate +
-                            7.5 * mipsolver.submip ||
+      if (fixingRate >=
+              mipsolver.options_mip_->mip_restart_end_root_fixing_rate +
+                  7.5 * mipsolver.submip ||
           (!mipsolver.submip &&
            mipsolver.options_mip_->mip_restart_end_root_any_fixing &&
            fixingRate > 0 && numRestarts == 0)) {
