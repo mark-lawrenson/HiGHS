@@ -4429,3 +4429,43 @@ TEST_CASE("implied-bound-rounding-error-small-coefficient",
                          9};
   checkOptimumOfPresolve(lp, 24);
 }
+
+TEST_CASE("mip-integral-row-side-rounding", "[highs_test_mip_solver]") {
+  // The equation has the coefficient 8.0000000005 and the side 39.0000000015.
+  // The MIP setup used to round the side to 39 and to keep the coefficient. The
+  // root LP then had no feasible point by 1.5e-9, and LP presolve, which
+  // divides that by 5e-6, called it infeasible. The search ended at 18
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {2, 2, 1, 7, 5, 1, 8};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {4, 1, 4, 1, 1, 1, 1};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.row_lower_ = {14, 39.0000000015, 5.000005, 7.000015, 39.0000050015};
+  lp.row_upper_ = {kHighsInf, 39.0000000015, kHighsInf, kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 9, 12, 15, 19};
+  lp.a_matrix_.index_ = {0, 3, 4, 5, 6, 0, 2, 5, 6, 1,
+                         4, 6, 0, 1, 4, 0, 2, 5, 6};
+  lp.a_matrix_.value_ = {8,
+                         3,
+                         5,
+                         8,
+                         -3.0000000003,
+                         7,
+                         8.0000000005,
+                         8,
+                         3,
+                         5.000005,
+                         8.9999999993,
+                         7,
+                         -8,
+                         15.000015,
+                         26.9999999979,
+                         7,
+                         8.0000000005,
+                         8.000005,
+                         3.0000000009};
+  checkOptimumOfPresolve(lp, 8);
+}

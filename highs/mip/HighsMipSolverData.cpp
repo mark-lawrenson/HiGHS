@@ -1188,14 +1188,25 @@ void HighsMipSolverData::runSetup() {
     // the rounded sides hold for the integral part of the activity, which is
     // off by maxfraction at most. a feasible point can miss a side by that
     // much, so leave most of the tolerance to rounding errors
+    //
+    // the coefficients keep their fractions, so a side that is rounded alone
+    // can cut off a point by maxfraction. the LP solver can divide that by a
+    // small coefficient that is left when it combines two rows, and then finds
+    // the LP infeasible. so beyond rounding errors, move a side only as far as
+    // the row holds with the fractions
     if (integral && maxfraction <= 0.1 * feastol) {
-      if (presolvedModel.row_lower_[i] != -kHighsInf)
-        presolvedModel.row_lower_[i] =
-            std::ceil(presolvedModel.row_lower_[i] - feastol);
+      const bool exact = maxfraction <= epsilon;
+      double& lower = presolvedModel.row_lower_[i];
+      double& upper = presolvedModel.row_upper_[i];
+      if (lower != -kHighsInf) {
+        const double rounded = std::ceil(lower - feastol);
+        lower = exact ? rounded : std::max(lower, rounded - maxfraction);
+      }
 
-      if (presolvedModel.row_upper_[i] != kHighsInf)
-        presolvedModel.row_upper_[i] =
-            std::floor(presolvedModel.row_upper_[i] + feastol);
+      if (upper != kHighsInf) {
+        const double rounded = std::floor(upper + feastol);
+        upper = exact ? rounded : std::min(upper, rounded + maxfraction);
+      }
     }
 
     // separators take the slack of an integral row as an integer. rounding its
