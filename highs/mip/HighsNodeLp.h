@@ -426,8 +426,7 @@ class HighsNodeLp {
     ei.clear();
     lu.setup(m);
     perturbed = false;
-    snaps.clear();
-    store.clear();
+    drop(0);
     ver = 0;
     born.resize(maxup + 8);
   }
@@ -593,6 +592,7 @@ class HighsNodeLp {
   // factor of the basis in force. Slacks that are basic in active positions
   // take their rows back; the other slack rows stay as they are
   bool refactorBasis() {
+    keep();
     int *cols = sbuf.data(), *rows = cols + CAP;
     int k = 0, num = 0;
     for (int p = 0; p < na; p++) {
@@ -1049,7 +1049,6 @@ class HighsNodeLp {
       rowpos[i] = np;
       rowOf[np] = i;
       etype.push_back(1);
-      bv[r] = -1;
       inf[r] = 0;
       oss.push_back(0);
       ose.push_back(0);
@@ -1095,19 +1094,28 @@ class HighsNodeLp {
       return sum + (SL.capacity() + SU.capacity()) * sizeof(Ent);
     }
   };
+  // a column before its bounds change
+  struct Change {
+    int j;
+    int8_t mv;
+    double x, d, l, u;
+  };
+  // The rest of the state follows from this: the bounds from the changes since,
+  // xb from x, and the slacks that are basic in place from the factor
   struct Snap {
     int ver, nup, na;
+    bool feasible, copied;
     double z;
-    uint64_t key;
+    std::vector<uint8_t> stat;  // 1 if basic
     std::vector<int> pos, bv;
     std::vector<int8_t> mv;
-    std::vector<double> x, d, lo, up, ul, uu, xb, w;
-    std::vector<uint8_t> stat;
+    std::vector<double> x, d, w;
+    std::vector<Change> log;  // until the next snapshot
     size_t bytes() const {
-      size_t sum = (pos.capacity() + bv.capacity()) * sizeof(int);
-      for (const auto* v : {&x, &d, &lo, &up, &ul, &uu, &xb, &w})
-        sum += v->capacity() * sizeof(double);
-      return sum + mv.capacity() + stat.capacity();
+      return stat.capacity() + mv.capacity() +
+             (pos.capacity() + bv.capacity()) * sizeof(int) +
+             (x.capacity() + d.capacity() + w.capacity()) * sizeof(double) +
+             log.capacity() * sizeof(Change);
     }
   };
   std::vector<std::unique_ptr<Snap>> snaps, freeSnaps;
@@ -1171,18 +1179,6 @@ class HighsNodeLp {
     if (Erows)
       for (int e = from_; e < (int)er.size(); e++)
         for (int q = es[e]; q < es[e + 1]; q++) E[(size_t)ei[q] * S_ + e] = 0;
-  }
-  static uint64_t hash(const uint8_t* p, size_t k) {
-    uint64_t h = 1469598103934665603ull;
-    size_t i = 0;
-    for (; i + 8 <= k; i += 8) {
-      uint64_t v;
-      std::memcpy(&v, p + i, 8);
-      h = (h ^ v) * 0x9E3779B97F4A7C15ull;
-      h ^= h >> 32;
-    }
-    for (; i < k; i++) h = (h ^ p[i]) * 1099511628211ull;
-    return h;
   }
   // statuses as HighsBasisStatus
   void status(uint8_t* st) const {
@@ -1250,33 +1246,66 @@ class HighsNodeLp {
     s.nup = nup;
     s.na = na;
     s.z = z;
+    s.feasible = nil == 0;
+    s.copied = false;
+    s.stat.assign(stat, stat + N);
+    s.log.clear();
+    for (int p = 0; p < na; p++) x[bv[p]] = xb[p];
+    for (int i = 0; i < m; i++) {
+      const double basic = xb[CAP + i], nonbasic = x[n + i];
+      x[n + i] = rowpos[i] >= CAP ? basic : nonbasic;
+    }
+    snaps.push_back(std::move(q));
+  }
+  // A new snapshot is only a mark. The state is copied when it is about to
+  // change: whatever changes the basis, duals or weights calls this first. New
+  // bounds alone do not, since the log has all that hot() changes. About half
+  // of the marks never need a copy: the search goes back further, or the next
+  // LP ends at the same basis, and then find() returns the later snapshot
+  void keep() {
+    if (snaps.empty() || snaps.back()->copied) return;
+    Snap& s = *snaps.back();
+    s.copied = true;
     s.pos = pos;
-    s.bv = bv;
     s.mv = mv;
     s.x = x;
     s.d = d;
-    s.lo = lo;
-    s.up = up;
-    s.ul = ul;
-    s.uu = uu;
-    s.xb = xb;
-    s.w = w;
-    s.stat.assign(stat, stat + N);
-    s.key = hash(stat, N);
-    snaps.push_back(std::move(q));
+    s.bv.assign(bv.begin(), bv.begin() + na);
+    s.w.assign(w.begin(), w.begin() + na);
+    s.w.insert(s.w.end(), w.begin() + CAP, w.end());
+    for (size_t e = s.log.size(); e-- > 0;) {
+      const Change& q = s.log[e];
+      s.mv[q.j] = q.mv;
+      s.x[q.j] = q.x;
+      s.d[q.j] = q.d;
+    }
+  }
+  void logBounds(int j) {
+    if (!snaps.empty())
+      snaps.back()->log.push_back({j, mv[j], x[j], d[j], ul[j], uu[j]});
   }
   int find(const uint8_t* stat) const {
-    const uint64_t h = hash(stat, N);
-    for (int k = (int)snaps.size() - 1; k >= 0; k--)
-      if (snaps[k]->key == h && !std::memcmp(snaps[k]->stat.data(), stat, N))
-        return k;
-    return -1;
+    int k = (int)snaps.size() - 1;
+    while (k >= 0 && std::memcmp(snaps[k]->stat.data(), stat, N)) k--;
+    return k;
   }
   // false: the stored factor does not fit the snapshot, and the kernel has to
   // be loaded again
   bool restore(int k) {
-    drop(k + 1);
+    if (k + 1 == (int)snaps.size()) keep();
     const Snap& s = *snaps[k];
+    if (!s.copied) return false;  // find() returns the later one instead
+    for (int q = (int)snaps.size() - 1; q >= k; q--) {
+      std::vector<Change>& log = snaps[q]->log;
+      for (; !log.empty(); log.pop_back()) {
+        const int j = log.back().j;
+        ul[j] = log.back().l;
+        uu[j] = log.back().u;
+        lo[j] = ul[j] / scol[j];
+        up[j] = uu[j] / scol[j];
+      }
+    }
+    drop(k + 1);
     if (s.ver != ver) {
       clearE(0);
       Factor& f =
@@ -1326,36 +1355,31 @@ class HighsNodeLp {
       shifted = 0;
     }
     pos = s.pos;
-    bv = s.bv;
     mv = s.mv;
     x = s.x;
     d = s.d;
-    lo = s.lo;
-    up = s.up;
-    ul = s.ul;
-    uu = s.uu;
-    xb = s.xb;
-    w = s.w;
+    std::copy(s.w.begin(), s.w.begin() + na, w.begin());
+    std::copy(s.w.begin() + na, s.w.end(), w.begin() + CAP);
     z = s.z;
-    for (int q = 0; q < nil; q++) {
-      inl[il[q]] = 0;
-      inf[il[q]] = 0;
-    }
+    for (int q = 0; q < nil; q++) inl[il[q]] = 0;
     nil = 0;
-    auto bas = [&](int p) {
-      const int v = bv[p];
-      lb[p] = lo[v];
-      ub[p] = up[v];
-      ptb[p] = pt[v];
-      setInf(p);
-    };
-    for (int p = 0; p < na; p++) bas(p);
-    for (int i = 0; i < m; i++)
-      if (rowpos[i] >= CAP)
-        bas(CAP + i);
-      else
-        inf[CAP + i] = 0;
-    for (int j = 0; j < n; j++) setActive(j);
+    for (int p = 0; p < na; p++) {
+      const int v = s.bv[p];
+      place(p, v);
+      xb[p] = x[v];
+      inf[p] = 0;
+    }
+    std::copy(x.begin() + n, x.end(), xb.begin() + CAP);
+    std::fill(inf.begin() + CAP, inf.end(), 0.0);
+    if (!s.feasible) {
+      for (int p = 0; p < na; p++) setInf(p);
+      for (int i = 0; i < m; i++)
+        if (rowpos[i] >= CAP) setInf(CAP + i);
+    }
+    for (int j = 0; j < n; j++) {
+      const bool basic = pos[j] != Z, fixed = mv[j] == 0, active = nbp[j] >= 0;
+      if (active == (basic | fixed)) setActive(j);
+    }
     return true;
   }
   // bounds by difference with the ones in force
@@ -1365,6 +1389,7 @@ class HighsNodeLp {
     nu_.clear();
     for (int j = 0; j < n; j++)
       if (ul[j] != L[j] || uu[j] != U[j]) {
+        logBounds(j);
         chg.push_back(j);
         nl_.push_back(L[j]);
         nu_.push_back(U[j]);
@@ -1661,7 +1686,12 @@ class HighsNodeLp {
   // stat as HighsBasisStatus: 0 lower, 1 basic, 2 upper; rows in terms of their
   // activity
   bool cold(const uint8_t* stat, const double* cl, const double* cu) {
+    keep();
     for (int j = 0; j < n; j++) {
+      // bits, since a zero can change its sign
+      if (std::memcmp(&ul[j], &cl[j], sizeof(double)) ||
+          std::memcmp(&uu[j], &cu[j], sizeof(double)))
+        logBounds(j);
       ul[j] = cl[j];
       uu[j] = cu[j];
       lo[j] = cl[j] / scol[j];
@@ -1694,7 +1724,6 @@ class HighsNodeLp {
         rows[num++] = i;
         pos[j] = Z;
         mv[j] = stat[j] == 2 ? 1 : -1;
-        bv[CAP + i] = -1;
         inf[CAP + i] = 0;
       }
     }
@@ -2003,6 +2032,7 @@ class HighsNodeLp {
         r = chooseRow();
 
         if (r < 0) break;
+        keep();
         wr = btran(r);
 
         const double old = w[r];
@@ -2234,6 +2264,7 @@ class HighsNodeLp {
   // remove cost shifts from an optimal basis: 0 optimal for the true costs, 1
   // go on with the dual, -1 failure
   int primal() {
+    keep();
     c = c0;
     perturbed = false;
     shifted = 0;
@@ -2368,13 +2399,14 @@ class HighsNodeLp {
   // what a MIP reads after a node LP: column values, row activities and row
   // duals (unscaled). NodeLpHook gets the reduced costs from the row duals
   void output(bool cut, double thd) {
-    for (int p = 0; p < na; p++) x[bv[p]] = xb[p];
-    for (int i = 0; i < m; i++)
-      if (rowpos[i] >= CAP) x[n + i] = xb[CAP + i];
     for (int j = 0; j < n; j++) ox[j] = x[j] * scol[j];
     for (int i = 0; i < m; i++) {
-      ox[n + i] = -x[n + i] / srow[i];
+      ox[n + i] = -(rowpos[i] >= CAP ? xb[CAP + i] : x[n + i]) / srow[i];
       od[n + i] = -d[n + i] * srow[i];
+    }
+    for (int p = 0; p < na; p++) {
+      const int v = bv[p];
+      ox[v] = v < n ? xb[p] * scol[v] : -xb[p] / srow[v - n];
     }
     if (cut) {
       for (int k = 0; k < nt; k++) {
@@ -2386,11 +2418,6 @@ class HighsNodeLp {
     }
     if (offCost())
       for (int j = n; j < N; j++) od[j] += (c[j] - c0[j]) * srow[j - n];
-  }
-  double objective() const {
-    double s = offset;
-    for (int j = 0; j < n; j++) s += c0[j] * x[j];
-    return s;
   }
 };
 }  // namespace nodelp

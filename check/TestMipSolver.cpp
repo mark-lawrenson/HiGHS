@@ -7127,6 +7127,141 @@ TEST_CASE("node-lp-kernel-badly-scaled-bases", "[highs_test_mip_solver]") {
   REQUIRE(num_refused > 1000);
 }
 
+TEST_CASE("node-lp-snapshots-same-state", "[highs_test_mip_solver]") {
+  // The node LP kernel copies its state for a snapshot only once something is
+  // about to change it, and leaves out what follows from the rest. A return to
+  // the snapshot still has to bring back every bit
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  struct State {
+    std::vector<uint8_t> basic;
+    std::vector<uint8_t> status;
+    std::vector<int> integers;
+    std::vector<double> values;
+  };
+  auto stateOf = [](const nodelp::HighsNodeLp& kernel) {
+    State s;
+    s.integers = {kernel.ver, kernel.nup, kernel.na, kernel.nil};
+    s.values = {kernel.z};
+    for (int j = 0; j < kernel.N; j++) {
+      const bool basic = kernel.pos[j] != kernel.Z;
+      s.basic.push_back(basic);
+      s.integers.push_back(kernel.pos[j]);
+      s.integers.push_back(kernel.mv[j]);
+      for (const double v : {kernel.d[j], kernel.lo[j], kernel.up[j]})
+        s.values.push_back(v);
+      if (!basic) s.values.push_back(kernel.x[j]);
+      if (j >= kernel.n) continue;
+      s.integers.push_back(kernel.nbp[j] >= 0);
+      s.values.push_back(kernel.ul[j]);
+      s.values.push_back(kernel.uu[j]);
+    }
+    for (int p = 0; p < kernel.CAP + kernel.m; p++) {
+      if (p < kernel.CAP ? p >= kernel.na : kernel.rowpos[p - kernel.CAP] != p)
+        continue;
+      s.integers.push_back(kernel.bv[p]);
+      for (const double v : {kernel.xb[p], kernel.lb[p], kernel.ub[p],
+                             kernel.ptb[p], kernel.inf[p], kernel.w[p]})
+        s.values.push_back(v);
+    }
+    s.status.resize(kernel.N);
+    kernel.status(s.status.data());
+    return s;
+  };
+  int num_return = 0;
+  int num_infeasible_return = 0;
+  for (int trial = 0; trial < 300; trial++) {
+    const int n = 2 + below(20);
+    const int m = 1 + below(15);
+    std::vector<int> start = {0};
+    std::vector<int> index;
+    std::vector<double> value;
+    std::vector<double> cost;
+    std::vector<double> lower;
+    std::vector<double> upper;
+    auto drawBounds = [&](int j) {
+      // The cost of a column never falls towards an infinite bound
+      const double zero = below(2) ? 0.0 : -0.0;
+      lower[j] = cost[j] > 0 || below(4) ? zero - below(3) : -kHighsInf;
+      upper[j] = cost[j] < 0 || below(4) ? 0.3 * below(9) : kHighsInf;
+      if (below(5) == 0) lower[j] = upper[j] = below(3) ? zero : 1.0;
+    };
+    for (int j = 0; j < n; j++) {
+      for (int i = 0; i < m; i++)
+        if (below(3) == 0) {
+          index.push_back(i);
+          value.push_back((1 + below(9)) * (below(2) ? 0.5 : -1));
+        }
+      start.push_back(static_cast<int>(index.size()));
+      cost.push_back(below(11) - 5);
+      lower.push_back(0);
+      upper.push_back(0);
+      drawBounds(j);
+    }
+    std::vector<double> row_lower;
+    std::vector<double> row_upper;
+    for (int i = 0; i < m; i++) {
+      row_lower.push_back(below(2) ? -1 - below(9) : -kHighsInf);
+      row_upper.push_back(below(4) ? 1 + below(9) : kHighsInf);
+    }
+    nodelp::HighsNodeLp kernel;
+    kernel.maxup = 8;
+    kernel.maxSnaps = 5;
+    std::vector<State> kept;  // as they were when the snapshots were made
+    auto snapshot = [&]() {
+      kernel.snapshot(stateOf(kernel).basic.data());
+      if (static_cast<int>(kept.size()) == kernel.maxSnaps)
+        kept.erase(kept.begin());
+      kept.push_back(stateOf(kernel));
+      REQUIRE(kernel.snaps.size() == kept.size());
+    };
+    auto solve = [&]() {
+      const int status = kernel.solve(below(6) ? 100 : below(4));
+      if (status == nodelp::kOpt && below(4)) snapshot();
+      return status != nodelp::kFail;
+    };
+    bool ok = true;
+    for (int step = 0; ok && step < 60; step++) {
+      if (step == 0 || below(20) == 0) {
+        if (step == 0 || below(4) == 0) {
+          kernel.load(n, m, start, index, value, cost, lower, upper, row_lower,
+                      row_upper, 0);
+          kept.clear();
+        }
+        // from the basis of the slacks, or from that of a snapshot
+        std::vector<uint8_t> status(n + m, 1);
+        std::fill_n(status.begin(), n, 0);
+        if (!kept.empty()) status = kept[below(kept.size())].status;
+        ok = kernel.cold(status.data(), lower.data(), upper.data());
+        if (ok) snapshot();
+        ok = ok && solve();
+      } else if (below(3) == 0) {
+        const State& wanted = kept[below(kept.size())];
+        const int k = kernel.find(wanted.basic.data());
+        REQUIRE(k >= 0);
+        REQUIRE(kernel.restore(k));
+        kept.resize(k + 1);
+        const State now = stateOf(kernel);
+        REQUIRE(now.basic == kept[k].basic);
+        REQUIRE(now.integers == kept[k].integers);
+        REQUIRE(now.values.size() == kept[k].values.size());
+        REQUIRE(std::memcmp(now.values.data(), kept[k].values.data(),
+                            now.values.size() * sizeof(double)) == 0);
+        num_return++;
+        num_infeasible_return += kernel.nil > 0;
+      } else if (below(12) == 0) {
+        ok = kernel.refactorNow();
+      } else {
+        for (int k = below(4); k > 0; k--) drawBounds(below(n));
+        kernel.setBounds(lower.data(), upper.data());
+        ok = solve();
+      }
+    }
+  }
+  REQUIRE(num_return > 1000);
+  REQUIRE(num_infeasible_return > 10);
+}
+
 TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
   // The node LP kernel applies its updates column by column. The search path
   // stays the same only if each row gets the bits of its own sum, taken from
@@ -7298,6 +7433,7 @@ TEST_CASE("node-lp-inverse-rows-same-bits", "[highs_test_mip_solver]") {
         return;
       }
       const int place = choice[below(choice.size())];
+      kernel.keep();  // solve() does that before it changes a basis
       kernel.basisChange(place, var, 0.0, 0.0, column.a[place], 1.0, true);
     };
 
@@ -7313,7 +7449,8 @@ TEST_CASE("node-lp-inverse-rows-same-bits", "[highs_test_mip_solver]") {
           basic[var] = kernel.pos[var] != kernel.Z;
         kernel.snapshot(basic.data());
       } else if (kind == 2 && !kernel.snaps.empty()) {
-        regular = kernel.restore(below(kernel.snaps.size()));
+        const auto& wanted = kernel.snaps[below(kernel.snaps.size())]->stat;
+        regular = kernel.restore(kernel.find(wanted.data()));
       } else {
         for (int k = below(kind == 3 ? num_row : 8); k >= 0 && regular; k--) {
           if (static_cast<int>(kernel.er.size()) == kernel.maxup)
