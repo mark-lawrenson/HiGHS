@@ -427,6 +427,7 @@ class HighsNodeLp {
     snaps.clear();
     store.clear();
     ver = 0;
+    born.resize(maxup + 8);
   }
 
   // ---------------------------------------------------------------- active
@@ -1036,6 +1037,7 @@ class HighsNodeLp {
     ostop.push_back(stop_);
     ers.push_back((int)eri.size());
     er.push_back(np);
+    born[e] = ++births;
     einv.push_back(1.0 / a[r]);
     for (int k = 0; k < aq.nk; k++) {
       const int p = ix[k];
@@ -1088,6 +1090,11 @@ class HighsNodeLp {
   std::vector<std::pair<int, std::unique_ptr<Factor>>> store;
   std::vector<std::unique_ptr<Factor>> pool;
   int ver = 0, vers = 0;
+  // The updates are numbered as they are made, over all factors. born has the
+  // last number given at each place. In a factor that came back from the store
+  // the update there can be older, but not younger
+  std::vector<int64_t> born;
+  int64_t births = 0;
   int maxSnaps = 1000000;
   size_t maxStoreBytes = std::numeric_limits<size_t>::max();  // of all four
   double shiftTol = 1e-9;

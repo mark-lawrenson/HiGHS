@@ -24,6 +24,10 @@
  * the rows before. The rows are solved with the path that the last known
  * numbers predict. Then the choice is made again in the order of the list, and
  * a row whose path was predicted wrongly is solved again.
+ *
+ * Solved rows are kept until the next INVERT. Updates are only appended or
+ * taken back from the end, and those after the last one that touches a row
+ * leave it alone. So a row is as it was if that update is still the same.
  */
 #ifndef HIGHS_NODE_LP_ROWS_H_
 #define HIGHS_NODE_LP_ROWS_H_
@@ -222,6 +226,18 @@ class InverseRows {
   std::vector<uint64_t> todo_;
   std::vector<int> rhs_pivot_;
   std::vector<double> rhs_value_;
+  // The rows that were solved with the factor held_ver_, by position: valid
+  // with this many updates, if the last of them is not younger than the row
+  struct Held {
+    int round, num_update, touched;
+    int64_t births;
+    Result path[2];
+  };
+  // They are dropped when they have more pivots than this many times those of
+  // the factor, within bounds
+  enum { kHeldPerPivot = 16, kMinHeld = 1 << 15, kMaxHeld = 1 << 18 };
+  int held_ver_ = -1, held_round_ = 0;
+  std::vector<Held> held_;
   // results: the pivots of each solve with their lanes, and single entries
   int num_pivot_ = 0;
   std::vector<int> pivot_row_, extra_row_;
@@ -247,9 +263,17 @@ class InverseRows {
     job_.resize(kWindow);
     rhs_pivot_.clear();
     rhs_value_.clear();
-    extra_row_.clear();
-    extra_value_.clear();
-    num_pivot_ = 0;
+    const int64_t limit = std::min<int64_t>(
+        kMaxHeld, std::max<int64_t>(kMinHeld, (int64_t)kHeldPerPivot * K.k0));
+    if (held_ver_ != K.ver || num_pivot_ > limit ||
+        (int64_t)extra_row_.size() > limit) {
+      held_ver_ = K.ver;
+      held_round_++;
+      if ((int)held_.size() < K.CAP) held_.resize(K.CAP, Held());
+      extra_row_.clear();
+      extra_value_.clear();
+      num_pivot_ = 0;
+    }
     if ((int)last_count_.size() != K.N) last_count_.assign(K.N, -1);
     if ((int)pivoted_.size() < K.CAP) pivoted_.resize(K.CAP, 0);
     const int num_update = (int)K.er.size();
@@ -282,6 +306,15 @@ class InverseRows {
         last_count_[var_[first + done]] = known.count;
       }
     }
+    for (int k = 0; k < num; k++) {
+      const Job& r = job_[k];
+      if (r.rhs >= 0 && r.p < K.CAP)
+        held_[r.p] = {held_round_,
+                      r.num_update,
+                      r.touched,
+                      K.births,
+                      {r.path[0], r.path[1]}};
+    }
   }
 
   void setUp(HighsNodeLp& K, Job& r, int p) {
@@ -306,6 +339,13 @@ class InverseRows {
       addExtra(K, p, K.uinv[p]);
       const int num = (int)extra_row_.size() - extra;
       r.path[0] = r.path[1] = {0, 0, 0, extra, num, num};
+      return;
+    }
+    const Held& h = held_[p];
+    if (h.round == held_round_ && h.num_update == e &&
+        (e == 0 || K.born[e - 1] <= h.births)) {
+      r.touched = h.touched;
+      std::copy(h.path, h.path + 2, r.path);
     }
   }
 
