@@ -2316,7 +2316,7 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
   row_ep.index[0] = iRow;
   row_ep.array[iRow] = 1;
   row_ep.packFlag = false;
-  simplex_nla_.factor_.btranCallUnindexed(
+  const bool sorted = simplex_nla_.factor_.btranCallUnindexed(
       row_ep, info_.row_ep_density, analysis_.pointer_serial_factor_clocks);
   // btranCall would end with reIndex, which leaves a sparse result as it
   // is and lists the nonzeros of a denser one in increasing order. For the
@@ -2332,7 +2332,7 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
     // pass below, with a chain of additions as long as the nonzeros and
     // the same count. The array is then cleared, entry by entry when
     // under a third of it is nonzero
-    row_ep.reIndex();
+    if (!sorted) row_ep.reIndex();
     weight = row_ep.norm2();
     result_count = row_ep.count;
     if (result_count * 3 < row_ep.size) {

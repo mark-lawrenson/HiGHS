@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -251,9 +252,10 @@ class HFactor {
 
   /**
    * @brief btranCall without the final reIndex, for a caller that reads
-   * the result in its own order
+   * the result in its own order. Returns whether the indices are sorted, so
+   * that reIndex would change nothing
    */
-  void btranCallUnindexed(HVector& vector, const double expected_density,
+  bool btranCallUnindexed(HVector& vector, const double expected_density,
                           HighsTimerClock* factor_timer_clock_pointer =
                               NULL) const;
 
@@ -489,11 +491,16 @@ class HFactor {
   vector<HighsInt> u_pivot_index;
   vector<double> u_pivot_value;
 
-  // Live rows in the leading run of empty U columns with unit diagonal.
-  HighsInt u_unit_end = 0;
-  vector<HighsInt> u_unit_rows;
-  void buildUnitRows();
-  void voidPivot(HighsInt i);
+  // The pivots, in increasing order, that a plain solve has to visit: those
+  // of L and of row-wise L with entries, and those of U with entries or a
+  // pivot value other than one. At any other pivot a solve only tests the
+  // value for being tiny, and the value is final once these are done.
+  vector<HighsInt> l_full;
+  vector<HighsInt> lr_full;
+  vector<HighsInt> u_full;
+  // Bit iRow % 8 of byte iRow / 8 is set if u_full leaves out the pivot of iRow
+  vector<uint8_t> u_unit_mask;
+  void buildFullPivots();
 
   HighsInt u_merit_x;  // Only in PF and MPF
   HighsInt u_total_x;  // Only in PF and MPF
@@ -537,12 +544,21 @@ class HFactor {
   void reportDoubleVector(const std::string& name,
                           const vector<double>& entry) const;
 
+  // ftranU and btranL return whether they leave the indices as reIndex would.
+  // If reindex, it follows, so a dense solution can be indexed that way
+  bool indexSolution(HVector& rhs, const uint8_t* unit_mask,
+                     const HighsInt* lookup, const HighsInt num_pivot,
+                     const bool increasing, const bool sorted,
+                     const bool sorted_if_dense) const;
+
   void ftranL(HVector& vector, const double expected_density,
               HighsTimerClock* factor_timer_clock_pointer = NULL) const;
-  void btranL(HVector& vector, const double expected_density,
-              HighsTimerClock* factor_timer_clock_pointer = NULL) const;
-  void ftranU(HVector& vector, const double expected_density,
-              HighsTimerClock* factor_timer_clock_pointer = NULL) const;
+  bool btranL(HVector& vector, const double expected_density,
+              HighsTimerClock* factor_timer_clock_pointer = NULL,
+              const bool reindex = false) const;
+  bool ftranU(HVector& vector, const double expected_density,
+              HighsTimerClock* factor_timer_clock_pointer = NULL,
+              const bool reindex = false) const;
   void btranU(HVector& vector, const double expected_density,
               HighsTimerClock* factor_timer_clock_pointer = NULL) const;
 
