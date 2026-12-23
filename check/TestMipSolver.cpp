@@ -3996,3 +3996,50 @@ TEST_CASE("small-coefficient-magnifies-side-error", "[highs_test_mip_solver]") {
       4.9999999997};
   checkRange(24, 28);
 }
+
+TEST_CASE("substitution-drops-small-coefficient", "[highs_test_mip_solver]") {
+  // Probing substitutes a column in the fifth row. The merged coefficient is
+  // 6e-10 on a binary column and was dropped, but the side of the row stayed.
+  // Another coefficient of the row is 2.6e-9, and its column had to be 1 to
+  // make up for the 6e-10. It used to end as optimal at 29.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {6, 9, 8, 4, 4, 4, 1, 6};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {1, 1, 1, 1, 2, 1, 1, 2};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, 10.0000069993, 13.000000036, -kHighsInf,
+                   77.9999999976};
+  lp.row_upper_ = {8.000000012, kHighsInf, kHighsInf, 26.0000029992, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 10, 14, 20, 25};
+  lp.a_matrix_.index_ = {0, 1, 2, 4, 0, 2, 3, 4, 5, 6, 0, 1, 2,
+                         4, 0, 2, 3, 4, 6, 7, 0, 3, 4, 6, 7};
+  lp.a_matrix_.value_ = {6,
+                         6,
+                         3,
+                         1.000000006,
+                         -6.999993,
+                         2.9999999997,
+                         5,
+                         8,
+                         0.9999999993,
+                         0.999999993,
+                         7,
+                         18,
+                         9,
+                         3.000000018,
+                         7.9999999997,
+                         -8,
+                         1.999991,
+                         5,
+                         5,
+                         7.9999999995,
+                         23.9999999991,
+                         5.9999730006,
+                         15,
+                         14.999999998,
+                         23.9999999985};
+  checkOptimumOfPresolve(lp, 24);
+}

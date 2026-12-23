@@ -475,6 +475,12 @@ class HPresolve {
 
   bool isCancelled(double val, HighsInt col, double error) const;
 
+  // relaxes the sides of a row by what the term val * col can contribute, so
+  // that dropping the term does not cut off a point. The row would be too tight
+  // by at most small_matrix_value, but if it holds another coefficient of that
+  // size, an integer column can have to move by one to make up for it
+  void relaxRowForTerm(HighsInt row, HighsInt col, double val, double error);
+
   void addToMatrix(const HighsInt row, const HighsInt col, const double val) {
     addToMatrix(row, col, val, kCoefficientError * std::abs(val));
   }

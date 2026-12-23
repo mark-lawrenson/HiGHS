@@ -1402,6 +1402,25 @@ bool HPresolve::isCancelled(double val, HighsInt col, double error) const {
                      options->small_matrix_value));
 }
 
+void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
+                                double error) {
+  // Without integer columns a miss of small_matrix_value stays that small. The
+  // sides of an equation stay equal, since the term would make it a ranged row
+  if (mipsolver == nullptr || std::abs(val) <= error || isEquation(row)) return;
+  const double atLower = val * model->col_lower_[col];
+  const double atUpper = val * model->col_upper_[col];
+  // an infinite bound is left only for a value that is zero up to underflow
+  if (!std::isfinite(atLower) || !std::isfinite(atUpper)) return;
+  // a side has a rounding error of its own, which must not outweigh the term
+  auto sideError = [](double side) {
+    return kCoefficientError * std::max(1.0, std::abs(side));
+  };
+  addToRowLower(row, -static_cast<HighsCDouble>(std::max(atLower, atUpper)) -
+                         sideError(model->row_lower_[row]));
+  addToRowUpper(row, -static_cast<HighsCDouble>(std::min(atLower, atUpper)) +
+                         sideError(model->row_upper_[row]));
+}
+
 void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
                             const double val, const double error) {
   HighsInt pos = findNonzero(row, col);
@@ -1434,7 +1453,11 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
     matrixNonZeroChanged(row, col, 0.0, val, false, false);
 
   } else {
-    setNonzero(pos, Avalue[pos] + val, Aerror[pos] + error);
+    const double sum = Avalue[pos] + val;
+    const double sumError = Aerror[pos] + error;
+    if (isCancelled(sum, col, sumError))
+      relaxRowForTerm(row, col, sum, sumError);
+    setNonzero(pos, sum, sumError);
   }
 }
 
