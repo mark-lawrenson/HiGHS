@@ -3930,3 +3930,69 @@ TEST_CASE("strengthen-keeps-side-of-row", "[highs_test_mip_solver]") {
       4.999997, 1, -0.0029999993, 12.0000000038, 6, 0.001, 4, -4, 9};
   checkRange(36.9999992, 38);
 }
+
+TEST_CASE("small-coefficient-magnifies-side-error", "[highs_test_mip_solver]") {
+  // A coefficient near 1e-9 divides the rounding error of the side of its row.
+  // The bound of an integer column was then moved past an integer, in presolve
+  // or in propagation, and the optimum was cut off.
+  HighsLp lp;
+  auto checkRange = [&](const double lower, const double upper) {
+    lp.num_col_ = static_cast<HighsInt>(lp.col_cost_.size());
+    lp.num_row_ = static_cast<HighsInt>(lp.row_lower_.size());
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", kHighsOnString) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value > lower - 1e-4);
+    REQUIRE(h.getInfo().objective_function_value < upper + 1e-4);
+    h.resetThreadScheduler(true);
+  };
+
+  // it used to be 44
+  lp.col_cost_ = {8, 5, 1, 1, 7, 4, 6};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 3, 1, 2, 2, 1, 3};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.row_lower_ = {17, 13.999992, 3};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 3};
+  lp.a_matrix_.start_ = {0, 6, 11, 16};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 6, 0, 1, 2, 4, 6, 0, 1, 2, 4, 6};
+  lp.a_matrix_.value_ = {2, 7, -5.0000000001, 5, -3.000005, 1, 4, 14,
+      -10.0000000002, -6.00001, 2, 1, 3, -19.9999999924, 3, 4};
+  checkRange(7, 7);
+
+  // it used to be infeasible
+  lp.col_cost_ = {8, 5, 8, 4, 8, 8, 5, 3, 4, 5};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 1, 1, 1, 2, 1, 4, 1};
+  lp.integrality_.assign(10, HighsVarType::kInteger);
+  lp.row_lower_ = {17.4999909992, 10.7500000001, -kHighsInf, 16.9999999993, 17};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 11.000000005, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 8, 14, 21, 28, 32};
+  lp.a_matrix_.index_ = {0, 1, 3, 4, 5, 6, 7, 9, 2, 3, 4, 5, 6, 9, 0, 1, 3, 4,
+      6, 7, 8, 2, 4, 5, 6, 7, 8, 9, 0, 5, 8, 9};
+  lp.a_matrix_.value_ = {3, 8.9999999996, 2, 3.9999999992, 6, 8, -2.000009, 9,
+      2, -7, 5.0000000001, 7, 4, -7, 7.9999999994, 9, -5, 4, 4.000000005, 1, 7,
+      -6, 4, 1, 7.9999999993, 4, 6, 1, -8, 9, 8, 9};
+  checkRange(40, 40);
+
+  // it used to be infeasible
+  lp.col_cost_ = {2, 9, 4, 1, 1, 2, 5, 3, 1, 8};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 4, 1, 1, 1, 1, 1, 1, 1};
+  lp.integrality_.assign(10, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, 258.9999999706, -kHighsInf};
+  lp.row_upper_ = {26.0000049962, 59.9999999882, kHighsInf, 0};
+  lp.a_matrix_.start_ = {0, 6, 13, 20, 24};
+  lp.a_matrix_.index_ = {0, 2, 4, 5, 7, 9, 0, 2, 4, 5, 6, 7, 9, 0, 2, 4, 5, 6,
+      7, 9, 1, 4, 7, 8};
+  lp.a_matrix_.value_ = {5, 6.9999999991, 6, 1, 8, -8.0000000002, -3,
+      20.9999999973, 6, 3, -7, 24, -24.000000001, -8.999999997, 62.9999999919,
+      18, 9, -21.000000005, 71.999999991, 7, 8.9999999999, 3, 3.999993,
+      4.9999999997};
+  checkRange(24, 28);
+}

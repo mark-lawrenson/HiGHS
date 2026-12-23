@@ -1681,6 +1681,18 @@ double HighsDomain::adjustedLb(HighsInt col, HighsCDouble boundVal,
   return bound;
 }
 
+double HighsDomain::integralBoundError(HighsInt col, double side,
+                                       const HighsCDouble& activity,
+                                       double val) const {
+  // a small coefficient magnifies the rounding errors of the row side and the
+  // activity. they must not move the bound of an integer column past an integer
+  if (!mipsolver->isColIntegral(col)) return 0.0;
+  return kHighsTiny *
+         std::max({1.0, std::fabs(side),
+                   std::fabs(static_cast<double>(activity))}) /
+         std::fabs(val);
+}
+
 HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
                                         const double* Rvalue, HighsInt Rlen,
                                         double Rupper,
@@ -1709,6 +1721,12 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
       bool accept;
 
       double bound = adjustedUb(Rindex[i], boundVal, accept);
+      if (accept) {
+        const double error =
+            integralBoundError(Rindex[i], Rupper, minresact, Rvalue[i]);
+        if (error > feastol())
+          bound = adjustedUb(Rindex[i], boundVal + error, accept);
+      }
       if (accept)
         boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
 
@@ -1716,6 +1734,12 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
       bool accept;
 
       double bound = adjustedLb(Rindex[i], boundVal, accept);
+      if (accept) {
+        const double error =
+            integralBoundError(Rindex[i], Rupper, minresact, Rvalue[i]);
+        if (error > feastol())
+          bound = adjustedLb(Rindex[i], boundVal - error, accept);
+      }
       if (accept)
         boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
     }
@@ -1752,12 +1776,24 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
       bool accept;
 
       double bound = adjustedUb(Rindex[i], boundVal, accept);
+      if (accept) {
+        const double error =
+            integralBoundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
+        if (error > feastol())
+          bound = adjustedUb(Rindex[i], boundVal + error, accept);
+      }
       if (accept)
         boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
     } else {
       bool accept;
 
       double bound = adjustedLb(Rindex[i], boundVal, accept);
+      if (accept) {
+        const double error =
+            integralBoundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
+        if (error > feastol())
+          bound = adjustedLb(Rindex[i], boundVal - error, accept);
+      }
       if (accept)
         boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
     }

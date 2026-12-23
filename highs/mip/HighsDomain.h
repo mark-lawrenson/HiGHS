@@ -625,6 +625,11 @@ class HighsDomain {
 
   double adjustedLb(HighsInt col, HighsCDouble boundVal, bool& accept) const;
 
+  // the error that the rounding of a row can cause in the bound of an integer
+  // column derived from it
+  double integralBoundError(HighsInt col, double side,
+                            const HighsCDouble& activity, double val) const;
+
   HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rupper,
                              const HighsCDouble& minactivity, HighsInt ninfmin,
