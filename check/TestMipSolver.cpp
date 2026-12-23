@@ -5499,3 +5499,49 @@ TEST_CASE("mip-integral-row-coefficient-rounding", "[highs_test_mip_solver]") {
                          15.0000002,    80, -100, 3e-9, 40, -2};
   checkOptimumOfPresolve(lp, 2);
 }
+
+TEST_CASE("scaled-continuous-column", "[highs_test_mip_solver]") {
+  // min k
+  // a = 7,  4000 a + 0.01 y = 28000.83,  12 y - 3 z <= -414
+  // 8.933 b - 1.75 k + 10 z = 4694.75
+  // a, k <= 10 integer,  b binary,  y <= 102,  z <= 534
+  // The first two rows give y = 83, and the third one z >= 470 with a rounding
+  // error of 7e-10. In the last row, z is a multiple of 1e-4, and presolve
+  // scales it to an integer. It used to round the scaled bound up, because the
+  // error is then 7e-6, and the model ended at 4
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 1, 0, 0};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {10, 1, 10, 102, 534};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[3] = lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.row_lower_ = {7, 28000.83, -kHighsInf, 4694.75};
+  lp.row_upper_ = {7, 28000.83, -414, 4694.75};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 8};
+  lp.a_matrix_.index_ = {0, 0, 3, 3, 4, 1, 2, 4};
+  lp.a_matrix_.value_ = {1, 4000, 0.01, 12, -3, 8.933, -1.75, 10};
+  checkOptimumOfPresolve(lp, 3);
+
+  // min k + v - m, with 5 w added to the third row, w + v >= 1 and
+  // 2 k + m <= 7,  v, w, m binary
+  // The third row now stays, and the bound of z is an implied one. With the
+  // error in it, the last row could not be satisfied, and the model ended as
+  // infeasible
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {0, 0, 1, 0, 1, -1, 0, 0};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {10, 1, 10, 1, 1, 1, 102, 534};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.integrality_[6] = lp.integrality_[7] = HighsVarType::kContinuous;
+  lp.row_lower_ = {7, 28000.83, -kHighsInf, 4694.75, 1, -kHighsInf};
+  lp.row_upper_ = {7, 28000.83, -414, 4694.75, kHighsInf, 7};
+  lp.a_matrix_.start_ = {0, 1, 3, 6, 9, 11, 13};
+  lp.a_matrix_.index_ = {0, 0, 6, 3, 6, 7, 1, 2, 7, 3, 4, 2, 5};
+  lp.a_matrix_.value_ = {1,     4000, 0.01, 5, 12, -3, 8.933,
+                         -1.75, 10,   1,    1, 2,  1};
+  checkOptimumOfPresolve(lp, 3);
+}

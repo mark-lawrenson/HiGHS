@@ -3278,6 +3278,35 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               HPRESOLVE_CHECKED_CALL(
                   transformColumn(postsolve_stack, continuousCol, scale, 0.0));
 
+              // a scale below 1 magnifies the rounding errors in the bounds of
+              // the column, and they must not round a bound past an integer. so
+              // move a bound to an integer that is off by no more than 1e-9 in
+              // the units before scaling, unless that changes the activity of
+              // the equation by more than the tolerance. do the same for the
+              // implied bounds, since the activities of the rows depend on them
+              const double integralTol =
+                  std::min(1e-9 / scale, primal_feastol * intScale);
+              auto isRoundingError = [&](double bound) {
+                const double error = fractionality(bound);
+                return error > primal_feastol && error <= integralTol;
+              };
+              if (isRoundingError(implColLower[continuousCol]))
+                changeImplColLower(continuousCol,
+                                   std::round(implColLower[continuousCol]),
+                                   colLowerSource[continuousCol]);
+              if (isRoundingError(implColUpper[continuousCol]))
+                changeImplColUpper(continuousCol,
+                                   std::round(implColUpper[continuousCol]),
+                                   colUpperSource[continuousCol]);
+              if (isRoundingError(model->col_lower_[continuousCol]))
+                HPRESOLVE_CHECKED_CALL(changeColLower(
+                    continuousCol,
+                    std::round(model->col_lower_[continuousCol])));
+              if (isRoundingError(model->col_upper_[continuousCol]))
+                HPRESOLVE_CHECKED_CALL(changeColUpper(
+                    continuousCol,
+                    std::round(model->col_upper_[continuousCol])));
+
               HPRESOLVE_CHECKED_CALL(static_cast<Result>(
                   convertImpliedInteger(continuousCol, -1, true)));
 
