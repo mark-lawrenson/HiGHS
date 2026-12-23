@@ -212,8 +212,11 @@ void HPresolve::setupSubstitutionOpportunities() {
 }
 
 bool HPresolve::rowCoefficientsIntegral(HighsInt row, double scale) const {
+  // a coefficient that would be rounded to zero is not integral: its column can
+  // have a large value, and that would be left out of the row
   for (const HighsSliceNonzero& nz : getRowVector(row)) {
-    if (fractionality(nz.value() * scale) > options->small_matrix_value)
+    const double val = nz.value() * scale;
+    if (std::abs(val) < 0.5 || fractionality(val) > options->small_matrix_value)
       return false;
   }
 

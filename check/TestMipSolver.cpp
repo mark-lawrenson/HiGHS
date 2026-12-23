@@ -6297,3 +6297,25 @@ TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().mip_solved_again == 0);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("integral-row-tiny-coefficient", "[highs_test_mip_solver]") {
+  // min x,  100 x + 1e-8 y = 500000000.2
+  // x <= 1e7,  19999999 <= y <= 20000001,  x, y integer
+  // The only value of x is 5000000. Presolve used to take y as a multiple of
+  // 100 x with the factor 0, since 1e-10 is that close to an integer. Then the
+  // side had to be a multiple of 100, and the model ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0};
+  lp.col_lower_ = {0, 19999999};
+  lp.col_upper_ = {1e7, 20000001};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {500000000.2};
+  lp.row_upper_ = {500000000.2};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {100, 1e-8};
+  checkOptimumOfPresolve(lp, 5000000);
+}
