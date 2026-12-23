@@ -826,6 +826,15 @@ class HighsNodeLp {
     return (int)nz;
   }
 
+  // The work of a btran whose updates leave nk positions. The search reads the
+  // clock, so InverseRows counts each row as if it were solved alone
+  void countBtran(int nk, bool dense) const {
+    HighsWorkClock::add(HighsWorkClock::kNodeLpUpdateEntry,
+                        int64_t{nk} * (int64_t)er.size());
+    if (dense)
+      HighsWorkClock::add(HighsWorkClock::kNodeLpDenseEntry,
+                          SL.size() + SU.size() + k0);
+  }
   // row p of B^{-1} by position (= by row); returns its squared norm
   double btran(int p) {
     double* a = rho.a.data();
@@ -878,10 +887,7 @@ class HighsNodeLp {
     int out = 0;
     double nrm = 0;
     const bool dense = useStream(densB);
-    HighsWorkClock::add(HighsWorkClock::kNodeLpUpdateEntry, int64_t{nk} * ne);
-    if (dense)
-      HighsWorkClock::add(HighsWorkClock::kNodeLpDenseEntry,
-                          SL.size() + SU.size() + k0);
+    countBtran(nk, dense);
     int start = k0;
     for (int k = 0; k < nk; k++) {
       const int l = ix[k];

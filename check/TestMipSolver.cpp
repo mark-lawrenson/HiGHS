@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include <random>
 
@@ -7238,6 +7239,130 @@ TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
       }
     }
   }
+}
+
+TEST_CASE("node-lp-inverse-rows-same-bits", "[highs_test_mip_solver]") {
+  // The node LP kernel solves for many rows of the basis inverse at a time, and
+  // keeps some for the next list. The search path stays the same only if each
+  // row has the bits and the order that inverseRow gives, and if densB, which
+  // chooses between two paths through the factor, ends at the same value. The
+  // clock that ends parallel rounds has to count the same work, too
+  std::mt19937_64 random(1);
+  auto below = [&](size_t n) { return static_cast<int>(random() % n); };
+  int num_path[] = {0, 0};
+  for (int trial = 0; trial < 60; trial++) {
+    // Few values in columns that overlap, so that sums cancel to zero or to
+    // almost zero
+    const std::vector<double> values{0.1, 0.2, 0.3, 0.7, 1, 1, 1, 3};
+    const int num_row = 1 + below(trial < 10 ? 10 : 150);
+    const int num_col = 2 * num_row;
+    const int num_var = num_col + num_row;
+    std::vector<int> start(1, 0);
+    std::vector<int> index;
+    std::vector<double> value;
+    for (int col = 0; col < num_col; col++) {
+      int row = col / 2;
+      for (int k = below(4); k >= 0 && row < num_row; k--) {
+        index.push_back(row);
+        value.push_back(values[below(8)] * (below(2) ? 1 : -1));
+        row += 1 + below(below(4) ? 3 : num_row);
+      }
+      start.push_back(static_cast<int>(index.size()));
+    }
+    const std::vector<double> lower(num_col, 0.0);
+    const std::vector<double> upper(num_col, 1.0);
+    nodelp::HighsNodeLp kernel;
+    kernel.maxup = 48;
+    kernel.load(num_col, num_row, start, index, value, lower, lower, upper,
+                std::vector<double>(num_row, -1.0),
+                std::vector<double>(num_row, 1.0), 0.0);
+    std::vector<uint8_t> basic(num_var, 0);
+    std::fill(basic.begin() + num_col, basic.end(), 1);
+    REQUIRE(kernel.cold(basic.data(), lower.data(), upper.data()));
+
+    // A nonbasic variable enters at a pivot that is not small
+    auto pivot = [&]() {
+      const int var = below(num_var);
+      if (kernel.pos[var] != kernel.Z) return;
+      auto& column = kernel.aq;
+      column.nz = 0;
+      kernel.addTo(column, var, 1.0);
+      kernel.ftran(column, kernel.densA);
+      kernel.slackCols(column);
+      std::vector<int> choice;
+      for (int k = 0; k < column.nz; k++)
+        if (std::fabs(column.a[column.ix[k]]) > 0.1)
+          choice.push_back(column.ix[k]);
+      if (choice.empty()) {
+        column.clear();
+        return;
+      }
+      const int place = choice[below(choice.size())];
+      kernel.basisChange(place, var, 0.0, 0.0, column.a[place], 1.0, true);
+    };
+
+    nodelp::InverseRows rows;
+    bool regular = true;
+    for (int step = 0; step < 60 && regular; step++) {
+      // Another basis: by pivots, by a new factor, or an earlier one again
+      const int kind = below(8);
+      if (kind == 0) {
+        regular = kernel.refactorNow();
+      } else if (kind == 1) {
+        for (int var = 0; var < num_var; var++)
+          basic[var] = kernel.pos[var] != kernel.Z;
+        kernel.snapshot(basic.data());
+      } else if (kind == 2 && !kernel.snaps.empty()) {
+        regular = kernel.restore(below(kernel.snaps.size()));
+      } else {
+        for (int k = below(kind == 3 ? num_row : 8); k >= 0 && regular; k--) {
+          if (static_cast<int>(kernel.er.size()) == kernel.maxup)
+            regular = kernel.refactorNow();
+          if (regular) pivot();
+        }
+      }
+      if (!regular || kernel.k0 == 0 || below(4) == 0) continue;
+
+      std::vector<int> list;
+      for (int var = 0; var < num_var; var++)
+        if (kernel.pos[var] != kernel.Z && below(4)) list.push_back(var);
+      std::shuffle(list.begin(), list.end(), random);
+      // Costs that send some rows of the list down each path
+      kernel.pivotCost =
+          (kernel.streamCost * (kernel.SL.size() + kernel.SU.size()) +
+           kernel.k0) /
+          (kernel.k0 * std::max(kernel.densB, 1e-3) * (0.6 + 0.1 * below(9)));
+
+      const double dens = kernel.densB;
+      const int64_t clock = HighsWorkClock::read();
+      std::vector<std::vector<std::pair<int, double>>> expected(list.size());
+      for (size_t k = 0; k < list.size(); k++) {
+        num_path[kernel.useStream(kernel.densB)]++;
+        kernel.inverseRow(list[k], [&](int row, double v) {
+          expected[k].emplace_back(row, v);
+        });
+      }
+      const double expected_dens = kernel.densB;
+      const int64_t expected_work = HighsWorkClock::read() - clock;
+
+      kernel.densB = dens;
+      rows.start(list);
+      for (const auto& entries : expected) {
+        size_t num = 0;
+        bool same = true;
+        rows.next(kernel).read([&](int row, double v) {
+          same = same && num < entries.size() && entries[num].first == row &&
+                 std::memcmp(&entries[num].second, &v, sizeof(v)) == 0;
+          num++;
+          return true;
+        });
+        REQUIRE((same && num == entries.size()));
+      }
+      REQUIRE(kernel.densB == expected_dens);
+      REQUIRE(HighsWorkClock::read() - clock == 2 * expected_work);
+    }
+  }
+  REQUIRE(std::min(num_path[0], num_path[1]) > 10000);
 }
 
 TEST_CASE("network-cut-dropped-term", "[highs_test_mip_solver]") {

@@ -151,7 +151,11 @@ class HighsLpRelaxation {
   bool hasNodeLpInverse() const;
   const HighsInt* nodeLpBasicVariables();
   const double* nodeLpEdgeWeights() const;
-  void nodeLpInverseRow(HighsInt var, HVector& row_ep);
+  // Its rows for a list of basic variables. The kernel solves for them
+  // together, so after the start every row has to be read, in the order of the
+  // list
+  void startNodeLpInverseRows(const std::vector<HighsInt>& vars);
+  void nextNodeLpInverseRow(HVector& row_ep);
 
   // What an objective of the last LP proves as a lower bound: the objective
   // itself, or the bound of the certified duals if the kernel solved the LP

@@ -350,13 +350,24 @@ const double* HighsLpRelaxation::nodeLpEdgeWeights() const {
   return nodeLp->edgeWeights();
 }
 
-void HighsLpRelaxation::nodeLpInverseRow(HighsInt var, HVector& row_ep) {
+void HighsLpRelaxation::startNodeLpInverseRows(
+    const std::vector<HighsInt>& vars) {
+  nodeLp->rows.start(vars);
+}
+
+static void copyInverseRow(const nodelp::InverseRows::Row& row,
+                           HVector& row_ep) {
   row_ep.clear();
   row_ep.count = 0;
-  nodeLp->K.inverseRow(var, [&](int i, double v) {
+  row.read([&](int i, double v) {
     row_ep.array[i] = v;
     row_ep.index[row_ep.count++] = i;
+    return true;
   });
+}
+
+void HighsLpRelaxation::nextNodeLpInverseRow(HVector& row_ep) {
+  copyInverseRow(nodeLp->rows.next(nodeLp->K), row_ep);
 }
 
 void HighsLpRelaxation::loadModel() {
@@ -438,44 +449,57 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
 
   const HighsInt* basicIndex = nk ? mipsolver.mipdata_->integral_cols.data()
                                   : lpsolver.getBasicVariablesArray();
+  auto isMarked = [&](HighsInt var) {
+    return var < num_col &&
+           (!nk || basis.col_status[var] == HighsBasisStatus::kBasic) &&
+           std::fabs(solution.col_dual[var]) == 1.0;
+  };
+
+  if (nk) {
+    std::vector<HighsInt> vars;
+    vars.reserve(k);
+    for (HighsInt row = 0; (HighsInt)vars.size() < k; row++)
+      if (isMarked(basicIndex[row])) vars.push_back(basicIndex[row]);
+    startNodeLpInverseRows(vars);
+  }
 
   for (HighsInt row = 0; k > 0; row++) {
     HighsInt var = basicIndex[row];
-    if (var >= num_col) continue;
-    if (nk && basis.col_status[var] != HighsBasisStatus::kBasic) continue;
-    if (std::fabs(solution.col_dual[var]) != 1.0) continue;
+    if (!isMarked(var)) continue;
 
     --k;
-    if (nk)
-      nodeLpInverseRow(var, row_ep);
-    else
-      lpsolver.getBasisInverseRowSparse(row, row_ep);
-
     double sign = solution.col_dual[var];
     solution.col_dual[var] = 0.0;
     double degenerateColDual = kHighsInf;
-    for (HighsInt i = 0; i < row_ep.count; ++i) {
-      HighsInt iRow = row_ep.index[i];
+    // Takes in an entry of the row of the inverse, and returns whether the next
+    // one can still matter
+    auto addEntry = [&](HighsInt iRow, double value) {
       const double lb = lp.row_lower_[iRow];
       const double ub = lp.row_upper_[iRow];
-      if (lb == ub) continue;
-      const double dual = solution.row_dual[iRow];
+      if (lb == ub) return true;
 
-      double val = -sign * row_ep.array[iRow];
-      if (val > 0) {
-        if (solution.row_value[iRow] - lb > mipsolver.mipdata_->feastol) {
-          degenerateColDual = std::min(degenerateColDual, -dual / val);
-          if (degenerateColDual < threshold) break;
-        }
-      } else {
-        if (ub - solution.row_value[iRow] > mipsolver.mipdata_->feastol) {
-          degenerateColDual = std::min(degenerateColDual, -dual / val);
-          if (degenerateColDual < threshold) break;
-        }
+      double val = -sign * value;
+      const double slack = val > 0 ? solution.row_value[iRow] - lb
+                                   : ub - solution.row_value[iRow];
+      if (slack > mipsolver.mipdata_->feastol)
+        degenerateColDual =
+            std::min(degenerateColDual, -solution.row_dual[iRow] / val);
+      return !(degenerateColDual < threshold);
+    };
+    if (nk) {
+      // Most rows are given up after a few entries, and need no copy
+      const nodelp::InverseRows::Row ep = nodeLp->rows.next(nodeLp->K);
+      ep.read(addEntry);
+      if (degenerateColDual < threshold) continue;
+      copyInverseRow(ep, row_ep);
+    } else {
+      lpsolver.getBasisInverseRowSparse(row, row_ep);
+      for (HighsInt i = 0; i < row_ep.count; ++i) {
+        const HighsInt iRow = row_ep.index[i];
+        if (!addEntry(iRow, row_ep.array[iRow])) break;
       }
+      if (degenerateColDual < threshold) continue;
     }
-
-    if (degenerateColDual < threshold) continue;
 
     // The tableau row, of every column for a dual proof, and otherwise of
     // the columns the scan below reads: each column's entry is its own

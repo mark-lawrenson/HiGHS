@@ -30,6 +30,7 @@
 
 #include "Highs.h"
 #include "mip/HighsNodeLp.h"
+#include "mip/HighsNodeLpRows.h"
 #include "util/HighsCDouble.h"
 
 #ifdef HIGHS_NODE_LP_STATS
@@ -41,6 +42,7 @@
 
 struct NodeLpHook {
   nodelp::HighsNodeLp K;
+  nodelp::InverseRows rows;  // of the basis inverse in K
   int64_t version = -1;
   // the kernel stands at the basis that the Highs instance holds
   bool live = false;

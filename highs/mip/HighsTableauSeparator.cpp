@@ -143,9 +143,17 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
   numTries += fractionalBasisvars.size();
 
+  if (nk) {
+    std::vector<HighsInt> vars;
+    vars.reserve(fractionalBasisvars.size());
+    for (const auto& fracvar : fractionalBasisvars)
+      vars.push_back(basisinds[fracvar.basisIndex]);
+    lpRelaxation.startNodeLpInverseRows(vars);
+  }
+
   for (auto& fracvar : fractionalBasisvars) {
     if (nk)
-      lpRelaxation.nodeLpInverseRow(basisinds[fracvar.basisIndex], rowEpBuffer);
+      lpRelaxation.nextNodeLpInverseRow(rowEpBuffer);
     else if (lpSolver.getBasisInverseRowSparse(fracvar.basisIndex,
                                                rowEpBuffer) != HighsStatus::kOk)
       continue;
