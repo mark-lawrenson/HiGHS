@@ -1191,74 +1191,81 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
   solver.setProfiling(profiling);
   profiling->start(kSubSolverMip);
   bool solved_again = false;
-  solveCatchCall(options.log_options, "MIP solver", solver.modelstatus_, [&] {
-    solver.run();
-    // Each step of presolve may let a row miss by the feasibility tolerance,
-    // and the misses can add up to more. The MIP solver drops a solution of the
-    // reduced model that violates the model. If the result does not account for
-    // it, then it says nothing about the model. A rounding error in presolve
-    // can also cut off every solution. An error in that check leaves no doubt
-    bool infeasible_in_doubt = false;
-    HighsModelStatus check_status = HighsModelStatus::kNotset;
-    solveCatchCall(options.log_options, "MIP presolve", check_status, [&] {
-      infeasible_in_doubt = solver.infeasibleInDoubt();
-      return HighsStatus::kOk;
-    });
-    solved_again = infeasible_in_doubt || solver.resultInDoubt();
-    if (solved_again) {
-      const HighsModelStatus status = solver.modelstatus_;
-      const double dual_bound = solver.dual_bound_;
-      const double gap = solver.gap_;
-      highsLogUser(options.log_options, HighsLogType::kWarning,
-                   "MIP solver ended with \"%s\" after %s. Solving the MIP "
-                   "again without presolve\n",
-                   utilModelStatusToString(status).c_str(),
-                   infeasible_in_doubt
-                       ? "presolve found the MIP infeasible, which is in doubt"
-                       : "it dropped a solution that violates the MIP");
-      options_undo.set(options.presolve, kHighsOffString);
-      solveCatchCall(options.log_options, "MIP solver", solver.modelstatus_,
-                     [&] {
-                       solver.run(true);
-                       return HighsStatus::kOk;
-                     });
-      if (status == HighsModelStatus::kSolveError) {
-        // If its only solution violates the MIP as well, then the MIP may still
-        // have a feasible one
-        if (solver.modelstatus_ == HighsModelStatus::kInfeasible &&
-            solver.solution_objective_ != kHighsInf)
-          solver.modelstatus_ = status;
-      } else if (status == HighsModelStatus::kInfeasible &&
-                 (solver.modelstatus_ == HighsModelStatus::kUnbounded ||
-                  solver.modelstatus_ ==
-                      HighsModelStatus::kUnboundedOrInfeasible)) {
-        // An LP without bound does not show whether presolve or a solution
-        // within the tolerances is right
-        solver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
-      } else if (!solver.improvedOnLastRun() &&
-                 solver.modelstatus_ != HighsModelStatus::kOptimal &&
-                 (infeasible_in_doubt ||
-                  solver.modelstatus_ == HighsModelStatus::kUnknown ||
-                  highsStatusFromHighsModelStatus(solver.modelstatus_) !=
-                      HighsStatus::kWarning)) {
-        // The first result stands if this solve gives up without a better
-        // solution. What presolve found also stands if a limit stops it
-        if (solver.modelstatus_ != status)
-          highsLogUser(options.log_options, HighsLogType::kWarning,
-                       "Without presolve, the MIP solver ended with \"%s\", so "
-                       "the model status is still \"%s\", but it is in doubt\n",
-                       utilModelStatusToString(solver.modelstatus_).c_str(),
-                       utilModelStatusToString(status).c_str());
-        solver.modelstatus_ = status;
-        // A solution that violates the model is not returned
-        if (!solver.haveFeasibleSolution())
-          solver.solution_objective_ = kHighsInf;
-        solver.dual_bound_ = dual_bound;
-        solver.gap_ = gap;
-      }
-    }
-    return HighsStatus::kOk;
-  });
+  const HighsStatus run_status = solveCatchCall(
+      options.log_options, "MIP solver", solver.modelstatus_, [&] {
+        solver.run();
+        // Each step of presolve may let a row miss by the feasibility
+        // tolerance, and the misses can add up to more. The MIP solver drops a
+        // solution of the reduced model that violates the model. If the result
+        // does not account for it, then it says nothing about the model. A
+        // rounding error in presolve can also cut off every solution. An error
+        // in that check leaves no doubt
+        bool infeasible_in_doubt = false;
+        HighsModelStatus check_status = HighsModelStatus::kNotset;
+        solveCatchCall(options.log_options, "MIP presolve", check_status, [&] {
+          infeasible_in_doubt = solver.infeasibleInDoubt();
+          return HighsStatus::kOk;
+        });
+        solved_again = infeasible_in_doubt || solver.resultInDoubt();
+        if (solved_again) {
+          const HighsModelStatus status = solver.modelstatus_;
+          const double dual_bound = solver.dual_bound_;
+          const double gap = solver.gap_;
+          highsLogUser(
+              options.log_options, HighsLogType::kWarning,
+              "MIP solver ended with \"%s\" after %s. Solving the MIP "
+              "again without presolve\n",
+              utilModelStatusToString(status).c_str(),
+              infeasible_in_doubt
+                  ? "presolve found the MIP infeasible, which is in doubt"
+                  : "it dropped a solution that violates the MIP");
+          options_undo.set(options.presolve, kHighsOffString);
+          HighsStatus again_status = solveCatchCall(
+              options.log_options, "MIP solver", solver.modelstatus_, [&] {
+                solver.run(true);
+                return HighsStatus::kOk;
+              });
+          if (status == HighsModelStatus::kSolveError) {
+            // If its only solution violates the MIP as well, then the MIP may
+            // still have a feasible one
+            if (solver.modelstatus_ == HighsModelStatus::kInfeasible &&
+                solver.solution_objective_ != kHighsInf)
+              solver.modelstatus_ = status;
+          } else if (status == HighsModelStatus::kInfeasible &&
+                     (solver.modelstatus_ == HighsModelStatus::kUnbounded ||
+                      solver.modelstatus_ ==
+                          HighsModelStatus::kUnboundedOrInfeasible)) {
+            // An LP without bound does not show whether presolve or a solution
+            // within the tolerances is right
+            solver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
+          } else if (!solver.improvedOnLastRun() &&
+                     solver.modelstatus_ != HighsModelStatus::kOptimal &&
+                     (infeasible_in_doubt ||
+                      solver.modelstatus_ == HighsModelStatus::kUnknown ||
+                      highsStatusFromHighsModelStatus(solver.modelstatus_) !=
+                          HighsStatus::kWarning)) {
+            // The first result stands if this solve gives up without a better
+            // solution. What presolve found also stands if a limit stops it
+            if (solver.modelstatus_ != status)
+              highsLogUser(
+                  options.log_options, HighsLogType::kWarning,
+                  "Without presolve, the MIP solver ended with \"%s\", so "
+                  "the model status is still \"%s\", but it is in doubt\n",
+                  utilModelStatusToString(solver.modelstatus_).c_str(),
+                  utilModelStatusToString(status).c_str());
+            solver.modelstatus_ = status;
+            // A solution that violates the model is not returned
+            if (!solver.haveFeasibleSolution())
+              solver.solution_objective_ = kHighsInf;
+            solver.dual_bound_ = dual_bound;
+            solver.gap_ = gap;
+            again_status = HighsStatus::kOk;
+          }
+          return again_status;
+        }
+        return HighsStatus::kOk;
+      });
+  if (run_status == HighsStatus::kError) solver.returnAfterException();
   profiling->stop(kSubSolverMip);
   options_undo.reset();
   // Set the return_status, model status and, for completeness, scaled

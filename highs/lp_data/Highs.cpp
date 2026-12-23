@@ -5177,6 +5177,12 @@ HighsStatus Highs::returnFromOptimizeModel(OptimizeModelContext& context) {
   }
   assert(return_status == run_return_status);
   //  return_status = run_return_status;
+  //
+  // A MIP solve that ran out of memory can have an incumbent. Its info is made
+  // valid last, so it's set only if the solution was returned in full
+  const bool incumbent_at_memory_limit =
+      model_status_ == HighsModelStatus::kMemoryLimit && model_.isMip() &&
+      !options_.solve_relaxation && info_.valid && solution_.value_valid;
   switch (model_status_) {
       // First consider the error returns
     case HighsModelStatus::kNotset:
@@ -5186,13 +5192,14 @@ HighsStatus Highs::returnFromOptimizeModel(OptimizeModelContext& context) {
     case HighsModelStatus::kSolveError:
     case HighsModelStatus::kPostsolveError:
     case HighsModelStatus::kMemoryLimit:
+      assert(return_status == HighsStatus::kError);
+      if (incumbent_at_memory_limit) break;
       // Don't clear the model status!
       //      invalidateSolverData();
       invalidateInfo();
       invalidateRunData();
       invalidateSolution();
       invalidateBasis();
-      assert(return_status == HighsStatus::kError);
       break;
 
       // Then consider the OK returns
@@ -5279,9 +5286,10 @@ HighsStatus Highs::returnFromOptimizeModel(OptimizeModelContext& context) {
     case HighsModelStatus::kPostsolveError:
     case HighsModelStatus::kModelEmpty:
     case HighsModelStatus::kMemoryLimit:
-      // No info, primal solution or basis
-      assert(have_info == false);
-      assert(have_primal_solution == false);
+      // No info, primal solution or basis, unless a MIP solve that ran out of
+      // memory had an incumbent
+      assert(have_info == incumbent_at_memory_limit);
+      assert(have_primal_solution == incumbent_at_memory_limit);
       assert(have_basis == false);
       break;
     case HighsModelStatus::kOptimal:

@@ -33,6 +33,7 @@ HighsMipSolver::HighsMipSolver(HighsCallback& callback,
       model_(&lp),
       orig_model_(&lp),
       solution_objective_(kHighsInf),
+      global_lower_bound_(-kHighsInf),
       submip(submip),
       submip_level(submip_level),
       rootbasis(nullptr),
@@ -89,6 +90,8 @@ void HighsMipSolver::run(const bool again) {
   std::unique_ptr<HighsMipSolverData> last_run;
   if (again) {
     last_run = std::move(mipdata_);
+    // The bound of the last run is in doubt like the rest of its result
+    global_lower_bound_ = -kHighsInf;
     model_ = orig_model_;
     if (!haveFeasibleSolution()) {
       solution_.clear();
@@ -565,13 +568,7 @@ void HighsMipSolver::cleanupSolve() {
   profiling_->stop(kPostsolveTime);
   timer_.stop();
 
-  gap_ = fabs(primal_bound_ - dual_bound_);
-  if (primal_bound_ == 0.0)
-    gap_ = dual_bound_ == 0.0 ? 0.0 : kHighsInf;
-  else if (primal_bound_ != kHighsInf)
-    gap_ = fabs(primal_bound_ - dual_bound_) / fabs(primal_bound_);
-  else
-    gap_ = kHighsInf;
+  computeGap();
 
   //
   if (options_mip_->output_flag) {
@@ -586,6 +583,50 @@ void HighsMipSolver::cleanupSolve() {
   assert(modelstatus_ != HighsModelStatus::kNotset);
 
   if (improving_solution_file_ != nullptr) fclose(improving_solution_file_);
+}
+
+void HighsMipSolver::computeGap() {
+  gap_ = fabs(primal_bound_ - dual_bound_);
+  if (primal_bound_ == 0.0)
+    gap_ = dual_bound_ == 0.0 ? 0.0 : kHighsInf;
+  else if (primal_bound_ != kHighsInf)
+    gap_ = fabs(primal_bound_ - dual_bound_) / fabs(primal_bound_);
+  else
+    gap_ = kHighsInf;
+}
+
+void HighsMipSolver::returnAfterException() {
+  // The exception can have left mipdata_ halfway through any change, so take
+  // no bound from it: the incumbent in the original space and
+  // global_lower_bound_ are right at all times
+  const double tolerance = options_mip_->mip_feasibility_tolerance;
+  if (solution_objective_ != kHighsInf &&
+      !(bound_violation_ <= tolerance && integrality_violation_ <= tolerance &&
+        row_violation_ <= tolerance))
+    solution_objective_ = kHighsInf;
+
+  const double sense = static_cast<double>(orig_model_->sense_);
+  primal_bound_ = solution_objective_ != kHighsInf ? sense * solution_objective_
+                                                   : kHighsInf;
+  dual_bound_ = std::min(global_lower_bound_, primal_bound_);
+  if (orig_model_->sense_ == ObjSense::kMaximize) {
+    dual_bound_ = -dual_bound_;
+    primal_bound_ = -primal_bound_;
+  }
+  computeGap();
+
+  node_count_ = mipdata_ ? mipdata_->num_nodes : 0;
+  total_lp_iterations_ = mipdata_ ? mipdata_->total_lp_iterations : 0;
+  discarded_nodes_ = mipdata_ ? mipdata_->discarded_nodes : 0;
+  discarded_lp_iterations_ = mipdata_ ? mipdata_->discarded_lp_iterations : 0;
+  discarded_heuristic_lp_iterations_ =
+      mipdata_ ? mipdata_->discarded_heuristic_lp_iterations : 0;
+  discarded_sepa_lp_iterations_ =
+      mipdata_ ? mipdata_->discarded_sepa_lp_iterations : 0;
+  primal_dual_integral_ = mipdata_ ? mipdata_->primal_dual_integral.value : 0;
+
+  // Returning the solution allocates
+  mipdata_.reset();
 }
 
 void HighsMipSolver::solvingReport(const std::string& solutionstatus) const {

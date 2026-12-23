@@ -592,6 +592,75 @@ TEST_CASE("highs-exception-in-simplex-keeps-lp", "[highs_callback]") {
   highs.resetThreadScheduler(true);
 }
 
+// A MIP solve that runs out of memory must return its incumbent and a valid
+// dual bound, in the space and sense of the user's model
+TEST_CASE("highs-memory-limit-keeps-incumbent", "[highs_callback]") {
+  // Throws once the solve has an incumbent and a dual bound, or at once
+  struct Throw {
+    bool active = true;
+    bool wait_for_incumbent = true;
+  } when;
+  const double offset = 12345.0;
+  for (const double sense : {1.0, -1.0}) {
+    INFO("sense " << sense);
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("highs_debug_level", kHighsDebugLevelCheap);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setCallback(
+        [](int callback_type, const std::string& message,
+           const HighsCallbackOutput* data_out, HighsCallbackInput* data_in,
+           void* user_callback_data) {
+          const Throw& when = *static_cast<Throw*>(user_callback_data);
+          if (when.active &&
+              (!when.wait_for_incumbent ||
+               (std::fabs(data_out->mip_primal_bound) < kHighsInf &&
+                std::fabs(data_out->mip_dual_bound) < kHighsInf)))
+            throw std::bad_alloc();
+        },
+        &when);
+    REQUIRE(highs.readModel(std::string(HIGHS_DIR) +
+                            "/check/instances/flugpl.mps") == HighsStatus::kOk);
+    HighsLp lp = highs.getLp();
+    for (double& cost : lp.col_cost_) cost *= sense;
+    lp.offset_ = offset;
+    lp.sense_ = sense > 0 ? ObjSense::kMinimize : ObjSense::kMaximize;
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    const double optimum = sense * 1201500.0 + offset;
+    highs.startCallback(kCallbackMipInterrupt);
+
+    when.active = true;
+    when.wait_for_incumbent = true;
+    REQUIRE(highs.run() == HighsStatus::kError);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kMemoryLimit);
+    REQUIRE(highs.getSolution().value_valid);
+    const HighsInfo& info = highs.getInfo();
+    REQUIRE(info.valid);
+    REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
+    REQUIRE(info.max_integrality_violation <= 1e-6);
+    REQUIRE(lp.objectiveValue(highs.getSolution().col_value) ==
+            Approx(info.objective_function_value).epsilon(1e-12));
+    REQUIRE(sense * info.objective_function_value >= sense * optimum - 1e-3);
+    REQUIRE(std::fabs(info.mip_dual_bound) < kHighsInf);
+    REQUIRE(sense * info.mip_dual_bound <= sense * optimum + 1e-3);
+
+    when.wait_for_incumbent = false;
+    highs.clearSolver();
+    REQUIRE(highs.run() == HighsStatus::kError);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kMemoryLimit);
+    REQUIRE(!highs.getSolution().value_valid);
+    REQUIRE(!highs.getInfo().valid);
+
+    when.active = false;
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value ==
+            Approx(optimum).epsilon(1e-9));
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("highs-callback-simplex-interrupt", "[highs_callback]") {
   std::string filename =
       std::string(HIGHS_DIR) + "/check/instances/adlittle.mps";

@@ -62,8 +62,12 @@ class HighsMipSolver {
   double bound_violation_;
   double integrality_violation_;
   double row_violation_;
+  // The best lower bound proven for the whole problem, with the offset of the
+  // model it was proven on. mipdata_->lower_bound is that of the current model,
+  // and a restart shifts it while presolve changes the model
+  double global_lower_bound_;
   // The following are only to return data to HiGHS, and are set in
-  // HighsMipSolver::cleanupSolve
+  // HighsMipSolver::cleanupSolve, or in returnAfterException
   double dual_bound_;
   double primal_bound_;
   double gap_;
@@ -97,6 +101,10 @@ class HighsMipSolver {
   // better solution. The model status is then kUnknown
   void run(const bool again = false);
 
+  // Sets the data to return to HiGHS after an exception ended run(), and frees
+  // the memory of the solve. Allocates nothing
+  void returnAfterException();
+
   HighsInt numCol() const { return model_->num_col_; }
 
   HighsInt numRow() const { return model_->num_row_; }
@@ -122,6 +130,9 @@ class HighsMipSolver {
   HighsVarType variableType(HighsInt col) const {
     return model_->integrality_[col];
   }
+
+  // Sets gap_ from primal_bound_ and dual_bound_
+  void computeGap();
 
   bool isColIntegral(const HighsInt col) const {
     return variableType(col) != HighsVarType::kContinuous;

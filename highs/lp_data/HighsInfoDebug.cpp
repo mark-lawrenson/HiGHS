@@ -31,7 +31,6 @@ HighsDebugStatus debugInfo(const HighsOptions& options, const HighsLp& lp,
     case HighsModelStatus::kSolveError:
     case HighsModelStatus::kPostsolveError:
     case HighsModelStatus::kModelEmpty:
-    case HighsModelStatus::kMemoryLimit:
       // Should have no info, so check this and return
       assert(!have_primal_solution);
       assert(!have_dual_solution);
@@ -51,6 +50,14 @@ HighsDebugStatus debugInfo(const HighsOptions& options, const HighsLp& lp,
     case HighsModelStatus::kInterrupt:
     case HighsModelStatus::kHighsInterrupt:
     case HighsModelStatus::kUnknown:
+    case HighsModelStatus::kMemoryLimit:
+      // Has info only if a MIP solve ran out of memory with an incumbent
+      if (model_status == HighsModelStatus::kMemoryLimit && !have_info) {
+        assert(!have_primal_solution);
+        assert(!have_dual_solution);
+        assert(!have_basis);
+        return debugNoInfo(info);
+      }
       // Should have info
       assert(have_info == true);
       if (have_primal_solution) {

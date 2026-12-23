@@ -3228,6 +3228,8 @@ void HighsMipSolverData::updateLowerBound(double new_lower_bound,
   // Update lower bound
   double prev_lower_bound = lower_bound;
   lower_bound = new_lower_bound;
+  mipsolver.global_lower_bound_ = std::max(
+      mipsolver.global_lower_bound_, lower_bound + mipsolver.model_->offset_);
   if (!mipsolver.submip && lower_bound != prev_lower_bound)
     updatePrimalDualIntegral(prev_lower_bound, lower_bound, upper_bound,
                              upper_bound, check_bound_change, check_prev_data);
