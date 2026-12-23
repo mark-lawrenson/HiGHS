@@ -210,9 +210,7 @@ Int denseFactK(char uplo, Int n, double* A, Int lda, Int* pivot_sign,
 
         if (std::isnan(Ajj)) return kRetInvalidPivot;
 
-        // add regularisation
-        staticReg(Ajj, pivot_sign[j], options, totalreg[j]);
-
+        // with pivoting, blockBunchKaufman has regularised the pivot already
         if (!options.pivoting) {
           // add static regularisation
           staticReg(Ajj, pivot_sign[j], options, totalreg[j]);

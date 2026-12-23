@@ -1118,3 +1118,46 @@ TEST_CASE("test-hipo-dense-kernel-nan", "[highs_hipo]") {
     REQUIRE(swaps[pad + n + k] == guard_int);
   }
 }
+
+// The dense kernel on a small matrix, stored by columns with only its upper
+// triangle used. The pivots of D and the regularisation that made them
+struct DenseKernelTest {
+  std::vector<double> A, totalreg, pivot_2x2;
+  std::vector<hipo::Int> sign, swaps;
+
+  DenseKernelTest(const std::vector<double>& matrix,
+                  const std::vector<hipo::Int>& signs, double reg_p,
+                  double reg_d, bool pivoting = true, double thresh = 1e-8)
+      : A(matrix), sign(signs) {
+    const hipo::Int n = signs.size();
+    totalreg.assign(n, 0.0);
+    pivot_2x2.assign(n, 0.0);
+    swaps.assign(n, 0);
+    hipo::DataCollector data;
+    hipo::FHoptions options;
+    options.reg_p = reg_p;
+    options.reg_d = reg_d;
+    options.pivoting = pivoting;
+    REQUIRE(hipo::denseFactK('U', n, A.data(), n, sign.data(), thresh,
+                             totalreg.data(), swaps.data(), pivot_2x2.data(),
+                             data, options) == hipo::kRetOk);
+  }
+  // the kernel stores the inverse of a 1x1 pivot
+  double pivot(hipo::Int j) const { return 1.0 / A[j + j * sign.size()]; }
+};
+
+// The refinement solves the system with the regularisation that the kernel
+// reports. The kernel added the static regularisation to a 1x1 pivot twice and
+// reported it once, without what it had added to a pivot that was too small
+TEST_CASE("test-hipo-dense-kernel-regularises-once", "[highs_hipo]") {
+  const double reg = 0.25;
+  for (bool pivoting : {true, false}) {
+    DenseKernelTest one({2.0}, {1}, reg, reg, pivoting);
+    REQUIRE(one.pivot(0) == 2.0 + reg);
+    REQUIRE(one.totalreg[0] == reg);
+  }
+  // a pivot below the threshold is raised to it
+  DenseKernelTest small({0.0}, {1}, reg, reg, true, 0.5);
+  REQUIRE(small.pivot(0) == 0.5);
+  REQUIRE(small.totalreg[0] == 0.5);
+}
