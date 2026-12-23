@@ -493,6 +493,12 @@ class HPresolve {
     return kHighsTiny * magnitude;
   }
 
+  // how far a row may miss its sides: the feasibility tolerance, or the
+  // rounding error of the sides if that is larger
+  double rowTolerance(HighsInt row) const {
+    return std::max(primal_feastol, sideError(row));
+  }
+
   // tolerance for rounding a side of a row to an integer after multiplying it
   // by scale, which magnifies the rounding error of the side. it moves a side
   // to the nearest integer at most

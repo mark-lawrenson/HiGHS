@@ -2594,7 +2594,7 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
       return Result::kOk;
     staycoef = roundCoef;
     double roundRhs = std::round(rhs / substcoef) * substcoef;
-    if (std::fabs(rhs - roundRhs) > primal_feastol)
+    if (std::fabs(rhs - roundRhs) > rowTolerance(row))
       return Result::kPrimalInfeasible;
     rhs = roundRhs;
   }
@@ -2637,6 +2637,19 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
                         : static_cast<double>((static_cast<HighsCDouble>(rhs) -
                                                substcoef * substLower) /
                                               staycoef);
+  }
+
+  // a small coefficient magnifies the rounding error of the side. it must not
+  // round the bound of an integer column past an integer, or move that of any
+  // column of a MIP past a feasible value
+  const double stayError = sideError(row) / std::abs(staycoef);
+  if (model->integrality_[staycol] != HighsVarType::kContinuous) {
+    const double tolerance = std::max(primal_feastol, stayError);
+    stayImplLower = std::ceil(stayImplLower - tolerance);
+    stayImplUpper = std::floor(stayImplUpper + tolerance);
+  } else if (mipsolver != nullptr && stayError > primal_feastol) {
+    stayImplLower -= stayError;
+    stayImplUpper += stayError;
   }
 
   // possibly tighten bounds of the column that stays. a bound that is not
@@ -2709,7 +2722,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
       val, model->row_lower_[row], model->row_upper_[row],
       model->col_lower_[col], model->col_upper_[col], primal_feastol,
       model->integrality_[col] != HighsVarType::kContinuous, lb, ub,
-      lowerTightened, upperTightened);
+      lowerTightened, upperTightened, sideError(row));
   if (sr == SingletonRowResult::kRedundant) {
     postsolve_stack.redundantRow(row);
     analysis_.logging_on_ = logging_on;
@@ -2873,9 +2886,9 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
 
   auto checkRowPrimalInfeasible = [&](HighsInt row) {
     if (impliedRowBounds.getSumLower(row) >
-            model->row_upper_[row] + primal_feastol ||
+            model->row_upper_[row] + rowTolerance(row) ||
         impliedRowBounds.getSumUpper(row) <
-            model->row_lower_[row] - primal_feastol)
+            model->row_lower_[row] - rowTolerance(row))
       return Result::kPrimalInfeasible;
     return Result::kOk;
   };
@@ -2953,7 +2966,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
                               double rowActivityBound, double rowBound) {
         // return if row is still feasible
         if (direction * rowActivityBound >=
-            direction * rowBound - primal_feastol)
+            direction * rowBound - rowTolerance(row))
           return Result::kOk;
 
         // tighten bound

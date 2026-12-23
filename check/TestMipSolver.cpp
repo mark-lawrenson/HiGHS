@@ -5158,3 +5158,138 @@ TEST_CASE("scaled-side-rounding-error", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {90, 0.8, 2.83, 1, 6000};
   checkOptimumOfPresolve(lp, 1);
 }
+
+TEST_CASE("integral-row-side-rounding-error", "[highs_test_mip_solver]") {
+  // min w,  0.7 x + 9000 y = 2475007,  7000 x - 7 u + d t + w = 70005
+  // x <= 53,  y <= 930,  u <= 1,  t <= 3,  2 <= w <= 6,  all but x integer
+  // The first row holds for x = 10 and y = 275 only, so w = 5 + 7 u - d t.
+  // Presolve substitutes x, which leaves an error of 2e-6 in the side of the
+  // second row. That is too much for the test whether the side of an integral
+  // equation is integral, and the models ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 0, 0, 1};
+  lp.col_lower_ = {0, 0, 0, 0, 2};
+  lp.col_upper_ = {53, 930, 1, 3, 6};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[0] = HighsVarType::kContinuous;
+  lp.row_lower_ = {2475007, 70005};
+  lp.row_upper_ = {2475007, 70005};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 6};
+  lp.a_matrix_.index_ = {0, 1, 0, 2, 3, 4};
+  lp.a_matrix_.value_ = {0.7, 9000, 7000, -7, 2, 1};
+  checkOptimumOfPresolve(lp, 3);
+  lp.a_matrix_.value_[4] = 2.5;
+  checkOptimumOfPresolve(lp, 5);
+
+  // min -b + 3 y,  5.649 a + 0.08 z - 8000 w = -71993.711
+  // 2000 z + 0.5 b - 9 y <= 16000,  z <= 200,  w <= 10 integer,  a, b, y binary
+  // The rows ask for a = 1, z = 8 and w = 9, which leaves 0.5 b <= 9 y.
+  // Presolve substitutes z, with an error of 1e-7 in the side of the second
+  // row, and the row became 0.5 b - 0.5000001 y <= -1e-7. That cuts off
+  // b = y = 0, and the model ended at 2. The side must be rounded as in b <= y
+  lp.col_cost_ = {0, 0, 0, -1, 3};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 200, 10, 1, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-71993.711, -kHighsInf};
+  lp.row_upper_ = {-71993.711, 16000};
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 1, 3, 4};
+  lp.a_matrix_.value_ = {5.649, 0.08, -8000, 2000, 0.5, -9};
+  checkOptimumOfPresolve(lp, 0);
+
+  // min x - 2 y + 5 z,  1.75 x + 3.875 y - 16 z = 122500000000007.75
+  // 12 x + 4 z <= 8.4e14,  7e13 <= x <= 7e13 + 5,  y <= 5,  z <= 2,  all
+  // integer The only solution is x = 7e13, y = 2 and z = 0. The rounding error
+  // of such a side can be more than 0.5. If presolve allowed for all of it,
+  // rounding both sides would make a range of the equation, and presolve would
+  // not end
+  lp.num_col_ = 3;
+  lp.col_cost_ = {1, -2, 5};
+  lp.col_lower_ = {7e13, 0, 0};
+  lp.col_upper_ = {7e13 + 5, 5, 2};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {122500000000007.75, -kHighsInf};
+  lp.row_upper_ = {122500000000007.75, 8.4e14};
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 2};
+  lp.a_matrix_.value_ = {1.75, 3.875, -16, 12, 4};
+  checkOptimumOfPresolve(lp, 7e13 - 4);
+}
+
+TEST_CASE("row-missed-by-rounding-error", "[highs_test_mip_solver]") {
+  // min c p + d q,  0.7 x + 9000 y = 2475007,  7000 x + p + q = 70005
+  // x <= 53,  y <= 930 integer
+  // The first row holds for x = 10 and y = 275 only, so p + q = 5. Presolve
+  // substitutes x, and then asks for p + q = 5.000004, because the side of the
+  // second row was 2.5e10. No test may take that error for a violated row
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.row_lower_ = {2475007, 70005};
+  lp.row_upper_ = {2475007, 70005};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5};
+  lp.a_matrix_.index_ = {0, 1, 0, 2, 3};
+  lp.a_matrix_.value_ = {0.7, 9000, 7000, 1, 1};
+  const HighsVarType integer = HighsVarType::kInteger;
+  const HighsVarType continuous = HighsVarType::kContinuous;
+
+  // p <= 6 integer and q = 0. It used to end as infeasible, like the next two
+  lp.col_cost_ = {0, 0, 1, 0};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {53, 930, 6, 0};
+  lp.integrality_ = {continuous, integer, integer, integer};
+  checkOptimumOfPresolve(lp, 5);
+  // p <= 5 continuous and q = 0
+  lp.col_upper_[2] = 5;
+  lp.integrality_[2] = continuous;
+  checkOptimumOfPresolve(lp, 5);
+  // p <= 4 and q <= 1 continuous
+  lp.col_upper_ = {53, 930, 4, 1};
+  lp.integrality_[3] = continuous;
+  checkOptimumOfPresolve(lp, 4);
+
+  // p <= 5 continuous and q binary with a cost of 10. Presolve used to fix q at
+  // 1, because q = 0 leaves p = 5.000004, and ended at 10
+  lp.col_cost_ = {0, 0, 0, 10};
+  lp.col_upper_ = {53, 930, 5, 1};
+  lp.integrality_[3] = integer;
+  checkOptimumOfPresolve(lp, 0);
+
+  // p <= 5 integer and q <= 3 continuous. Presolve used to round the bound
+  // p >= 2.000004 up to 3
+  lp.col_cost_ = {0, 0, 1, 0};
+  lp.col_upper_ = {53, 930, 5, 3};
+  lp.integrality_ = {continuous, integer, integer, continuous};
+  checkOptimumOfPresolve(lp, 2);
+
+  // -7 p + q with p binary and 2 <= q <= 6 integer: the side must be integral
+  lp.a_matrix_.value_[3] = -7;
+  lp.col_cost_ = {0, 0, 0, 1};
+  lp.col_lower_[3] = 2;
+  lp.col_upper_ = {53, 930, 1, 6};
+  lp.integrality_[3] = integer;
+  checkOptimumOfPresolve(lp, 5);
+
+  // min y + b,  9e-12 x + 60 y = 60.000000000009,  x, y <= 1,  b binary
+  // Only x = y = 1 is feasible. The side is stored as 60.000000000009 less
+  // 2e-15, which is 2e-4 of x. The bound of y then used to give x >= 1.00002 or
+  // so
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 1, 1};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_.assign(3, 1);
+  lp.integrality_ = {continuous, continuous, integer};
+  lp.row_lower_ = {60.000000000009};
+  lp.row_upper_ = {60.000000000009};
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {9e-12, 60};
+  checkOptimumOfPresolve(lp, 1);
+}
