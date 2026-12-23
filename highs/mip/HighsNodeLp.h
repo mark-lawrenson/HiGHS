@@ -957,6 +957,16 @@ class HighsNodeLp {
     std::vector<Ent> SL, SU;
     std::vector<uint8_t> etype;
     int k0 = 0, na = 0, nup = 0, stop_ = 0;
+    size_t bytes() const {
+      size_t sum = 0;
+      for (const auto* v :
+           {&us, &ui, &urs, &uri, &ls, &li, &lrs, &lri, &lcols, &lrows, &ss,
+            &se, &si, &er, &es, &ei, &ers, &eri, &oss, &ose, &ostop, &rowOf})
+        sum += v->capacity() * sizeof(int);
+      for (const auto* v : {&uv, &uinv, &urv, &lv, &lrv, &sv, &ev, &einv, &erv})
+        sum += v->capacity() * sizeof(double);
+      return sum + (SL.capacity() + SU.capacity()) * sizeof(Ent);
+    }
   };
   struct Snap {
     int ver, nup, na;
@@ -966,12 +976,19 @@ class HighsNodeLp {
     std::vector<int8_t> mv;
     std::vector<double> x, d, lo, up, ul, uu, xb, w;
     std::vector<uint8_t> stat;
+    size_t bytes() const {
+      size_t sum = (pos.capacity() + bv.capacity()) * sizeof(int);
+      for (const auto* v : {&x, &d, &lo, &up, &ul, &uu, &xb, &w})
+        sum += v->capacity() * sizeof(double);
+      return sum + mv.capacity() + stat.capacity();
+    }
   };
   std::vector<std::unique_ptr<Snap>> snaps, freeSnaps;
   std::vector<std::pair<int, std::unique_ptr<Factor>>> store;
   std::vector<std::unique_ptr<Factor>> pool;
   int ver = 0, vers = 0;
   int maxSnaps = 1000000;
+  size_t maxStoreBytes = std::numeric_limits<size_t>::max();  // of all four
   double shiftTol = 1e-9;
   void swapFactor(Factor& f) {
     us.swap(f.us);
@@ -1061,9 +1078,28 @@ class HighsNodeLp {
       store.pop_back();
     }
   }
+  size_t storeBytes() const {
+    size_t sum = 0;
+    for (const auto& f : store) sum += f.second->bytes();
+    for (const auto& s : snaps) sum += s->bytes();
+    for (const auto& s : freeSnaps) sum += s->bytes();
+    for (const auto& f : pool) sum += f->bytes();
+    return sum;
+  }
   void snapshot(const uint8_t* stat) {
-    if ((int)snaps.size() >= maxSnaps) {
-      freeSnaps.push_back(std::move(snaps.front()));
+    // The oldest goes when there are too many, or when they and their factors
+    // take too much and nothing kept for reuse is left to free. A factor goes
+    // with its last snapshot; the newest one stays
+    while ((!pool.empty() || freeSnaps.size() > 1) &&
+           storeBytes() > maxStoreBytes) {
+      if (!pool.empty())
+        pool.pop_back();
+      else
+        freeSnaps.pop_back();
+    }
+    while ((int)snaps.size() >= maxSnaps ||
+           (snaps.size() > 1 && storeBytes() > maxStoreBytes)) {
+      if (freeSnaps.empty()) freeSnaps.push_back(std::move(snaps.front()));
       snaps.erase(snaps.begin());
       while (!store.empty() && store.front().first < snaps.front()->ver)
         store.erase(store.begin());

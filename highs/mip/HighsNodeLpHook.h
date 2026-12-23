@@ -46,12 +46,16 @@ struct NodeLpHook {
   // Updates between refactorisations, and snapshots kept
   static constexpr int kMaxUpdate = 48;
   static constexpr int kMaxSnapshot = 40;
+  // Bytes kept for them, with their factors. Every LP of every worker and
+  // sub-MIP has a kernel, so this bounds what they take together
+  static constexpr size_t kMaxStoreBytes = size_t{512} << 20;
   // The kernel is for short re-solves: a longer one goes to HiGHS
   static constexpr HighsInt kMaxIteration = 2000;
 
   NodeLpHook() {
     K.maxup = kMaxUpdate;
     K.maxSnaps = kMaxSnapshot;
+    K.maxStoreBytes = kMaxStoreBytes;
   }
 
   const HighsInt* basicVariables();
