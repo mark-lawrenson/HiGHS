@@ -364,6 +364,8 @@ class HighsNodeLp {
       lo[n + i] = -ru[i] * srow[i];
       up[n + i] = -rl[i] * srow[i];
       pt[n + i] = 1e-6 * std::min(1.0, srow[i]);
+      // from the slack to the activity: exact, since srow is a power of two
+      scol.push_back(-1.0 / srow[i]);
     }
     x.assign(N, 0.0);
     d.assign(N, 0.0);
@@ -1180,21 +1182,21 @@ class HighsNodeLp {
       for (int e = from_; e < (int)er.size(); e++)
         for (int q = es[e]; q < es[e + 1]; q++) E[(size_t)ei[q] * S_ + e] = 0;
   }
-  // statuses as HighsBasisStatus
+  // Statuses as HighsBasisStatus. A nonbasic variable that is fixed has mv = 0,
+  // and the slack of a row is minus its activity
   void status(uint8_t* st) const {
-    for (int j = 0; j < n; j++)
-      st[j] = pos[j] != Z      ? 1
-              : lo[j] == up[j] ? 0
-              : mv[j] == -1    ? 2
-              : mv[j] == 2     ? 3
-                               : 0;
-    for (int i = 0; i < m; i++) {
-      const int j = n + i;
-      st[j] = pos[j] != Z      ? 1
-              : lo[j] == up[j] ? 0
-              : mv[j] == 1     ? 2
-              : mv[j] == 2     ? 3
-                               : 0;
+    // For loops that are vectorised: no members, which a byte can alias, and
+    // the positions apart from the bytes
+    const int* at = pos.data();
+    const int8_t* move = mv.data();
+    const int none = Z, first = n, num = N;
+    for (int j = 0; j < first; j++)
+      st[j] = move[j] == 2 ? 3 : move[j] == -1 ? 2 : 0;
+    for (int j = first; j < num; j++)
+      st[j] = move[j] == 2 ? 3 : move[j] == 1 ? 2 : 0;
+    for (int j = 0; j < num; j++) {
+      const uint8_t nonbasic = st[j];
+      st[j] = at[j] != none ? 1 : nonbasic;
     }
   }
   void drop(size_t k) {  // keep k snapshots
@@ -1387,15 +1389,22 @@ class HighsNodeLp {
     chg.clear();
     nl_.clear();
     nu_.clear();
-    for (int j = 0; j < n; j++)
-      if (ul[j] != L[j] || uu[j] != U[j]) {
-        logBounds(j);
-        chg.push_back(j);
-        nl_.push_back(L[j]);
-        nu_.push_back(U[j]);
-        ul[j] = L[j];
-        uu[j] = U[j];
-      }
+    for (int first = 0; first < n; first += 64) {
+      const int last = std::min(first + 64, n);
+      const size_t size = (last - first) * sizeof(double);
+      if (!std::memcmp(&ul[first], L + first, size) &&
+          !std::memcmp(&uu[first], U + first, size))
+        continue;
+      for (int j = first; j < last; j++)
+        if (ul[j] != L[j] || uu[j] != U[j]) {
+          logBounds(j);
+          chg.push_back(j);
+          nl_.push_back(L[j]);
+          nu_.push_back(U[j]);
+          ul[j] = L[j];
+          uu[j] = U[j];
+        }
+    }
     hot((int)chg.size(), chg.data(), nl_.data(), nu_.data());
   }
   std::vector<int> chg;
@@ -2401,13 +2410,11 @@ class HighsNodeLp {
   void output(bool cut, double thd) {
     for (int j = 0; j < n; j++) ox[j] = x[j] * scol[j];
     for (int i = 0; i < m; i++) {
-      ox[n + i] = -(rowpos[i] >= CAP ? xb[CAP + i] : x[n + i]) / srow[i];
+      const double basic = xb[CAP + i], nonbasic = x[n + i];
+      ox[n + i] = (rowpos[i] >= CAP ? basic : nonbasic) * scol[n + i];
       od[n + i] = -d[n + i] * srow[i];
     }
-    for (int p = 0; p < na; p++) {
-      const int v = bv[p];
-      ox[v] = v < n ? xb[p] * scol[v] : -xb[p] / srow[v - n];
-    }
+    for (int p = 0; p < na; p++) ox[bv[p]] = xb[p] * scol[bv[p]];
     if (cut) {
       for (int k = 0; k < nt; k++) {
         const int j = tj[k];

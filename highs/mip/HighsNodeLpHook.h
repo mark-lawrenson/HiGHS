@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -88,7 +89,6 @@ struct NodeLpHook {
   double objective_ = 0;
 
   void load(const HighsLp& lp);
-  void claimBasis();
   static void setFlags(const HighsBasis& basis, std::vector<uint8_t>& flags);
   Certificate certify(const Highs& highs, int status, bool branching);
   static double reducedCostError(const HighsLp& lp, HighsInt j, double spread);
@@ -154,24 +154,14 @@ inline void NodeLpHook::setFlags(const HighsBasis& basis,
   const size_t n = basis.col_status.size();
   const size_t m = basis.row_status.size();
   flags.resize(n + m);
+  // A byte can alias the basis: with these pointers the loops are vectorised
+  uint8_t* flag = flags.data();
+  const HighsBasisStatus* col_status = basis.col_status.data();
+  const HighsBasisStatus* row_status = basis.row_status.data();
   for (size_t j = 0; j < n; j++)
-    flags[j] = basis.col_status[j] == HighsBasisStatus::kBasic;
+    flag[j] = col_status[j] == HighsBasisStatus::kBasic;
   for (size_t i = 0; i < m; i++)
-    flags[n + i] = basis.row_status[i] == HighsBasisStatus::kBasic;
-}
-
-inline void NodeLpHook::claimBasis() {
-  const HighsInt num_tot = K.n + K.m;
-  claim_.resize(num_tot);
-  for (HighsInt j = 0; j < num_tot; j++) {
-    // The kernel's slack of a row is minus its activity
-    const int upper_move = j < K.n ? -1 : 1;
-    claim_[j] = K.pos[j] != K.Z         ? HighsBasisStatus::kBasic
-                : K.lo[j] == K.up[j]    ? HighsBasisStatus::kLower
-                : K.mv[j] == 2          ? HighsBasisStatus::kZero
-                : K.mv[j] == upper_move ? HighsBasisStatus::kUpper
-                                        : HighsBasisStatus::kLower;
-  }
+    flag[n + i] = row_status[i] == HighsBasisStatus::kBasic;
 }
 
 inline const HighsInt* NodeLpHook::basicVariables() {
@@ -560,7 +550,10 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   // Highs::addRows can leave the LP row-wise. Separators and dual proofs read
   // it column-wise, which a solve by HiGHS would ensure
   lp.ensureColwise();
-  if (version != lp_version || K.n != n || K.m != m || cost_ != lp.col_cost_) {
+  // Costs with the same bits need no comparison of the values
+  if (version != lp_version || K.n != n || K.m != m ||
+      (std::memcmp(cost_.data(), lp.col_cost_.data(), n * sizeof(double)) &&
+       cost_ != lp.col_cost_)) {
     load(lp);
     HighsWorkClock::add(HighsWorkClock::kNodeLpLoadEntry,
                         int64_t{n} + m + lp.a_matrix_.numNz());
@@ -609,7 +602,8 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       ok = false;
     }
     if (!ok) break;
-    claimBasis();
+    claim_.resize(n + m);
+    K.status(reinterpret_cast<uint8_t*>(claim_.data()));
     if (status == nodelp::kIter) break;
     NODE_LP_STAT(gNodeLpStats.corrupt(K, status, claim_));
     NODE_LP_STAT(NodeLpStats::Timer certify_timer);
@@ -656,22 +650,19 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   solution.col_dual.resize(n);
   solution.row_value.resize(m);
   solution.row_dual.resize(m);
-  now_.resize(n + m);
-  for (HighsInt j = 0; j < n + m; j++) now_[j] = K.pos[j] != K.Z;
   if (status == nodelp::kIter) {
     // Nothing is certified, and only the basis is of use to the caller
     solution.value_valid = false;
     solution.dual_valid = false;
     bound = -kHighsInf;
   } else if (!infeasible) {
-    for (HighsInt j = 0; j < n; j++) {
-      solution.col_value[j] = K.ox[j];
-      solution.col_dual[j] = now_[j] ? 0 : d_[j];
-    }
-    for (HighsInt i = 0; i < m; i++) {
-      solution.row_value[i] = optimal ? row_activity_[i] : K.ox[n + i];
-      solution.row_dual[i] = y_[i];
-    }
+    std::copy_n(K.ox.begin(), n, solution.col_value.begin());
+    std::copy_n(optimal ? row_activity_.data() : K.ox.data() + n, m,
+                solution.row_value.begin());
+    solution.row_dual = y_;
+    solution.col_dual.swap(d_);
+    for (int p = 0; p < K.na; p++)
+      if (K.bv[p] < n) solution.col_dual[K.bv[p]] = 0;
   }
   std::copy(claim_.begin(), claim_.begin() + n, basis.col_status.begin());
   std::copy(claim_.begin() + n, claim_.end(), basis.row_status.begin());
@@ -679,6 +670,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   basis.alien = false;
   basis.useful = true;
   basis.was_alien = false;
+  setFlags(basis, now_);
   live = true;
   if (optimal && !branching) K.snapshot(now_.data());
 

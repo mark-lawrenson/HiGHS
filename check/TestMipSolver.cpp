@@ -6925,6 +6925,16 @@ TEST_CASE("node-lp-kernel-rounding", "[highs_test_mip_solver]") {
     REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
     if (kernel.solve(h, 1, false)) REQUIRE(kernel.bound <= -kMostActivity);
   }
+
+  SECTION("new costs are seen in the same LP version") {
+    // The feasibility pump changes the costs alone
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    REQUIRE(kernel.solve(h, 1, false));
+    REQUIRE(kernel.bound == 0);
+    h.changeColCost(0, -1);
+    REQUIRE(kernel.solve(h, 1, false));
+    REQUIRE(h.getInfo().objective_function_value == -1e9);
+  }
   h.resetThreadScheduler(true);
 }
 
@@ -7139,7 +7149,9 @@ TEST_CASE("node-lp-snapshots-same-state", "[highs_test_mip_solver]") {
     std::vector<int> integers;
     std::vector<double> values;
   };
-  auto stateOf = [](const nodelp::HighsNodeLp& kernel) {
+  int num_free = 0;
+  int num_wrong_status = 0;
+  auto stateOf = [&](const nodelp::HighsNodeLp& kernel) {
     State s;
     s.integers = {kernel.ver, kernel.nup, kernel.na, kernel.nil};
     s.values = {kernel.z};
@@ -7166,6 +7178,20 @@ TEST_CASE("node-lp-snapshots-same-state", "[highs_test_mip_solver]") {
     }
     s.status.resize(kernel.N);
     kernel.status(s.status.data());
+    for (int j = 0; j < kernel.N; j++) {
+      const double lower = kernel.lo[j];
+      const double upper = kernel.up[j];
+      const bool free = lower == -kHighsInf && upper == kHighsInf;
+      // The slack of a row is minus its activity
+      const bool at_upper = kernel.x[j] == (j < kernel.n ? upper : lower);
+      const int status = s.basic[j]       ? 1
+                         : lower == upper ? 0
+                         : free           ? 3
+                         : at_upper       ? 2
+                                          : 0;
+      num_free += status == 3;
+      num_wrong_status += s.status[j] != status;
+    }
     return s;
   };
   int num_return = 0;
@@ -7260,6 +7286,8 @@ TEST_CASE("node-lp-snapshots-same-state", "[highs_test_mip_solver]") {
   }
   REQUIRE(num_return > 1000);
   REQUIRE(num_infeasible_return > 10);
+  REQUIRE(num_free > 10);
+  REQUIRE(num_wrong_status == 0);
 }
 
 TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
