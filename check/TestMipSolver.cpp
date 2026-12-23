@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstring>
+#include <numeric>
 #include <random>
 
 #include "HCheckConfig.h"
@@ -7876,6 +7877,69 @@ TEST_CASE("box-search-best-point", "[highs_test_mip_solver]") {
     }
   }
   REQUIRE(num_better > 20);
+}
+
+TEST_CASE("box-search-reduced-cost", "[highs_test_mip_solver]") {
+  // Twice min -4 x + y with 2 x - 0.125 y <= 1, x binary and y up to 8, and
+  // twelve binaries that cost -1 each and of which two can be 1.
+  // The LP has both x = 0.5 and costs -6, and each y is 0 with a reduced cost
+  // of 0.75. The best point has both x = 0 and costs -2. Below a limit of -1.5
+  // the reduced costs keep each y at 6 or less, so each x has to be 0 and
+  // nothing is left to branch on. A limit of 5.5 lets y reach 8, and the search
+  // has to branch
+  const HighsInt num_col = 16;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = 3;
+  lp.col_cost_.assign(num_col, -1);
+  lp.col_lower_.assign(num_col, 0);
+  lp.col_upper_.assign(num_col, 1);
+  lp.integrality_.assign(num_col, HighsVarType::kInteger);
+  lp.row_lower_.assign(3, -kHighsInf);
+  lp.row_upper_ = {1, 1, 2};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_.resize(num_col + 1);
+  std::iota(lp.a_matrix_.start_.begin(), lp.a_matrix_.start_.end(), 0);
+  lp.a_matrix_.index_.assign(num_col, 2);
+  lp.a_matrix_.value_.assign(num_col, 1);
+  for (const HighsInt row : {0, 1}) {
+    const HighsInt x = 2 * row;
+    const HighsInt y = x + 1;
+    lp.col_cost_[x] = -4;
+    lp.col_cost_[y] = 1;
+    lp.col_upper_[y] = 8;
+    lp.a_matrix_.index_[x] = lp.a_matrix_.index_[y] = row;
+    lp.a_matrix_.value_[x] = 2;
+    lp.a_matrix_.value_[y] = -0.125;
+  }
+  lp.setMatrixDimensions();
+  std::vector<HighsInt> cols(num_col);
+  std::iota(cols.begin(), cols.end(), 0);
+  HighsBranchingCosts costs;
+  costs.up.assign(num_col, 1);
+  costs.down.assign(num_col, 1);
+  costs.numUp.assign(num_col, 0);
+  costs.numDown.assign(num_col, 0);
+  for (const bool tightens : {true, false}) {
+    HighsBoxSearch search(1e-6);
+    search.model().lp = lp;
+    search.start(cols, costs, tightens ? -1.5 : 5.5);
+    double best = kHighsInf;
+    // The search asks before every LP: one, and one more in the tighter box
+    HighsInt num_lps = 0;
+    const HighsBoxSearch::Status status = search.advance(
+        [&]() {
+          ++num_lps;
+          return false;
+        },
+        [&](const std::vector<double>&, double objective) {
+          best = objective;
+          return objective - 0.5;
+        });
+    REQUIRE(status == HighsBoxSearch::Status::kFinished);
+    REQUIRE(std::fabs(best + 2) < 1e-6);
+    REQUIRE((num_lps == 2) == tightens);
+  }
 }
 
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
