@@ -53,6 +53,8 @@ enum Status { kOpt = 0, kInfeas = 1, kCut = 2, kFail = 3, kIter = 4 };
 struct Vec {
   std::vector<double> a;
   std::vector<int> ix;
+  std::vector<double> sl;  // aq and bf: the values on the slack rows, which are
+                           // listed in ix[nk..nz) and zero in a
   int nz = 0, nk = 0;  // nk: leading entries of ix that are active positions
   void init(int size) {
     a.assign(size, 0.0);
@@ -62,9 +64,11 @@ struct Vec {
   void clear() {
     double* p = a.data();
     const int* q = ix.data();
-    for (int k = 0; k < nz; k++) p[q[k]] = 0;
+    const int num = sl.empty() ? nz : nk;
+    for (int k = 0; k < num; k++) p[q[k]] = 0;
     nz = nk = 0;
   }
+  double at(int k) const { return k < nk ? a[ix[k]] : sl[k - nk]; }
 };
 
 class HighsNodeLp {
@@ -104,7 +108,7 @@ class HighsNodeLp {
   // slack-row entries of each active column
   std::vector<int> ss, se, si;
   std::vector<int> sc;     // position of an entry's column, as factored
-  bool plainSums = false;  // slackSums may stand in for slackCols
+  bool plainSums = false;  // sums on the slack rows need no MARK
   std::vector<double> sv;
   int stop_ = 0;
   // product-form updates
@@ -397,7 +401,10 @@ class HighsNodeLp {
     aq.init(sz);
     tau.init(sz);
     bf.init(sz);
-    sbuf.assign(2 * sz + 2, 0);
+    aq.sl.assign(m + 1, 0.0);
+    bf.sl = aq.sl;
+    // slackRows lists at most each row that was loaded and each entry
+    sbuf.assign(std::max<size_t>(2 * sz + 2, (size_t)m + nz + 1), 0);
     tmpi.assign(4 * sz + 8, 0);
     acc.assign(n + 1, 0.0);
     tl.assign(n + 1, 0);
@@ -764,32 +771,54 @@ class HighsNodeLp {
     dens += 0.1 * (k2 / (na + 1.0) - dens);
   }
   int nsl = 0;  // slack-row entries that were loaded, listed in sbuf
-  void slackCols(Vec& v) {
+  // Subtracts the columns at the active positions of v, times their values, on
+  // the slack rows. Lists the rows in sbuf, first those that were loaded, then
+  // the others as they are first touched, and returns how many it has listed.
+  //
+  // With plainSums an exact zero needs no MARK: the next term would round it
+  // away, because a term is above 1e-33. That term lists its row once more.
+  int slackRows(Vec& v) {
+    return plainSums ? slackRows<true>(v) : slackRows<false>(v);
+  }
+  template <bool Plain>
+  int slackRows(Vec& v) {
     double* a = v.a.data();
-    int* ix = v.ix.data();
+    const int *ix = v.ix.data(), *row = si.data();
+    const double* val = sv.data();
     int* sb = sbuf.data();
-    int ns = nsl;
+    size_t ns = nsl;
     for (int k = 0; k < v.nk; k++) {
       const int p = ix[k];
-      const double xv = a[p];
-      for (int e = ss[p]; e < se[p]; e++) {
-        const int i = si[e];
-        double t = a[i];
+      const double f = -a[p];  // t + s * -x has the bits of t - s * x
+      for (int e = ss[p], z_ = se[p]; e < z_; e++) {
+        const int i = row[e];
         sb[ns] = i;
-        ns += t == 0;
-        t -= sv[e] * xv;
-        a[i] = t == 0 ? MARK : t;
+        uint64_t bits;  // no zero is negative here
+        std::memcpy(&bits, a + i, 8);
+        ns += bits == 0;
+        const double t = a[i] + val[e] * f;
+        a[i] = Plain || t != 0 ? t : MARK;
       }
     }
-    int nz = v.nk;
-    for (int k = 0; k < ns; k++) {
+    return (int)ns;
+  }
+  // Moves the values on the first num rows in sbuf from v.a to v.sl, without
+  // the tiny ones, and lists their rows in v.ix. A row that comes again is zero
+  // by then
+  void packSlacks(Vec& v, int num) {
+    double *a = v.a.data(), *sl = v.sl.data();
+    int* ix = v.ix.data() + v.nk;
+    const int* sb = sbuf.data();
+    size_t nz = 0;
+    for (int k = 0; k < num; k++) {
       const int i = sb[k];
-      if (std::fabs(a[i]) > TINY)
-        ix[nz++] = i;
-      else
-        a[i] = 0;
+      const double t = a[i];
+      a[i] = 0;
+      ix[nz] = i;
+      sl[nz] = t;
+      nz += std::fabs(t) > TINY;
     }
-    v.nz = nz;
+    v.nz = v.nk + (int)nz;
   }
   // zeroes the values of a[0..num) with |value| <= TINY and lists the other
   // positions in ascending order; returns how many. ix has room for num
@@ -1027,7 +1056,7 @@ class HighsNodeLp {
 
   // the variable at position r gives way to the one whose column is in aq;
   // returns the position of the new variable
-  int updateFactor(int r) {
+  int updateFactor(int r, double alpha) {
     const double* a = aq.a.data();
     const int* ix = aq.ix.data();
     const int e = (int)er.size();
@@ -1063,7 +1092,7 @@ class HighsNodeLp {
     ers.push_back((int)eri.size());
     er.push_back(np);
     born[e] = ++births;
-    einv.push_back(1.0 / a[r]);
+    einv.push_back(1.0 / alpha);
     for (int k = 0; k < aq.nk; k++) {
       const int p = ix[k];
       if (p == r) continue;
@@ -1513,7 +1542,7 @@ class HighsNodeLp {
       if (a[rowpos[i]] != 0) aq.ix[aq.nz++] = rowpos[i];
     double dn = 1;
     ftran(aq, dn);
-    slackCols(aq);
+    slackRows(aq);
     for (int k = 0; k < nil; k++) inl[il[k]] = 0;
     nil = 0;
     for (int p = 0; p < na; p++) {
@@ -1522,9 +1551,11 @@ class HighsNodeLp {
     }
     for (int i = 0; i < m; i++)
       if (rowpos[i] >= CAP) {
-        xb[CAP + i] = a[CAP + i];
+        const double v = a[CAP + i];
+        xb[CAP + i] = std::fabs(v) > TINY ? v : 0.0;
         setInf(CAP + i);
       }
+    std::fill_n(a + CAP, m, 0.0);
     aq.clear();
     z = offset;
     for (int j = 0; j < N; j++)
@@ -1770,16 +1801,17 @@ class HighsNodeLp {
       x[j] = nx;
       addTo(bf, j, -dx);
     }
-    if (bf.nz) {
-      ftran(bf, densA);
-      slackCols(bf);
-      for (int k = 0; k < bf.nz; k++) {
-        const int p = bf.ix[k];
-        xb[p] += bf.a[p];
-        setInf(p);
-      }
-      bf.clear();
+    if (bf.nz) movePrimal();
+  }
+  void movePrimal() {  // by the columns loaded in bf
+    ftran(bf, densA);
+    packSlacks(bf, slackRows(bf));
+    for (int k = 0; k < bf.nz; k++) {
+      const int p = bf.ix[k];
+      xb[p] += bf.at(k);
+      setInf(p);
     }
+    bf.clear();
   }
 
   int chooseRow() {
@@ -1870,7 +1902,7 @@ class HighsNodeLp {
     std::swap(rho, tau);
     ftran(tau, densT);
     double* t = tau.a.data();
-    const double* a = aq.a.data();
+    const double *a = aq.a.data(), *sl = aq.sl.data();
     const int* ix = aq.ix.data();
     long byCol = 0, byRow = 0;
     for (int k = 0; k < tau.nk; k++) byCol += se[tau.ix[k]] - ss[tau.ix[k]];
@@ -1880,44 +1912,41 @@ class HighsNodeLp {
     }
 
     const double kai = -2.0 / alpha, nw = wr / (alpha * alpha);
-    auto upd = [&](int p, double tp) {
-      const double v = a[p];
+    auto upd = [&](int p, double v, double tp) {
       xb[p] -= thp * v;
       w[p] = std::max(w[p] + v * (nw * v + kai * tp), wfl[bv[p]]);
       setInf(p);
     };
-    for (int k = 0; k < aq.nk; k++) upd(ix[k], t[ix[k]]);
+    for (int k = 0; k < aq.nk; k++) upd(ix[k], a[ix[k]], t[ix[k]]);
     if (byRow <= byCol) {
       for (int k = aq.nk; k < aq.nz; k++) {
         const int p = ix[k], i = p - CAP;
         double v = t[p];
         for (int e = ract[i]; e < rs[i + 1]; e++) v -= rv[e] * t[pos[ri[e]]];
-        upd(p, v);
+        upd(p, sl[k - aq.nk], v);
       }
       for (int k = 0; k < nsl; k++) t[sbuf[k]] = 0;
     } else {
       // zeroing all slack rows costs less than a list of the rows, unless the
       // columns have few entries
       const bool list = !plainSums || m > 4 * byCol;
+      int num = 0;
       if (list)
-        slackCols(tau);
+        num = slackRows(tau);
       else
         slackSums(tau, dense && stop_ + 10 * (long)er.size() <
                                     byCol + 10 * (long)tau.nk);
       for (int k = aq.nk; k < aq.nz; k++) {
         const double v = t[ix[k]];
-        upd(ix[k], std::fabs(v) > TINY ? v : 0.0);
+        upd(ix[k], sl[k - aq.nk], std::fabs(v) > TINY ? v : 0.0);
       }
       if (!list) std::fill(t + CAP, t + CAP + m, 0.0);
+      for (int k = 0; k < num; k++) t[sbuf[k]] = 0;
     }
     tau.clear();
   }
-  // The values of slackCols(v) before its drop of tiny ones, without a list of
-  // the rows that they are in. The caller knows the rows it reads and zeroes
-  // all slack rows in the end.
-  //
-  // The placeholder MARK is missing too. It stands for an exact zero, and the
-  // next term rounds it away: with plainSums a term is above 1e-33.
+  // The sums of slackRows(v) without the list of their rows, if plainSums. The
+  // caller knows the rows it reads and zeroes all slack rows in the end.
   //
   // stream: the columns as factored in one loop over their entries, with no
   // branch per column. For a v from the dense loops of ftran, which list the
@@ -1960,7 +1989,7 @@ class HighsNodeLp {
   void basisChange(int r, int q, double bound, double thp, double alpha,
                    double wr, bool atLower) {
     const int p = bv[r];
-    const int np = updateFactor(r);
+    const int np = updateFactor(r, alpha);
     x[p] = bound;
     pos[p] = Z;
     mv[p] = lo[p] == up[p] ? 0 : atLower ? 1 : -1;
@@ -2228,8 +2257,9 @@ class HighsNodeLp {
       aq.nz = 0;
       addTo(aq, q, 1.0);
       ftran(aq, densA);
-      slackCols(aq);
+      const int num = slackRows(aq);
       const double alpha = aq.a[r];
+      packSlacks(aq, num);
 
       if (std::fabs(alpha - alphaR) > 1e-7 * std::max(1.0, std::fabs(alpha)) ||
           std::fabs(alpha) < 1e-9) {
@@ -2248,15 +2278,7 @@ class HighsNodeLp {
           mv[j] = -mv[j];
           addTo(bf, j, -dx);
         }
-
-        ftran(bf, densA);
-        slackCols(bf);
-        for (int k = 0; k < bf.nz; k++) {
-          const int p = bf.ix[k];
-          xb[p] += bf.a[p];
-          setInf(p);
-        }
-        bf.clear();
+        movePrimal();
       }
       for (int k = 0; k < nt; k++) d[tj[k]] -= thd * ta[k];
       d[q] = 0;
@@ -2311,22 +2333,22 @@ class HighsNodeLp {
       aq.nz = 0;
       addTo(aq, q, 1.0);
       ftran(aq, densA);
-      slackCols(aq);
+      packSlacks(aq, slackRows(aq));
       double tm = INF;  // two passes with the feasibility tolerance
       for (int k = 0; k < aq.nz; k++) {
         const int p = aq.ix[k];
-        const double rt = -dir * aq.a[p];
+        const double rt = -dir * aq.at(k);
         if (rt > 1e-9)
           tm = std::min(tm, (ub[p] - xb[p] + ptb[p]) / rt);
         else if (rt < -1e-9)
           tm = std::min(tm, (lb[p] - xb[p] - ptb[p]) / rt);
       }
       int r = -1;
-      double ba = 0, step = 0;
+      double ba = 0, step = 0, alpha = 0;
       bool low = false;
       for (int k = 0; k < aq.nz; k++) {
         const int p = aq.ix[k];
-        const double rt = -dir * aq.a[p];
+        const double v = aq.at(k), rt = -dir * v;
         double s;
         if (rt > 1e-9)
           s = (ub[p] - xb[p]) / rt;
@@ -2337,6 +2359,7 @@ class HighsNodeLp {
         if (s <= tm && std::fabs(rt) > ba) {
           ba = std::fabs(rt);
           r = p;
+          alpha = v;
           step = std::max(0.0, s);
           low = rt < 0;
         }
@@ -2349,7 +2372,7 @@ class HighsNodeLp {
       if (r < 0 || step >= range) {  // bound to bound
         for (int k = 0; k < aq.nz; k++) {
           const int p = aq.ix[k];
-          xb[p] -= dir * range * aq.a[p];
+          xb[p] -= dir * range * aq.at(k);
           setInf(p);
         }
         x[q] = mv[q] == 1 ? up[q] : lo[q];
@@ -2357,7 +2380,7 @@ class HighsNodeLp {
         aq.clear();
         continue;
       }
-      const double wr = btran(r), alpha = aq.a[r];
+      const double wr = btran(r);
       price();
       const double thd = d[q] / alpha;
       for (int k = 0; k < nt; k++) d[tj[k]] -= thd * ta[k];

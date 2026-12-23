@@ -7451,18 +7451,17 @@ TEST_CASE("node-lp-inverse-rows-same-bits", "[highs_test_mip_solver]") {
       column.nz = 0;
       kernel.addTo(column, var, 1.0);
       kernel.ftran(column, kernel.densA);
-      kernel.slackCols(column);
+      kernel.packSlacks(column, kernel.slackRows(column));
       std::vector<int> choice;
       for (int k = 0; k < column.nz; k++)
-        if (std::fabs(column.a[column.ix[k]]) > 0.1)
-          choice.push_back(column.ix[k]);
+        if (std::fabs(column.at(k)) > 0.1) choice.push_back(k);
       if (choice.empty()) {
         column.clear();
         return;
       }
-      const int place = choice[below(choice.size())];
+      const int k = choice[below(choice.size())];
       kernel.keep();  // solve() does that before it changes a basis
-      kernel.basisChange(place, var, 0.0, 0.0, column.a[place], 1.0, true);
+      kernel.basisChange(column.ix[k], var, 0.0, 0.0, column.at(k), 1.0, true);
     };
 
     nodelp::InverseRows rows;
