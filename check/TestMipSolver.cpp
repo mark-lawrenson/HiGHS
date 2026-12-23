@@ -5869,3 +5869,26 @@ TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kSolveError);
   h.resetGlobalScheduler(true);
 }
+
+TEST_CASE("repair-lp-small-coefficient", "[highs_test_mip_solver]") {
+  // max x,  5e-10 y - 5e-10 z = 1.25,  x <= 2 integer,  y, z <= 6e10
+  // Postsolve leaves y or z 2e-5 past its bound of zero. The LP that repairs the
+  // point used to drop both coefficients, so it was infeasible, and the model
+  // ended with a solve error
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_ = {2, 6e10, 6e10};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {1.25};
+  lp.row_upper_ = {1.25};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {1, 2};
+  lp.a_matrix_.value_ = {5e-10, -5e-10};
+  checkOptimumOfPresolve(lp, 2);
+}

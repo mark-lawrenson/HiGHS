@@ -1497,7 +1497,7 @@ try_again:
     const std::string presolve =
         use_presolve ? kHighsChooseString : kHighsOffString;
     tmpSolver.setOptionValue("presolve", presolve);
-    tmpSolver.passModel(std::move(fixedModel));
+    passLp(std::move(fixedModel), tmpSolver);
     // Until a good decision can be made on whether to use simplex,
     // HiPO or IPX to solve an LP without a basis, use simplex
     tmpSolver.setOptionValue("solver", kSimplexString);
