@@ -3456,6 +3456,43 @@ TEST_CASE("mip-strip-without-integral-point", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-forcing-row-against-clique", "[highs_test_mip_solver]") {
+  // After the root restart a row forces two binaries to 1, while a clique that
+  // follows from the optimal point already found allows only one of them. The
+  // first fixing moved the bound of the second, which was then fixed at 0, and
+  // HiGHS claimed a dual bound of 107
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 1;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {2, 5, 7, -5, 4, 2, 5, -5};
+  lp.col_lower_ = {0.75, -2.5, 0, 0, -0.25, 0.5, 2, 0};
+  lp.col_upper_ = {3.25, 4.5, 1, 1, kHighsInf, 2.5, 11, 1};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.integrality_[6] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-13};
+  lp.row_upper_ = {-13};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5};
+  lp.a_matrix_.index_ = {0, 1, 3, 4, 7};
+  lp.a_matrix_.value_ = {-8, -5, -3, 8, -6};
+
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 102) < 1e-6);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - 102) < 1e-6);
+    h.resetThreadScheduler(true);
+  }
+}
+
 namespace {
 // solves the MIP with presolve on and off and checks its optimum
 void checkOptimumOfPresolve(const HighsLp& lp, const double optimum) {

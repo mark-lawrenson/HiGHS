@@ -3756,7 +3756,24 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
     // registered as changed/singleton in the process of fixing and
     // removing the contained columns
     markRowDeleted(row);
+    // store the value that the row forces on each column, since fixing one
+    // column can change the bounds of the others via the clique table
+    std::vector<double> forcedValues;
+    forcedValues.reserve(rowsize[row]);
+    for (const HighsSliceNonzero& nonzero : rowVector)
+      forcedValues.push_back(direction * nonzero.value() > 0
+                                 ? model->col_upper_[nonzero.index()]
+                                 : model->col_lower_[nonzero.index()]);
+    size_t numFixed = 0;
     for (const HighsSliceNonzero& nonzero : rowVector) {
+      // fixing a column deletes no other column
+      assert(!colDeleted[nonzero.index()]);
+      // the row admits no other value. it is deleted by now, so nothing else
+      // would notice that fixing the column at a changed bound violates it
+      const double forcedValue = forcedValues[numFixed++];
+      if (forcedValue < model->col_lower_[nonzero.index()] - primal_feastol ||
+          forcedValue > model->col_upper_[nonzero.index()] + primal_feastol)
+        return Result::kPrimalInfeasible;
       if (direction * nonzero.value() > 0) {
         // the upper bound of the column is as tight as the implied upper
         // bound or comes from this row, which means it is not used in the
