@@ -547,6 +547,7 @@ set(highs_headers
     mip/HighsNodeLp.h
     mip/HighsNodeLpHook.h
     mip/HighsNodeLpStats.h
+    mip/HighsNodeLu.h
     mip/HighsNodeQueue.h
     mip/HighsObjectiveFunction.h
     mip/HighsPathSeparator.h

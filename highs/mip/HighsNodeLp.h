@@ -37,8 +37,7 @@
 #include <vector>
 
 #include "mip/HighsWorkClock.h"
-#include "util/HFactor.h"
-#include "util/HighsSparseMatrix.h"
+#include "mip/HighsNodeLu.h"
 
 namespace nodelp {
 static const double INF = std::numeric_limits<double>::infinity();
@@ -81,9 +80,7 @@ class HighsNodeLp {
   std::vector<int> il;
   int nil = 0, na = 0, k0 = 0;
   // factor of the active rows, fixed, in pivot order
-  HighsSparseMatrix hA;
-  HFactor hf;
-  std::vector<HighsInt> hb;
+  NodeLu lu;
   std::vector<int> us, ui, urs, uri, ls, li, lrs, lri, lcols, lrows;
   std::vector<double> uv, uinv, urv, lv, lrv;
   std::vector<uint64_t> B, B2, Lm, Rm;
@@ -335,23 +332,7 @@ class HighsNodeLp {
     er.clear();
     es.assign(1, 0);
     ei.clear();
-    hA.format_ = MatrixFormat::kColwise;
-    hA.num_col_ = n;
-    hA.num_row_ = m;
-    hA.start_.assign(cs.begin(), cs.end());
-    hA.index_.assign(ci.begin(), ci.end());
-    hA.value_ = cv;
-    hb.assign(m, 0);
-    for (int i = 0; i < m; i++) hb[i] = n + i;
-    hf.setup(hA, hb);
-    // setup reserves room for a factor and its updates, many times what this
-    // factor takes: it is copied out after each build and never updated
-    for (auto* v : {&hf.l_index, &hf.lr_index, &hf.u_index, &hf.ur_index,
-                    &hf.pf_index})
-      std::vector<HighsInt>().swap(*v);
-    for (auto* v : {&hf.l_value, &hf.lr_value, &hf.u_value, &hf.ur_value,
-                    &hf.pf_value})
-      std::vector<double>().swap(*v);
+    lu.setup(m);
     perturbed = false;
     snaps.clear();
     store.clear();
@@ -392,8 +373,10 @@ class HighsNodeLp {
   }
 
   // ---------------------------------------------------------------- factor
-  // vars: the basic variables, with their weights in tmpw when carryW
-  bool refactor(const int* vars, bool carryW) {
+  // The columns cols[0..k) are basic, in this order, on the rows rows[0..k),
+  // which have NodeLu::kOpen in rowpos. The slacks of all other rows are basic
+  // and in place. Overwrites cols
+  bool refactor(int k, int* cols, const int* rows) {
     clearE(0);
     if (!snaps.empty() && snaps.back()->ver == ver) {
       store.emplace_back(ver, std::unique_ptr<Factor>(new Factor()));
@@ -405,39 +388,8 @@ class HighsNodeLp {
     }
     ver = ++vers;
     HighsWorkClock::add(HighsWorkClock::kNodeLpFactorRow, m);
-    for (int i = 0; i < m; i++) hb[i] = vars[i];
-    const HighsInt rd = hf.build();
-    if (rd > 0) return false;
-    for (int k = 0; k < nil; k++) inl[il[k]] = 0;
-    nil = 0;
-    int k = 0;
-    const int np = (int)hf.u_pivot_index.size();
-    for (int t = 0; t < np; t++) {
-      const int i = hf.u_pivot_index[t], v = hb[i];
-      if (v == n + i) {
-        rowpos[i] = CAP + i;
-        place(CAP + i, v);
-        continue;
-      }
-      rowpos[i] = k;
-      rowOf[k] = i;
-      place(k, v);
-      k++;
-    }
-    na = k0 = k;
-    for (int i = 0; i < m; i++)
-      if (rowpos[i] < CAP) {
-        bv[CAP + i] = -1;
-        inf[CAP + i] = 0;
-      }
-    if (carryW) {
-      for (int p = 0; p < k; p++) w[p] = tmpw[bv[p]];
-      for (int i = 0; i < m; i++)
-        if (rowpos[i] >= CAP) w[CAP + i] = tmpw[n + i];
-    }
-    us.assign(1, 0);
-    ui.clear();
-    uv.clear();
+    us.resize(k + 1);
+    ls.resize(k + 1);
     uinv.resize(k);
     ss.resize(CAP);
     se.resize(CAP);
@@ -445,90 +397,78 @@ class HighsNodeLp {
       si.resize(cs[n] + 1024);
       sv.resize(si.size());
     }
-    stop_ = 0;
-    std::vector<int>& rc = tmpi;
-    for (int p = 0; p <= k; p++) rc[p] = 0;
-    int kk = 0;
-    for (int t = 0; t < np; t++) {
-      const int i = hf.u_pivot_index[t];
-      if (rowpos[i] >= CAP) {
-        if (hf.u_last_p[t] != hf.u_start[t]) return false;
-        continue;
-      }
-      uinv[kk] = 1.0 / hf.u_pivot_value[t];
-      ss[kk] = stop_;
-      for (int e = hf.u_start[t]; e < hf.u_last_p[t]; e++) {
-        const int p = rowpos[hf.u_index[e]];
-        const double v = hf.u_value[e];
-        if (p >= CAP) {
-          si[stop_] = p;
-          sv[stop_++] = v;
-        } else {
-          ui.push_back(p);
-          uv.push_back(v);
-          rc[p]++;
-        }
-      }
-      us.push_back((int)ui.size());
-      se[kk] = stop_;
-      kk++;
-    }
-    urs.assign(k + 1, 0);
-    for (int p = 0; p < k; p++) urs[p + 1] = urs[p] + rc[p];
-    uri.resize(ui.size());
-    urv.resize(ui.size());
-    for (int p = 0; p < k; p++) rc[p] = urs[p];
-    for (int t = 0; t < k; t++)
-      for (int e = us[t]; e < us[t + 1]; e++) {
-        const int q = rc[ui[e]]++;
-        uri[q] = t;
-        urv[q] = uv[e];
-      }
-    ls.assign(k + 1, 0);
-    lrs.assign(k + 1, 0);
-    li.clear();
-    lv.clear();
-    lri.clear();
-    lrv.clear();
+    int* rc = tmpi.data();
+    if (!lu.build(cs.data(), ci.data(), cv.data(), k, cols, rows, rowpos.data(),
+                  CAP, si.data(), sv.data(),
+                  {rowOf.data(), bv.data(), uinv.data(), ls.data(), us.data(),
+                   ss.data(), se.data()},
+                  rc))
+      return false;
+    for (int q = 0; q < nil; q++) inl[il[q]] = 0;
+    nil = 0;
+    na = k0 = k;
+    stop_ = lu.num_s;
+    for (int p = 0; p < k; p++) place(p, bv[p]);
+    // L by row and as a stream; rc has the entries in each row
+    const int nl = lu.num_l;
+    li.assign(lu.li.data(), lu.li.data() + nl);
+    lv.assign(lu.lv.data(), lu.lv.data() + nl);
+    lrs.resize(k + 1);
+    lri.resize(nl);
+    lrv.resize(nl);
+    SL.resize(nl);
     lcols.clear();
     lrows.clear();
     Lm.assign(CAP / 64 + 2, 0);
     Rm.assign(CAP / 64 + 2, 0);
-    kk = 0;
-    for (int t = 0; t < m; t++) {
-      const int i = hf.l_pivot_index[t];
-      const int p = rowpos[i];
-      if (p >= CAP) continue;
-      if (p != kk) return false;  // L and U share the pivot order after INVERT
-      ls[kk] = (int)li.size();
-      lrs[kk] = (int)lri.size();
-      for (int e = hf.l_start[t]; e < hf.l_start[t + 1]; e++) {
-        li.push_back(rowpos[hf.l_index[e]]);
-        lv.push_back(hf.l_value[e]);
+    int sum = 0;
+    for (int p = 0; p < k; p++) {
+      const int num = rc[p];
+      lrs[p] = rc[p] = sum;
+      sum += num;
+      if (num) {
+        setb(Rm.data(), p);
+        lrows.push_back(p);
       }
-      for (int e = hf.lr_start[t]; e < hf.lr_start[t + 1]; e++) {
-        lri.push_back(rowpos[hf.lr_index[e]]);
-        lrv.push_back(hf.lr_value[e]);
-      }
-      if ((int)li.size() > ls[kk]) {
-        setb(Lm.data(), kk);
-        lcols.push_back(kk);
-      }
-      if ((int)lri.size() > lrs[kk]) {
-        setb(Rm.data(), kk);
-        lrows.push_back(kk);
-      }
-      kk++;
     }
-    ls[k] = (int)li.size();
-    lrs[k] = (int)lri.size();
-    SL.resize(li.size());
-    SU.resize(ui.size());
+    lrs[k] = sum;
+    for (int t = 0; t < k; t++) {
+      if (ls[t] == ls[t + 1]) continue;
+      setb(Lm.data(), t);
+      lcols.push_back(t);
+      for (int e = ls[t]; e < ls[t + 1]; e++) {
+        const int p = li[e], q = rc[p]++;
+        const double v = lv[e];
+        lri[q] = t;
+        lrv[q] = v;
+        SL[e] = {p, t, v};
+      }
+    }
+    // the same for U
+    const int nu = lu.num_u;
+    ui.assign(lu.ui.data(), lu.ui.data() + nu);
+    uv.assign(lu.uv.data(), lu.uv.data() + nu);
+    urs.resize(k + 1);
+    uri.resize(nu);
+    urv.resize(nu);
+    SU.resize(nu);
+    std::fill_n(rc, k, 0);
+    for (int e = 0; e < nu; e++) rc[ui[e]]++;
+    sum = 0;
+    for (int p = 0; p < k; p++) {
+      const int num = rc[p];
+      urs[p] = rc[p] = sum;
+      sum += num;
+    }
+    urs[k] = sum;
     for (int t = 0; t < k; t++)
-      for (int e = ls[t]; e < ls[t + 1]; e++) SL[e] = {li[e], t, lv[e]};
-    for (int t = 0; t < k; t++)
-      for (int e = us[t]; e < us[t + 1]; e++)
-        SU[e] = {ui[e], t, uv[e] * uinv[t]};
+      for (int e = us[t]; e < us[t + 1]; e++) {
+        const int p = ui[e], q = rc[p]++;
+        const double v = uv[e];
+        uri[q] = t;
+        urv[q] = v;
+        SU[e] = {p, t, v * uinv[t]};
+      }
     growE(k0 + maxup + 2);
     er.clear();
     es.assign(1, 0);
@@ -553,19 +493,35 @@ class HighsNodeLp {
     ub[p] = up[v];
     ptb[p] = pt[v];
   }
-  bool refactorNow() {
-    std::vector<int>& v = sbuf;
-    int k = 0;
+  // factor of the basis in force. Slacks that are basic in active positions
+  // take their rows back; the other slack rows stay as they are
+  bool refactorBasis() {
+    int *cols = sbuf.data(), *rows = cols + CAP;
+    int k = 0, num = 0;
     for (int p = 0; p < na; p++) {
-      v[k++] = bv[p];
-      tmpw[bv[p]] = w[p];
-    }
-    for (int i = 0; i < m; i++)
-      if (rowpos[i] >= CAP) {
-        v[k++] = n + i;
-        tmpw[n + i] = w[CAP + i];
+      const int v = bv[p];
+      tmpw[v] = w[p];
+      if (v < n) {
+        cols[k++] = v;
+        continue;
       }
-    if (k != m || !refactor(v.data(), true)) return false;
+      const int i = v - n;
+      rowpos[i] = CAP + i;
+      place(CAP + i, v);
+      w[CAP + i] = w[p];
+    }
+    for (int p = 0; p < na; p++) {
+      const int i = rowOf[p];
+      if (rowpos[i] >= CAP) continue;
+      rowpos[i] = NodeLu::kOpen;
+      rows[num++] = i;
+    }
+    if (k != num || !refactor(k, cols, rows)) return false;
+    for (int p = 0; p < na; p++) w[p] = tmpw[bv[p]];
+    return true;
+  }
+  bool refactorNow() {
+    if (!refactorBasis()) return false;
     computeDuals();
     for (int j = 0; j < N; j++)
       if (pos[j] == Z) {
@@ -1560,19 +1516,33 @@ class HighsNodeLp {
       perturbed = false;
       shifted = 0;
     }
-    std::vector<int>& v = sbuf;
-    int k = 0;
-    for (int j = 0; j < N; j++) {
+    int *cols = sbuf.data(), *rows = cols + CAP;
+    int k = 0, num = 0;
+    for (int j = 0; j < n; j++) {
       pos[j] = Z;
       if (stat[j] == 1) {
         if (k == m) return false;
-        v[k++] = j;
+        cols[k++] = j;
         mv[j] = 0;
       } else
-        mv[j] = j < n ? (stat[j] == 2 ? -1 : 1) : (stat[j] == 2 ? 1 : -1);
+        mv[j] = stat[j] == 2 ? -1 : 1;
     }
-    if (k != m) return false;
-    if (!refactor(v.data(), false)) return false;
+    for (int i = 0; i < m; i++) {
+      const int j = n + i;
+      if (stat[j] == 1) {
+        rowpos[i] = CAP + i;
+        place(CAP + i, j);
+        mv[j] = 0;
+      } else {
+        rowpos[i] = NodeLu::kOpen;
+        rows[num++] = i;
+        pos[j] = Z;
+        mv[j] = stat[j] == 2 ? 1 : -1;
+        bv[CAP + i] = -1;
+        inf[CAP + i] = 0;
+      }
+    }
+    if (k != num || !refactor(k, cols, rows)) return false;
 
     computeDuals();
     for (int j = 0; j < N; j++)
@@ -2131,18 +2101,7 @@ class HighsNodeLp {
     return -1;
   }
   bool refactorNow2() {  // keeps the sides, whatever the signs of the duals
-    std::vector<int>& v = sbuf;
-    int k = 0;
-    for (int p = 0; p < na; p++) {
-      v[k++] = bv[p];
-      tmpw[bv[p]] = w[p];
-    }
-    for (int i = 0; i < m; i++)
-      if (rowpos[i] >= CAP) {
-        v[k++] = n + i;
-        tmpw[n + i] = w[CAP + i];
-      }
-    if (k != m || !refactor(v.data(), true)) return false;
+    if (!refactorBasis()) return false;
     computeDuals();
     computePrimal();
     return true;

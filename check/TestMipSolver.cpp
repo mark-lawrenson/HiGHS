@@ -13,6 +13,7 @@
 #include "mip/HighsNodeLp.h"
 #include "mip/HighsNodeLpHook.h"
 #include "mip/HighsTransformedLp.h"
+#include "util/HFactor.h"
 
 const bool dev_run = false;
 const double double_equal_tolerance = 1e-5;
@@ -6998,6 +6999,131 @@ TEST_CASE("node-lp-kernel-scaled-tolerance", "[highs_test_mip_solver]") {
   REQUIRE(std::fabs(h.getSolution().col_value[0]) < 1e-9);
   REQUIRE(std::fabs(h.getSolution().col_value[1] - 5) < 1e-9);
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("node-lp-kernel-nearly-singular", "[highs_test_mip_solver]") {
+  // x + y = 8 and x + (1 + delta) y = 8 + 5 delta, so that x = 3 and y = 5. The
+  // second pivot is delta. HFactor takes a pivot of at least 1e-10, and the
+  // node LP kernel has to hand back the LP below that
+  for (const int exponent : {-20, -33, -34, -45}) {
+    const double delta = std::ldexp(1.0, exponent);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.addCol(1, 0, 10, 0, {}, {});
+    h.addCol(1, 0, 10, 0, {}, {});
+    const std::vector<HighsInt> index = {0, 1};
+    const std::vector<double> first = {1, 1};
+    const std::vector<double> second = {1, 1 + delta};
+    h.addRow(8, 8, 2, index.data(), first.data());
+    h.addRow(8 + 5 * delta, 8 + 5 * delta, 2, index.data(), second.data());
+    HighsBasis basis;
+    basis.valid = true;
+    basis.alien = false;
+    basis.useful = true;
+    basis.col_status.assign(2, HighsBasisStatus::kBasic);
+    basis.row_status.assign(2, HighsBasisStatus::kLower);
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    NodeLpHook kernel;
+    REQUIRE(kernel.solve(h, 1, false) == (delta >= 1e-10));
+    if (delta >= 1e-10) {
+      REQUIRE(h.getSolution().col_value[0] == 3);
+      REQUIRE(h.getSolution().col_value[1] == 5);
+    }
+    h.resetThreadScheduler(true);
+  }
+}
+
+TEST_CASE("node-lp-kernel-badly-scaled-bases", "[highs_test_mip_solver]") {
+  // Small bases with entries from 2^-30 to 2^30, half of them with two columns
+  // that are nearly the same. The node LP kernel has its own LU: it has to
+  // refuse the bases that HFactor finds singular, and to solve with the others
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  int num_solved = 0;
+  int num_refused = 0;
+  for (int trial = 0; trial < 4000; trial++) {
+    const int m = 2 + below(12);
+    const int n = 1 + below(m);
+    // The slacks of the first n of these rows are not basic
+    std::vector<int> row(m);
+    for (int i = 0; i < m; i++) {
+      const int k = below(i + 1);
+      row[i] = row[k];
+      row[k] = i;
+    }
+    const int spread = below(31);
+    auto entry = [&]() {
+      const int exponent = below(2 * spread + 1) - spread;
+      return std::ldexp(1 + below(8) / 8.0, exponent) * (below(2) ? 1 : -1);
+    };
+    std::vector<std::vector<double>> column(n, std::vector<double>(m, 0.0));
+    for (int j = 0; j < n; j++) {
+      for (int e = below(5); e > 0; e--) column[j][below(m)] = entry();
+      column[j][row[j]] = entry();
+    }
+    if (n > 1 && below(2)) {
+      column[n - 1] = column[below(n - 1)];
+      for (double& v : column[n - 1])
+        if (below(2)) v *= 1 + std::ldexp(1.0, -20 - below(25));
+    }
+    std::vector<int> start = {0};
+    std::vector<int> index;
+    std::vector<double> value;
+    for (const std::vector<double>& entries : column) {
+      for (int i = 0; i < m; i++)
+        if (entries[i] != 0) {
+          index.push_back(i);
+          value.push_back(entries[i]);
+        }
+      start.push_back(static_cast<int>(index.size()));
+    }
+    std::vector<uint8_t> status(n + m, 1);
+    for (int k = 0; k < n; k++) status[n + row[k]] = 0;
+    std::vector<double> side(m);
+    for (double& v : side) v = below(2001) - 1000;
+    const std::vector<double> cost(n, 0.0);
+    const std::vector<double> lower(n, 0.0);
+    const std::vector<double> upper(n, 1.0);
+    nodelp::HighsNodeLp kernel;
+    kernel.load(n, m, start, index, value, cost, lower, upper, side, side, 0);
+
+    HighsSparseMatrix matrix;
+    matrix.num_col_ = n;
+    matrix.num_row_ = m;
+    matrix.start_.assign(kernel.cs.begin(), kernel.cs.end());
+    matrix.index_.assign(kernel.ci.begin(), kernel.ci.end());
+    matrix.value_ = kernel.cv;  // as the kernel scales it
+    std::vector<HighsInt> basic;
+    for (int j = 0; j < n + m; j++)
+      if (status[j]) basic.push_back(j);
+    HFactor reference;
+    reference.setup(matrix, basic);
+    const bool singular = reference.build() != 0;
+
+    REQUIRE(kernel.cold(status.data(), lower.data(), upper.data()) ==
+            !singular);
+    if (singular) {
+      num_refused++;
+      continue;
+    }
+    num_solved++;
+    std::vector<double> residual(m);
+    double largest = 0;
+    for (int i = 0; i < m; i++) {
+      residual[i] = -side[i] * kernel.srow[i];
+      largest = std::max(largest, std::fabs(residual[i]));
+    }
+    for (int j = 0; j < n; j++)
+      for (int e = kernel.cs[j]; e < kernel.cs[j + 1]; e++) {
+        const double term = kernel.cv[e] * kernel.xb[kernel.pos[j]];
+        residual[kernel.ci[e]] += term;
+        largest = std::max(largest, std::fabs(term));
+      }
+    for (int k = 0; k < n; k++)
+      REQUIRE(std::fabs(residual[row[k]]) <= 1e-12 * largest);
+  }
+  REQUIRE(num_solved > 1000);
+  REQUIRE(num_refused > 1000);
 }
 
 TEST_CASE("node-lp-update-rows-same-bits", "[highs_test_mip_solver]") {
