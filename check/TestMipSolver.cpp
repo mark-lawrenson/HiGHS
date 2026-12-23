@@ -7357,6 +7357,45 @@ TEST_CASE("node-lp-kernel-shifted-costs", "[highs_test_mip_solver]") {
   REQUIRE(num_basic_slack > 100);
 }
 
+TEST_CASE("node-lp-kernel-wrong-signs", "[highs_test_mip_solver]") {
+  // The root LP of a sub-MIP or a restart starts from a basis that has gone
+  // through presolve and can have large dual values of the wrong sign. The node
+  // LP kernel has to find a basis without them first. It used to shift the
+  // costs instead, and could then take many times the iterations of HiGHS
+  std::mt19937_64 random(1);
+  int num_wrong = 0;
+  for (int trial = 0; trial < 50; trial++) {
+    const CoveringLp lp(random);
+    const std::vector<double> upper(lp.num_col, kHighsInf);
+    nodelp::HighsNodeLp kernel;
+    auto objective = [&]() {
+      double sum = 0;
+      for (int j = 0; j < lp.num_col; j++) sum += lp.cost[j] * kernel.ox[j];
+      return sum;
+    };
+    REQUIRE(lp.load(kernel, lp.cost, upper, lp.slack_basis));
+    REQUIRE(kernel.solve() == nodelp::kOpt);
+    const double optimum = objective();
+
+    // The optimal basis for other costs
+    std::vector<double> other;
+    for (int j = 0; j < lp.num_col; j++)
+      other.push_back(1 + static_cast<int>(random() % 20));
+    REQUIRE(lp.load(kernel, other, upper, lp.slack_basis));
+    REQUIRE(kernel.solve() == nodelp::kOpt);
+    std::vector<uint8_t> basis(lp.num_col + lp.num_row);
+    kernel.status(basis.data());
+
+    const int64_t before = kernel.its;
+    REQUIRE(lp.load(kernel, lp.cost, upper, basis));
+    num_wrong += kernel.its > before;
+    REQUIRE(!kernel.offCost());
+    REQUIRE(kernel.solve() == nodelp::kOpt);
+    REQUIRE(std::fabs(objective() - optimum) < 1e-9 * optimum);
+  }
+  REQUIRE(num_wrong > 40);
+}
+
 TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
   // The node LP kernel applies its updates column by column. The search path
   // stays the same only if each row gets the bits of its own sum, taken from

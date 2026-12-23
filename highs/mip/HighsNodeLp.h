@@ -1983,9 +1983,69 @@ class HighsNodeLp {
   }
 
   // ---------------------------------------------------------------- starts
+  // The largest dual value of the wrong sign at an infinite bound, where no
+  // change of side cures it
+  double worstDual() const {
+    double most = 0;
+    for (int j = 0; j < N; j++) {
+      if (pos[j] != Z) continue;
+      if (lo[j] == -INF) most = std::max(most, d[j]);
+      if (up[j] == INF) most = std::max(most, -d[j]);
+    }
+    return most;
+  }
+  // The bounds of all positions again, after a change of lo and up. Those of a
+  // row have the bounds of its slack even while that is not basic
+  void setPositionBounds() {
+    for (int p = 0; p < na; p++) {
+      lb[p] = lo[bv[p]];
+      ub[p] = up[bv[p]];
+    }
+    for (int i = 0; i < m; i++) {
+      lb[CAP + i] = lo[n + i];
+      ub[CAP + i] = up[n + i];
+    }
+  }
+  // Leads from a basis with large wrong signs to one without any. A sub-MIP or
+  // a restart brings one, taken through presolve. A shift of the costs hides
+  // the signs too, but then the dual simplex solves another LP and the way back
+  // from its optimum is long. As in HEkkDual, solve the LP with every finite
+  // bound at zero and every infinite one 1 away, or 1000 for a free column. All
+  // signs are right at its optimum if any basis has them so
+  bool phase1(int itlim) {
+    const std::vector<double> lower = lo, upper = up;
+    const std::vector<int8_t> sides = mv;
+    const double offset0 = offset, cutoff0 = cutoff;
+    for (int j = 0; j < N; j++) {
+      const bool below = lower[j] == -INF, above = upper[j] == INF;
+      lo[j] = !below ? 0 : above ? -1000 : -1;
+      up[j] = !above ? 0 : below ? 1000 : 1;
+    }
+    offset = 0;
+    cutoff = INF;
+    setPositionBounds();
+    for (int j = 0; j < N; j++)
+      if (pos[j] == Z) x[j] = side(j);
+    for (int j = 0; j < n; j++) setActive(j);
+    computePrimal();
+    freshWeights();
+    const int status = solve(itlim);
+
+    lo = lower;
+    up = upper;
+    offset = offset0;
+    cutoff = cutoff0;
+    for (int j = 0; j < N; j++)
+      if (pos[j] == Z && sides[j] != 0) mv[j] = sides[j];
+    setPositionBounds();
+    if (status != kOpt || !refactorBasis()) return false;
+    computeDuals();
+    return true;
+  }
   // stat as HighsBasisStatus: 0 lower, 1 basic, 2 upper; rows in terms of their
   // activity
-  bool cold(const uint8_t* stat, const double* cl, const double* cu) {
+  bool cold(const uint8_t* stat, const double* cl, const double* cu,
+            int itlim = 100000) {
     keep();
     for (int j = 0; j < n; j++) {
       // bits, since a zero can change its sign
@@ -2030,12 +2090,15 @@ class HighsNodeLp {
     if (k != num || !refactor(k, cols, rows)) return false;
 
     computeDuals();
+    // Phase 1 where HiGHS has it. It keeps the weights
+    const bool wrongSigns = worstDual() > std::sqrt(dtol);
+    if (wrongSigns && !phase1(itlim)) return false;
     for (int j = 0; j < N; j++)
       if (pos[j] == Z) x[j] = side(j);
     for (int j = 0; j < n; j++) setActive(j);
     computePrimal();
 
-    freshWeights();
+    if (!wrongSigns) freshWeights();
 
     return true;
   }

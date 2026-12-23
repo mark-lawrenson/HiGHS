@@ -580,7 +580,8 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       for (HighsInt j = 0; j < n; j++) stat_[j] = (uint8_t)basis.col_status[j];
       for (HighsInt i = 0; i < m; i++)
         stat_[n + i] = (uint8_t)basis.row_status[i];
-      ok = K.cold(stat_.data(), lp.col_lower_.data(), lp.col_upper_.data());
+      ok = K.cold(stat_.data(), lp.col_lower_.data(), lp.col_upper_.data(),
+                  kMaxIteration);
       if (ok) K.snapshot(flags_.data());
       NODE_LP_STAT(gNodeLpStats.cold++);
     }
