@@ -5400,3 +5400,29 @@ TEST_CASE("singleton-row-rounding-error", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 40, 0.9, 9000, 7000, 1};
   checkOptimumOfPresolve(lp, 5);
 }
+
+TEST_CASE("propagation-small-coefficient", "[highs_test_mip_solver]") {
+  // 1140.12 a + 0.16 x = 1140.232,  -2.1 a - 1.2 b - 2.8 x + 49 y = 43.74
+  // 2.7000000006 a + 9e-7 b + 3.6 x - 63 y <= -57.7799990994
+  // a, b binary,  x, y <= 1
+  // The only solution is a = b = y = 1 and x = 0.7. The rounding error of
+  // 1140.232 makes the bound of x 1.4e-12 too large. In the last row that is
+  // 6e-6 of b. So propagation used to round the bound of b down to 0, and the
+  // model ended as infeasible without presolve
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_.assign(4, 0);
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_.assign(4, 1);
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {1140.232, 43.74, -kHighsInf};
+  lp.row_upper_ = {1140.232, 43.74, -57.7799990994};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 6, 10};
+  lp.a_matrix_.index_ = {0, 2, 0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {1140.12, 0.16,         -2.1, -1.2, -2.8,
+                         49,      2.7000000006, 9e-7, 3.6,  -63};
+  checkOptimumOfPresolve(lp, 0);
+}

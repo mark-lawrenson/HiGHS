@@ -1698,8 +1698,15 @@ double HighsDomain::integralBoundError(HighsInt col, double side,
 
 bool HighsDomain::withinRowTolerance(HighsInt col, double colBound,
                                      double boundVal, double val) const {
-  return keepBoundsWithinTolerance_ && mipsolver->isColIntegral(col) &&
-         std::fabs(val) * std::fabs(boundVal - colBound) <= feastol();
+  if (!mipsolver->isColIntegral(col)) return false;
+  // the row says nothing about a column if no value of the column changes its
+  // activity by more than the tolerance. take the range of a fixed column as 1:
+  // with a larger coefficient, its bounds can show that the row misses its side
+  // by the tolerance
+  double change = std::max(1.0, col_upper_[col] - col_lower_[col]);
+  if (keepBoundsWithinTolerance_)
+    change = std::min(change, std::fabs(boundVal - colBound));
+  return std::fabs(val) * change <= feastol();
 }
 
 double HighsDomain::conflictCutSlack(HighsInt col, double val) const {

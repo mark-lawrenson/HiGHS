@@ -650,7 +650,9 @@ class HighsDomain {
                           double val, bool isConflictCut) const;
 
   // whether to keep the bound of an integer column although a row implies
-  // boundVal, because the row is then violated by no more than feastol
+  // boundVal, because the row is then violated by no more than feastol. unless
+  // keepBoundsWithinTolerance_ is set, only if that holds for each value of the
+  // column
   bool withinRowTolerance(HighsInt col, double colBound, double boundVal,
                           double val) const;
 
