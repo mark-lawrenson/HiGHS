@@ -727,7 +727,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
             std::remove_if(newRowEntries.begin(), newRowEntries.end(),
                            [&](const newRowEntry& e) {
                              return isCancelled(static_cast<double>(e.val),
-                                                e.col, e.error);
+                                                HighsInt{-1}, e.col, e.error);
                            }),
             newRowEntries.end());
 

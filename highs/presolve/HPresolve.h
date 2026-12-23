@@ -487,8 +487,18 @@ class HPresolve {
     return pos == -1 ? kCoefficientError : Aerror[pos] / std::abs(Avalue[pos]);
   }
 
-  bool isCancelled(double val, HighsInt col, double error) const {
-    return isCancelled(val, col, error, options->small_matrix_value);
+  // whether the coefficient val of column col can be dropped from a row. the
+  // sides of an inequality are relaxed for the term, but not those of an
+  // equation (row = -1: of the rows that Fourier-Motzkin makes). such a row
+  // then misses by the term, and in a MIP a later reduction can divide that by
+  // a small coefficient and round the bound of an integer column past an
+  // integer. so there only a term as small as a rounding error is negligible
+  bool isCancelled(double val, HighsInt row, HighsInt col, double error) const {
+    const bool relaxed = row != -1 && !isEquation(row);
+    return isCancelled(val, col, error,
+                       mipsolver == nullptr || relaxed
+                           ? options->small_matrix_value
+                           : kHighsTiny);
   }
 
   // maxTerm is the largest term val * col that is negligible

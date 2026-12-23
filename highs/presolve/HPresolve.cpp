@@ -1468,7 +1468,7 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
   } else {
     const double sum = Avalue[pos] + val;
     const double sumError = Aerror[pos] + error;
-    if (isCancelled(sum, col, sumError))
+    if (isCancelled(sum, row, col, sumError))
       relaxRowForTerm(row, col, sum, sumError);
     setNonzero(pos, sum, sumError);
   }
@@ -1482,7 +1482,7 @@ void HPresolve::setNonzero(HighsInt pos, double val, double error) {
   markChangedCol(col);
 
   Aerror[pos] = error;
-  if (isCancelled(val, col, error)) {
+  if (isCancelled(val, row, col, error)) {
     unlink(pos);
   } else {
     // store the new coefficient before the activities are updated, since
@@ -1517,7 +1517,7 @@ bool HPresolve::replaceNonzeros(HighsInt row, bool isUpper,
     // a negligible term is dropped. the row must still allow for the value of
     // the term that helps most to satisfy it
     if (change.val != 0.0 &&
-        isCancelled(change.val, col,
+        isCancelled(change.val, row, col,
                     kCoefficientError * std::abs(change.val)))
       side -= static_cast<HighsCDouble>(change.val) *
               (isUpper == (change.val > 0.0) ? model->col_lower_[col]
@@ -2074,7 +2074,7 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
     for (size_t j = 0; j < rowpositions.size(); ++j) {
       HighsInt nzPos = rowpositions[j];
       minAbsVal = std::min(std::abs(Avalue[nzPos]), minAbsVal);
-      if (!isCancelled(Avalue[nzPos], Acol[nzPos], Aerror[nzPos]))
+      if (!isCancelled(Avalue[nzPos], i, Acol[nzPos], Aerror[nzPos]))
         minAbsValKept = std::min(std::abs(Avalue[nzPos]), minAbsValKept);
       if (model->integrality_[Acol[nzPos]] != HighsVarType::kContinuous)
         continue;
@@ -2429,10 +2429,11 @@ void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
 
   // remove tiny coefficients only after the row is completely scaled, since
   // removing a non-zero updates the activities with the scaled coefficient
-  for (size_t j = 0; j < rowpositions.size(); ++j)
-    if (isCancelled(Avalue[rowpositions[j]], Acol[rowpositions[j]],
-                    Aerror[rowpositions[j]]))
-      unlink(rowpositions[j]);
+  for (HighsInt pos : rowpositions)
+    if (isCancelled(Avalue[pos], row, Acol[pos], Aerror[pos])) {
+      relaxRowForTerm(row, Acol[pos], Avalue[pos], Aerror[pos]);
+      unlink(pos);
+    }
 
   // rounding the sides of a row with integral coefficients changes the row
   // bounds of the scaled row (and may relax them within the tolerance), which

@@ -5027,3 +5027,27 @@ TEST_CASE("doubleton-equation-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1.4e-9, 0.001};
   checkOptimumOfPresolve(lp, 1);
 }
+
+TEST_CASE("substitution-leaves-small-coefficient", "[highs_test_mip_solver]") {
+  // min z + v + w
+  // 2 x + y = 2
+  // 4.0000000008 x + 2 y + 1e-4 z + 3 v + 5 w = 12.0002000008
+  // x, v, w binary,  y <= 2,  z <= 4
+  // The substitution of y leaves 8e-10 x in the second row. Presolve used to
+  // drop that term. The row then asked for z >= 2.000008, which was rounded to
+  // 3, and the model ended as infeasible. The only solution has x = 1, z = 2
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 1, 1, 1};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 2, 4, 1, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {2, 12.0002000008};
+  lp.row_upper_ = {2, 12.0002000008};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 7};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {2, 1, 4.0000000008, 2, 1e-4, 3, 5};
+  checkOptimumOfPresolve(lp, 4);
+}

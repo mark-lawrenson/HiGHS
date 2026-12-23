@@ -27,7 +27,8 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
   // addToMatrix takes as zero. a coefficient that is only small would stay in
   // the row, and its column would then have to make up for rounding errors
   auto cancels = [&](HighsInt pos, HighsInt eqPos, double scale) {
-    return isCancelled(Avalue[pos] + scale * Avalue[eqPos], Acol[eqPos],
+    return isCancelled(Avalue[pos] + scale * Avalue[eqPos], Arow[pos],
+                       Acol[eqPos],
                        Aerror[pos] + std::abs(scale) * Aerror[eqPos]);
   };
 
