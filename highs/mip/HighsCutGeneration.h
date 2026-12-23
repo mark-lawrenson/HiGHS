@@ -109,6 +109,12 @@ class HighsCutGeneration {
   HighsCutGeneration(const HighsLpRelaxation& lpRelaxation,
                      HighsCutPool& cutpool);
 
+  /// checks whether it is clear that generateCut() gives no cut for this row,
+  /// which costs far less than the call. If so, nothing else is left to do.
+  bool rulesOutCut(HighsTransformedLp& transLp,
+                   const std::vector<HighsInt>& inds,
+                   const std::vector<double>& vals, double rhs);
+
   /// separates the LP solution for the given single row relaxation, which is
   /// the current aggregation of the given aggregator or its negation
   bool generateCut(HighsTransformedLp& transLp,

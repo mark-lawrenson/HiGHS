@@ -272,6 +272,10 @@ class HighsLpRelaxation {
     return lprows[row].integral;
   }
 
+  bool isModelRow(HighsInt row) const {
+    return lprows[row].origin == LpRow::kModel;
+  }
+
   void setAdjustSymmetricBranchingCol(bool adjustSymBranchingCol) {
     this->adjustSymBranchingCol = adjustSymBranchingCol;
   }

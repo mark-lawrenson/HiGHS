@@ -14,6 +14,7 @@
 #ifndef MIP_HIGHS_TRANSFORMED_LP_H_
 #define MIP_HIGHS_TRANSFORMED_LP_H_
 
+#include <memory>
 #include <vector>
 
 #include "lp_data/HConst.h"
@@ -56,7 +57,45 @@ class HighsTransformedLp {
 
   double computeLpRowTerms(HighsInt row) const;
 
+  // What transform() makes of a column with a positive coefficient, and at the
+  // next position of one with a negative one. Stored on first use by screen()
+  enum class ScreenKind : uint8_t {
+    kContinuous,  // replaced by a simple bound and a slack, or by its value
+    kVariable,    // replaced by a variable bound and a slack
+    kInteger,     // shifted or complemented to a simple bound
+    kFree,        // transform() gives up
+    kOther,       // left to transform()
+    kUnknown,     // not stored yet
+  };
+  struct ScreenTerm {
+    double constant;  // the bound, or the constant of the variable bound
+    double value;     // of the shifted integer or the slack at the LP solution
+    double range;     // upper bound of the shifted integer or the slack
+    double weight;    // fraction of the value of an integer, 1 for a slack
+  };
+  struct ScreenVarBound {
+    HighsInt col;
+    double coef;
+  };
+  std::vector<ScreenKind> screenKinds;
+  std::unique_ptr<ScreenTerm[]> screenTerms;
+  std::unique_ptr<ScreenVarBound[]> screenVarBounds;
+  std::vector<HighsInt> screenCutSlacks;
+  HighsInt screenDomainChanges = -1;
+  std::vector<double> screenSums;
+  std::vector<HighsInt> screenTouched;
+  std::vector<HighsInt> screenPositions;
+  std::vector<std::pair<double, double>> screenFractions;
+
+  void setScreenTerms(HighsInt col);
+
  public:
+  // Result of screen()
+  enum class Screen : uint8_t {
+    kOpen,       // the row may give a cut
+    kNoCut,      // it gives none
+    kNoCutDraw,  // it gives none, and generateCut() would draw a random number
+  };
   HighsTransformedLp(const HighsLpRelaxation& lprelaxation,
                      HighsImplications& implications,
                      const HighsDomain& globaldom);
@@ -67,6 +106,11 @@ class HighsTransformedLp {
                  std::vector<double>& solval, std::vector<HighsInt>& inds,
                  double& rhs, bool& integralPositive, bool preferVbds = false,
                  bool enforceSameBds = false);
+
+  /// checks without transforming a base row whether HighsCutGeneration can
+  /// still find a cut that is violated by the LP solution
+  Screen screen(const std::vector<HighsInt>& inds,
+                const std::vector<double>& vals, double rhs);
 
   bool untransform(std::vector<double>& vals, std::vector<HighsInt>& inds,
                    double& rhs, bool integral = false);

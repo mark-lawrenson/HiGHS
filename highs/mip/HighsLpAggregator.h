@@ -57,6 +57,12 @@ class HighsLpAggregator {
     return rows;
   }
 
+  /// turns the current aggregation, as the last call gave it, into its negation
+  void negateCurrentAggregation(std::vector<double>& vals, double& rhs) const {
+    for (double& val : vals) val = -val;
+    rhs = droppedNegated;
+  }
+
   /// clear the current aggregation
   void clear();
 

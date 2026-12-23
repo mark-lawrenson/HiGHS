@@ -354,11 +354,16 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
         if (addedSubstitutionRows) continue;
 
-        // generate cut
-        success = cutGen.generateCut(transLp, lpAggregator, baseRowInds,
-                                     baseRowVals, rhs);
-
-        lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, true);
+        // generate cut. Few rows give one, and generateCut() changes the row
+        if (cutGen.rulesOutCut(transLp, baseRowInds, baseRowVals, rhs)) {
+          success = false;
+          lpAggregator.negateCurrentAggregation(baseRowVals, rhs);
+        } else {
+          success = cutGen.generateCut(transLp, lpAggregator, baseRowInds,
+                                       baseRowVals, rhs);
+          lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs,
+                                             true);
+        }
         if (!aggregatedPath.empty() || bestOutArcCol != -1 ||
             bestInArcCol != -1) {
           aggregatedPath.emplace_back(baseRowInds, baseRowVals);
@@ -367,8 +372,9 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         }
 
         // generate reverse cut
-        success |= cutGen.generateCut(transLp, lpAggregator, baseRowInds,
-                                      baseRowVals, rhs);
+        if (!cutGen.rulesOutCut(transLp, baseRowInds, baseRowVals, rhs))
+          success |= cutGen.generateCut(transLp, lpAggregator, baseRowInds,
+                                        baseRowVals, rhs);
 
         if (success || (bestOutArcCol == -1 && bestInArcCol == -1)) break;
 

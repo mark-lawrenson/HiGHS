@@ -8,6 +8,7 @@
 
 #include "mip/HighsTransformedLp.h"
 
+#include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsLpAggregator.h"
 #include "mip/HighsMipSolverData.h"
 #include "util/HighsCDouble.h"
@@ -498,6 +499,368 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
   if (numNz == 0 && rhs >= -mip.mipdata_->feastol) return false;
 
   return true;
+}
+
+void HighsTransformedLp::setScreenTerms(HighsInt col) {
+  const HighsMipSolver& mip = lprelaxation.getMipSolver();
+  const double feastol = mip.mipdata_->feastol;
+  const double epsilon = mip.mipdata_->epsilon;
+  const HighsInt row = col - lprelaxation.numCols();
+  const double lb = row < 0 ? globaldom_.col_lower_[col]
+                            : lprelaxation.slackLower(row, globaldom_);
+  const double ub = row < 0 ? globaldom_.col_upper_[col]
+                            : lprelaxation.slackUpper(row, globaldom_);
+  const double range = ub - lb;
+  ScreenKind* const kinds = &screenKinds[2 * col];
+  ScreenTerm* const terms = &screenTerms[2 * col];
+  ScreenVarBound* const varBounds = &screenVarBounds[2 * col];
+  kinds[0] = kinds[1] = ScreenKind::kOther;
+
+  if (range < mip.options_mip_->small_matrix_value) {
+    kinds[0] = kinds[1] = ScreenKind::kContinuous;
+    terms[0] = terms[1] = ScreenTerm{std::min(lb, ub), 0.0, kHighsInf, 0.0};
+    return;
+  }
+
+  // transform() tightens these variable bounds first
+  const bool hasVub = bestVub[col].first != -1;
+  const bool hasVlb = bestVlb[col].first != -1;
+  if ((hasVub && bestVub[col].second.maxValue() > ub + feastol) ||
+      (hasVlb && bestVlb[col].second.minValue() < lb - feastol))
+    return;
+
+  if (lb == -kHighsInf && ub == kHighsInf) {
+    kinds[0] = kinds[1] = ScreenKind::kFree;
+    return;
+  }
+
+  if (lprelaxation.isColIntegral(col)) {
+    // leave out integers without two finite bounds, those that are replaced by
+    // a variable bound, and those with an LP value outside of the bounds by
+    // more than rounding
+    if (range >= kHighsIInf ||
+        std::max(lbDist[col], ubDist[col]) > range + epsilon ||
+        (range > 1.5 && boundDist[col] == 0.0 && simpleLbDist[col] != 0 &&
+         simpleUbDist[col] != 0))
+      return;
+    for (HighsInt k = 0; k != 2; ++k) {
+      const double value = k == 0 ? lbDist[col] : ubDist[col];
+      double fraction = value - std::floor(value);
+      if (fraction <= epsilon || fraction >= 1.0 - epsilon) fraction = 0.0;
+      kinds[k] = ScreenKind::kInteger;
+      terms[k] = ScreenTerm{k == 0 ? lb : ub, value, range, fraction};
+    }
+    return;
+  }
+
+  for (HighsInt k = 0; k != 2; ++k) {
+    const bool positive = k == 0;
+    bool useUpper = !positive;
+    bool useVbd = useUpper ? hasVub : hasVlb;
+    if (lbDist[col] < ubDist[col] - feastol) {
+      useUpper = false;
+      useVbd =
+          hasVlb && (positive || simpleLbDist[col] > lbDist[col] + feastol);
+    } else if (ubDist[col] < lbDist[col] - feastol) {
+      useUpper = true;
+      useVbd =
+          hasVub && (!positive || simpleUbDist[col] > ubDist[col] + feastol);
+    }
+
+    double constant = useUpper ? ub : lb;
+    if (useVbd) {
+      const auto& vbd = useUpper ? bestVub[col] : bestVlb[col];
+      constant = vbd.second.constant;
+      varBounds[k] = ScreenVarBound{vbd.first, vbd.second.coef};
+      if (screenKinds[2 * vbd.first] == ScreenKind::kUnknown)
+        setScreenTerms(vbd.first);
+      if (screenKinds[2 * vbd.first] != ScreenKind::kInteger) continue;
+    }
+    if (std::abs(constant) == kHighsInf) continue;
+
+    if (positive == useUpper) {
+      // preprocessBaseInequality() measures the slack from its other bound
+      const double value = useUpper ? ubDist[col] : lbDist[col];
+      if (range < 2 * value) continue;
+      terms[k] = ScreenTerm{constant, value, range, 1.0};
+    } else {
+      // a slack that raises the activity is relaxed away
+      terms[k] = ScreenTerm{constant, 0.0, kHighsInf, 0.0};
+    }
+    kinds[k] = useVbd ? ScreenKind::kVariable : ScreenKind::kContinuous;
+  }
+}
+
+// Each cut of HighsCutGeneration is valid for a relaxation of the base row,
+//
+//   sum_j a_j y_j - sum_k d_k s_k <= b,  0 <= y_j <= u_j integer,  s_k >= 0,
+//
+// with a, d > 0. If the LP solution is a convex combination of points of that
+// set, none of these cuts is violated. To show it, round the fractional y_j
+// at random so that each keeps its LP value on average, and scale the s_k with
+// the amount by which the row is then exceeded. This gives points of the set
+// with the LP solution as their mean if the row is exceeded on average by no
+// more than sigma = sum_k d_k s_k at the LP solution.
+//
+// All y_j are rounded with one uniform random number U: y_j is rounded up if U
+// lies in a set of the size of its fraction. In the order of decreasing a_j,
+// each takes the set on which the row's activity is the lowest so far, which
+// leaves the activity nearly the same for all U.
+//
+// roundingFits() does this for terms given by coefficient and fraction, and
+// returns whether the row, whose activity is by `slack` below its right hand
+// side at the LP solution, is exceeded by no more than sigma on average.
+static bool roundingFits(std::pair<double, double>* terms, HighsInt numTerms,
+                         double slack, double sigma, double maxAbs) {
+  // From here on, activity counts from where all terms are rounded down
+  double limit = slack;
+  double maxCoef = 0.0;
+  for (HighsInt i = 0; i != numTerms; ++i) {
+    limit += terms[i].first * terms[i].second;
+    maxCoef = std::max(maxCoef, terms[i].first);
+  }
+
+  // An activity whose extremes differ by the spread exceeds the limit, which is
+  // its mean plus slack, on average by at most (spread - slack)^2 / (4 spread)
+  auto isFlatEnough = [&](double spread) {
+    const double excess = spread - slack;
+    return excess <= 0.0 || excess * excess <= 4.0 * spread * sigma;
+  };
+  if (isFlatEnough(maxCoef)) return true;
+
+  const double maxExcess = sigma + 1e-10 * maxAbs;
+  double excess = std::max(0.0, -limit);
+  if (excess > maxExcess) return false;
+
+  pdqsort(terms, terms + numTerms,
+          [](const std::pair<double, double>& a,
+             const std::pair<double, double>& b) { return a.first > b.first; });
+
+  // Parts of the range of U by decreasing activity, so that those which change
+  // are at the end
+  struct Part {
+    double activity;
+    double size;
+  };
+  constexpr HighsInt kMaxParts = 100;
+  Part parts[kMaxParts + 1];
+  Part raised[kMaxParts + 1];
+  parts[0] = {0.0, 1.0};
+  HighsInt numParts = 1;
+
+  for (HighsInt i = 0; i != numTerms; ++i) {
+    // the spread does not grow beyond the largest coefficient that is left
+    const double coef = terms[i].first;
+    if (isFlatEnough(
+            std::max(coef, parts[0].activity - parts[numParts - 1].activity)))
+      return true;
+    if (numParts > kMaxParts) return false;
+
+    // take out the lowest parts of the size of the fraction, of the last one
+    // only a share, and raise them
+    double size = terms[i].second;
+    HighsInt numRaised = 0;
+    while (size > 1e-14 && numParts != 0) {
+      Part& part = parts[numParts - 1];
+      const double activity = part.activity + coef;
+      const double share = std::min(size, part.size);
+      if (activity > limit)
+        excess += share * (activity - std::max(part.activity, limit));
+      raised[numRaised++] = {activity, share};
+      size -= share;
+      part.size -= share;
+      if (part.size > 1e-14) break;
+      --numParts;
+    }
+    // no part falls again, so what is too much now stays too much
+    if (excess > maxExcess) return false;
+
+    // put them back in order
+    HighsInt from = numParts;
+    HighsInt to = numParts + numRaised;
+    const HighsInt end = to;
+    for (HighsInt k = 0; k != numRaised;) {
+      if (from != 0 && parts[from - 1].activity < raised[k].activity)
+        parts[--to] = parts[--from];
+      else
+        parts[--to] = raised[k++];
+    }
+    numParts = to;
+    for (HighsInt k = to; k != end; ++k) {
+      if (numParts != 0 &&
+          parts[numParts - 1].activity <= parts[k].activity + 1e-12 * maxAbs)
+        parts[numParts - 1].size += parts[k].size;
+      else
+        parts[numParts++] = parts[k];
+    }
+  }
+  return true;
+}
+
+HighsTransformedLp::Screen HighsTransformedLp::screen(
+    const std::vector<HighsInt>& inds, const std::vector<double>& vals,
+    double rhs) {
+  const HighsMipSolver& mip = lprelaxation.getMipSolver();
+  const double feastol = mip.mipdata_->feastol;
+  const double epsilon = mip.mipdata_->epsilon;
+  const HighsInt slackOffset = lprelaxation.numCols();
+  const HighsInt len = inds.size();
+
+  // The stored terms hold as long as the bounds do not change. Those of slacks
+  // of cuts are for one call, since the activity bound of a cut can get lost
+  // when the cut pool changes.
+  if (screenDomainChanges != globaldom_.getNumDomainChanges()) {
+    const size_t dim = boundTypes.size();
+    if (!screenTerms) {
+      screenTerms.reset(new ScreenTerm[2 * dim]);
+      screenVarBounds.reset(new ScreenVarBound[2 * dim]);
+      screenSums.resize(dim);
+    }
+    screenKinds.assign(2 * dim, ScreenKind::kUnknown);
+    screenDomainChanges = globaldom_.getNumDomainChanges();
+  }
+  for (HighsInt col : screenCutSlacks)
+    screenKinds[2 * col] = screenKinds[2 * col + 1] = ScreenKind::kUnknown;
+  screenCutSlacks.clear();
+  if (static_cast<HighsInt>(screenPositions.size()) < len) {
+    screenPositions.resize(len);
+    screenTouched.resize(len);
+    screenFractions.resize(len);
+  }
+  const HighsInt* const cols = inds.data();
+  const double* const coefs = vals.data();
+  const ScreenKind* const kinds = screenKinds.data();
+  const ScreenTerm* const terms = screenTerms.get();
+  const ScreenVarBound* const varBounds = screenVarBounds.get();
+  double* const sums = screenSums.data();
+  HighsInt* const touched = screenTouched.data();
+  HighsInt* const positions = screenPositions.data();
+  std::pair<double, double>* const fractions = screenFractions.data();
+
+  double b = rhs;             // right hand side of the relaxation
+  double size = std::abs(b);  // size of the terms in it
+  double sigma = 0.0;
+  double maxAbs = 0.0;  // largest coefficient
+  double minContribution = kHighsInf;
+  double numNz = 0.0;  // number of terms in it
+  bool open = false;
+  bool isFree = false;
+
+  // continuous columns, whose variable bounds change coefficients of integers
+  HighsInt numIntegers = 0;
+  HighsInt numTouched = 0;
+  for (HighsInt i = 0;;) {
+    ScreenKind kind = ScreenKind::kUnknown;
+    for (; i != len; ++i) {
+      const double val = coefs[i];
+      const HighsInt k = 2 * cols[i] + (val < 0);
+      kind = kinds[k];
+      if (kind == ScreenKind::kInteger) {
+        positions[numIntegers++] = i;
+        continue;
+      }
+      if (kind > ScreenKind::kVariable) break;
+      if (kind == ScreenKind::kVariable) {
+        double& sum = sums[varBounds[k].col];
+        touched[numTouched] = varBounds[k].col;
+        numTouched += sum == 0.0;
+        sum += val * varBounds[k].coef;
+      }
+      const double absVal = std::abs(val);
+      const double constant = val * terms[k].constant;
+      b -= constant;
+      size += std::abs(constant);
+      sigma += absVal * terms[k].value;
+      numNz += terms[k].weight;
+      maxAbs = std::max(maxAbs, absVal * terms[k].weight);
+      minContribution = std::min(minContribution, absVal * terms[k].range);
+    }
+    if (i == len) break;
+    if (kind == ScreenKind::kUnknown) {
+      const HighsInt col = cols[i];
+      setScreenTerms(col);
+      if (col >= slackOffset && !lprelaxation.isModelRow(col - slackOffset))
+        screenCutSlacks.push_back(col);
+    } else if (kind == ScreenKind::kFree) {
+      isFree = true;
+      ++i;
+    } else {
+      open = true;
+      break;
+    }
+  }
+
+  double activity = 0.0;
+  double maxActivity = 0.0;
+  HighsInt numFractions = 0;
+  auto addInteger = [&](HighsInt col, double val) {
+    const double absVal = std::abs(val);
+    if (absVal <= epsilon) {
+      // transform() drops the term if its contribution is small as well
+      if (numTouched == 0 || std::abs(terms[2 * col].constant) > 1.0 ||
+          std::abs(terms[2 * col + 1].constant) > 1.0)
+        open = true;
+      return;
+    }
+    const ScreenTerm& term = terms[2 * col + (val < 0)];
+    const double constant = val * term.constant;
+    b -= constant;
+    size += std::abs(constant);
+    activity += absVal * term.value;
+    maxActivity += absVal * term.range;
+    maxAbs = std::max(maxAbs, absVal);
+    minContribution = std::min(minContribution, absVal);
+    numNz += 1.0;
+    fractions[numFractions].first = absVal;
+    fractions[numFractions].second = term.weight;
+    numFractions += term.weight != 0.0;
+  };
+
+  if (!open) {
+    for (HighsInt j = 0; j != numIntegers; ++j) {
+      const HighsInt col = cols[positions[j]];
+      double val = coefs[positions[j]];
+      if (numTouched != 0) {
+        val += sums[col];
+        sums[col] = 0.0;
+      }
+      addInteger(col, val);
+    }
+  }
+  for (HighsInt j = 0; j != numTouched; ++j) {
+    const HighsInt col = touched[j];
+    const double sum = sums[col];
+    sums[col] = 0.0;
+    if (sum != 0.0) addInteger(col, sum);
+  }
+  if (open) return Screen::kOpen;
+  if (isFree) return Screen::kNoCut;
+
+  // preprocessBaseInequality() scales the row by a power of two such that the
+  // largest coefficient is in [0.5, 1), but by at most 1024. The tolerances
+  // that it uses then are below within a factor of two, and the row is left to
+  // it if a comparison is not clear.
+  const double minUnit = std::max(maxAbs, 1.0 / 1024);
+  const double maxUnit = 2.0 * minUnit;
+  const double error = kHighsTiny * 100 * size;
+
+  // rows that the bounds imply
+  if (maxActivity - b <= 0.9 * feastol * minUnit - error) return Screen::kNoCut;
+  if (maxActivity - b <= 1.1 * feastol * maxUnit + error) return Screen::kOpen;
+
+  // small coefficients, too many terms and very large ones
+  if (minContribution <= 11 * feastol * maxUnit ||
+      numNz > 100 + 0.15 * lprelaxation.numCols() ||
+      maxActivity >= 0.1 * minUnit * kHighsInvMacheps)
+    return Screen::kOpen;
+
+  // determineCover() draws a random number if the right hand side is positive
+  const bool draws = b >= 11 * feastol * maxUnit + error;
+  if (!draws && b > 9 * feastol * minUnit - error) return Screen::kOpen;
+
+  if (!roundingFits(fractions, numFractions, b - activity, sigma, minUnit))
+    return Screen::kOpen;
+  return draws ? Screen::kNoCutDraw : Screen::kNoCut;
 }
 
 bool HighsTransformedLp::untransform(std::vector<double>& vals,

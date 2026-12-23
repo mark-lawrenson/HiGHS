@@ -1132,6 +1132,16 @@ static void checkNumerics(const double* vals, HighsInt len, double rhs) {
 }
 #endif
 
+bool HighsCutGeneration::rulesOutCut(HighsTransformedLp& transLp,
+                                     const std::vector<HighsInt>& inds,
+                                     const std::vector<double>& vals,
+                                     double rhs) {
+  const HighsTransformedLp::Screen result = transLp.screen(inds, vals, rhs);
+  // draw the random number that the search for a cover would have drawn
+  if (result == HighsTransformedLp::Screen::kNoCutDraw) randgen.integer();
+  return result != HighsTransformedLp::Screen::kOpen;
+}
+
 bool HighsCutGeneration::generateCut(HighsTransformedLp& transLp,
                                      const HighsLpAggregator& lpAggregator,
                                      std::vector<HighsInt>& inds_,
