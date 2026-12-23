@@ -103,6 +103,8 @@ class HighsNodeLp {
   }
   // slack-row entries of each active column
   std::vector<int> ss, se, si;
+  std::vector<int> sc;     // position of an entry's column, as factored
+  bool plainSums = false;  // slackSums may stand in for slackCols
   std::vector<double> sv;
   int stop_ = 0;
   // product-form updates
@@ -317,7 +319,11 @@ class HighsNodeLp {
       }
       for (int j = 0; j < n; j++)
         for (int k = cs[j]; k < cs[j + 1]; k++) cv[k] *= scol[j] * srow[ci[k]];
+      // from here on, at most the smallest nonzero entry
+      mn *= *std::min_element(scol.begin(), scol.end()) *
+            *std::min_element(srow.begin(), srow.end());
     }
+    plainSums = mn > 1e-19;
     rs.assign(m + 1, 0);
     ri.resize(nz);
     rv.resize(nz);
@@ -566,6 +572,10 @@ class HighsNodeLp {
     oss.clear();
     ose.clear();
     ostop.clear();
+    // four at a time: what is too much belongs to the columns that follow
+    sc.resize(stop_ + 3);
+    for (int p = 0; p < k; p++)
+      for (int e = ss[p]; e < se[p]; e += 4) std::fill_n(&sc[e], 4, p);
     nup = 0;
 
     return true;
@@ -765,20 +775,6 @@ class HighsNodeLp {
     }
     v.nz = nz;
   }
-  // slackCols for a caller that knows which rows it reads: there is no list of
-  // the rows, values up to TINY stay, and the caller zeroes the slack rows. An
-  // exact zero is not marked either, since the next term would round MARK away.
-  void scatterSlack(Vec& v) const {
-    double* a = v.a.data();
-    const int *ix = v.ix.data(), *row = si.data();
-    const double* val = sv.data();
-    for (int k = 0; k < v.nk; k++) {
-      const int p = ix[k];
-      const double f = -a[p];  // t + s * -x has the bits of t - s * x
-      for (int e = ss[p], end = se[p]; e < end; e++) a[row[e]] += val[e] * f;
-    }
-  }
-
   // zeroes the values of a[0..num) with |value| <= TINY and lists the other
   // positions in ascending order; returns how many. ix has room for num
   static int listNonzeros(double* a, int num, int* ix) {
@@ -1049,7 +1045,7 @@ class HighsNodeLp {
   // ---------------------------------------------------------------- snapshots
   struct Factor {
     std::vector<int> us, ui, urs, uri, ls, li, lrs, lri, lcols, lrows, ss, se,
-        si, er, es, ei, ers, eri, oss, ose, ostop, rowOf;
+        si, sc, er, es, ei, ers, eri, oss, ose, ostop, rowOf;
     std::vector<double> uv, uinv, urv, lv, lrv, sv, ev, einv, erv;
     std::vector<uint64_t> Lm, Rm;
     std::vector<Ent> SL, SU;
@@ -1059,7 +1055,8 @@ class HighsNodeLp {
       size_t sum = 0;
       for (const auto* v :
            {&us, &ui, &urs, &uri, &ls, &li, &lrs, &lri, &lcols, &lrows, &ss,
-            &se, &si, &er, &es, &ei, &ers, &eri, &oss, &ose, &ostop, &rowOf})
+            &se, &si, &sc, &er, &es, &ei, &ers, &eri, &oss, &ose, &ostop,
+            &rowOf})
         sum += v->capacity() * sizeof(int);
       for (const auto* v : {&uv, &uinv, &urv, &lv, &lrv, &sv, &ev, &einv, &erv})
         sum += v->capacity() * sizeof(double);
@@ -1102,6 +1099,7 @@ class HighsNodeLp {
     ss.swap(f.ss);
     se.swap(f.se);
     si.swap(f.si);
+    sc.swap(f.sc);
     er.swap(f.er);
     es.swap(f.es);
     ei.swap(f.ei);
@@ -1788,6 +1786,7 @@ class HighsNodeLp {
   // steepest-edge solve on rho, on the slack rows only where aq is nonzero;
   // then primal values and weights
   void dseAndUpdate(int r, double alpha, double thp, double wr) {
+    const bool dense = useStream(densT);  // as ftran decides
     std::swap(rho, tau);
     ftran(tau, densT);
     double* t = tau.a.data();
@@ -1819,18 +1818,64 @@ class HighsNodeLp {
     } else {
       // zeroing all slack rows costs less than a list of the rows, unless the
       // columns have few entries
-      const bool list = m >= 4 * byCol;
+      const bool list = !plainSums || m > 4 * byCol;
       if (list)
         slackCols(tau);
       else
-        scatterSlack(tau);
+        slackSums(tau, dense && stop_ + 10 * (long)er.size() <
+                                    byCol + 10 * (long)tau.nk);
       for (int k = aq.nk; k < aq.nz; k++) {
         const double v = t[ix[k]];
         upd(ix[k], std::fabs(v) > TINY ? v : 0.0);
       }
-      if (!list) std::fill_n(t + CAP, m, 0.0);
+      if (!list) std::fill(t + CAP, t + CAP + m, 0.0);
     }
     tau.clear();
+  }
+  // The values of slackCols(v) before its drop of tiny ones, without a list of
+  // the rows that they are in. The caller knows the rows it reads and zeroes
+  // all slack rows in the end.
+  //
+  // The placeholder MARK is missing too. It stands for an exact zero, and the
+  // next term rounds it away: with plainSums a term is above 1e-33.
+  //
+  // stream: the columns as factored in one loop over their entries, with no
+  // branch per column. For a v from the dense loops of ftran, which list the
+  // positions in ascending order and leave exact zeros on the others. Rows that
+  // left the slack rows get sums too, which nobody reads.
+  void slackSums(Vec& v, bool stream) {
+    double* a = v.a.data();
+    const int *row = si.data(), *col = sc.data();
+    const double* val = sv.data();
+    auto column = [&](int p) {
+      const double f = -a[p];  // t + s * -x has the bits of t - s * x
+      for (int e = ss[p], z_ = se[p]; e < z_; e++) a[row[e]] += val[e] * f;
+    };
+    if (!stream) {
+      for (int k = 0; k < v.nk; k++) column(v.ix[k]);
+      return;
+    }
+    auto run = [&](int p, int q) {  // the columns at p..q-1
+      if (p == q) return;
+      const int z_ = se[q - 1];
+#pragma GCC unroll 4
+      for (int e = ss[p]; e < z_; e++) a[row[e]] -= val[e] * a[col[e]];
+    };
+    // the positions with another column since the factorisation, in order
+    uint64_t* b = B.data();
+    for (const int r : er)
+      if (r < k0) setb(b, r);
+    int p = 0;
+    for (int wd = 0; wd <= k0 >> 6; wd++)
+      while (b[wd]) {
+        const int r = wd * 64 + __builtin_ctzll(b[wd]);
+        b[wd] &= b[wd] - 1;
+        run(p, r);
+        column(r);
+        p = r + 1;
+      }
+    run(p, k0);
+    for (p = k0; p < na; p++) column(p);
   }
   void basisChange(int r, int q, double bound, double thp, double alpha,
                    double wr, bool atLower) {
