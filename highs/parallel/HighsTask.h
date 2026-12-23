@@ -87,7 +87,7 @@ class HighsTask {
   /// unfinished after setTaskData
   template <typename F>
   void setTaskData(F&& f) {
-    static_assert(sizeof(F) <= sizeof(taskData),
+    static_assert(sizeof(Callable<F>) <= sizeof(taskData),
                   "given task type exceeds maximum size allowed for deque\n");
     static_assert(std::is_trivially_destructible<F>::value,
                   "given task type must be trivially destructible\n");
