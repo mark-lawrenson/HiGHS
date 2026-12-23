@@ -859,6 +859,17 @@ HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
     if (error > primal_feastol)
       impliedBound += direction * val > 0 ? error : -error;
 
+    // do not keep a bound of an integer column that misses an integer by less
+    // than the tolerance: another row may multiply what is missing by a large
+    // coefficient
+    if (mipsolver != nullptr &&
+        model->integrality_[col] != HighsVarType::kContinuous)
+      impliedBound = direction * val > 0
+                         ? std::max(impliedBound,
+                                    std::floor(impliedBound + primal_feastol))
+                         : std::min(impliedBound,
+                                    std::ceil(impliedBound - primal_feastol));
+
     // do not use the implied bound if this a not a model row, since the
     // row can be removed and should not be used, e.g., to identify a
     // column as implied free

@@ -5574,3 +5574,27 @@ TEST_CASE("propagation-row-misses-by-rounding", "[highs_test_mip_solver]") {
                          1, 0.8,  5,   0.01, 1,  -900};
   checkOptimumOfPresolve(lp, 8);
 }
+
+TEST_CASE("implied-bound-of-integer-column-rounding",
+          "[highs_test_mip_solver]") {
+  // min x,  5 y + 300000 z >= 3299997,  7 y - 80 x - 1000 z = 4198840
+  // 200000 x >= 400000,  x <= 2 integer,  y <= 600000,  z binary
+  // The only solution is x = 2, y = 600000 and z = 1. Presolve got the upper
+  // bound 1.99999999999272 for x from the equation, and the last row multiplies
+  // what is missing by 200000. HiGHS used to end as infeasible
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {2, 600000, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {3299997, 4198840, 400000};
+  lp.row_upper_ = {kHighsInf, 4198840, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 6};
+  lp.a_matrix_.index_ = {1, 2, 0, 1, 2, 0};
+  lp.a_matrix_.value_ = {5, 300000, -80, 7, -1000, 200000};
+  checkOptimumOfPresolve(lp, 2);
+}
