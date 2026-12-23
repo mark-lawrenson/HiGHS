@@ -172,15 +172,34 @@ void HighsTreeSearch::syncSolutions() {
 
 void HighsTreeSearch::syncPools(std::vector<HighsInt>& indices) {
   if (!mipdata_->hasMultipleWorkers() || mipdata_->parallelLockActive()) return;
+  // The workers' domains keep their bounds here, so that they can be told of
+  // all changes of the conflict pool at the end, beside each other. The global
+  // domain is told at once: cliques of a synced cut can change its bounds.
+  HighsConflictPool& conflictpool = mipdata_->getConflictPool();
+  std::vector<const HighsDomain*> workerDomains;
+  for (const HighsMipWorker& worker : mipdata_->workers) {
+    workerDomains.push_back(&worker.getGlobalDomain());
+    workerDomains.push_back(&worker.search_ptr_->getLocalDomain());
+  }
+  HighsConflictPool::Deferral deferral(conflictpool, workerDomains);
   for (const HighsInt i : indices) {
-    mipdata_->workers[i].getConflictPool().syncConflictPool(
-        mipdata_->getConflictPool());
+    mipdata_->workers[i].getConflictPool().copyConflictsTo(conflictpool);
     mipdata_->workers[i].getCutPool().syncCutPool(mipsolver,
                                                   mipdata_->getCutPool());
   }
   mipdata_->getCutPool().performAging();
   // Apply the age resets that the workers buffered while the pool was locked
-  mipdata_->getConflictPool().performAging(true);
+  conflictpool.performAging(true);
+
+  std::vector<HighsInt> workerIndices(mipdata_->workers.size());
+  std::iota(workerIndices.begin(), workerIndices.end(), 0);
+  auto updateWorkerDomains = [&](HighsInt i) {
+    const HighsMipWorker& worker = mipdata_->workers[i];
+    worker.getConflictPool().clear();
+    conflictpool.tellDeferred(worker.getGlobalDomain());
+    conflictpool.tellDeferred(worker.search_ptr_->getLocalDomain());
+  };
+  runTask(updateWorkerDomains, false, false, workerIndices);
 }
 
 void HighsTreeSearch::syncGlobalDomain(std::vector<HighsInt>& indices) {
@@ -220,8 +239,6 @@ void HighsTreeSearch::doResetWorkerDomain(HighsInt i) {
 #endif
   worker.getGlobalDomain().setDomainChangeStack(
       std::vector<HighsDomainChange>());
-  // Warning: Resetting local domain cannot be done in parallel (changes
-  // propagationDomains of main pool)
   worker.search_ptr_->resetLocalDomain();
   worker.getGlobalDomain().clearChangedCols();
 }
@@ -238,7 +255,7 @@ void HighsTreeSearch::resetGlobalDomain(bool force, bool resetWorkers) {
       // Sync worker domains here. cleanupFixed might have found extra changes
       std::vector<HighsInt> indices(num_workers);
       std::iota(indices.begin(), indices.end(), 0);
-      runTask([&](HighsInt i) { doResetWorkerDomain(i); }, false, true,
+      runTask([&](HighsInt i) { doResetWorkerDomain(i); }, false, false,
               indices);
     }
     for (const HighsInt col : mipdata_->getDomain().getChangedCols())

@@ -240,7 +240,8 @@ class HighsDomain {
 
     void unlinkWatchedLiteral(HighsInt linkPos);
 
-    void conflictAdded(HighsInt conflict);
+    // start and end: the range of the conflict's entries in the pool
+    void conflictAdded(HighsInt conflict, HighsInt start, HighsInt end);
 
     void conflictDeleted(HighsInt conflict);
 

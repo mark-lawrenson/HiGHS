@@ -40,6 +40,19 @@ class HighsConflictPool {
 
   std::vector<HighsDomain::ConflictPoolPropagation*> propagationDomains;
 
+  // Propagation domains that are told of changes of the pool later, and these
+  // changes: a conflict added with its range, or deleted with start -1
+  struct Change {
+    HighsInt conflict;
+    HighsInt start;
+    HighsInt end;
+  };
+  std::vector<HighsDomain::ConflictPoolPropagation*> deferredDomains_;
+  std::vector<Change> deferredChanges_;
+
+  void beginDeferral(const std::vector<const HighsDomain*>& domains);
+  void endDeferral();
+
   std::pair<HighsInt, HighsInt> allocateConflict(HighsInt conflictLen);
 
  public:
@@ -56,7 +69,9 @@ class HighsConflictPool {
         conflictRanges_(),
         freeSpaces_(),
         deletedConflicts_(),
-        propagationDomains() {
+        propagationDomains(),
+        deferredDomains_(),
+        deferredChanges_() {
     ageDistribution_.resize(agelim_ + 1);
   }
 
@@ -77,7 +92,35 @@ class HighsConflictPool {
   void addConflictFromOtherPool(const HighsDomainChange* conflictEntries,
                                 HighsInt conflictLen);
 
-  void syncConflictPool(HighsConflictPool& syncpool);
+  // Adds all conflicts of this pool to another one
+  void copyConflictsTo(HighsConflictPool& otherpool) const;
+
+  // Deletes all conflicts
+  void clear();
+
+  // While this object lives, the given domains are not told of changes. Until
+  // the first conflict is deleted conflicts can be added, and from then on
+  // only deleted, since the added ones have to stay readable. The domains must
+  // outlive it: they are back in the pool's list when it ends, also when an
+  // exception ends it.
+  class Deferral {
+    HighsConflictPool& pool_;
+
+   public:
+    Deferral(HighsConflictPool& pool,
+             const std::vector<const HighsDomain*>& domains)
+        : pool_(pool) {
+      pool_.beginDeferral(domains);
+    }
+    ~Deferral() { pool_.endDeferral(); }
+    Deferral(const Deferral&) = delete;
+    Deferral& operator=(const Deferral&) = delete;
+  };
+
+  // Tells one of the deferred domains of all changes so far. Its bounds must be
+  // as they were when the deferral began. Can be called for several domains in
+  // parallel.
+  void tellDeferred(const HighsDomain& domain) const;
 
   void resetAge(HighsInt conflict) {
     if (ages_[conflict] > 0) {

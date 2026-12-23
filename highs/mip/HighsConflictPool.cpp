@@ -8,6 +8,8 @@
 
 #include "mip/HighsConflictPool.h"
 
+#include <algorithm>
+
 #include "mip/HighsDomain.h"
 
 std::pair<HighsInt, HighsInt> HighsConflictPool::allocateConflict(
@@ -86,8 +88,9 @@ void HighsConflictPool::addConflictCut(
     ++i;
   }
 
+  assert(deferredDomains_.empty());
   for (HighsDomain::ConflictPoolPropagation* conflictProp : propagationDomains)
-    conflictProp->conflictAdded(conflictIndex);
+    conflictProp->conflictAdded(conflictIndex, start, end);
 }
 
 void HighsConflictPool::addReconvergenceCut(
@@ -123,13 +126,16 @@ void HighsConflictPool::addReconvergenceCut(
     ++i;
   }
 
+  assert(deferredDomains_.empty());
   for (HighsDomain::ConflictPoolPropagation* conflictProp : propagationDomains)
-    conflictProp->conflictAdded(conflictIndex);
+    conflictProp->conflictAdded(conflictIndex, start, end);
 }
 
 void HighsConflictPool::removeConflict(HighsInt conflict) {
   for (HighsDomain::ConflictPoolPropagation* conflictProp : propagationDomains)
     conflictProp->conflictDeleted(conflict);
+  if (!deferredDomains_.empty())
+    deferredChanges_.push_back({conflict, HighsInt{-1}, HighsInt{-1}});
 
   if (ages_[conflict] >= 0) {
     ageDistribution_[ages_[conflict]] -= 1;
@@ -197,10 +203,12 @@ void HighsConflictPool::addConflictFromOtherPool(
   }
 
   for (HighsDomain::ConflictPoolPropagation* conflictProp : propagationDomains)
-    conflictProp->conflictAdded(conflictIndex);
+    conflictProp->conflictAdded(conflictIndex, start, end);
+  if (!deferredDomains_.empty())
+    deferredChanges_.push_back({conflictIndex, start, end});
 }
 
-void HighsConflictPool::syncConflictPool(HighsConflictPool& syncpool) {
+void HighsConflictPool::copyConflictsTo(HighsConflictPool& otherpool) const {
   HighsInt conflictMaxIndex = conflictRanges_.size();
   for (HighsInt i = 0; i != conflictMaxIndex; ++i) {
     if (ages_[i] < 0) continue;
@@ -209,10 +217,18 @@ void HighsConflictPool::syncConflictPool(HighsConflictPool& syncpool) {
     assert(start >= 0 && end >= 0);
     // use pointer arithmetic since start equals the number of entries for an
     // empty conflict at the end of the entries
-    syncpool.addConflictFromOtherPool(conflictEntries_.data() + start,
-                                      end - start);
-    removeConflict(i);
+    otherpool.addConflictFromOtherPool(conflictEntries_.data() + start,
+                                       end - start);
   }
+}
+
+void HighsConflictPool::clear() {
+  assert(deferredDomains_.empty());
+  HighsInt conflictMaxIndex = conflictRanges_.size();
+  for (HighsDomain::ConflictPoolPropagation* conflictProp : propagationDomains)
+    for (HighsInt i = 0; i != conflictMaxIndex; ++i)
+      if (ages_[i] >= 0) conflictProp->conflictDeleted(i);
+  std::fill(ageDistribution_.begin(), ageDistribution_.end(), 0);
   deletedConflicts_.clear();
   freeSpaces_.clear();
   conflictRanges_.clear();
@@ -220,4 +236,44 @@ void HighsConflictPool::syncConflictPool(HighsConflictPool& syncpool) {
   modification_.clear();
   ages_.clear();
   ageResetWhileLocked_.clear();
+}
+
+void HighsConflictPool::beginDeferral(
+    const std::vector<const HighsDomain*>& domains) {
+  assert(deferredDomains_.empty() && deferredChanges_.empty());
+  auto isDeferred =
+      [&](const HighsDomain::ConflictPoolPropagation* conflictProp) {
+        return std::find(domains.begin(), domains.end(),
+                         conflictProp->domain) != domains.end();
+      };
+  auto firstDeferred = std::stable_partition(
+      propagationDomains.begin(), propagationDomains.end(),
+      [&](const HighsDomain::ConflictPoolPropagation* conflictProp) {
+        return !isDeferred(conflictProp);
+      });
+  deferredDomains_.assign(firstDeferred, propagationDomains.end());
+  propagationDomains.erase(firstDeferred, propagationDomains.end());
+}
+
+void HighsConflictPool::tellDeferred(const HighsDomain& domain) const {
+  for (HighsDomain::ConflictPoolPropagation* conflictProp : deferredDomains_) {
+    if (conflictProp->domain != &domain) continue;
+    for (const Change& change : deferredChanges_) {
+      if (change.start == -1)
+        conflictProp->conflictDeleted(change.conflict);
+      else
+        conflictProp->conflictAdded(change.conflict, change.start, change.end);
+    }
+  }
+}
+
+void HighsConflictPool::endDeferral() {
+  // Runs while an exception passes, so it must not allocate: beginDeferral left
+  // the room that these domains had
+  assert(propagationDomains.capacity() >=
+         propagationDomains.size() + deferredDomains_.size());
+  propagationDomains.insert(propagationDomains.end(), deferredDomains_.begin(),
+                            deferredDomains_.end());
+  deferredDomains_.clear();
+  deferredChanges_.clear();
 }

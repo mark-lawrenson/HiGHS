@@ -2768,7 +2768,8 @@ TEST_CASE("conflict-pool-sync-empty-conflict", "[highs_test_mip_solver]") {
   workerPool.addConflictFromOtherPool(nullptr, 0);
   REQUIRE(workerPool.getNumConflicts() == 2);
 
-  workerPool.syncConflictPool(globalPool);
+  workerPool.copyConflictsTo(globalPool);
+  workerPool.clear();
   REQUIRE(workerPool.getNumConflicts() == 0);
   REQUIRE(globalPool.getNumConflicts() == 2);
 

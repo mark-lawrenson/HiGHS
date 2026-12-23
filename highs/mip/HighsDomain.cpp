@@ -172,7 +172,10 @@ HighsDomain::ConflictPoolPropagation&
 HighsDomain::ConflictPoolPropagation::operator=(
     const ConflictPoolPropagation& other) {
   if (this == &other) return *this;
-  if (conflictpool_) conflictpool_->removePropagationDomain(this);
+  // Stay in the pool's list if the pool is the same, so that copies between
+  // domains with the same pools can run in parallel
+  const bool changePool = conflictpool_ != other.conflictpool_;
+  if (changePool && conflictpool_) conflictpool_->removePropagationDomain(this);
   conflictpoolindex = other.conflictpoolindex;
   domain = other.domain;
   conflictpool_ = other.conflictpool_;
@@ -182,7 +185,7 @@ HighsDomain::ConflictPoolPropagation::operator=(
   propagateConflictInds_ = other.propagateConflictInds_;
   watchedLiterals_ = other.watchedLiterals_;
   assert(!domain->mipsolver->mipdata_->parallelLockActive());
-  if (conflictpool_) conflictpool_->addPropagationDomain(this);
+  if (changePool && conflictpool_) conflictpool_->addPropagationDomain(this);
   return *this;
 }
 
@@ -197,9 +200,9 @@ void HighsDomain::ConflictPoolPropagation::conflictDeleted(HighsInt conflict) {
   unlinkWatchedLiteral(2 * conflict + 1);
 }
 
-void HighsDomain::ConflictPoolPropagation::conflictAdded(HighsInt conflict) {
-  HighsInt start = conflictpool_->getConflictRanges()[conflict].first;
-  HighsInt end = conflictpool_->getConflictRanges()[conflict].second;
+void HighsDomain::ConflictPoolPropagation::conflictAdded(HighsInt conflict,
+                                                         HighsInt start,
+                                                         HighsInt end) {
   const std::vector<HighsDomainChange>& conflictEntries =
       conflictpool_->getConflictEntryVector();
 
@@ -420,15 +423,16 @@ HighsDomain::CutpoolPropagation::CutpoolPropagation(
 }
 
 // Warning: When a domain is copy-assigned, e.g., in `resetLocalDomain`,
-// with the line `localdom = getDomain()`, then it is going to notify
-// all cut / conflict pools that the original was propagating.
-// This would be non-deterministic in the order in which the global
-// pool gets notified. Currently, such code is only run in serial.
+// with the line `localdom = getDomain()`, then it enters the lists of those
+// cut / conflict pools of the original that it did not propagate before. That
+// has to be done in serial. If both domains have the same pools, no list
+// changes, and several such copies can run in parallel.
 
 HighsDomain::CutpoolPropagation& HighsDomain::CutpoolPropagation::operator=(
     const CutpoolPropagation& other) {
   if (this == &other) return *this;
-  if (cutpool) cutpool->removePropagationDomain(this);
+  const bool changePool = cutpool != other.cutpool;
+  if (changePool && cutpool) cutpool->removePropagationDomain(this);
   cutpoolindex = other.cutpoolindex;
   domain = other.domain;
   cutpool = other.cutpool;
@@ -438,7 +442,7 @@ HighsDomain::CutpoolPropagation& HighsDomain::CutpoolPropagation::operator=(
   propagatecutinds_ = other.propagatecutinds_;
   capacityThreshold_ = other.capacityThreshold_;
   assert(!domain->mipsolver->mipdata_->parallelLockActive());
-  if (cutpool) cutpool->addPropagationDomain(this);
+  if (changePool && cutpool) cutpool->addPropagationDomain(this);
   return *this;
 }
 
