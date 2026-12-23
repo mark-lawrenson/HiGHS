@@ -828,10 +828,13 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
     mipdata_->workers[i].roundEndIndex = i;
   }
   mipsolver.setParallelLock(true);
+  // A group of this scope: an exception from takePart(0) must wait here for the
+  // other workers, which use roundEnd and takePart
+  highs::parallel::TaskGroup others;
   for (HighsInt i = 1; i < numWorkersInRound; ++i)
-    tg.spawn([&takePart, i] { takePart(i); });
+    others.spawn([&takePart, i] { takePart(i); });
   takePart(0);
-  tg.taskWait();
+  others.taskWait();
   mipsolver.setParallelLock(false);
 }
 
