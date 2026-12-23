@@ -1747,18 +1747,27 @@ void HighsMipSolverData::performRestart() {
     optimality_limit -= mipsolver.model_->offset_;
 
     if (mipsolver.modelstatus_ == HighsModelStatus::kOptimal) {
+      const double previous_upper_bound = upper_bound;
       mipsolver.mipdata_->upper_bound = 0;
-      mipsolver.mipdata_->transformNewIntegerFeasibleSolution(
-          std::vector<double>());
-    } else {
-      upper_bound -= mipsolver.model_->offset_;
+      if (mipsolver.mipdata_->transformNewIntegerFeasibleSolution(
+              std::vector<double>()) == kHighsInf) {
+        // Solution is not feasible (due to an error in presolve), as in
+        // HighsMipSolver::run(). Its bound is then wrong as well, so keep the
+        // bounds and any incumbent from before the restart
+        mipsolver.modelstatus_ = HighsModelStatus::kSolveError;
+        upper_bound = previous_upper_bound;
+      }
     }
+    if (mipsolver.modelstatus_ != HighsModelStatus::kOptimal)
+      upper_bound -= mipsolver.model_->offset_;
 
     // lower_bound still relates to the original model, and the offset
     // is never applied, since MIP solving is complete, and
     // lower_bound is set to upper_bound, so apply the offset now, so
     // that housekeeping in updatePrimalDualIntegral is correct
     lower_bound -= mipsolver.model_->offset_;
+
+    if (mipsolver.modelstatus_ == HighsModelStatus::kSolveError) return;
 
     // There must be a gap change, since it's now zero, so always call
     // updatePrimalDualIntegral (unless solving a sub-MIP)

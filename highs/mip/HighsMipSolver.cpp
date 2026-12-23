@@ -339,7 +339,10 @@ void HighsMipSolver::cleanupSolve() {
   }
 
   dual_bound_ = mipdata_->lower_bound;
-  if (mipdata_->objectiveFunction.isIntegral()) {
+  // After an error in the presolve of a restart, the objective function is that
+  // of the model before it, and the lower bound has the offset after it
+  if (mipdata_->objectiveFunction.isIntegral() &&
+      modelstatus_ != HighsModelStatus::kSolveError) {
     double rounded_lower_bound =
         std::ceil(mipdata_->lower_bound *
                       mipdata_->objectiveFunction.integralScale() -

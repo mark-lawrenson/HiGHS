@@ -5838,3 +5838,34 @@ TEST_CASE("root-lp-infeasible-in-presolve", "[highs_test_mip_solver]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 7) < 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
+  // The optimum is 3.7499964. Presolve removes a row that the solution of the
+  // reduced model misses by 5e-7, stored at a quarter of its size, so the model
+  // misses it by 2e-6. That happens after a restart, where HiGHS used to ignore
+  // that the solution violates the model. It then ended as optimal at an
+  // incumbent of 4.149996, with a bound of 1.749996
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {2, 7, 4, 1, 2, 7, 9, 7, 3};
+  lp.col_lower_.assign(9, 0);
+  lp.col_upper_ = {3, 1, 1, 1, 1, 1, 1, 1, 1};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.integrality_.push_back(HighsVarType::kContinuous);
+  lp.row_lower_ = {7.24999375, 16.7500080001};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 7, 15};
+  lp.a_matrix_.index_ = {0, 2, 3, 5, 6, 7, 8, 0, 2, 3, 4, 5, 6, 7, 8};
+  lp.a_matrix_.value_ = {-6,         7,  6,  -6, 5, -9, 4.999999,
+                         -17.999995, 20.9999999999, 18.0000000002, 2.9999999993,
+                         -8,         15, 9,  -5};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolveError);
+  h.resetGlobalScheduler(true);
+}
