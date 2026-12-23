@@ -239,8 +239,8 @@ class HighsNodeLp {
   // work
   Vec rho, aq, tau, bf;
   std::vector<int> sbuf, tl, tj, tmpi;
-  std::vector<double> acc, ta, batch, ox, od, tmpw;
-  int ntl = 0, nt = 0;
+  std::vector<double> acc, tv, ta, batch, ox, od, tmpw;
+  int nt = 0;
   struct Cand {
     double a, dj, range;
     int j;
@@ -326,8 +326,8 @@ class HighsNodeLp {
     }
     plainSums = mn > 1e-19;
     rs.assign(m + 1, 0);
-    ri.resize(nz);
-    rv.resize(nz);
+    ri.resize(nz + 4);  // price() reads up to four entries too many
+    rv.resize(nz + 4);
     c2r.resize(nz);
     r2c.resize(nz);
     for (int k = 0; k < nz; k++) rs[ci[k] + 1]++;
@@ -407,7 +407,8 @@ class HighsNodeLp {
     sbuf.assign(std::max<size_t>(2 * sz + 2, (size_t)m + nz + 1), 0);
     tmpi.assign(4 * sz + 8, 0);
     acc.assign(n + 1, 0.0);
-    tl.assign(n + 1, 0);
+    tl.assign(nz + 4, 0);
+    tv.assign(nz + 4, 0.0);
     tj.assign(N + 1, 0);
     ta.assign(N + 1, 0.0);
     cand.resize(N + 1);
@@ -1839,61 +1840,93 @@ class HighsNodeLp {
     nil = k;
     return br;
   }
+  // four entries of a row times x, as columns and values of terms
+  static void fourTerms(const int* col, const double* val, double x, int* to,
+                        double* term) {
+#if defined(__SSE2__)
+    _mm_storeu_si128((__m128i*)to, _mm_loadu_si128((const __m128i*)col));
+#if defined(__AVX2__)
+    _mm256_storeu_pd(term,
+                     _mm256_mul_pd(_mm256_loadu_pd(val), _mm256_set1_pd(x)));
+#else
+    const __m128d f = _mm_set1_pd(x);
+    _mm_storeu_pd(term, _mm_mul_pd(_mm_loadu_pd(val), f));
+    _mm_storeu_pd(term + 2, _mm_mul_pd(_mm_loadu_pd(val + 2), f));
+#endif
+#else
+    for (int k = 0; k < 4; k++) {
+      to[k] = col[k];
+      term[k] = val[k] * x;
+    }
+#endif
+  }
   // pivotal row on the active columns and the nonbasic slacks
   void price() {
-    ntl = 0;
-    nt = 0;
     const double* a = rho.a.data();
-    long work = 0;
-    for (int k = 0; k < rho.nz; k++) {
-      const int i = rowOf[rho.ix[k]];
-      work += ract[i] - rs[i];
-    }
-    HighsWorkClock::add(HighsWorkClock::kNodeLpSparseEntry,
-                        int64_t{work} + rho.nz);
-
-    if (work < nnb / 2) {
-      for (int k = 0; k < rho.nz; k++) {
-        const int p = rho.ix[k], i = rowOf[p];
-        const double v = a[p];
-        for (int e = rs[i]; e < ract[i]; e++) {
-          const int j = ri[e];
-          double t = acc[j];
-          tl[ntl] = j;
-          ntl += t == 0;
-          t += v * rv[e];
-          acc[j] = t == 0 ? MARK : t;
-        }
+    const int *ix = rho.ix.data(), *row = rowOf.data();
+    int* to = tl.data();
+    double* term = tv.data();
+    {
+      // The terms of all rows, in the order of rho. The next row overwrites
+      // what is copied beyond a row's active entries, so a short row takes no
+      // branch on its length
+      const int *col = ri.data(), *st = rs.data(), *en = ract.data();
+      const double* val = rv.data();
+      for (const int *q = ix, *z_ = ix + rho.nz; q < z_; q++) {
+        const int p = *q, i = row[p];
+        const double x = a[p];
+        const size_t b = st[i], len = (unsigned)(en[i] - st[i]);
+        fourTerms(col + b, val + b, x, to, term);
+        for (size_t e = 4; e < len; e += 4)
+          fourTerms(col + b + e, val + b + e, x, to + e, term + e);
+        to += len;
+        term += len;
       }
-      for (int k = 0; k < ntl; k++) {
-        const int j = tl[k];
-        const double v = acc[j];
-        acc[j] = 0;
-        tj[nt] = j;
-        ta[nt] = v;
-        nt += std::fabs(v) > TINY;
+    }
+    const size_t work = to - tl.data();
+    HighsWorkClock::add(HighsWorkClock::kNodeLpSparseEntry,
+                        (int64_t)work + rho.nz);
+    const bool list = (long)work < nnb / 2;
+    to = tl.data();
+    term = tv.data();
+    double *y = acc.data(), *va = ta.data();
+    if (list && !plainSums) {
+      for (size_t k = 0; k < work; k++) {
+        const double t = y[to[k]] + term[k];
+        y[to[k]] = t == 0 ? MARK : t;
       }
     } else {
-      for (int k = 0; k < rho.nz; k++) {
-        const int p = rho.ix[k], i = rowOf[p];
-        const double v = a[p];
-        for (int e = rs[i]; e < ract[i]; e++) acc[ri[e]] += v * rv[e];
-      }
-      for (int k = 0; k < nnb; k++) {
-        const int j = nbl[k];
-        const double v = acc[j];
-        acc[j] = 0;
-        tj[nt] = j;
-        ta[nt] = v;
-        nt += std::fabs(v) > TINY;
-      }
+#pragma GCC unroll 4
+      for (size_t k = 0; k < work; k++) y[to[k]] += term[k];
     }
-    for (int k = 0; k < rho.nz; k++) {
-      const int i = rowOf[rho.ix[k]];
-      tj[nt] = n + i;
-      ta[nt] = a[rho.ix[k]];
-      nt += pos[n + i] == Z;
+    // Few terms: their columns in the order of the first term of each. The
+    // other terms of a column find the zero that the first one leaves
+    const int* from = list ? to : nbl.data();
+    const size_t num = list ? work : nnb;
+    int* jx = tj.data();
+    size_t nz = 0;
+#pragma GCC unroll 4
+    for (size_t k = 0; k < num; k++) {
+      const size_t j = from[k];
+      const double v = y[j];
+      y[j] = 0;
+      jx[nz] = (int)j;
+      va[nz] = v;
+      nz += std::fabs(v) > TINY;
     }
+    // The slack of an active row is nonbasic, at Z, or at an active position,
+    // below Z. The row of a leaving slack comes after rho.nk: that is basic
+    const int *at = pos.data(), nk = rho.nk;
+    const unsigned zero = Z;
+    const size_t slack = n;
+    for (int k = 0; k < nk; k++) {
+      const int p = ix[k];
+      const size_t j = slack + row[p];
+      jx[nz] = (int)j;
+      va[nz] = a[p];
+      nz += (unsigned)at[j] >= zero;
+    }
+    nt = (int)nz;
   }
   // steepest-edge solve on rho, on the slack rows only where aq is nonzero;
   // then primal values and weights
