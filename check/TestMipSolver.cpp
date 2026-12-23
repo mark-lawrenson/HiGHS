@@ -7,6 +7,7 @@
 #include "mip/HighsImplications.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsTransformedLp.h"
 
 const bool dev_run = false;
 const double double_equal_tolerance = 1e-5;
@@ -4632,5 +4633,76 @@ TEST_CASE("mip-orbitope-rounding", "[highs_test_mip_solver]") {
   }
 
   mipsolver.setParallelLock(false);
+  highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-transformed-lp-tightened-bound", "[highs_test_mip_solver]") {
+  // The transformed LP measures the distances of the LP solution to the bounds
+  // of a column. Cleaning up the variable bounds may tighten those bounds, here
+  // from an infinite lower bound of a free integer column to a finite one
+  // objective: min x
+  // columns: x (free integer), y (binary)
+  // row: x >= -5
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0};
+  lp.col_lower_ = {-kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, 1};
+  lp.row_lower_ = {-5};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  HighsProfiling profiling;
+  profiling.multi_threaded = false;
+  profiling.initialize(mipsolver.timer_, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  mipdata.feastol = 1e-6;
+  mipdata.epsilon = 1e-9;
+  mipdata.rowintegral.assign(lp.num_row_, false);
+  highs::parallel::initialize_scheduler(1);
+  mipdata.setupDomainPropagation();
+  mipdata.integral_cols = {0, 1};
+
+  HighsLpRelaxation& lprelaxation = mipdata.getLp();
+  lprelaxation.setProfiling(&profiling);
+  lprelaxation.loadModel();
+  REQUIRE(lprelaxation.resolveLp() == HighsLpRelaxation::Status::kOptimal);
+  REQUIRE(lprelaxation.getSolution().col_value[0] == -5.0);
+
+  // x >= 100 y - 150 implies x >= -150
+  HighsDomain& domain = mipdata.getDomain();
+  mipdata.implications.addVLB(0, 1, 100.0, -150.0);
+  REQUIRE(domain.col_lower_[0] == -kHighsInf);
+  HighsTransformedLp transLp(lprelaxation, mipdata.implications, domain);
+  REQUIRE(domain.col_lower_[0] == -150.0);
+  REQUIRE(transLp.boundDistance(0) == 145.0);
+
+  // With x = x' - 150 and x' >= 0, the row -x <= 5 is -x' <= -145
+  std::vector<double> vals = {-1.0};
+  std::vector<double> upper;
+  std::vector<double> solval;
+  std::vector<HighsInt> inds = {0};
+  double rhs = 5.0;
+  bool integersPositive = false;
+  REQUIRE(transLp.transform(vals, upper, solval, inds, rhs, integersPositive));
+  REQUIRE(vals == std::vector<double>{-1.0});
+  REQUIRE(solval == std::vector<double>{145.0});
+  REQUIRE(rhs == -145.0);
+
   highs.resetThreadScheduler(true);
 }
