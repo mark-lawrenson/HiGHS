@@ -5098,3 +5098,23 @@ TEST_CASE("lp-relaxation-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {0.6, 0.3, -1e-10, 2, 1, -2, 20, 10, 5e-6, 5e-6, 14};
   checkOptimumOfPresolve(lp, 2);
 }
+
+TEST_CASE("simple-probing-small-coefficient", "[highs_test_mip_solver]") {
+  // min -x - z,  1e-5 x + 1.0001e-5 y + 1.5e-9 z = 1.00015e-5,  all binary
+  // The only solution has x = z = 1. Presolve used to take the row as x + y = 1
+  // with z free, because the row misses that by less than 1e-9, and ended at -1
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-1, 0, -1};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_.assign(3, 1);
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {1.00015e-5};
+  lp.row_upper_ = {1.00015e-5};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {1e-5, 1.0001e-5, 1.5e-9};
+  checkOptimumOfPresolve(lp, -2);
+}

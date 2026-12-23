@@ -3070,13 +3070,19 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
         }
 
         if (binCol != -1) {
-          // the row does not fix a column whose coefficient is tiny
+          // the row does not fix a column whose coefficient is tiny, or not
+          // much larger than what the two tests above let the row miss
           double minCoef = kHighsInf;
           for (const HighsSliceNonzero& nonz : getStoredRow())
             if (model->col_lower_[nonz.index()] !=
                 model->col_upper_[nonz.index()])
               minCoef = std::min(minCoef, std::abs(nonz.value()));
-          if (isTinyInRow(row, minCoef)) binCol = -1;
+          const double miss =
+              std::abs(impliedRowLower + impliedRowUpper - 2 * rowUpper) +
+              std::abs(std::abs(binCoef) -
+                       std::abs(impliedRowUpper - rowUpper));
+          if (isTinyInRow(row, minCoef) || miss > primal_feastol * minCoef)
+            binCol = -1;
         }
 
         if (binCol != -1) {
