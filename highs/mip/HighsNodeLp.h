@@ -1745,19 +1745,24 @@ class HighsNodeLp {
   }
 
   int chooseRow() {
+    // Local pointers, as a store to a byte may alias anything: through the
+    // vectors the compiler would load all their pointers again for each row
+    const double *f = inf.data(), *wt = w.data();
+    int* list = il.data();
+    uint8_t* in = inl.data();
     double bn = 0, bd = 1;
     int br = -1, k = 0;
     for (int t = 0; t < nil; t++) {
-      const int p = il[t];
-      const double v = inf[p];
-      if (v == 0) {
-        inl[p] = 0;
-        continue;
-      }
-      il[k++] = p;
-      if (v * bd > bn * w[p]) {
-        bn = v;
-        bd = w[p];
+      const int p = list[t];
+      const double v = f[p];
+      list[k] = p;  // no branch on v: which rows leave the list looks random
+      k += v > 0;
+      in[p] = v > 0;
+      // A branch, for few rows are better than all before them. With v in place
+      // of f[p] AVX2 builds blend, and each comparison waits for the last one
+      if (v * bd > bn * wt[p]) {
+        bn = f[p];
+        bd = wt[p];
         br = p;
       }
     }
