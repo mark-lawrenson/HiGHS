@@ -55,18 +55,17 @@ HPresolve::Result HPresolve::aggregator(HighsPostsolveStack& postsolve_stack) {
     HighsInt row = substitutionOpportunities[i].first;
     HighsInt col = substitutionOpportunities[i].second;
 
-    if (rowDeleted[row] || colDeleted[col] || !isImpliedFree(col) ||
-        !isDualImpliedFree(row)) {
-      substitutionOpportunities[i].first = -1;
-      continue;
-    }
-
     // the side of an inequality is used as an equation if the row dual has the
     // right sign. there is no tolerance: a dual with the wrong sign costs its
     // value times the slack of the row, which can be large
-    if (!isEquation(row) &&
-        (isDualImpliedLeq(row) ? implRowDualUpper[row]
-                               : -implRowDualLower[row]) > 0) {
+    auto canSubstitute = [&]() {
+      return isImpliedFree(col) && isDualImpliedFree(row) &&
+             (isEquation(row) ||
+              (isDualImpliedLeq(row) ? implRowDualUpper[row]
+                                     : -implRowDualLower[row]) <= 0);
+    };
+
+    if (rowDeleted[row] || colDeleted[col] || !canSubstitute()) {
       substitutionOpportunities[i].first = -1;
       continue;
     }
@@ -80,6 +79,9 @@ HPresolve::Result HPresolve::aggregator(HighsPostsolveStack& postsolve_stack) {
       StatusResult impliedIntegral = isImpliedIntegral(col);
       HPRESOLVE_CHECKED_CALL(static_cast<Result>(impliedIntegral));
       if (!impliedIntegral) continue;
+      // rounding the sides of the rows can loosen them, which resets the
+      // implied bounds that the test above relied on
+      if (!canSubstitute()) continue;
     }
 
     // in the case where the row has length two or the column has length two

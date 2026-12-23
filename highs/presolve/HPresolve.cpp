@@ -2733,6 +2733,9 @@ HPresolve::Result HPresolve::singletonCol(HighsPostsolveStack& postsolve_stack,
         StatusResult impliedIntegral = isImpliedIntegral(col);
         HPRESOLVE_CHECKED_CALL(static_cast<Result>(impliedIntegral));
         if (!impliedIntegral) return Result::kOk;
+        // rounding the side of the row can loosen it, which resets the implied
+        // bounds that the test above relied on
+        if (!isDualImpliedFree(row) || !isImpliedFree(col)) return Result::kOk;
       }
       const bool logging_on = analysis_.logging_on_;
 

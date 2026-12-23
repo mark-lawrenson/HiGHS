@@ -3750,3 +3750,38 @@ TEST_CASE("dual-fixing-worst-case-bound-rounding", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {0.99999991, -2};
   checkRange(-1130, -1128);
 }
+
+TEST_CASE("aggregator-side-rounding", "[highs_test_mip_solver]") {
+  // The implied integer test rounded the side of the second row from
+  // -36.0000007 to -36. That reset the implied bound on the row dual, which the
+  // aggregator had tested before. It then used the missing lower side of the
+  // row, and the objective became nan with status optimal.
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+  // min 4 x - 9 y,  2 x - 2 y <= 36.0000006,  -2 x + 8 y <= -36.0000007
+  lp.col_cost_ = {4, -9};
+  lp.col_lower_ = {0, -1};
+  lp.col_upper_ = {30, 0};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf};
+  lp.row_upper_ = {36.0000006, -36.0000007};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {2, -2, -2, 8};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOnString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  // the optimum is 69, and 65 is feasible within the tolerance
+  REQUIRE(std::isfinite(h.getInfo().objective_function_value));
+  REQUIRE(h.getInfo().objective_function_value > 65 - 1e-4);
+  REQUIRE(h.getInfo().objective_function_value < 69 + 1e-4);
+
+  h.resetThreadScheduler(true);
+}
