@@ -1196,19 +1196,32 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
     // Each step of presolve may let a row miss by the feasibility tolerance,
     // and the misses can add up to more. The MIP solver drops a solution of the
     // reduced model that violates the model. If the result does not account for
-    // it, then it says nothing about the model
-    solved_again = solver.resultInDoubt();
+    // it, then it says nothing about the model. A rounding error in presolve
+    // can also cut off every solution. An error in that check leaves no doubt
+    bool infeasible_in_doubt = false;
+    HighsModelStatus check_status = HighsModelStatus::kNotset;
+    solveCatchCall(options.log_options, "MIP presolve", check_status, [&] {
+      infeasible_in_doubt = solver.infeasibleInDoubt();
+      return HighsStatus::kOk;
+    });
+    solved_again = infeasible_in_doubt || solver.resultInDoubt();
     if (solved_again) {
       const HighsModelStatus status = solver.modelstatus_;
       const double dual_bound = solver.dual_bound_;
       const double gap = solver.gap_;
       highsLogUser(options.log_options, HighsLogType::kWarning,
-                   "MIP solver ended with \"%s\" after it dropped a solution "
-                   "that violates the MIP. Solving the MIP again without "
-                   "presolve\n",
-                   utilModelStatusToString(status).c_str());
+                   "MIP solver ended with \"%s\" after %s. Solving the MIP "
+                   "again without presolve\n",
+                   utilModelStatusToString(status).c_str(),
+                   infeasible_in_doubt
+                       ? "presolve found the MIP infeasible, which is in doubt"
+                       : "it dropped a solution that violates the MIP");
       options_undo.set(options.presolve, kHighsOffString);
-      solver.run(true);
+      solveCatchCall(options.log_options, "MIP solver", solver.modelstatus_,
+                     [&] {
+                       solver.run(true);
+                       return HighsStatus::kOk;
+                     });
       if (status == HighsModelStatus::kSolveError) {
         // If its only solution violates the MIP as well, then the MIP may still
         // have a feasible one
@@ -1224,11 +1237,12 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         solver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
       } else if (!solver.improvedOnLastRun() &&
                  solver.modelstatus_ != HighsModelStatus::kOptimal &&
-                 (solver.modelstatus_ == HighsModelStatus::kUnknown ||
+                 (infeasible_in_doubt ||
+                  solver.modelstatus_ == HighsModelStatus::kUnknown ||
                   highsStatusFromHighsModelStatus(solver.modelstatus_) !=
                       HighsStatus::kWarning)) {
         // The first result stands if this solve gives up without a better
-        // solution
+        // solution. What presolve found also stands if a limit stops it
         if (solver.modelstatus_ != status)
           highsLogUser(options.log_options, HighsLogType::kWarning,
                        "Without presolve, the MIP solver ended with \"%s\", so "

@@ -166,6 +166,10 @@ class HighsMipSolver {
   // Whether such a solution leaves the model status in doubt. An error is in
   // doubt even if the solution is no better
   bool resultInDoubt() const;
+  // Whether presolve found the model infeasible, but that can be a rounding
+  // error: there is a feasible solution, or presolve does not find the model
+  // infeasible with 100 times the feasibility tolerance, and at least 1e-4
+  bool infeasibleInDoubt() const;
   void solvingReport(const std::string& solutionstatus) const;
 
   void runMipPresolve(const HighsInt presolve_reduction_limit);

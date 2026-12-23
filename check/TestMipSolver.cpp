@@ -6119,3 +6119,181 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().mip_node_count < 250);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
+  // min x + s,  a + 1000 x >= 1000,  y + 0.2 z = 300,  50 z + 0.006 x <= 0.006
+  // a = 0,  x <= 2,  y <= 300 and z <= 5 integer,  s binary
+  // The optimum is 1, with x = 1. Presolve substitutes z, so the side of the
+  // last row is -74999.994, and then fixes y at 300. The side is now 6e-12 less
+  // than 0.006, which gives x <= 1 - 1.01e-9. The first row misses by 1.01e-6,
+  // and HiGHS used to end as infeasible
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 0, 1, 1};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {300, 0, 5, 2, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[3] = HighsVarType::kContinuous;
+  lp.row_lower_ = {1000, 300, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 300, 0.006};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {1, 3, 0, 2, 2, 3};
+  lp.a_matrix_.value_ = {1, 1000, 1, 0.2, 50, 0.006};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // Several workers explore more nodes before the solve gives up
+  REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 1) < 1e-6);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getOptions().presolve == kHighsChooseString);
+
+  // The rounding errors do not shrink with the tolerance
+  REQUIRE(h.setOptionValue("mip_feasibility_tolerance", 1e-9) ==
+          HighsStatus::kOk);
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.setOptionValue("mip_feasibility_tolerance", 1e-6) ==
+          HighsStatus::kOk);
+
+  // If a limit stops the second solve before it has a solution, then the MIP is
+  // still infeasible
+  REQUIRE(h.setOptionValue("mip_max_nodes", 0) == HighsStatus::kOk);
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusNone);
+
+  // With a feasible start solution the MIP is not infeasible. The second solve
+  // starts from it. Without a better one, it is still taken as optimal
+  HighsSolution start;
+  start.col_value = {300, 0, 0, 1, 1};
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().objective_function_value == 2);
+  REQUIRE(h.getInfo().mip_gap == 0);
+  REQUIRE(h.setOptionValue("mip_max_nodes", kHighsIInf) == HighsStatus::kOk);
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 1) < 1e-6);
+
+  // The start has 5e-7 for a semi-continuous column t in [1, 2], and the row
+  // 1000 t + w = 5e-4 holds. For the MIP solver, t is 1 and the row is
+  // violated. If the second solve finds nothing, then there is no solution to
+  // return
+  HighsLp semi = lp;
+  semi.num_col_ += 2;
+  semi.num_row_ += 1;
+  semi.col_cost_.insert(semi.col_cost_.end(), {0, 0});
+  semi.col_lower_.insert(semi.col_lower_.end(), {1, 0});
+  semi.col_upper_.insert(semi.col_upper_.end(), {2, 5e-4});
+  semi.integrality_.push_back(HighsVarType::kSemiContinuous);
+  semi.integrality_.push_back(HighsVarType::kContinuous);
+  semi.row_lower_.push_back(5e-4);
+  semi.row_upper_.push_back(5e-4);
+  semi.a_matrix_.start_.push_back(8);
+  semi.a_matrix_.index_.insert(semi.a_matrix_.index_.end(), {5, 6});
+  semi.a_matrix_.value_.insert(semi.a_matrix_.value_.end(), {1000, 1});
+  HighsSolution semi_start = start;
+  semi_start.col_value.insert(semi_start.col_value.end(), {5e-7, 0});
+  REQUIRE(h.setOptionValue("mip_max_nodes", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(semi) == HighsStatus::kOk);
+  REQUIRE(h.setSolution(semi_start) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().objective_function_value == kHighsInf);
+  REQUIRE(h.setOptionValue("mip_max_nodes", kHighsIInf) == HighsStatus::kOk);
+
+  // With 0.1 u + 0.1 v - w in the objective, 3 u + 5 v - 7 w >= 0,
+  // -2 u + 9 v - 4 w >= -1 and 6 u - v - 3 w >= -2, the MIP is unbounded, since
+  // u, v and w can grow together. Without a solution, HiGHS says that it is
+  // infeasible or unbounded. That is a result
+  HighsLp ray = lp;
+  ray.num_col_ += 3;
+  ray.num_row_ += 3;
+  ray.col_cost_.insert(ray.col_cost_.end(), {0.1, 0.1, -1});
+  ray.col_lower_.insert(ray.col_lower_.end(), 3, 0);
+  ray.col_upper_.insert(ray.col_upper_.end(), 3, kHighsInf);
+  ray.integrality_.insert(ray.integrality_.end(), 3, HighsVarType::kContinuous);
+  ray.row_lower_.insert(ray.row_lower_.end(), {0, -1, -2});
+  ray.row_upper_.insert(ray.row_upper_.end(), 3, kHighsInf);
+  ray.a_matrix_.start_.insert(ray.a_matrix_.start_.end(), {9, 12, 15});
+  ray.a_matrix_.index_.insert(ray.a_matrix_.index_.end(),
+                              {5, 6, 7, 5, 6, 7, 5, 6, 7});
+  ray.a_matrix_.value_.insert(ray.a_matrix_.value_.end(),
+                              {3, 5, -7, -2, 9, -4, 6, -1, -3});
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  REQUIRE(h.passModel(ray) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", true);
+
+  // With x <= 0.99 the MIP is infeasible with a larger tolerance as well
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.changeColBounds(3, 0, 0.99) == HighsStatus::kOk);
+  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+
+  // z >= 100 and 100 z <= 9999.99999, with 10 binary columns in no row. That
+  // misses by less than the tolerance of the check. Only presolve finds that
+  // the row is violated for any value of the binary columns. So the second
+  // solve gives up, and the MIP is infeasible
+  HighsLp free;
+  free.num_col_ = 11;
+  free.num_row_ = 1;
+  for (HighsInt col = 0; col < free.num_col_; ++col)
+    free.col_cost_.push_back(col + 1);
+  free.col_lower_.assign(11, 0);
+  free.col_lower_[10] = 100;
+  free.col_upper_.assign(11, 1);
+  free.col_upper_[10] = kHighsInf;
+  free.integrality_.assign(11, HighsVarType::kInteger);
+  free.integrality_[10] = HighsVarType::kContinuous;
+  free.row_lower_ = {-kHighsInf};
+  free.row_upper_ = {9999.99999};
+  free.a_matrix_.format_ = MatrixFormat::kRowwise;
+  free.a_matrix_.start_ = {0, 1};
+  free.a_matrix_.index_ = {10};
+  free.a_matrix_.value_ = {100};
+  REQUIRE(h.passModel(free) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().mip_node_count < 200);
+
+  // min w,  5 b + 2 c + 8 w <= 55,  4 a + 5 b - 5 c - 9 w = -42,
+  // 5 a - 8 w <= -32,  a <= 10, b <= 2, c <= 1 and w <= 8 integer
+  // The MIP solver finds w = 6, which is optimal, and restarts. Presolve then
+  // finds that there is no better solution, and that is not in doubt
+  lp.num_col_ = 4;
+  lp.col_cost_ = {0, 0, 0, 1};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {10, 2, 1, 8};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, -42, -kHighsInf};
+  lp.row_upper_ = {55, -42, -32};
+  lp.a_matrix_.start_ = {0, 3, 7, 9};
+  lp.a_matrix_.index_ = {1, 2, 3, 0, 1, 2, 3, 0, 3};
+  lp.a_matrix_.value_ = {5, 2, 8, 4, 5, -5, -9, 5, -8};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == 6);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+  h.resetThreadScheduler(true);
+}

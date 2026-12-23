@@ -312,6 +312,32 @@ bool HighsMipSolver::resultInDoubt() const {
           droppedBetterSolution());
 }
 
+bool HighsMipSolver::infeasibleInDoubt() const {
+  assert(!submip && options_mip_->objective_bound == kHighsInf);
+  // After a restart, infeasible can mean that there is no better solution
+  if (options_mip_->presolve == kHighsOffString ||
+      mipdata_->presolve_status != HighsPresolveStatus::kInfeasible ||
+      mipdata_->numRestarts > 0)
+    return false;
+  if (haveFeasibleSolution()) return true;
+  // Nothing but the status of this presolve is used
+  HighsOptions options = *options_mip_;
+  options.output_flag = false;
+  options.mip_feasibility_tolerance =
+      std::max(100 * options.mip_feasibility_tolerance, 1e-4);
+  options.time_limit -= timer_.read();
+  HighsCallback callback(nullptr);
+  HighsMipSolver solver(callback, options, *orig_model_, HighsSolution());
+  solver.setProfiling(profiling_);
+  timer_.start();
+  solver.timer_.start();
+  solver.runMipPresolve(options.presolve_reduction_limit);
+  timer_.stop();
+  // Without the time to finish it, there is no doubt
+  return solver.getPresolveStatus() != HighsPresolveStatus::kInfeasible &&
+         timer_.read() < options_mip_->time_limit;
+}
+
 void HighsMipSolver::cleanupSolve() {
   for (HighsMipWorker& worker : mipdata_->workers) {
     assert(worker.solutions_.empty());
@@ -549,7 +575,7 @@ void HighsMipSolver::solvingReport(const std::string& solutionstatus) const {
                  (long long unsigned)mipdata_->heuristic_lp_iterations);
 }
 
-// Only called in Highs::runPresolve
+// Only called in Highs::runPresolve and infeasibleInDoubt
 void HighsMipSolver::runMipPresolve(const HighsInt presolve_reduction_limit) {
   mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));
   mipdata_->init();

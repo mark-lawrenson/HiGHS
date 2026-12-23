@@ -1434,7 +1434,7 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
                 "work limit %.4g, work %.4g, %d iterations, status %s, "
                 "%.2fs\n",
                 int(lpsolver.getLp().num_row_), int(lpsolver.getLp().num_col_),
-                int(lpsolver.getLp().a_matrix_.numNz()), handoff_work,
+                int(lpsolver.getLp().a_matrix_.value_.size()), handoff_work,
                 lpsolver.getSimplexWork(), int(info.simplex_iteration_count),
                 lpsolver.modelStatusToString(lpsolver.getModelStatus()).c_str(),
                 mipsolver.timer_.read());
