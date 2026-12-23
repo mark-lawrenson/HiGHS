@@ -140,6 +140,7 @@ struct HighsInfoStruct {
   int64_t mip_discarded_heuristic_lp_iterations;
   int64_t mip_discarded_sepa_lp_iterations;
   HighsInt mip_solved_again;
+  int64_t mip_serial_work;
 };
 
 class HighsInfo : public HighsInfoStruct {
@@ -443,6 +444,12 @@ class HighsInfo : public HighsInfoStruct {
         "MIP solved again without presolve: 0 => No; 1 => Yes", advanced,
         &mip_solved_again, 0);
     records.push_back(record_int);
+
+    record_int64 = new InfoRecordInt64(
+        "mip_serial_work",
+        "Counted work of the MIP solver outside its parallel rounds", advanced,
+        &mip_serial_work, 0);
+    records.push_back(record_int64);
   }
 
  public:

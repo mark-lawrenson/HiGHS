@@ -13,6 +13,7 @@
 #include "ipm/IpxWrapper.h"
 #include "lp_data/HighsSolutionDebug.h"
 #include "mip/HighsMipSolver.h"
+#include "mip/HighsWorkClock.h"
 #include "model/HighsHessianUtils.h"
 #include "pdlp/CupdlpWrapper.h"
 #include "pdlp/HiPdlpWrapper.h"
@@ -1191,6 +1192,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
   solver.setProfiling(profiling);
   profiling->start(kSubSolverMip);
   bool solved_again = false;
+  const int64_t work_before = HighsWorkClock::read();
   const HighsStatus run_status = solveCatchCall(
       options.log_options, "MIP solver", solver.modelstatus_, [&] {
         solver.run();
@@ -1280,6 +1282,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         }
         return HighsStatus::kOk;
       });
+  const int64_t serial_work = HighsWorkClock::read() - work_before;
   if (run_status == HighsStatus::kError) solver.returnAfterException();
   profiling->stop(kSubSolverMip);
   options_undo.reset();
@@ -1342,6 +1345,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
       solver.discarded_heuristic_lp_iterations_;
   info.mip_discarded_sepa_lp_iterations = solver.discarded_sepa_lp_iterations_;
   info.mip_solved_again = solved_again;
+  info.mip_serial_work = serial_work;
   // Get the number of LP iterations, avoiding overflow if the int64_t
   // value is too large
   int64_t mip_total_lp_iterations = solver.total_lp_iterations_;

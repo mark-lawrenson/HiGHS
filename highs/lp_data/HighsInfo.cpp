@@ -35,6 +35,7 @@ void HighsInfo::invalidate() {
   mip_discarded_heuristic_lp_iterations = -1;
   mip_discarded_sepa_lp_iterations = -1;
   mip_solved_again = -1;
+  mip_serial_work = -1;
 }
 
 void HighsInfo::invalidateKkt() {
