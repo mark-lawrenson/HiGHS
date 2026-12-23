@@ -405,6 +405,8 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   lp.ensureColwise();
   if (version != lp_version || K.n != n || K.m != m || cost_ != lp.col_cost_) {
     load(lp);
+    HighsWorkClock::add(HighsWorkClock::kNodeLpLoadEntry,
+                        int64_t{n} + m + lp.a_matrix_.numNz());
     version = lp_version;
     NODE_LP_STAT(gNodeLpStats.load++);
   }

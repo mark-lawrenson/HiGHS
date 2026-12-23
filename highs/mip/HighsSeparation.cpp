@@ -23,6 +23,7 @@
 #include "mip/HighsPathSeparator.h"
 #include "mip/HighsTableauSeparator.h"
 #include "mip/HighsTransformedLp.h"
+#include "mip/HighsWorkClock.h"
 
 HighsSeparation::HighsSeparation(HighsMipWorker& mipworker)
     : mipworker_(mipworker) {
@@ -142,6 +143,8 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
     return 0;
   }
   HighsLpAggregator lpAggregator(*lp);
+  HighsWorkClock::add(HighsWorkClock::kSeparationEntry,
+                      lp->getLp().a_matrix_.numNz());
 
   // Mod-k cuts change the bound of a node round almost never once the node
   // has branching bounds, so at nodes the separator is skipped.

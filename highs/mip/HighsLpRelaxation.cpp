@@ -21,6 +21,7 @@
 #include "mip/HighsMipWorker.h"
 #include "mip/HighsNodeLpHook.h"
 #include "mip/HighsPseudocost.h"
+#include "mip/HighsWorkClock.h"
 #include "mip/MipTimer.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsHash.h"
@@ -1762,11 +1763,19 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
           mipsolver.submip ? "sub-" : "");
     mipsolver.profiling_->setSubMip(profiling_submip);
     mipsolver.profiling_->solveCall("LP2", mipsolver.submip);
+    const HighsLp& lp = lpsolver.getLp();
+    HighsWorkClock::add(
+        HighsWorkClock::kLpEntry,
+        int64_t{lp.num_col_} + lp.num_row_ + lp.a_matrix_.numNz());
     if (solveNodeLp())
       callstatus = HighsStatus::kOk;
     else {
       NODE_LP_STAT(NodeLpStats::Timer timer);
       callstatus = lpsolver.optimizeLp();
+      HighsWorkClock::add(
+          HighsWorkClock::kSimplexRow,
+          int64_t{std::max(HighsInt{0}, info.simplex_iteration_count)} *
+              lp.num_row_);
       NODE_LP_STAT(gNodeLpStats.highs++);
       NODE_LP_STAT(gNodeLpStats.highs_iterations +=
                    std::max(HighsInt{0}, info.simplex_iteration_count));

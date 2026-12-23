@@ -16,6 +16,7 @@
 #include "mip/HighsConflictPool.h"
 #include "mip/HighsCutPool.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsWorkClock.h"
 
 static HighsCDouble activityContributionMin(double coef, const double& lb,
                                             const double& ub) {
@@ -1885,6 +1886,7 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
   auto mip = mipsolver->model_;
   HighsInt start = mip->a_matrix_.start_[col];
   HighsInt end = mip->a_matrix_.start_[col + 1];
+  HighsWorkClock::add(HighsWorkClock::kBoundChangeEntry, end - start + 4);
   const HighsInt* Aindex = mip->a_matrix_.index_.data();
   const double* Avalue = mip->a_matrix_.value_.data();
 
@@ -2064,6 +2066,7 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
   auto mip = mipsolver->model_;
   HighsInt start = mip->a_matrix_.start_[col];
   HighsInt end = mip->a_matrix_.start_[col + 1];
+  HighsWorkClock::add(HighsWorkClock::kBoundChangeEntry, end - start + 4);
   const HighsInt* Aindex = mip->a_matrix_.index_.data();
   const double* Avalue = mip->a_matrix_.value_.data();
 
@@ -2799,6 +2802,7 @@ bool HighsDomain::propagate() {
         // literals a few conflicts ahead. The first literal need not be aligned.
         const HighsInt numConflicts =
             static_cast<HighsInt>(propagateinds.size());
+        HighsWorkClock::add(HighsWorkClock::kConflict, numConflicts);
         for (HighsInt k = 0; k != numConflicts; ++k) {
 #if defined(__GNUC__)
           if (k + 16 < numConflicts) {
@@ -2850,6 +2854,7 @@ bool HighsDomain::propagate() {
           HighsInt start = mipsolver->mipdata_->ARstart_[i];
           HighsInt end = mipsolver->mipdata_->ARstart_[i + 1];
           HighsInt Rlen = end - start;
+          HighsWorkClock::add(HighsWorkClock::kPropagatedEntry, Rlen + 4);
           const HighsInt* Rindex = mipsolver->mipdata_->ARindex_.data() + start;
           const double* Rvalue = mipsolver->mipdata_->ARvalue_.data() + start;
           bool recomputeCapThreshold = false;
@@ -2937,6 +2942,7 @@ bool HighsDomain::propagate() {
             const HighsInt* Rindex;
             const double* Rvalue;
             cutpoolprop.cutpool->getCut(i, Rlen, Rindex, Rvalue);
+            HighsWorkClock::add(HighsWorkClock::kPropagatedEntry, Rlen + 4);
             cutpoolprop.activitycuts_[i].renormalize();
 
             propRowNumChangedBounds_[k].first = propagateRowUpper(
@@ -3918,6 +3924,7 @@ bool HighsDomain::ConflictSet::explainInfeasibilityLeq(const HighsInt* inds,
 
 bool HighsDomain::ConflictSet::explainBoundChange(
     const std::set<LocalDomChg>& currentFrontier, LocalDomChg domchg) {
+  HighsWorkClock::add(HighsWorkClock::kExplanation, 1);
   switch (localdom.domchgreason_[domchg.pos].type) {
     case Reason::kUnknown:
     case Reason::kBranching:

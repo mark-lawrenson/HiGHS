@@ -36,6 +36,7 @@
 #include <memory>
 #include <vector>
 
+#include "mip/HighsWorkClock.h"
 #include "util/HFactor.h"
 #include "util/HighsSparseMatrix.h"
 
@@ -403,6 +404,7 @@ class HighsNodeLp {
       }
     }
     ver = ++vers;
+    HighsWorkClock::add(HighsWorkClock::kNodeLpFactorRow, m);
     for (int i = 0; i < m; i++) hb[i] = vars[i];
     const HighsInt rd = hf.build();
     if (rd > 0) return false;
@@ -643,7 +645,14 @@ class HighsNodeLp {
       for (int t = 0; t < k0; t++) a[t] *= un[t];
     }
     const int ne = (int)er.size();
-    if (dense && ne && (double)ei.size() > etaDense * na * ne) {
+    const bool denseUpdates =
+        dense && ne && (double)ei.size() > etaDense * na * ne;
+    if (dense)
+      HighsWorkClock::add(HighsWorkClock::kNodeLpDenseEntry,
+                          SL.size() + SU.size() + k0 + na);
+    HighsWorkClock::add(HighsWorkClock::kNodeLpUpdateEntry,
+                        denseUpdates ? int64_t{na} * ne : (int64_t)ei.size());
+    if (denseUpdates) {
       double* x_ = X.data();
       int* fr = from.data();
       for (int e = 0; e < ne; e++) fr[er[e]] = 0;
@@ -723,6 +732,7 @@ class HighsNodeLp {
       }
     v.nk = v.nz = k2;
     nsl = ns;
+    HighsWorkClock::add(HighsWorkClock::kNodeLpSparseEntry, k2);
     dens += 0.1 * (k2 / (na + 1.0) - dens);
   }
   int nsl = 0;  // slack-row entries that were loaded, listed in sbuf
@@ -806,6 +816,10 @@ class HighsNodeLp {
     int out = 0;
     double nrm = 0;
     const bool dense = useStream(densB);
+    HighsWorkClock::add(HighsWorkClock::kNodeLpUpdateEntry, int64_t{nk} * ne);
+    if (dense)
+      HighsWorkClock::add(HighsWorkClock::kNodeLpDenseEntry,
+                          SL.size() + SU.size() + k0);
     int start = k0;
     for (int k = 0; k < nk; k++) {
       const int l = ix[k];
@@ -1634,6 +1648,8 @@ class HighsNodeLp {
       const int i = rowOf[rho.ix[k]];
       work += ract[i] - rs[i];
     }
+    HighsWorkClock::add(HighsWorkClock::kNodeLpSparseEntry,
+                        int64_t{work} + rho.nz);
 
     if (work < nnb / 2) {
       for (int k = 0; k < rho.nz; k++) {
@@ -1787,6 +1803,7 @@ class HighsNodeLp {
       if (nup >= maxup) {
         if (!refactorNow()) return kFail;
       }
+      HighsWorkClock::add(HighsWorkClock::kNodeLpIteration, 1);
       if (it++ > itlim) {
         output(false, 0);
         return kIter;

@@ -560,6 +560,7 @@ set(highs_headers
     mip/HighsTableauSeparator.h
     mip/HighsTransformedLp.h
     mip/HighsTreeSearch.h
+    mip/HighsWorkClock.h
     mip/MipTimer.h
     model/HighsHessian.h
     model/HighsHessianUtils.h
