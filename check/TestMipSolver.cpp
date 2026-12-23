@@ -5545,3 +5545,32 @@ TEST_CASE("scaled-continuous-column", "[highs_test_mip_solver]") {
                          -1.75, 10,   1,    1, 2,  1};
   checkOptimumOfPresolve(lp, 3);
 }
+
+TEST_CASE("propagation-row-misses-by-rounding", "[highs_test_mip_solver]") {
+  // min x + w
+  // 8 y + 0.01 v >= 0.01,  0.9 x + 0.6 w = 6,  -z + 0.5 v >= -100,  w + v <= 5
+  // 0.8 f + 5 w + 0.01 y <= 260,  z - 900 v = -800
+  // x <= 4,  f = 300,  w <= 5 integer,  y <= 1,  z <= 500,  v <= 2
+  // The only solution is x = w = 4, y = 0, z = 100, v = 1. Presolve leaves a
+  // row with a small coefficient that misses its side by a rounding error even
+  // with all columns at their best bounds. Propagation used to divide that by
+  // the coefficient. The bounds of the column then crossed by more than 1e-6,
+  // and the model ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {1, 0, 1, 0, 0, 0};
+  lp.col_lower_ = {0, 300, 0, 0, 0, 0};
+  lp.col_upper_ = {4, 300, 5, 1, 500, 2};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[3] = lp.integrality_[4] = lp.integrality_[5] =
+      HighsVarType::kContinuous;
+  lp.row_lower_ = {0.01, 6, -100, -kHighsInf, -kHighsInf, -800};
+  lp.row_upper_ = {kHighsInf, 6, kHighsInf, 5, 260, -800};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 11, 13};
+  lp.a_matrix_.index_ = {3, 5, 0, 2, 4, 5, 2, 5, 1, 2, 3, 4, 5};
+  lp.a_matrix_.value_ = {8, 0.01, 0.9, 0.6,  -1, 0.5, 1,
+                         1, 0.8,  5,   0.01, 1,  -900};
+  checkOptimumOfPresolve(lp, 8);
+}

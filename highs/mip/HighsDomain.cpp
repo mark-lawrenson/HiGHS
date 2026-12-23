@@ -1728,6 +1728,13 @@ HighsInt HighsDomain::propagateRowUpper(
     HighsDomainChange* boundchgs, bool isConflictCut) const {
   assert(std::isfinite(static_cast<double>(minactivity)));
   if (ninfmin > 1) return 0;
+  // because of a rounding error, a row can miss its side although each column
+  // is at the bound that suits the row best. the bounds that follow from the
+  // row cross these bounds by the miss divided by the coefficient. that can be
+  // more than feastol, and the node would be infeasible. so if the miss is no
+  // more than 1e-8, fix the columns at these bounds
+  const bool fixColumns =
+      ninfmin == 0 && minactivity > Rupper && minactivity - Rupper <= 1e-8;
   HighsInt numchgs = 0;
   for (HighsInt i = 0; i != Rlen; ++i) {
     HighsCDouble minresact;
@@ -1741,7 +1748,7 @@ HighsInt HighsDomain::propagateRowUpper(
       minresact = minactivity - actcontribution;
     }
 
-    HighsCDouble boundVal = Rupper - minresact;
+    HighsCDouble boundVal = fixColumns ? actcontribution : Rupper - minresact;
     if (isConflictCut) boundVal += conflictCutSlack(Rindex[i], Rvalue[i]);
     boundVal /= Rvalue[i];
     if (abs(boundVal) * kHighsTiny > feastol()) continue;
@@ -1791,6 +1798,9 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
                                         HighsDomainChange* boundchgs) const {
   assert(std::isfinite(static_cast<double>(maxactivity)));
   if (ninfmax > 1) return 0;
+  // as in propagateRowUpper
+  const bool fixColumns =
+      ninfmax == 0 && maxactivity < Rlower && Rlower - maxactivity <= 1e-8;
   HighsInt numchgs = 0;
   for (HighsInt i = 0; i != Rlen; ++i) {
     HighsCDouble maxresact;
@@ -1804,7 +1814,8 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
       maxresact = maxactivity - actcontribution;
     }
 
-    HighsCDouble boundVal = (Rlower - maxresact) / Rvalue[i];
+    HighsCDouble boundVal =
+        (fixColumns ? actcontribution : Rlower - maxresact) / Rvalue[i];
     if (abs(boundVal) * kHighsTiny > feastol()) continue;
 
     if (Rvalue[i] < 0) {
