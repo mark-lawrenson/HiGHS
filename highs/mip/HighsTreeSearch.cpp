@@ -15,6 +15,7 @@
 #include "mip/HighsCutPool.h"
 #include "mip/HighsDomain.h"
 #include "mip/HighsImplications.h"
+#include "mip/HighsLanes.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsMipWorker.h"
@@ -39,7 +40,12 @@ HighsTreeSearch::HighsTreeSearch(HighsMipSolver& mipsolver)
       nextCheck(mipdata_->num_nodes),
       upperLimLastCheck(mipdata_->upper_limit),
       lowerBoundLastCheck(mipdata_->lower_bound),
-      maxNodesPerWorkerLim(max_num_workers > 1 ? kMaxNodesPerWorker : 10000) {}
+      maxNodesPerWorkerLim(max_num_workers > 1 ? kMaxNodesPerWorker : 10000) {
+  if (!submip && max_num_workers > 1 && options_mip_->mip_heuristic_run_lanes)
+    lanes.reset(new HighsLanes(mipsolver, max_num_workers));
+}
+
+HighsTreeSearch::~HighsTreeSearch() = default;
 
 template <class F>
 void HighsTreeSearch::runTask(F&& f, bool parallel_lock, bool force_serial,
@@ -699,19 +705,28 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   const HighsInt numWorkersInRound = static_cast<HighsInt>(indices.size());
   const HighsInt numFinishedToEndRound =
       std::max(HighsInt{4}, numWorkersInRound / 2);
-  std::unique_ptr<HighsRoundEnd> roundEnd;
-  if (!submip && numWorkersInRound > numFinishedToEndRound &&
-      options_mip_->mip_search_early_round_end &&
-      !options_mip_->mip_opportunistic_search &&
+  const bool ownThreads =
+      !submip && !options_mip_->mip_opportunistic_search &&
       !options_mip_->mip_search_simulate_concurrency &&
       highs::parallel::thread_num() == 0 &&
-      HighsTaskExecutor::getThisWorkerDeque()->getCurrentHead() == 0)
-    roundEnd.reset(new HighsRoundEnd(numWorkersInRound, numFinishedToEndRound));
+      HighsTaskExecutor::getThisWorkerDeque()->getCurrentHead() == 0;
+  const bool endsEarly = ownThreads &&
+                         numWorkersInRound > numFinishedToEndRound &&
+                         options_mip_->mip_search_early_round_end;
+  // With lanes every thread gets a task, in which a lane follows the worker, if
+  // there is one. So no task is left that could end up on top of another one.
+  const bool withLanes = ownThreads && lanes && numWorkersInRound > 0 &&
+                         lanes->open();
+  const HighsInt numTasks = withLanes ? max_num_workers : numWorkersInRound;
+  std::unique_ptr<HighsRoundEnd> roundEnd;
+  if (endsEarly || withLanes)
+    roundEnd.reset(
+        new HighsRoundEnd(numWorkersInRound, numFinishedToEndRound, numTasks));
   const int64_t lookBehind = 1000000000;  // a millisecond of counted work
   auto processWorkerNodes = [&](const HighsInt i) {
     HighsMipWorker& worker = mipdata_->workers[i];
     auto roundOver = [&]() -> bool {
-      if (roundEnd) {
+      if (endsEarly) {
         HighsRoundEnd::publishWorkClock();
         const int64_t clock = HighsWorkClock::read();
         const int64_t stamp = clock - clock / 16 - lookBehind;
@@ -750,6 +765,10 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
         separateAndStoreBasis(i, stop);
         if (stop) break;
       }
+      if (withLanes && considerHeuristics &&
+          HighsLpRelaxation::scaledOptimal(
+              worker.getLpRelaxation().getStatus()))
+        lanes->notePoint(i, worker.getLpRelaxation().getSolution().col_value);
       worker.getConflictPool().performAging();
       HighsInt iterlimit = 10 * std::max(avgiter, mipdata_->avgrootlpiters);
       iterlimit = std::max(
@@ -836,21 +855,29 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   // This thread takes the first worker itself rather than sync, so the others
   // are all stolen
   auto takePart = [&](const HighsInt i) {
-    HighsRoundEnd::Participation participation(*roundEnd, i);
-    processWorkerNodes(i);
+    if (i < numWorkersInRound) {
+      HighsRoundEnd::Participation participation(*roundEnd, i);
+      processWorkerNodes(i);
+    } else {
+      roundEnd->start();
+    }
+    // The worker has left its work clock, so nothing that a lane does changes
+    // when the round ends
+    if (withLanes) lanes->run(i, *roundEnd);
   };
 #ifndef NDEBUG
   for (const HighsInt i : indices) assert(i == indices[i]);
 #endif
   mipsolver.setParallelLock(true);
   // A group of this scope: an exception from takePart(0) must wait here for the
-  // other workers, which use roundEnd and takePart
+  // other tasks, which use roundEnd and takePart
   highs::parallel::TaskGroup others;
-  for (HighsInt i = 1; i < numWorkersInRound; ++i)
+  for (HighsInt i = 1; i < numTasks; ++i)
     others.spawn([&takePart, i] { takePart(i); });
   takePart(0);
   others.taskWait();
   mipsolver.setParallelLock(false);
+  if (withLanes) longestWorkerOfLanes = roundEnd->longest();
 }
 
 bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
@@ -935,6 +962,9 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
   }
 
   syncSolutions();
+  if (longestWorkerOfLanes >= 0 && early_terminated_worker == -1)
+    lanes->close(longestWorkerOfLanes);
+  longestWorkerOfLanes = -1;
 
   if (early_terminated_worker == -1) {
     mipdata_->updateLowerBound(std::min(

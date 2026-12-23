@@ -526,6 +526,8 @@ set(highs_headers
     lp_data/HighsStatus.h
     lp_data/HStruct.h
     mip/feasibilityjump.hh
+    mip/HighsBox.h
+    mip/HighsBoxSearch.h
     mip/HighsCliqueTable.h
     mip/HighsConflictPool.h
     mip/HighsCutGeneration.h
@@ -536,6 +538,8 @@ set(highs_headers
     mip/HighsDynamicRowMatrix.h
     mip/HighsGFkSolve.h
     mip/HighsImplications.h
+    mip/HighsLane.h
+    mip/HighsLanes.h
     mip/HighsLpAggregator.h
     mip/HighsLpRelaxation.h
     mip/HighsMachineSchedSeparator.h

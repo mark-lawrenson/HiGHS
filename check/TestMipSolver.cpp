@@ -6,6 +6,7 @@
 #include "Highs.h"
 #include "SpecialLps.h"
 #include "catch.hpp"
+#include "mip/HighsBoxSearch.h"
 #include "mip/HighsCliqueTable.h"
 #include "mip/HighsConflictPool.h"
 #include "mip/HighsImplications.h"
@@ -7775,5 +7776,182 @@ TEST_CASE("network-cut-dropped-term", "[highs_test_mip_solver]") {
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 50) < 1e-3);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("box-search-best-point", "[highs_test_mip_solver]") {
+  // Knapsacks with 12 columns, small enough to try every point. The boxes fix
+  // the first columns at a point that is not the best one
+  const HighsInt num_col = 12;
+  const HighsInt num_row = 3;
+  std::mt19937 random(1);
+  const auto draw = [&](HighsInt from, HighsInt to) {
+    return from + static_cast<HighsInt>(random() % (to - from + 1));
+  };
+  HighsInt num_better = 0;
+  for (HighsInt k = 0; k < 60; k++) {
+    HighsLp lp;
+    lp.num_col_ = num_col;
+    lp.num_row_ = num_row;
+    lp.col_lower_.assign(num_col, 0);
+    lp.col_upper_.assign(num_col, 1);
+    lp.integrality_.assign(num_col, HighsVarType::kInteger);
+    lp.row_lower_.assign(num_row, -kHighsInf);
+    lp.row_upper_.assign(num_row, 0);
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    for (HighsInt i = 0; i < num_col; i++) {
+      // Costs close to the mean weight, so that bounds are weak
+      double cost = -draw(1, 9);
+      for (HighsInt r = 0; r < num_row; r++) {
+        const HighsInt weight = draw(10, 99);
+        lp.a_matrix_.index_.push_back(r);
+        lp.a_matrix_.value_.push_back(weight);
+        lp.row_upper_[r] += 0.4 * weight;
+        cost -= std::floor(weight / 3.0);
+      }
+      lp.col_cost_.push_back(cost);
+      lp.a_matrix_.start_.push_back(
+          static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+    }
+    lp.setMatrixDimensions();
+    const auto value = [&](HighsInt set) {
+      double objective = 0;
+      std::vector<double> activity(num_row, 0);
+      for (HighsInt i = 0; i < num_col; i++) {
+        if (!(set >> i & 1)) continue;
+        objective += lp.col_cost_[i];
+        for (HighsInt r = 0; r < num_row; r++)
+          activity[r] += lp.a_matrix_.value_[i * num_row + r];
+      }
+      for (HighsInt r = 0; r < num_row; r++)
+        if (activity[r] > lp.row_upper_[r]) return kHighsInf;
+      return objective;
+    };
+    // The point takes the columns in turn while they fit
+    HighsInt point = 0;
+    for (HighsInt i = 0; i < num_col; i++)
+      if (value(point | 1 << i) < kHighsInf) point |= 1 << i;
+    const HighsInt num_fixed = draw(0, 6);
+    const HighsInt fixed = (1 << num_fixed) - 1;
+    double best = value(point);
+    for (HighsInt set = 0; set < 1 << num_col; set++)
+      if ((set & fixed) == (point & fixed)) best = std::min(best, value(set));
+    num_better += best < value(point);
+
+    const HighsBoxModel model(lp, HighsBasis(), 1e-6);
+    HighsBranchingCosts costs;
+    costs.up.assign(num_col, 1);
+    costs.down.assign(num_col, 1);
+    costs.numUp.assign(num_col, 0);
+    costs.numDown.assign(num_col, 0);
+    for (const bool pauses : {false, true}) {
+      double found = value(point);
+      HighsBox box(model);
+      bool open = box.reset(lp.col_lower_, lp.col_upper_, found - 0.5);
+      for (HighsInt i = 0; i < num_fixed; i++)
+        open = open && box.fix(i, point >> i & 1);
+      if (open) {
+        HighsBoxSearch search(1e-6);
+        std::vector<HighsInt> cols;
+        box.extract(search.model().lp, search.model().basis, cols);
+        if (cols.empty()) {
+          // Propagation has left one point
+          found = search.model().lp.offset_;
+        } else {
+          search.start(cols, costs, found - 0.5);
+          HighsInt num_asked = 0;
+          HighsBoxSearch::Status status;
+          do {
+            status = search.advance(
+                [&]() { return pauses && ++num_asked % 2 == 1; },
+                [&](const std::vector<double>&, double objective) {
+                  found = objective;
+                  return objective - 0.5;
+                });
+          } while (status == HighsBoxSearch::Status::kPaused);
+          REQUIRE(status == HighsBoxSearch::Status::kFinished);
+        }
+      }
+      REQUIRE(std::fabs(found - best) < 1e-6);
+    }
+  }
+  REQUIRE(num_better > 20);
+}
+
+TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
+  // A knapsack model whose tree has rounds with threads to spare
+  const HighsInt num_col = 35;
+  const HighsInt num_row = 5;
+  std::mt19937 random(1);
+  std::vector<HighsInt> index(num_col);
+  for (HighsInt i = 0; i < num_col; i++) index[i] = i;
+  std::vector<double> cost(num_col, 0);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("threads", 4);
+  h.setOptionValue("parallel", kHighsOnString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  for (HighsInt i = 0; i < num_col; i++) {
+    h.addVar(0, 1);
+    h.changeColIntegrality(i, HighsVarType::kInteger);
+  }
+  for (HighsInt r = 0; r < num_row; r++) {
+    std::vector<double> weight;
+    double sum = 0;
+    for (HighsInt i = 0; i < num_col; i++) {
+      weight.push_back(1 + random() % 1000);
+      sum += weight.back();
+      cost[i] -= weight.back() / num_row;
+    }
+    h.addRow(-kHighsInf, std::floor(sum / 2), num_col, index.data(),
+             weight.data());
+  }
+  for (HighsInt i = 0; i < num_col; i++)
+    h.changeColCost(i, std::floor(cost[i] - random() % 500));
+
+  SECTION("runs repeat, and lanes don't change the optimum") {
+    double objective[2][2];
+    int64_t nodes[2][2];
+    HighsInt iterations[2][2];
+    for (const bool lanes : {false, true}) {
+      h.setOptionValue("mip_heuristic_run_lanes", lanes);
+      for (HighsInt run = 0; run < 2; run++) {
+        h.clearSolver();
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        objective[lanes][run] = h.getInfo().objective_function_value;
+        nodes[lanes][run] = h.getInfo().mip_node_count;
+        iterations[lanes][run] = h.getInfo().simplex_iteration_count;
+      }
+      REQUIRE(nodes[lanes][0] == nodes[lanes][1]);
+      REQUIRE(iterations[lanes][0] == iterations[lanes][1]);
+      REQUIRE(objective[lanes][0] == objective[lanes][1]);
+    }
+    REQUIRE(std::fabs(objective[0][0] - objective[1][0]) < 1e-6);
+  }
+
+  SECTION("a callback that throws ends the solve with an error") {
+    // Lanes use what the round owns, so it can't unwind before they end
+    HighsInt num_call = 0, throw_at = 0;
+    h.setCallback(
+        [&](int, const std::string&, const HighsCallbackOutput*,
+            HighsCallbackInput*, void*) {
+          if (++num_call == throw_at) throw std::runtime_error("test");
+        },
+        nullptr);
+    h.startCallback(kCallbackMipInterrupt);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    const HighsInt num_all = num_call;
+    REQUIRE(num_all > 20);
+    for (HighsInt part = 1; part < 10; part++) {
+      num_call = 0;
+      throw_at = part * num_all / 10;
+      h.clearSolver();
+      REQUIRE(h.run() == HighsStatus::kError);
+      REQUIRE(num_call >= throw_at);
+    }
+    h.stopCallback(kCallbackMipInterrupt);
+  }
   h.resetThreadScheduler(true);
 }

@@ -524,6 +524,7 @@ struct HighsOptionsStruct {
   bool mip_heuristic_run_root_reduced_cost;
   bool mip_heuristic_run_zi_round;
   bool mip_heuristic_run_shifting;
+  bool mip_heuristic_run_lanes;
   bool mip_find_analytic_centre;
   double mip_min_logging_interval;
   std::string mip_lp_solver;
@@ -723,6 +724,7 @@ struct HighsOptionsStruct {
         mip_heuristic_run_root_reduced_cost(false),
         mip_heuristic_run_zi_round(false),
         mip_heuristic_run_shifting(false),
+        mip_heuristic_run_lanes(false),
         mip_find_analytic_centre(false),
         mip_min_logging_interval(0.0),
         mip_lp_solver(""),
@@ -1383,6 +1385,13 @@ class HighsOptions : public HighsOptionsStruct {
     record_bool = new OptionRecordBool("mip_heuristic_run_shifting",
                                        "Use the Shifting heuristic", advanced,
                                        &mip_heuristic_run_shifting, false);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_heuristic_run_lanes",
+        "Search small neighbourhoods of the incumbent on threads that have no "
+        "work in a round of the deterministic parallel MIP search",
+        advanced, &mip_heuristic_run_lanes, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(

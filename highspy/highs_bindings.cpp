@@ -1333,6 +1333,8 @@ PYBIND11_MODULE(_core, m, py::mod_gil_not_used()) {
                      &HighsOptions::mip_heuristic_run_zi_round)
       .def_readwrite("mip_heuristic_run_shifting",
                      &HighsOptions::mip_heuristic_run_shifting)
+      .def_readwrite("mip_heuristic_run_lanes",
+                     &HighsOptions::mip_heuristic_run_lanes)
       .def_readwrite("blend_multi_objectives",
                      &HighsOptions::blend_multi_objectives)
       // Advanced options

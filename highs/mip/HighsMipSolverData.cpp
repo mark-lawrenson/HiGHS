@@ -3187,10 +3187,16 @@ void HighsMipSolverData::saveReportMipSolution(const double new_upper_limit) {
     if (mipsolver.callback_->active[kCallbackMipImprovingSolution]) {
       mipsolver.callback_->clearHighsCallbackOutput();
       mipsolver.callback_->data_out.mip_solution = mipsolver.solution_;
+      // The user can have asked for an interrupt before the solution came. It
+      // stays asked for, but is no answer to this callback
+      bool& user_interrupt = mipsolver.callback_->data_in.user_interrupt;
+      const bool interrupted = user_interrupt;
+      user_interrupt = false;
       const bool interrupt = interruptFromCallbackWithData(
           kCallbackMipImprovingSolution, mipsolver.solution_objective_,
           "Improving solution");
       assert(!interrupt);
+      user_interrupt = user_interrupt || interrupted;
     }
   }
 

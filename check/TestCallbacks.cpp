@@ -979,8 +979,9 @@ TEST_CASE("highs-user-solution-prunes-all-nodes", "[highs_callback]") {
     // A search that goes on without a node need not end
     highs.setOptionValue("time_limit", 10.0);
     highs.setOptionValue("mip_heuristic_effort", 0.0);
-    for (const char* heuristic : {"feasibility_jump", "rins", "rens",
-                                  "root_reduced_cost", "shifting", "zi_round"})
+    for (const char* heuristic :
+         {"feasibility_jump", "rins", "rens", "root_reduced_cost", "shifting",
+          "zi_round", "lanes"})
       highs.setOptionValue(std::string("mip_heuristic_run_") + heuristic,
                            false);
     highs.setCallback(

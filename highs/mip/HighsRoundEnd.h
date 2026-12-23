@@ -8,7 +8,9 @@
 #ifndef HIGHS_ROUND_END_H_
 #define HIGHS_ROUND_END_H_
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -27,24 +29,28 @@
 // A stamp is never past the clock of the worker that asks, so the unfinished
 // worker that is first in the order always gets its answer at once. So some
 // worker can always run and no round hangs, provided that each worker has a
-// thread of its own, which start() ensures.
+// thread of its own, which start() ensures. A task without a worker takes part
+// in start() alone.
 class HighsRoundEnd {
  public:
-  HighsRoundEnd(HighsInt numWorkers, HighsInt numToEnd)
+  HighsRoundEnd(HighsInt numWorkers, HighsInt numToEnd, HighsInt numTasks)
       : numWorkers_(numWorkers),
         numToEnd_(numToEnd),
+        numTasks_(numTasks),
         slots_(new Slot[numWorkers]) {}
 
-  // Every worker calls this first. It returns once all of them have, so no
-  // thread can take a second worker of the round: at a sync inside its own
-  // worker it would otherwise run another one on top, which could then wait
-  // for the clock of the worker underneath.
+  // Every task of the round calls this first. It returns once all of them have,
+  // so no thread can take a second one: at a sync inside its own worker it
+  // would otherwise run another one on top, which could then wait for the clock
+  // of the worker underneath. Since all wait for all, nothing may throw between
+  // the first spawn and this call. A spawn doesn't: the deque holds the task,
+  // and nothing is allocated.
   void start() {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (++numStarted_ == numWorkers_)
+    if (++numStarted_ == numTasks_)
       changed_.notify_all();
     else
-      changed_.wait(lock, [&] { return numStarted_ == numWorkers_; });
+      changed_.wait(lock, [&] { return numStarted_ == numTasks_; });
   }
 
   // A worker's part in a round, on the thread that runs the worker. The work
@@ -88,6 +94,42 @@ class HighsRoundEnd {
   void finish(HighsInt worker, int64_t clock) {
     slots_[worker].finish.store(clock);
     wakeSleepers();
+    if (longest() < 0) return;
+    // As in wakeSleepers, for those in rest()
+    { std::lock_guard<std::mutex> lock(mutex_); }
+    over_.notify_all();
+  }
+
+  // The clock at which a worker finished, once it has, and 0 for a task
+  // without a worker
+  int64_t finishOf(HighsInt task) const {
+    return task < numWorkers_ ? slots_[task].finish.load() : 0;
+  }
+
+  // The clock at which the longest worker finished, or -1 before all have
+  int64_t longest() const {
+    int64_t longest = 0;
+    for (HighsInt i = 0; i < numWorkers_; ++i) {
+      const int64_t finish = slots_[i].finish.load();
+      if (finish < 0) return -1;
+      longest = std::max(longest, finish);
+    }
+    return longest;
+  }
+
+  // The furthest clock that a worker has published
+  int64_t furthest() const {
+    int64_t furthest = 0;
+    for (HighsInt i = 0; i < numWorkers_; ++i)
+      furthest =
+          std::max({furthest, slots_[i].clock.load(), slots_[i].finish.load()});
+    return furthest;
+  }
+
+  // Sleeps until all workers have finished, but not for longer than this
+  void rest(std::chrono::milliseconds time) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    over_.wait_for(lock, time, [&] { return longest() >= 0; });
   }
 
   // Whether numToEnd other workers finished before (stamp, worker). The stamp
@@ -155,9 +197,10 @@ class HighsRoundEnd {
 
   const HighsInt numWorkers_;
   const HighsInt numToEnd_;
+  const HighsInt numTasks_;
   std::unique_ptr<Slot[]> slots_;
   std::mutex mutex_;
-  std::condition_variable changed_;
+  std::condition_variable changed_, over_;
   HighsInt numStarted_ = 0;
   std::atomic<HighsInt> numSleepers_{0};
 };
