@@ -2729,3 +2729,41 @@ TEST_CASE("issue-3672", "[highs_data]") {
   HighsInt* m = nullptr;
   REQUIRE(h.changeObjectiveSense(ObjSense(42)) == HighsStatus::kError);
 }
+
+TEST_CASE("raise-small-matrix-value", "[highs_data]") {
+  // Raising small_matrix_value makes Highs::run() remove matrix entries
+  // from the incumbent model, and return an error. The model has then
+  // changed, so no status, solution or factor of the original model can be
+  // used
+  //
+  // Min 5x + y s.t. 2x + 0.05y >= 2; 2y >= 2 has optimal objective
+  // 5.875, and 6 without the entry of 0.05
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {5, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {10, 10};
+  lp.row_lower_ = {2, 2};
+  lp.row_upper_ = {inf, inf};
+  lp.a_matrix_.start_ = {0, 1, 3};
+  lp.a_matrix_.index_ = {0, 0, 1};
+  lp.a_matrix_.value_ = {2, 0.05, 2};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 5.875) < 1e-6);
+
+  REQUIRE(h.setOptionValue("small_matrix_value", 0.1) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kError);
+  REQUIRE(h.getLp().numNz() == 2);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kNotset);
+  REQUIRE(!h.getSolution().value_valid);
+
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 6) < 1e-6);
+}

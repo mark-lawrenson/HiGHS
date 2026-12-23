@@ -1313,6 +1313,18 @@ HighsStatus Highs::run() {
     highsLogUser(options_.log_options, HighsLogType::kError,
                  "Highs::run: model_.assess returns status %s\n",
                  this->highsStatusToString(status).c_str());
+    // Assessment may have removed matrix entries or changed bounds, for
+    // instance if small_matrix_value has been raised since the model was
+    // passed, so nothing deduced from the model as it was can be
+    // retained. The basis is viewed as alien, since the basis matrix may
+    // have changed
+    clearDerivedModelProperties();
+    invalidateModelStatusSolutionAndInfo();
+    if (this->basis_.valid) {
+      this->basis_.was_alien = true;
+      this->basis_.alien = true;
+    }
+    ekk_instance_.clear();
     // Undo any user objective and bound scaling, so that the
     // incumbent model isn't left scaled
     this->userUnscale(user_scale_data);
