@@ -549,11 +549,22 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
     return false;
   NODE_LP_STAT(NodeLpStats::Timer timer);
   // The clock of the LP solver runs here too, so that a long solve keeps to the
-  // time limit and HiGHS knows how much is left if it solves the LP again
-  highs.timer_.start();
-  K.outOfTime = [&highs]() {
-    return highs.timer_.read() > highs.options_.time_limit;
-  };
+  // time limit and HiGHS knows how much is left if it solves the LP again. It
+  // stops at every way out, an exception included
+  struct Clock {
+    Highs& highs_;
+    nodelp::HighsNodeLp& K_;
+    Clock(Highs& highs, nodelp::HighsNodeLp& K) : highs_(highs), K_(K) {
+      K.outOfTime = [&highs]() {
+        return highs.timer_.read() > highs.options_.time_limit;
+      };
+      highs.timer_.start();
+    }
+    ~Clock() {
+      highs_.timer_.stop();
+      K_.outOfTime = nullptr;
+    }
+  } clock(highs, K);
   // Highs::addRows can leave the LP row-wise. Separators and dual proofs read
   // it column-wise, which a solve by HiGHS would ensure
   lp.ensureColwise();
@@ -638,8 +649,6 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
     NODE_LP_STAT(gNodeLpStats.refused[(int)certificate]++);
     ok = false;
   }
-  K.outOfTime = nullptr;
-  highs.timer_.stop();
   // The kernel has invalidated what the simplex solver knew about the basis
   highs.ekk_instance_.updateStatus(LpAction::kNewBasis);
   if (!ok) {
