@@ -67,6 +67,7 @@ class Room {
 
  public:
   T* data() const { return p_.get(); }
+  size_t bytes() const { return size_ * sizeof(T); }
   // at least k entries, of which the first used ones keep their values
   T* need(size_t k, size_t used = 0) {
     if (size_ < k) {

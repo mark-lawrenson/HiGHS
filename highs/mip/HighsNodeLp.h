@@ -105,6 +105,114 @@ class HighsNodeLp {
   bool useStream(double dens) const {
     return streamCost * (SL.size() + SU.size()) + k0 < pivotCost * dens * k0;
   }
+  // A dense solve goes through all of L and U, and each subtraction from a
+  // pivot waits for the one before. So once a factor has seen a few solves,
+  // pivots that don't need each other go two at a time, each in a register. The
+  // terms of a pivot keep their order, and the result has the same bits. FTRAN
+  // keeps the stream for U, where most pivots have one term and nothing to wait
+  // for
+  struct Two {
+    double v[2];
+    int t[2];
+  };
+  struct Pair {
+    int p[2], num;  // positions, the second Z if there is none, and terms
+  };
+  struct Pass {
+    int uses = 0, num = 0;
+    Room<Pair> pair;
+    Room<Two> two;
+  };
+  enum { kFtranL, kBtranU, kBtranL, kPasses };
+  enum { kPairUses = 10 };  // before the pairs are worth making
+  Pass passes[kPasses];
+  template <class F>
+  static void sortBy(F&& key, int keys, int num, const int* from, int* to,
+                     int* count) {  // stable
+    std::fill_n(count, keys + 1, 0);
+    for (int k = 0; k < num; k++) count[key(from[k]) + 1]++;
+    for (int k = 0; k < keys; k++) count[k + 1] += count[k];
+    for (int k = 0; k < num; k++) to[count[key(from[k])]++] = from[k];
+  }
+  // The terms of pivot p are start[p] to start[p + 1] - 1, each value(e, p)
+  // times the value at index[e]. If Down, pivots and terms go from the first
+  // one on, else from the last one back
+  template <bool Down, class F>
+  void makePass(Pass& pass, const int* start, const int* index, F&& value) {
+    int *level = tmpi.data(), *found = level + k0, *sorted = found + k0,
+        *count = sorted + k0;
+    auto terms = [=](int p) { return start[p + 1] - start[p]; };
+    int num = 0, most = 0, depth = 0;
+    for (int s = 0; s < k0; s++) {
+      const int p = Down ? s : k0 - 1 - s;
+      int l = 0;
+      for (int e = start[p]; e < start[p + 1]; e++)
+        l = std::max(l, level[index[e]] + 1);
+      level[p] = l;
+      found[num] = p;
+      num += l > 0;
+      most = std::max(most, terms(p));
+      depth = std::max(depth, l);
+    }
+    // A pivot needs only those of lower levels. In a level those with most
+    // terms come first, so that the two of a pair have about as many
+    sortBy([=](int p) { return most - terms(p); }, most, num, found, sorted,
+           count);
+    sortBy([=](int p) { return level[p]; }, depth + 1, num, sorted, found,
+           count);
+    Pair* pair = pass.pair.need(num);
+    Two* two = pass.two.need(start[k0]);
+    pass.num = 0;
+    for (int k = 0; k < num;) {
+      const int p = found[k++];
+      const int q = k < num && level[found[k]] == level[p] ? found[k++] : Z;
+      const int np = terms(p), nq = q == Z ? 0 : terms(q);
+      pair[pass.num++] = {{p, q}, np};
+      auto lane = [&](int h, int r) {
+        int e = Down ? start[r] : start[r + 1] - 1;
+        for (int s = 0; s < terms(r); s++, e += Down ? 1 : -1) {
+          two[s].v[h] = value(e, r);
+          two[s].t[h] = index[e];
+        }
+      };
+      lane(0, p);
+      if (nq) lane(1, q);
+      for (int s = nq; s < np; s++) {
+        two[s].v[1] = 0;
+        two[s].t[1] = Z;
+      }
+      two += np;
+    }
+  }
+  // false: the caller has to go through the stream
+  bool byPairs(int which, double* a) {
+    Pass& pass = passes[which];
+    if (pass.uses < kPairUses) {
+      if (++pass.uses < kPairUses) return false;
+      const double *l = lv.data(), *lr = lrv.data(), *u = uv.data(),
+                   *inv = uinv.data();
+      if (which == kFtranL)
+        makePass<true>(pass, lrs.data(), lri.data(),
+                       [=](int e, int) { return lr[e]; });
+      else if (which == kBtranU)
+        makePass<true>(pass, us.data(), ui.data(),
+                       [=](int e, int p) { return u[e] * inv[p]; });
+      else
+        makePass<false>(pass, ls.data(), li.data(),
+                        [=](int e, int) { return l[e]; });
+    }
+    const Two* t = pass.two.data();
+    for (const Pair *q = pass.pair.data(), *z_ = q + pass.num; q < z_; q++) {
+      double x = a[q->p[0]], y = a[q->p[1]];
+      for (const Two* end = t + q->num; t < end; t++) {
+        x -= t->v[0] * a[t->t[0]];
+        y -= t->v[1] * a[t->t[1]];
+      }
+      a[q->p[0]] = x;
+      a[q->p[1]] = y;
+    }
+    return true;
+  }
   // slack-row entries of each active column
   std::vector<int> ss, se, si;
   std::vector<int> sc;     // position of an entry's column, as factored
@@ -510,6 +618,7 @@ class HighsNodeLp {
     nil = 0;
     na = k0 = k;
     stop_ = lu.num_s;
+    for (Pass& pass : passes) pass.uses = 0;
     for (int p = 0; p < k; p++) place(p, bv[p]);
     // L by row and as a stream; rc has the entries in each row
     const int nl = lu.num_l;
@@ -711,7 +820,7 @@ class HighsNodeLp {
         while (wd && !b[wd - 1]) wd--;
         end = wd ? 64 * wd - __builtin_clzll(b[wd - 1]) : 0;
         std::fill_n(b, wd, 0);
-      } else
+      } else if (!byPairs(kFtranL, a))
         for (const Ent& e : SL) a[e.i] -= e.v * a[e.t];
       for (int k = us[end] - 1; k >= 0; k--) a[SU[k].i] -= SU[k].v * a[SU[k].t];
       const double* un = uinv.data();
@@ -1018,10 +1127,12 @@ class HighsNodeLp {
 #pragma GCC ivdep
       for (int t = start; t < k0; t++) a[t] *= un[t];
       const Ent* p = SU.data();
-      for (const Ent *e = p + us[start], *z_ = p + SU.size(); e < z_; e++)
-        a[e->t] -= e->v * a[e->i];
+      if (!byPairs(kBtranU, a))
+        for (const Ent *e = p + us[start], *z_ = p + SU.size(); e < z_; e++)
+          a[e->t] -= e->v * a[e->i];
       p = SL.data();
-      for (const Ent* e = p + SL.size(); e-- > p;) a[e->t] -= e->v * a[e->i];
+      if (!byPairs(kBtranL, a))
+        for (const Ent* e = p + SL.size(); e-- > p;) a[e->t] -= e->v * a[e->i];
 #if defined(__SSE2__)
       kk = listNonzeros(a, k0, ix);
 #pragma GCC unroll 4
@@ -1112,6 +1223,7 @@ class HighsNodeLp {
     std::vector<double> uv, uinv, urv, lv, lrv, sv, ev, einv, erv;
     std::vector<uint64_t> Lm, Rm;
     std::vector<Ent> SL, SU;
+    Pass passes[kPasses];
     std::vector<uint8_t> etype;
     int k0 = 0, na = 0, nup = 0, stop_ = 0;
     size_t bytes() const {
@@ -1123,6 +1235,8 @@ class HighsNodeLp {
         sum += v->capacity() * sizeof(int);
       for (const auto* v : {&uv, &uinv, &urv, &lv, &lrv, &sv, &ev, &einv, &erv})
         sum += v->capacity() * sizeof(double);
+      for (const Pass& pass : passes)
+        sum += pass.pair.bytes() + pass.two.bytes();
       return sum + (SL.capacity() + SU.capacity()) * sizeof(Ent);
     }
   };
@@ -1198,6 +1312,7 @@ class HighsNodeLp {
     Rm.swap(f.Rm);
     SL.swap(f.SL);
     SU.swap(f.SU);
+    std::swap(passes, f.passes);
     etype.swap(f.etype);
     std::swap(k0, f.k0);
     std::swap(na, f.na);
