@@ -163,7 +163,8 @@ HighsDomain::ConflictPoolPropagation::ConflictPoolPropagation(
       colUpperWatched_(other.colUpperWatched_),
       conflictFlag_(other.conflictFlag_),
       propagateConflictInds_(other.propagateConflictInds_),
-      watchedLiterals_(other.watchedLiterals_) {
+      watchedLiterals_(other.watchedLiterals_),
+      lastScan_(other.lastScan_) {
   if (!domain->mipsolver->mipdata_->parallelLockActive() ||
       conflictpool_ != &domain->mipsolver->mipdata_->getConflictPool())
     conflictpool_->addPropagationDomain(this);
@@ -185,6 +186,7 @@ HighsDomain::ConflictPoolPropagation::operator=(
   conflictFlag_ = other.conflictFlag_;
   propagateConflictInds_ = other.propagateConflictInds_;
   watchedLiterals_ = other.watchedLiterals_;
+  lastScan_ = other.lastScan_;
   assert(!domain->mipsolver->mipdata_->parallelLockActive());
   if (changePool && conflictpool_) conflictpool_->addPropagationDomain(this);
   return *this;
@@ -210,7 +212,9 @@ void HighsDomain::ConflictPoolPropagation::conflictAdded(HighsInt conflict,
   if (static_cast<HighsInt>(conflictFlag_.size()) <= conflict) {
     watchedLiterals_.resize(2 * conflict + 2);
     conflictFlag_.resize(conflict + 1);
+    lastScan_.resize(conflict + 1);
   }
+  lastScan_[conflict].numRelaxed = -1;
 
   HighsInt numWatched = 0;
   for (HighsInt i = start; i != end; ++i) {
@@ -359,7 +363,16 @@ void HighsDomain::ConflictPoolPropagation::propagateConflict(
     while (entry != stop && domain->isActive(*entry)) ++entry;
     return entry;
   };
-  const auto* first = nextInactive(entries.data() + start);
+  const auto* first = entries.data() + start;
+  const auto* lastSecond = first;
+  const bool keepScan = end - start >= kMinLiteralsKeepScan;
+  if (keepScan && lastScan_[conflict].numRelaxed == domain->numRelaxed_) {
+    // All literals before the last two and between them are still active
+    first = entries.data() + lastScan_[conflict].first;
+    lastSecond = entries.data() + lastScan_[conflict].second;
+    if (domain->isActive(*first)) first = lastSecond;
+  }
+  first = nextInactive(first);
   if (first == stop) {
     flag = 0;
     assert(!domain->infeasible_);
@@ -372,7 +385,12 @@ void HighsDomain::ConflictPoolPropagation::propagateConflict(
     return;
   }
 
-  const auto* second = nextInactive(first + 1);
+  const auto* second = nextInactive(std::max(first + 1, lastSecond));
+  if (keepScan) {
+    lastScan_[conflict].numRelaxed = domain->numRelaxed_;
+    lastScan_[conflict].first = static_cast<HighsInt>(first - entries.data());
+    lastScan_[conflict].second = static_cast<HighsInt>(second - entries.data());
+  }
   if (second == stop) {
     flag = 1;
     HighsDomainChange domchg = domain->flip(*first);
@@ -2392,6 +2410,7 @@ double HighsDomain::doChangeBound(const HighsDomainChange& boundchg) {
     oldbound = col_lower_[boundchg.column];
     col_lower_[boundchg.column] = boundchg.boundval;
     if (oldbound != boundchg.boundval) {
+      if (boundchg.boundval < oldbound) ++numRelaxed_;
       if (!infeasible_)
         updateActivityLbChange(boundchg.column, oldbound, boundchg.boundval);
 
@@ -2404,6 +2423,7 @@ double HighsDomain::doChangeBound(const HighsDomainChange& boundchg) {
     oldbound = col_upper_[boundchg.column];
     col_upper_[boundchg.column] = boundchg.boundval;
     if (oldbound != boundchg.boundval) {
+      if (boundchg.boundval > oldbound) ++numRelaxed_;
       if (!infeasible_)
         updateActivityUbChange(boundchg.column, oldbound, boundchg.boundval);
 

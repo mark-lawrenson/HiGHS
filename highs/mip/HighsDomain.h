@@ -227,6 +227,19 @@ class HighsDomain {
 
     std::vector<WatchedLiteral> watchedLiterals_;
 
+    // Where the last scan of a long conflict found its first two inactive
+    // literals, as positions in the pool, and the domain's numRelaxed_ at that
+    // time. While that count stays, bounds only got tighter: every literal that
+    // the scan passed is still active, and the next scan goes on from there.
+    // A short conflict is scanned from the front, which costs less.
+    static constexpr HighsInt kMinLiteralsKeepScan = 64;
+    struct LastScan {
+      int64_t numRelaxed = -1;
+      HighsInt first = 0;
+      HighsInt second = 0;
+    };
+    std::vector<LastScan> lastScan_;
+
     ConflictPoolPropagation(HighsInt conflictpoolindex, HighsDomain* domain,
                             HighsConflictPool& cutpool);
 
@@ -538,6 +551,8 @@ class HighsDomain {
   std::vector<HighsInt> colLowerPos_;
   std::vector<HighsInt> colUpperPos_;
   std::vector<HighsInt> branchPos_;
+  // How often a bound got looser, see ConflictPoolPropagation::LastScan
+  int64_t numRelaxed_ = 0;
   HighsHashTable<HighsInt> redundantRows_;
   bool recordRedundantRows_ = false;
   bool dualFixProbingActive_ = false;
@@ -572,6 +587,7 @@ class HighsDomain {
         colLowerPos_(other.colLowerPos_),
         colUpperPos_(other.colUpperPos_),
         branchPos_(other.branchPos_),
+        numRelaxed_(other.numRelaxed_),
         col_lower_(other.col_lower_),
         col_upper_(other.col_upper_) {
     for (CutpoolPropagation& cutpoolprop : cutpoolpropagation)
@@ -606,6 +622,7 @@ class HighsDomain {
     colLowerPos_ = other.colLowerPos_;
     colUpperPos_ = other.colUpperPos_;
     branchPos_ = other.branchPos_;
+    numRelaxed_ = other.numRelaxed_;
     col_lower_ = other.col_lower_;
     col_upper_ = other.col_upper_;
     for (CutpoolPropagation& cutpoolprop : cutpoolpropagation)
