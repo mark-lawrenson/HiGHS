@@ -529,13 +529,15 @@ class HPresolve {
   // equation (row = -1: of the rows that Fourier-Motzkin makes). such a row
   // then misses by the term, and in a MIP a later reduction can divide that by
   // a small coefficient and round the bound of an integer column past an
-  // integer. so there only a term as small as a rounding error is negligible
+  // integer. so there only a term within the rounding error of the sides is
+  // negligible. half of the bound on that error remains for the sides
   bool isCancelled(double val, HighsInt row, HighsInt col, double error) const {
-    const bool relaxed = row != -1 && !isEquation(row);
-    return isCancelled(val, col, error,
-                       mipsolver == nullptr || relaxed
-                           ? options->small_matrix_value
-                           : kHighsTiny);
+    double maxTerm = options->small_matrix_value;
+    if (mipsolver != nullptr && row == -1)
+      maxTerm = kHighsTiny;
+    else if (mipsolver != nullptr && isEquation(row))
+      maxTerm = std::min(primal_feastol, 0.5 * sideError(row));
+    return isCancelled(val, col, error, maxTerm);
   }
 
   // maxTerm is the largest term val * col that is negligible

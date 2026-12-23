@@ -1464,6 +1464,12 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
   markChangedCol(col);
 
   if (pos == -1) {
+    // the product of two small coefficients can be negligible as well. an LP
+    // keeps it as before
+    if (mipsolver != nullptr && isCancelled(val, row, col, error)) {
+      relaxRowForTerm(row, col, val, error);
+      return;
+    }
     if (freeslots.empty()) {
       pos = static_cast<HighsInt>(Avalue.size());
       Avalue.push_back(val);
@@ -4592,6 +4598,20 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
     // Memory allocation error
     return Result::kOutOfMemory;
   }
+
+  // the loader keeps the small matrix values of a MIP. remove those that are
+  // negligible in their rows. a term within the rounding error of a side must
+  // not decide at which bound a row forces a column, or whether the column is
+  // integral
+  if (mipsolver != nullptr)
+    for (HighsInt pos = 0; pos != static_cast<HighsInt>(Avalue.size()); ++pos) {
+      const HighsInt row = Arow[pos];
+      const HighsInt col = Acol[pos];
+      if (!isCancelled(Avalue[pos], row, col, 0.0)) continue;
+      relaxRowForTerm(row, col, Avalue[pos], 0.0);
+      unlink(pos);
+      reinsertEquation(row);
+    }
 
   // initialize substitution opportunities
   analysis_.presolveTimerStart(kPresolveClockSetupSubstitutionOpportunities);

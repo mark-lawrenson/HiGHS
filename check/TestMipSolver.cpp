@@ -6319,3 +6319,51 @@ TEST_CASE("integral-row-tiny-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {100, 1e-8};
   checkOptimumOfPresolve(lp, 5000000);
 }
+
+TEST_CASE("term-within-rounding-error", "[highs_test_mip_solver]") {
+  // min x,  993000 x + 6e-12 y >= 993000.000000000078,  y = 13
+  // x <= 1,  y <= 14,  and an integer column in no row
+  // The optimum is 1. The doubles next to the side are 1.2e-10 apart, and it is
+  // rounded to the value that the row has with y = 14. So presolve took x and y
+  // as forced to their upper bounds, and the model ended as infeasible.
+  // Propagation did the same without presolve
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 14, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {993000.000000000078, 13};
+  lp.row_upper_ = {kHighsInf, 13};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 3};
+  lp.a_matrix_.index_ = {0, 1, 1};
+  lp.a_matrix_.value_ = {993000, 6e-12, 1};
+  checkOptimumOfPresolve(lp, 1);
+
+  // min y,  x - 2^-35 y = -17 - 82 * 2^-35,  b + 2^-31 x >= 2 - 17 * 2^-31
+  // -17 <= x <= 8,  y <= 99 with a row y <= 6050,  b <= 2 integer
+  // The optimum is 82, as x >= -17. Presolve substitutes x, and that gives y
+  // the coefficient 2^-66 in the second row. That row then seemed to force y to
+  // its upper bound. The rounding error of the first side is worth 0.006 of y
+  const double a = std::ldexp(1.0, -35);
+  const double c = std::ldexp(1.0, -31);
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 1, 0};
+  lp.col_lower_ = {-17, 0, 0};
+  lp.col_upper_ = {8, 99, 2};
+  lp.row_lower_ = {-17 - 82 * a, -kHighsInf, 2 - 17 * c};
+  lp.row_upper_ = {-17 - 82 * a, 6050, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 1, 0, 2};
+  lp.a_matrix_.value_ = {1, -a, 1, c, 1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value <= 82 + 1e-6);
+  h.resetThreadScheduler(true);
+}
