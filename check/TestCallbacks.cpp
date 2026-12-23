@@ -483,6 +483,34 @@ TEST_CASE("highs-exception-then-solve-again", "[highs_callback]") {
   highs.resetThreadScheduler(true);
 }
 
+// Simplex moves the user's LP into its own data and scales it, and must give
+// it back when an exception ends the solve
+TEST_CASE("highs-exception-in-simplex-keeps-lp", "[highs_callback]") {
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("simplex_callback_frequency", 1);
+  highs.setCallback([](int callback_type, const std::string& message,
+                       const HighsCallbackOutput* data_out,
+                       HighsCallbackInput* data_in,
+                       void* user_callback_data) { throw std::bad_alloc(); });
+  REQUIRE(highs.readModel(std::string(HIGHS_DIR) +
+                          "/check/instances/adlittle.mps") == HighsStatus::kOk);
+  const HighsLp lp = highs.getLp();
+  highs.startCallback(kCallbackSimplexInterrupt);
+  REQUIRE(highs.run() == HighsStatus::kError);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kMemoryLimit);
+  REQUIRE(highs.getLp().scale_.has_scaling);
+  REQUIRE(highs.getLp().equalButForScalingAndNames(lp));
+  REQUIRE(highs.getLp().equalNames(lp));
+  highs.stopCallback(kCallbackSimplexInterrupt);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getInfo().objective_function_value ==
+          Approx(225494.96316).epsilon(1e-9));
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("highs-callback-simplex-interrupt", "[highs_callback]") {
   std::string filename =
       std::string(HIGHS_DIR) + "/check/instances/adlittle.mps";

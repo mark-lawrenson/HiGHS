@@ -166,6 +166,7 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
   // unscaled and not moved
   assert(!incumbent_lp.is_scaled_);
   assert(!incumbent_lp.is_moved_);
+  const HighsReturnLpOnException return_lp(solver_object);
   // Consider scaling the LP - either with any existing scaling, or by
   // considering computing scaling factors if there are none - and
   // then move to EKK

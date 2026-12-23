@@ -2214,6 +2214,7 @@ HighsStatus formSimplexLpBasisAndFactor(HighsLpSolverObject& solver_object,
   HighsSimplexStatus& ekk_status = ekk_instance.status_;
   lp.ensureColwise();
   const bool passed_scaled = lp.is_scaled_;
+  const HighsReturnLpOnException return_lp(solver_object);
   // Consider scaling the LP
   if (!passed_scaled) considerScaling(options, lp);
   const bool check_basis = basis.alien || (!basis.valid && basis.useful);
