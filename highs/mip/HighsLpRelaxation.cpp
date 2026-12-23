@@ -1317,10 +1317,11 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
   // choice is deterministic
   const HighsInt simplex_iteration_limit =
       lpsolver.getOptions().simplex_iteration_limit;
+  const bool first_root_lp = !solved_first_lp && !mipsolver.submip &&
+                             mipsolver.mipdata_->numRestarts == 0;
   const bool root_handoff =
-      use_solver == kSimplexString && !valid_basis && !solved_first_lp &&
-      !mipsolver.submip && !retrying_after_error && resolve_on_error &&
-      mipsolver.mipdata_->numRestarts == 0 &&
+      use_solver == kSimplexString && !valid_basis && first_root_lp &&
+      !retrying_after_error && resolve_on_error &&
       mipsolver.options_mip_->mip_root_lp_handoff &&
       mipsolver.options_mip_->mip_lp_solver == kHighsChooseString &&
       simplex_iteration_limit == kHighsIInf &&
@@ -1516,6 +1517,30 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
       storeDualUBProof();
       return Status::kInfeasible;
     case HighsModelStatus::kInfeasible: {
+      if (first_root_lp && lpsolver.getModelPresolveStatus() ==
+                               HighsPresolveStatus::kInfeasible) {
+        // Rounding errors in the presolve of the LP can be the reason. For the
+        // first root LP that would decide the whole MIP, so solve it again
+        // without presolve, with the same limits. If that has no result, then
+        // the LP is still taken as infeasible
+        const double start_time = mipsolver.timer_.read();
+        if (root_handoff)
+          lpsolver.setOptionValue("simplex_work_limit", handoff_work);
+        lpsolver.setOptionValue("presolve", kHighsOffString);
+        const Status status_without_presolve = run(false);
+        lpsolver.setOptionValue("presolve", kHighsOnString);
+        lpsolver.setOptionValue("simplex_work_limit", kHighsInf);
+        highsLogDev(
+            mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+            "Presolve finds the first root LP infeasible: status %s "
+            "without presolve, %.2gs\n",
+            lpsolver.modelStatusToString(lpsolver.getModelStatus()).c_str(),
+            mipsolver.timer_.read() - start_time);
+        if (status_without_presolve != Status::kError)
+          return status_without_presolve;
+        hasdualproof = false;
+        return Status::kInfeasible;
+      }
       ++numSolved;
       if (itercount >= 0)
         avgSolveIters +=

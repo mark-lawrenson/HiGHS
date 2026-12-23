@@ -5805,3 +5805,36 @@ TEST_CASE("integral-objective-with-large-steps", "[highs_test_mip_solver]") {
   lp.row_upper_ = {kHighsInf, 1, kHighsInf, 1};
   checkOptimum(4);
 }
+
+TEST_CASE("root-lp-infeasible-in-presolve", "[highs_test_mip_solver]") {
+  // min x + 2 y + 3 z,  7 x + 14 y + 3 z >= 49
+  // 7 x + 13.9999999999 y + 3.000001 z = 48.9999999997
+  // x, y, z <= 4 integer
+  // The optimum is 7, with x = 1 and y = 3. Presolve of the root LP merges x
+  // and y as if y had the coefficient 14 in the second row as well. The rows
+  // then leave -1e-6 z >= 3e-10, which gives z <= -3e-4, and the LP was
+  // infeasible
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 2, 3};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_.assign(3, 4);
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {49, 48.9999999997};
+  lp.row_upper_ = {kHighsInf, 48.9999999997};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {7, 14, 3, 7, 13.9999999999, 3.000001};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // The root LP has a presolve of its own
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 7) < 1e-6);
+  h.resetThreadScheduler(true);
+}
