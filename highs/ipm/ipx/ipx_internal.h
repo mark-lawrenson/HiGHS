@@ -27,6 +27,7 @@ struct Parameters : public ipx_parameters {
     dualize = -1;
     scale = 1;
     ipm_maxiter = 300;
+    ipm_max_bad_iter = 5;
     ipm_feasibility_tol = 1e-6;
     ipm_optimality_tol = 1e-8;
     ipm_drop_primal = 1e-9;

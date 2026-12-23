@@ -212,6 +212,7 @@ void Solver::reset() {
   regul_ = Regularisation{};
   augmented_from_violation_ = -1;
   restarted_on_augmented_ = false;
+  stopped_at_optimal_ = false;
 
   LS_.reset();
   it_.reset();
@@ -426,6 +427,10 @@ isFailure Solver::prepareIpx(double feasibility_tol) {
   ipx_param.ipm_feasibility_tol = feasibility_tol;
   ipx_param.ipm_optimality_tol = options_.optimality_tol;
   ipx_param.start_crossover_tol = options_.crossover_tol;
+  // HiPO stopped at an optimal point that it could not bring within the
+  // crossover tolerance. Where IPX can, it does so in a few good iterations. If
+  // the first of them is bad so are the rest, and crossover may as well start
+  if (stopped_at_optimal_) ipx_param.ipm_max_bad_iter = 1;
   ipx_param.time_limit = options_.time_limit;
   ipx_param.timeless_log = options_.timeless_log;
   ipx_param.ipm_maxiter = options_.max_iter - iter_;
@@ -1326,6 +1331,16 @@ shouldTerminate Solver::checkStagnation() {
 
 shouldTerminate Solver::checkBadIter() {
   bool terminate = false;
+
+  // HiPO goes on from an optimal point only to make it good enough for
+  // crossover. Once that fails, more iterations cost time and gain nothing
+  if (getStatus1() == kStatusOptimal &&
+      iter_ - it_->best_iter >= kMaxStallOptimal) {
+    logger_.printInfo("The optimal point does not improve any more\n");
+    stopAtBestIter(iter_);
+    return true;
+  }
+
   bool stagnation = iter_ > 0 ? checkStagnation() : false;
 
   // check for infeasibility
@@ -1645,6 +1660,7 @@ void Solver::stopAtBestIter(Int iter) {
     assert(crossoverIsOn());
     setStatus2(kStatusNoProgress);
     resetToBestIter(iter);
+    stopped_at_optimal_ = true;
   } else {
     // The last steps may have made the iterate worse, so judge and return
     // the best one. HiPO did not converge to it, so accept it only within

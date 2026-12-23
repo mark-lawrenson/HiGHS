@@ -63,6 +63,7 @@ public:
     ipxint dualize() const { return parameters_.dualize; }
     ipxint scale() const { return parameters_.scale; }
     ipxint ipm_maxiter() const { return parameters_.ipm_maxiter; }
+    ipxint ipm_max_bad_iter() const { return parameters_.ipm_max_bad_iter; }
     double ipm_feasibility_tol() const {
         return parameters_.ipm_feasibility_tol; }
     double ipm_optimality_tol() const { return parameters_.ipm_optimality_tol; }

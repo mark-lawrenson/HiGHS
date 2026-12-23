@@ -22,6 +22,7 @@ struct ipx_parameters {
 
     /* Interior point method */
     ipxint ipm_maxiter;
+    ipxint ipm_max_bad_iter;
     double ipm_feasibility_tol;
     double ipm_optimality_tol;
     double ipm_drop_primal;

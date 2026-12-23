@@ -85,6 +85,12 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
             }
             break;
         }
+        if (num_bad_iter_ >= control_.ipm_max_bad_iter()) {
+            // The caller wants fewer bad iterations than the test above needs
+            // to tell a model that is infeasible or unbounded.
+            info->status_ipm = IPX_STATUS_no_progress;
+            break;
+        }
         if (num_gap_stalls_ >= 5) {
             // The iterate is feasible, so the model is not infeasible, and
             // its objectives are no evidence that it is unbounded.

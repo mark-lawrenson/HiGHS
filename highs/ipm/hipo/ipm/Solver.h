@@ -69,6 +69,8 @@ class Solver {
   // again from a new starting point
   double augmented_from_violation_ = -1;
   bool restarted_on_augmented_ = false;
+  // HiPO gave up improving a point that is already optimal
+  bool stopped_at_optimal_ = false;
 
  public:
   // ===================================================================================

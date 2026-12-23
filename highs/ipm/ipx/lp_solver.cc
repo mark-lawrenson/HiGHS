@@ -12,6 +12,12 @@
 
 namespace ipx {
 
+// How many times the IPM tolerances the point of an IPM that made no progress
+// may miss them by and still start crossover. Even a rough point leaves simplex
+// far less to do than no basis: 18,849 iterations instead of 157,439 on an LP
+// whose point missed the tolerances by a factor of 5,800
+const double kNoProgressCrossoverFactor = 1e4;
+
 Int LpSolver::LoadModel(Int num_var, const double offset,
                         const double* obj, const double* lb,
                         const double* ub, Int num_constr, const Int* Ap,
@@ -57,6 +63,21 @@ Int LpSolver::Solve() {
     control_.hLog("IPX version 1.0\n");
 
     InteriorPointSolve();
+
+    // An IPM that stops with no progress close to an optimal point still has
+    // the basis it was preconditioned with. Without crossover that basis is
+    // lost, and simplex starts from scratch, so call the point imprecise
+    if (info_.status_ipm == IPX_STATUS_no_progress && basis_ &&
+        control_.run_crossover() != 0) {
+        const double feasibility_tol =
+            kNoProgressCrossoverFactor * control_.ipm_feasibility_tol();
+        const double optimality_tol =
+            kNoProgressCrossoverFactor * control_.ipm_optimality_tol();
+        if (info_.rel_presidual <= feasibility_tol &&
+            info_.rel_dresidual <= feasibility_tol &&
+            std::abs(info_.rel_objgap) <= optimality_tol)
+            info_.status_ipm = IPX_STATUS_imprecise;
+    }
 
     const bool run_crossover_on = control_.run_crossover() == 1;
     const bool run_crossover_choose = control_.run_crossover() == -1;
