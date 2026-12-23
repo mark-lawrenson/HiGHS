@@ -535,6 +535,7 @@ class HighsDomain {
   HighsHashTable<HighsInt> redundantRows_;
   bool recordRedundantRows_ = false;
   bool dualFixProbingActive_ = false;
+  bool keepBoundsWithinTolerance_ = false;
 
  public:
   std::vector<double> col_lower_;
@@ -629,6 +630,11 @@ class HighsDomain {
   // column derived from it
   double integralBoundError(HighsInt col, double side,
                             const HighsCDouble& activity, double val) const;
+
+  // whether to keep the bound of an integer column although a row implies
+  // boundVal, because the row is then violated by no more than feastol
+  bool withinRowTolerance(HighsInt col, double colBound, double boundVal,
+                          double val) const;
 
   HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rupper,
@@ -952,6 +958,13 @@ class HighsDomain {
   }
 
   void setDualFixProbingActive(const bool val) { dualFixProbingActive_ = val; }
+
+  // Propagate no bound of an integer column that a row implies only because of
+  // a violation within feastol. Presolve removes a row that no point violates
+  // by more than that, and what is derived here can outlive the row
+  void setKeepBoundsWithinTolerance(const bool val) {
+    keepBoundsWithinTolerance_ = val;
+  }
 
   bool getDualFixProbingActive() const { return dualFixProbingActive_; }
 };

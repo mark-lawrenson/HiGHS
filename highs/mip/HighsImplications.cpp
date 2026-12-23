@@ -74,7 +74,10 @@ bool HighsImplications::computeImplications(HighsInt col, bool val) {
 
   if (isInfeasible(col, val)) return true;
 
+  // the implications found here are kept as cliques and variable bounds
+  globaldomain.setKeepBoundsWithinTolerance(true);
   globaldomain.propagate();
+  globaldomain.setKeepBoundsWithinTolerance(false);
   if (dualFixProbingActive) {
     globaldomain.getDualFixProbingPropagation().endProbing();
   }

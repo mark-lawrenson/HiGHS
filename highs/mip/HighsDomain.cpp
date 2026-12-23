@@ -1693,6 +1693,12 @@ double HighsDomain::integralBoundError(HighsInt col, double side,
          std::fabs(val);
 }
 
+bool HighsDomain::withinRowTolerance(HighsInt col, double colBound,
+                                     double boundVal, double val) const {
+  return keepBoundsWithinTolerance_ && mipsolver->isColIntegral(col) &&
+         std::fabs(val) * std::fabs(boundVal - colBound) <= feastol();
+}
+
 HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
                                         const double* Rvalue, HighsInt Rlen,
                                         double Rupper,
@@ -1721,6 +1727,9 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
       bool accept;
 
       double bound = adjustedUb(Rindex[i], boundVal, accept);
+      accept = accept &&
+               !withinRowTolerance(Rindex[i], col_upper_[Rindex[i]],
+                                   static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
             integralBoundError(Rindex[i], Rupper, minresact, Rvalue[i]);
@@ -1734,6 +1743,9 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
       bool accept;
 
       double bound = adjustedLb(Rindex[i], boundVal, accept);
+      accept = accept &&
+               !withinRowTolerance(Rindex[i], col_lower_[Rindex[i]],
+                                   static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
             integralBoundError(Rindex[i], Rupper, minresact, Rvalue[i]);
@@ -1776,6 +1788,9 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
       bool accept;
 
       double bound = adjustedUb(Rindex[i], boundVal, accept);
+      accept = accept &&
+               !withinRowTolerance(Rindex[i], col_upper_[Rindex[i]],
+                                   static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
             integralBoundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
@@ -1788,6 +1803,9 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
       bool accept;
 
       double bound = adjustedLb(Rindex[i], boundVal, accept);
+      accept = accept &&
+               !withinRowTolerance(Rindex[i], col_lower_[Rindex[i]],
+                                   static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
             integralBoundError(Rindex[i], Rlower, maxresact, Rvalue[i]);

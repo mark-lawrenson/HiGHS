@@ -4158,3 +4158,42 @@ TEST_CASE("sparsify-small-coefficient-difference", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {15.9999999993, 13, 7.0000000015, 16, 16, 14, 16, 16};
   checkOptimumOfPresolve(lp, 24);
 }
+
+TEST_CASE("clique-of-row-within-tolerance", "[highs_test_mip_solver]") {
+  // min -2 x + 9 y + 8 z
+  //  2 u x - (3 + 0.7 u) y +     (1 + 1.7 u) z <= -3 - 0.7 u
+  // -4 u x + (6 + 1.4 u) y -     (2 + 2.4 u) z  =  6 + 1.4 u
+  // x <= 1, y <= 2, z <= 3, all integer. The optimum is 9 at y = 1. Within the
+  // feasibility tolerance x can also be 1, which gives 7. Probing derived x = 0
+  // from the small coefficients of x and stored it as a clique. Presolve then
+  // removed both rows as redundant within the tolerance and fixed x at 1. The
+  // clique moved y to 2, and the optimum became 40.
+  for (const double u : {1e-9, 1e-7}) {
+    HighsLp lp;
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {-2, 9, 8};
+    lp.col_lower_ = {0, 0, 0};
+    lp.col_upper_ = {1, 2, 3};
+    lp.integrality_.assign(3, HighsVarType::kInteger);
+    lp.row_lower_ = {-kHighsInf, 6 + 1.4 * u};
+    lp.row_upper_ = {-3 - 0.7 * u, 6 + 1.4 * u};
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = {0, 3, 6};
+    lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
+    lp.a_matrix_.value_ = {2 * u,  -3 - 0.7 * u, 1 + 1.7 * u,
+                           -4 * u, 6 + 1.4 * u,  -2 - 2.4 * u};
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(h.getInfo().objective_function_value > 7 - 1e-4);
+      REQUIRE(h.getInfo().objective_function_value < 9 + 1e-4);
+      h.resetThreadScheduler(true);
+    }
+  }
+}
