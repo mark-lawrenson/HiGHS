@@ -415,6 +415,18 @@ HighsModelStatus HighsMipSolverData::trivialHeuristics() {
   return HighsModelStatus::kNotset;
 }
 
+void HighsMipSolverData::passLp(HighsLp lp, Highs& solver) const {
+  // Keep any small matrix values that the MIP keeps. Presolve of the LP depends
+  // on the option, so leave it as it is for an LP without such values
+  double min_value;
+  double max_value;
+  if (lp.a_matrix_.hasExtremeValues(kDefaultSmallMatrixValue, kHighsInf,
+                                    min_value, max_value))
+    solver.setOptionValue("small_matrix_value",
+                          smallMatrixValue(*mipsolver.options_mip_, true));
+  solver.passModel(std::move(lp));
+}
+
 void HighsMipSolverData::startAnalyticCenterComputation(
     const highs::parallel::TaskGroup& taskGroup) {
   taskGroup.spawn([&]() {
@@ -443,7 +455,7 @@ void HighsMipSolverData::startAnalyticCenterComputation(
     HighsLp lpmodel(*mipsolver.model_);
     lpmodel.col_cost_.assign(lpmodel.num_col_, 0.0);
     lpmodel.integrality_.clear();
-    ipm.passModel(std::move(lpmodel));
+    passLp(std::move(lpmodel), ipm);
     const bool dump_ipm_lp = false;
     if (dump_ipm_lp && !mipsolver.submip) {
       const std::string file_name = mipsolver.model_->model_name_ + "_ac.mps";

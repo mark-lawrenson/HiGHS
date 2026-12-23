@@ -5073,3 +5073,28 @@ TEST_CASE("load-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {8e-10, 1e-4, 3, 5};
   checkOptimumOfPresolve(lp, 4);
 }
+
+TEST_CASE("lp-relaxation-small-coefficient", "[highs_test_mip_solver]") {
+  // min z
+  // 0.6 x + 0.3 y - 1e-10 z <= 1.4999999998
+  // 2 x + y - 2 v >= 5
+  // 20 x + 10 y + 5e-6 z + 5e-6 w + 14 v = 50.00002
+  // x, w <= 2,  y, z <= 3,  v binary
+  // The LP relaxation used to drop the coefficient -1e-10 that the MIP keeps.
+  // Its first row then missed by 2e-10, which raised the bound on z from 2 to
+  // 2.002, and the model ended at 3
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 1, 0, 0};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {2, 3, 3, 2, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, 5, 50.00002};
+  lp.row_upper_ = {1.4999999998, kHighsInf, 50.00002};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 4, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {0.6, 0.3, -1e-10, 2, 1, -2, 20, 10, 5e-6, 5e-6, 14};
+  checkOptimumOfPresolve(lp, 2);
+}

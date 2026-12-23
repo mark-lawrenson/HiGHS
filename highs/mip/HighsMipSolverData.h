@@ -176,6 +176,8 @@ struct HighsMipSolverData {
   HighsModelStatus feasibilityJump();
   HighsModelStatus trivialHeuristics();
 
+  // Passes an LP that is made from the MIP to a solver
+  void passLp(HighsLp lp, Highs& solver) const;
   void startAnalyticCenterComputation(
       const highs::parallel::TaskGroup& taskGroup);
   void finishAnalyticCenterComputation(
