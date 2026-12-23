@@ -305,3 +305,25 @@ TEST_CASE("test-3512", "[highs_ipm]") {
 
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("test-ipx-gap-stall-optimal", "[highs_ipm]") {
+  // An LP of 30 columns and 3 rows with an optimum of -4. Next to it the dual
+  // objective jumps between -8 and 0, and the dual residual comes and goes, so
+  // a feasible iterate whose gap stays lies among iterates that are not
+  // feasible. IPX counted it with them as a sign of dual infeasibility, and
+  // the LP was called unbounded
+  for (const std::string solver : {kIpxString, kIpmString}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("solver", solver);
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+    highs.readModel(std::string(HIGHS_DIR) +
+                    "/check/instances/ipx-gap-stall-optimal.mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(highs.getInfo().objective_function_value + 4) < 1e-6);
+    highs.resetThreadScheduler(true);
+  }
+}

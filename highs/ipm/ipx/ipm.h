@@ -1,6 +1,7 @@
 #ifndef IPX_IPM_H_
 #define IPX_IPM_H_
 
+#include <cmath>
 #include "ipm/ipx/control.h"
 #include "ipm/ipx/kkt_solver.h"
 #include "ipm/ipx/iterate.h"
@@ -79,6 +80,10 @@ private:
     // Counts the # bad iterations since the last good iteration. An iteration
     // is bad if the primal or dual step size is < 0.05.
     Int num_bad_iter_{0};
+    // Counts the long steps that left the iterate feasible and not optimal
+    // since its objective gap last fell to 0.9 of stalled_gap_.
+    Int num_gap_stalls_{0};
+    double stalled_gap_{INFINITY};
     // Smallest complementarity gap of all iterates so far.
     double best_complementarity_{0.0};
 

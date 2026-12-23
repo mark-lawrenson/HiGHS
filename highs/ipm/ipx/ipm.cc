@@ -51,6 +51,8 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
     iterate_ = iterate;
     info_ = info;
     num_bad_iter_ = 0;
+    num_gap_stalls_ = 0;
+    stalled_gap_ = INFINITY;
 
     while (true) {
         if (iterate->term_crit_reached()) {
@@ -81,6 +83,12 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
             else {
                 info->status_ipm = IPX_STATUS_no_progress;
             }
+            break;
+        }
+        if (num_gap_stalls_ >= 5) {
+            // The iterate is feasible, so the model is not infeasible, and
+            // its objectives are no evidence that it is unbounded.
+            info->status_ipm = IPX_STATUS_no_progress;
             break;
         }
         if (info->iter >= maxiter_) {
@@ -697,8 +705,6 @@ void IPM::MakeStep(const Step& step, bool isCentring) {
     const double presidual = iterate_->presidual();
     const double dresidual = iterate_->dresidual();
     const double complementarity = iterate_->complementarity();
-    const double gap = std::abs(iterate_->pobjective_after_postproc() -
-                                iterate_->dobjective_after_postproc());
     
     iterate_->Update(step_primal_, &step.x[0], &step.xl[0], &step.xu[0],
                      step_dual_,   &step.y[0], &step.zl[0], &step.zu[0]);
@@ -728,25 +734,31 @@ void IPM::MakeStep(const Step& step, bool isCentring) {
         const bool complementarity_stalled =
             std::min(step_primal_, step_dual_) >= large_step_thresh 
             && iterate_->complementarity() > reduction_thresh * complementarity;
-        // A feasible iterate that is not yet optimal goes on only to close
-        // the objective gap, and that gap can stay when complementarity is
-        // already zero, from a dual residual within the tolerance that the
-        // Newton steps do not reduce. If a long step does not reduce the
-        // gap, the iterate has stagnated, though no residual above the
-        // tolerance counts it, and it would repeat until the time limit.
-        const bool gap_stalled =
-            std::max(step_primal_, step_dual_) >= large_step_thresh
-            && iterate_->feasible() && !iterate_->optimal()
-            && std::abs(iterate_->pobjective_after_postproc() -
-                        iterate_->dobjective_after_postproc()) >
-                   reduction_thresh * gap;
-
         if (std::min(step_primal_, step_dual_) < 0.05 ||
-            presidual_stalled || dresidual_stalled || complementarity_stalled ||
-            gap_stalled)
+            presidual_stalled || dresidual_stalled || complementarity_stalled)
             num_bad_iter_++;
         else
             num_bad_iter_ = 0;
+
+        // A feasible iterate that is not yet optimal goes on only to close
+        // the objective gap, and that gap can stay when complementarity is
+        // already zero, from a dual residual within the tolerance that the
+        // Newton steps do not reduce. No residual above the tolerance counts
+        // such an iterate, and it would repeat until the time limit. Count the
+        // long steps since the gap last fell, apart from the bad iterations:
+        // Driver() takes those as a sign of an infeasible or unbounded LP,
+        // and a feasible iterate is none.
+        const double gap = std::abs(iterate_->pobjective_after_postproc() -
+                                    iterate_->dobjective_after_postproc());
+        if (!iterate_->feasible() || iterate_->optimal()) {
+            num_gap_stalls_ = 0;
+            stalled_gap_ = INFINITY;
+        } else if (!(gap > reduction_thresh * stalled_gap_)) {
+            num_gap_stalls_ = 0;
+            stalled_gap_ = gap;
+        } else if (std::max(step_primal_, step_dual_) >= large_step_thresh) {
+            num_gap_stalls_++;
+        }
         best_complementarity_ =
             std::min(best_complementarity_, iterate_->complementarity());
     }
