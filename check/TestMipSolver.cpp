@@ -4969,3 +4969,40 @@ TEST_CASE("long-implication-chain", "[highs_test_mip_solver]") {
 
   highs.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-start-with-integral-objective", "[highs_test_mip_solver]") {
+  // Cover three rows with as few columns as possible. The LP needs 4.3, so a
+  // start with 5 columns is optimal as soon as the LP is solved. HiGHS used to
+  // take the start before it knew that the objective is integral. The cutoff
+  // was then 5 - 1e-6 instead of 4, and it took 16 nodes to reach it
+  HighsLp lp;
+  lp.num_col_ = 14;
+  lp.num_row_ = 3;
+  lp.col_cost_.assign(14, 1);
+  lp.col_lower_.assign(14, 0);
+  lp.col_upper_.assign(14, 1);
+  lp.integrality_.assign(14, HighsVarType::kInteger);
+  lp.row_lower_ = {128, 102, 140};
+  lp.row_upper_.assign(3, kHighsInf);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 14, 28, 42};
+  for (HighsInt row = 0; row < 3; row++)
+    for (HighsInt col = 0; col < 14; col++)
+      lp.a_matrix_.index_.push_back(col);
+  lp.a_matrix_.value_ = {13, 9,  21, 12, 36, 33, 35, 29, 18, 11, 36, 6,  29, 32,
+                         5,  33, 22, 19, 11, 25, 6,  6,  6,  39, 5,  29, 18, 32,
+                         6,  38, 19, 33, 36, 40, 19, 27, 19, 19, 34, 23, 6,  31};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  HighsSolution start;
+  start.col_value = {0, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1};
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 5) < 1e-6);
+  REQUIRE(h.getInfo().mip_node_count <= 1);
+
+  h.resetThreadScheduler(true);
+}

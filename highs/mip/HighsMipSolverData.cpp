@@ -1102,6 +1102,21 @@ void HighsMipSolverData::runSetup() {
                        model.a_matrix_.index_, model.a_matrix_.value_, ARstart_,
                        ARindex_, ARvalue_);
   rowMatrixSet = true;
+
+  // The limits set by an incumbent depend on whether the objective is integral,
+  // so check that before a start solution is added. An incumbent carried over a
+  // restart gets its limits again, because presolve can make the objective
+  // integral or its scale coarser
+  checkObjIntegrality();
+  if (upper_bound != kHighsInf) {
+    const double new_upper_limit = computeNewUpperLimit(upper_bound, 0.0, 0.0);
+    if (new_upper_limit < upper_limit) {
+      upper_limit = new_upper_limit;
+      optimality_limit =
+          computeNewUpperLimit(upper_bound, mipsolver.options_mip_->mip_abs_gap,
+                               mipsolver.options_mip_->mip_rel_gap);
+    }
+  }
   checkAddSolution();
 
   if (mipsolver.numCol() == 0)
@@ -1244,7 +1259,6 @@ void HighsMipSolverData::runSetup() {
 
   getLp().getLpSolver().setOptionValue("presolve", kHighsOffString);
 
-  checkObjIntegrality();
   rootlpsol.clear();
   firstlpsol.clear();
   HighsInt num_binary = 0;
