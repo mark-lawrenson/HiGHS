@@ -1810,10 +1810,13 @@ void HighsSymmetryDetection::run(HighsSymmetries& symmetries,
     if (targetCell == -1) {
       if (firstLeavePartition.empty()) {
         firstLeavePartition = currentPartition;
-        firstLeavePosition.resize(vertexToCell.size());
-        for (HighsInt i = 0; i < numVertices; ++i)
-          firstLeavePosition[currentPartition[i]] = i;
-        isMoved.assign(vertexToCell.size(), false);
+        // a search with a work limit keeps to what the limit was set for
+        if (workLimit == kHighsInf) {
+          firstLeavePosition.resize(vertexToCell.size());
+          for (HighsInt i = 0; i < numVertices; ++i)
+            firstLeavePosition[currentPartition[i]] = i;
+          isMoved.assign(vertexToCell.size(), false);
+        }
         firstLeaveCertificate = currNodeCertificate;
         bestLeaveCertificate = currNodeCertificate;
         firstLeaveGraph = dumpCurrentGraph();
