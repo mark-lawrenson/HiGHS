@@ -13,6 +13,9 @@
 #include "ipm/hipo/factorhighs/FactorHighs.h"
 #include "ipm/hipo/factorhighs/FactorHighs_c_api.h"
 #include "ipm/hipo/factorhighs/ReturnValues.h"
+#include "ipm/hipo/ipm/Iterate.h"
+#include "ipm/hipo/ipm/LinearSolver.h"
+#include "ipm/hipo/ipm/Model.h"
 #include "ipm/hipo/ipm/Solver.h"
 #include "ipm/hipo/ipm/Status.h"
 #include "lp_data/HighsCallback.h"
@@ -1200,4 +1203,73 @@ TEST_CASE("test-hipo-dense-kernel-swapped-sign", "[highs_hipo]") {
   REQUIRE(alone.totalreg[0] == Approx(-1.5));
   REQUIRE(alone.pivot(0) == Approx(-1.55));
   FactorHighs_terminate();
+}
+
+// The augmented system [-R 1; 1 S] of one free column and one row, solved with
+// the regularisation R = 0.5 and S = 0.25 that the factorisation adds
+class OneByOneSolver : public hipo::LinearSolver {
+ public:
+  hipo::Int factorAS(const std::vector<double>&) override { return 0; }
+  hipo::Int solveAS(const std::vector<double>& rhs_x,
+                    const std::vector<double>& rhs_y,
+                    std::vector<double>& lhs_x,
+                    std::vector<double>& lhs_y) override {
+    const double a = -0.5, d = 0.25, det = a * d - 1.0;
+    lhs_x = {(d * rhs_x[0] - rhs_y[0]) / det};
+    lhs_y = {(a * rhs_y[0] - rhs_x[0]) / det};
+    return 0;
+  }
+  hipo::Int factorNE(const std::vector<double>&) override { return 1; }
+  hipo::Int solveNE(const std::vector<double>&, std::vector<double>&) override {
+    return 1;
+  }
+  void clear() override {}
+  hipo::LinearSolverType type() const override {
+    return hipo::kFactorHighsType;
+  }
+  void getReg(std::vector<double>& reg) override { reg = {-0.5, 0.25}; }
+};
+
+// An exact solution of the regularised system has no residual. The refinement
+// took the primal regularisation with the wrong sign, so it saw one of 2 R dx
+TEST_CASE("test-hipo-refinement-primal-regularisation", "[highs_hipo]") {
+  HighsLp lp;
+  lp.num_col_ = 1;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1.0};
+  lp.col_lower_ = {-kHighsInf};
+  lp.col_upper_ = {kHighsInf};
+  lp.row_lower_ = {1.0};
+  lp.row_upper_ = {1.0};
+  lp.a_matrix_.num_col_ = 1;
+  lp.a_matrix_.num_row_ = 1;
+  lp.a_matrix_.start_ = {0, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {1.0};
+
+  hipo::Model model;
+  REQUIRE(model.init(lp, HighsHessian{}) == 0);
+  REQUIRE(model.n() == 1);
+  REQUIRE(model.m() == 1);
+  hipo::Info info;
+  hipo::Regularisation regul;
+  hipo::Iterate it(model, info, regul);
+  it.clearIter();
+  it.clearRes();
+  it.clearDir();
+  it.clearIres();
+  it.res.r4 = {3.0};
+  it.res.r1 = {5.0};
+
+  OneByOneSolver solver;
+  it.getReg(solver, kHipoAugmentedString);
+  hipo::NewtonDir& d = it.delta;
+  REQUIRE(solver.solveAS(it.res.r4, it.res.r1, d.x, d.y) == 0);
+  REQUIRE(std::abs(d.x[0]) > 1.0);
+  // the model bounds a free column, and the slacks move with it
+  d.xl = d.x;
+  d.xu = {-d.x[0]};
+  REQUIRE(it.residuals6x6(d) < 1e-14);
+  REQUIRE(std::abs(it.ires.r1[0]) < 1e-14);
+  REQUIRE(std::abs(it.ires.r4[0]) < 1e-14);
 }

@@ -518,6 +518,11 @@ void Iterate::getReg(LinearSolver& LS, const std::string& nla) {
   // extract regularisation
   LS.getReg(total_reg);
 
+  // The solver reports what it added to each pivot. The primal block of the
+  // augmented system is -(Theta^-1 + Q + Rp), so Rp is what was subtracted
+  if (nla != kHipoNormalEqString)
+    for (Int i = 0; i < model.n(); ++i) total_reg[i] = -total_reg[i];
+
   // easy access to primal/dual regularisation
   if (nla == kHipoNormalEqString) {
     Rp = nullptr;
