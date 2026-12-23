@@ -1598,130 +1598,216 @@ class HighsNodeLp {
     }
     for (int p = 0; p < na; p++) d[bv[p]] = 0;
   }
-  // W rows of B^{-1} at a time
-  template <int W>
-  void weightRun(const int* lab, int nb) {
-    double* A = batch.data();
-    uint64_t *b = B.data(), *b2 = B2.data();
+  // ------------------------------------------------- weights from scratch
+  // The weight of a basic variable is the squared norm of its row of B^{-1},
+  // added up from the last pivot to the first. Rows that pass much the same
+  // pivots form a group. A group follows the pattern of U and L once, and lists
+  // for each pivot what is subtracted there, in the order of the pass. Then
+  // kRun of its rows at a time are solved side by side, and the values of a
+  // pivot stay in registers until they are final.
+  // No weight depends on the groups: a row reads no values of another one, and
+  // where only others have entries it subtracts and adds zeros.
+#if defined(__GNUC__) && defined(__AVX__)
+  typedef double Lanes __attribute__((vector_size(32), may_alias));
+#elif defined(__GNUC__)
+  typedef double Lanes __attribute__((vector_size(16), may_alias));
+#else
+  typedef double Lanes;
+#endif
+  enum : int {
+    kRegs = 8,
+    kRun = kRegs * sizeof(Lanes) / sizeof(double),
+    kGroup = 64
+  };
+  struct Term {  // v times the values from at on
+    double v;
+    int64_t at;
+  };
+  struct Stop {              // a pivot in the pass through U or L
+    int t, from;             // from: where its values are before the pass
+    const Term *term, *end;  // what is subtracted from them
+  };
+  struct WeightRow {
+    int p, begin, end;  // position, and its right-hand side in rhs
+    int place[2];       // of the first pivot in U and of the last one in L
+  };
+  std::vector<WeightRow> todo, todo2, ones;
+  std::vector<Term> rhs, terms;
+  std::vector<Stop> stops;
+  std::vector<int> last;  // pivot that a pivot reaches in U
+  std::vector<int> placeU, placeL, slot, fillU, fillL;
+
+  // Gives the pivots in B, and those that they reach up through U or down
+  // through L, the slots from num on, and returns the end of the slots. The
+  // terms of a pivot begin at begin, and the next one goes to fill. U leaves
+  // its pivots in B for L, which clears them
+  template <bool Up>
+  int reach(int num, const int* start, const int* index, const double* value,
+            const int* begin, int* fill, Term* term) {
+    uint64_t* b = B.data();
     const int nw = (k0 >> 6) + 1;
-    for (int l = 0; l < nb; l++) {
-      const int p = lab[l];
-      if (p >= CAP) {
-        const int i = p - CAP;
-        for (int q = ract[i]; q < rs[i + 1]; q++) {
-          const int t = pos[ri[q]];
-          if (t != Z) {
-            A[W * t + l] = -rv[q];
-            setb(b, t);
-          }
+    for (int k = 0; k < nw; k++) {
+      const int wd = Up ? k : nw - 1 - k;
+      uint64_t left = b[wd];
+      while (left) {
+        const int s = Up ? __builtin_ctzll(left) : 63 - __builtin_clzll(left);
+        left ^= uint64_t{1} << s;
+        const int t = wd * 64 + s, at = kRun * num;
+        if (Up) slot[t] = num;
+        stops[num++] = {t, kRun * slot[t], term + begin[t], term + fill[t]};
+        fill[t] = begin[t];
+        for (int e = start[t]; e < start[t + 1]; e++) {
+          const int i = index[e];
+          const uint64_t bit = uint64_t{1} << (i & 63);
+          left |= (i >> 6) == wd ? bit : 0;
+          b[i >> 6] |= bit;
+          term[fill[i]++] = {value[e], at};
         }
-      } else {
-        A[W * p + l] = 1;
-        setb(b, p);
+      }
+      if (!Up) b[wd] = 0;
+    }
+    return num;
+  }
+  void weightGroup(const WeightRow* r, int num) {
+    for (int q = 0; q < num; q++)
+      for (int k = r[q].begin; k < r[q].end; k++)
+        setb(B.data(), (int)rhs[k].at);
+    // slot 0 stays zero
+    const int nu = reach<true>(1, urs.data(), uri.data(), urv.data(), us.data(),
+                               fillU.data(), terms.data());
+    const int end = reach<false>(nu, lrs.data(), lri.data(), lrv.data(),
+                                 ls.data(), fillL.data(), &terms[urs[k0]]);
+    const size_t size = (size_t)kRun * end + 8;
+    if (batch.size() < size) batch.resize(size + size / 2);
+    double* A = aligned(batch.data());
+    const Stop* stop = stops.data();
+    for (int first = 0; first < num; first += kRun) {
+      const int nb = std::min<int>(kRun, num - first);
+      std::fill_n(A, kRun * nu, 0.0);
+      for (int l = 0; l < nb; l++)
+        for (int k = r[first + l].begin; k < r[first + l].end; k++)
+          A[kRun * slot[rhs[k].at] + l] = rhs[k].v;
+      Lanes sum[kRegs] = {};
+      for (int s = 1; s < end; s++) {
+        const Stop& p = stop[s];
+        const Lanes* from = (const Lanes*)(A + p.from);
+        Lanes *to = (Lanes*)(A + kRun * s), x[kRegs];
+        for (int h = 0; h < kRegs; h++) x[h] = from[h];
+        for (const Term* e = p.term; e < p.end; e++) {
+          const Lanes* y = (const Lanes*)(A + e->at);
+          const double v = e->v;
+          for (int h = 0; h < kRegs; h++) x[h] -= y[h] * v;
+        }
+        if (s < nu) {
+          const double f = uinv[p.t];
+          for (int h = 0; h < kRegs; h++) to[h] = x[h] * f;
+        } else
+          for (int h = 0; h < kRegs; h++) {
+            to[h] = x[h];
+            sum[h] += x[h] * x[h];
+          }
+      }
+      const double* norm = (const double*)sum;
+      for (int l = 0; l < nb; l++) {
+        const int p = r[first + l].p;
+        w[p] = norm[l] + (p >= CAP ? 1.0 : 0.0);
       }
     }
-    for (int wd = 0; wd < nw; wd++)
-      while (b[wd]) {
-        const int t = wd * 64 + __builtin_ctzll(b[wd]);
-        b[wd] &= b[wd] - 1;
-        double* a = A + W * t;
-        const double uu = uinv[t];
-#pragma GCC ivdep
-        for (int l = 0; l < W; l++) a[l] *= uu;
-        setb(b2, t);
-        for (int e = urs[t]; e < urs[t + 1]; e++) {
-          const int i = uri[e];
-          double* q = A + W * i;
-          const double v = urv[e];
-#pragma GCC ivdep
-          for (int l = 0; l < W; l++) q[l] -= v * a[l];
-          setb(b, i);
-        }
-      }
-    double nm[W] = {0};
-    for (int wd = nw - 1; wd >= 0; wd--)
-      while (b2[wd]) {
-        const int s = 63 - __builtin_clzll(b2[wd]);
-        b2[wd] &= ~(uint64_t{1} << s);
-        const int t = wd * 64 + s;
-        double* a = A + W * t;
-        for (int e = lrs[t]; e < lrs[t + 1]; e++) {
-          const int i = lri[e];
-          double* q = A + W * i;
-          const double v = lrv[e];
-#pragma GCC ivdep
-          for (int l = 0; l < W; l++) q[l] -= v * a[l];
-          setb(b2, i);
-        }
-#pragma GCC ivdep
-        for (int l = 0; l < W; l++) {
-          nm[l] += a[l] * a[l];
-          a[l] = 0;
-        }
-      }
-    for (int l = 0; l < nb; l++)
-      w[lab[l]] = nm[l] + (lab[l] >= CAP ? 1.0 : 0.0);
+    for (int s = 1; s < nu; s++) slot[stops[s].t] = 0;
+  }
+  // Numbers the pivots so that each is followed by those below it in a forest.
+  // The parent of a pivot is a later one, or an earlier one, or -1
+  void number(const int* parent, bool later, int* size, int* place) {
+    std::fill_n(size, k0, 1);
+    for (int s = 0; s < k0; s++) {
+      const int t = later ? s : k0 - 1 - s;
+      if (parent[t] >= 0) size[parent[t]] += size[t];
+    }
+    int roots = 0;
+    for (int s = 0; s < k0; s++) {
+      const int t = later ? k0 - 1 - s : s;
+      int& next = parent[t] >= 0 ? size[parent[t]] : roots;
+      place[t] = next;
+      next += size[t];
+      size[t] = place[t] + 1;  // from now on the next free place below t
+    }
+  }
+  void sortTodo(int by) {  // stable
+    int* count = tmpi.data();
+    std::fill_n(count, k0 + 1, 0);
+    for (const WeightRow& r : todo) count[r.place[by] + 1]++;
+    for (int t = 0; t < k0; t++) count[t + 1] += count[t];
+    todo2.resize(todo.size());
+    for (const WeightRow& r : todo) todo2[count[r.place[by]]++] = r;
+    todo.swap(todo2);
   }
   // squared row norms of B^{-1} right after a refactorisation
   void freshWeights() {
-    if ((int)batch.size() < 8 * CAP) batch.assign(8 * CAP, 0.0);
-    // kernel rows grouped by the first later pivot each reaches
-    std::vector<int>& o = tj;
-    int cl = 0;
-    {
-      int *first = tmpi.data(), *nx = first + k0 + 1, *st = nx + k0 + 1;
-      int ns = 0;
-      for (int s = 0; s <= k0; s++) first[s] = -1;
-      for (int s = 0; s < k0; s++) {
-        int par = k0;
-        for (int e = urs[s]; e < urs[s + 1]; e++) par = std::min(par, uri[e]);
-        nx[s] = first[par];
-        first[par] = s;
-      }
-      for (int r = first[k0]; r >= 0; r = nx[r]) {
-        st[ns++] = r;
-        while (ns) {
-          const int q = st[--ns];
-          o[cl++] = q;
-          for (int ch = first[q]; ch >= 0; ch = nx[ch]) st[ns++] = ch;
-        }
-      }
+    // Rows that end in the same pivot of U have the way through L in common.
+    // Among them, those from the same part of U are next to each other
+    last.resize(CAP);
+    placeU.resize(k0);
+    placeL.resize(k0);
+    int *parent = tmpi.data(), *size = parent + k0;
+    for (int t = 0; t < k0; t++)
+      parent[t] = lrs[t] < lrs[t + 1] ? lri[lrs[t + 1] - 1] : -1;
+    number(parent, false, size, placeL.data());
+    for (int t = k0 - 1; t >= 0; t--) {
+      parent[t] = urs[t] < urs[t + 1] ? uri[urs[t]] : -1;
+      int end = t;
+      for (int e = urs[t]; e < urs[t + 1]; e++)
+        end = std::max(end, last[uri[e]]);
+      last[t] = end;
     }
-    const int BW = 8;
-    for (int k = 0; k < cl; k += BW) weightRun<8>(&o[k], std::min(BW, cl - k));
+    number(parent, true, size, placeU.data());
 
-    // slack rows with at most one basic column need no solve
-    rest.clear();
+    todo.clear();
+    ones.clear();
+    rhs.resize(k0 + stop_ + 1);
+    int num = 0;
+    for (int p = 0; p < k0; p++) {
+      if (urs[p] == urs[p + 1] && lrs[p] == lrs[p + 1]) {
+        w[p] = uinv[p] * uinv[p];
+        continue;
+      }
+      todo.push_back({p, num, num + 1, {placeU[p], placeL[last[p]]}});
+      rhs[num++] = {1.0, p};
+    }
+    last[Z] = 0;  // for the nonbasic columns
     for (int i = 0; i < m; i++) {
       if (rowpos[i] < CAP) continue;
-      int nb = 0, l0 = 0, mn = 1 << 30;
-      double v0 = 0;
+      const int begin = num;
+      int first = Z, end = 0;
       for (int q = ract[i]; q < rs[i + 1]; q++) {
-        const int l = pos[ri[q]];
-        if (l != Z) {
-          nb++;
-          l0 = l;
-          v0 = rv[q];
-          mn = std::min(mn, l);
-        }
+        const int t = pos[ri[q]];
+        rhs[num] = {-rv[q], t};
+        num += t != Z;
+        first = std::min(first, t);
+        end = std::max(end, last[t]);
       }
-      if (nb == 0) {
+      if (num == begin)
         w[CAP + i] = 1;
-      } else if (nb == 1) {
-        w[CAP + i] = 1 + v0 * v0 * w[l0];
-      } else
-        rest.emplace_back(mn, CAP + i);
+      else if (num == begin + 1)
+        ones.push_back({CAP + i, begin, num, {0, 0}});
+      else
+        todo.push_back({CAP + i, begin, num, {placeU[first], placeL[end]}});
     }
+    sortTodo(0);
+    sortTodo(1);
 
-    std::sort(rest.begin(), rest.end());
-    int lab[8];
-    for (size_t k = 0; k < rest.size(); k += BW) {
-      const int nb = (int)std::min<size_t>(BW, rest.size() - k);
-      for (int l = 0; l < nb; l++) lab[l] = rest[k + l].second;
-      weightRun<8>(lab, nb);
+    slot.assign(k0, 0);
+    fillU = us;
+    fillL = ls;
+    terms.resize(urs[k0] + lrs[k0] + 1);
+    stops.resize(2 * k0 + 1);
+    for (size_t k = 0; k < todo.size(); k += kGroup)
+      weightGroup(&todo[k], (int)std::min<size_t>(kGroup, todo.size() - k));
+    // slack rows with one basic column need no solve
+    for (const WeightRow& r : ones) {
+      const Term& e = rhs[r.begin];
+      w[r.p] = 1 + e.v * e.v * w[e.at];
     }
   }
-  std::vector<std::pair<int, int>> rest;
 
   // ---------------------------------------------------------------- starts
   // stat as HighsBasisStatus: 0 lower, 1 basic, 2 upper; rows in terms of their
