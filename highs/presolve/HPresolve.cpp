@@ -4883,16 +4883,18 @@ void HPresolve::computeColBounds(HighsInt col, HighsInt boundCol,
     double bound = static_cast<double>(
         (static_cast<HighsCDouble>(rhs) - residual) / triplet.jval);
     // round bounds on integer columns. implied bounds hold for every feasible
-    // solution, so rounding them with the primal feasibility tolerance is
-    // safe. worst-case bounds are values at which the row is satisfied for any
-    // values of the other columns, and solutions beyond them are given up for
-    // one at the bound. if that one misses the row, even within the tolerance,
-    // a later reduction can cut it off, and then both are lost. so allow for
-    // rounding errors only.
+    // solution, so they are rounded with the primal feasibility tolerance. a
+    // small coefficient magnifies the rounding error of the row, so an integer
+    // that misses the row by at most 1e-9 must not be cut off either, as in
+    // computeSingletonRowBounds. worst-case bounds are values at which the row
+    // is satisfied for any values of the other columns, and solutions beyond
+    // them are given up for one at the bound. if that one misses the row, even
+    // within the tolerance, a later reduction can cut it off, and then both are
+    // lost. so allow for rounding errors only.
     if (model->integrality_[col] != HighsVarType::kContinuous) {
-      double tol = primal_feastol;
+      const double absVal = std::abs(triplet.jval);
+      double tol = std::max(primal_feastol, std::min(1e-9 / absVal, 1e-2));
       if (isWorstCaseBound) {
-        const double absVal = std::abs(triplet.jval);
         const double magnitude =
             std::max({1.0, std::abs(rhs), static_cast<double>(abs(residual))});
         tol = std::min(primal_feastol / std::max(1.0, absVal),

@@ -4384,3 +4384,48 @@ TEST_CASE("mip-propagate-slightly-violated-cut", "[highs_test_mip_solver]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("implied-bound-rounding-error-small-coefficient",
+          "[highs_test_mip_solver]") {
+  // Presolve leaves 9.0000000007 x + 1.0000018590972104e-09 y >= 9.0000000007
+  // with a side that is a rounding error of 1.8e-15 above the coefficient of x.
+  // With x = 1 it used to conclude y >= 1.8e-6, which it rounded to 1, and
+  // ended at 28
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {7, 3, 5, 8, 7, 2, 3, 5, 4};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 1, 4, 1, 1, 1, 1};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  lp.row_lower_ = {5, 37.9999980071, 32.999994025, 2.9999950008, 10.0000000006};
+  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 6, 11, 14, 19, 23};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 6, 8, 4, 5, 6, 7, 8, 6,
+                         7, 8, 2, 3, 4, 6, 7, 0, 2, 4, 7};
+  lp.a_matrix_.value_ = {9.000005,
+                         -9,
+                         9,
+                         9,
+                         5,
+                         4,
+                         8.9999999997,
+                         9.0000000007,
+                         5.000000007,
+                         5.999998,
+                         2,
+                         15.000000021,
+                         17.999994004,
+                         6,
+                         7,
+                         3,
+                         4,
+                         -1,
+                         -3.9999999992,
+                         -8.0000000009,
+                         4,
+                         1.0000000003,
+                         9};
+  checkOptimumOfPresolve(lp, 24);
+}
