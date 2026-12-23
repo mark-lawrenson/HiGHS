@@ -232,10 +232,6 @@ class HighsNodeLp {
     s[0] = 0;
     std::fill_n(s + nslot, 8, 0.0);
   }
-  static void axpy(double* y, double f, const double* q, int k) {
-#pragma GCC ivdep
-    for (int i = 0; i < k; i++) y[i] += f * q[i];
-  }
   // work
   Vec rho, aq, tau, bf;
   std::vector<int> sbuf, tl, tj, tmpi;
@@ -410,7 +406,6 @@ class HighsNodeLp {
     tmpw.assign(N, 1.0);
     ss.assign(CAP, 0);
     se.assign(CAP, 0);
-    g.assign(maxup + 8, 0.0);
     cols.clear();
     nslot = 1;
     slotOf.assign(CAP, 0);
@@ -418,6 +413,7 @@ class HighsNodeLp {
     sumStore.assign(CAP + 16, 0.0);
     sums = aligned(sumStore.data());
     S_ = (maxup + 7) / 8 * 8;
+    g.assign(S_ + 8, 0.0);
     Erows = 0;
     er.clear();
     es.assign(1, 0);
@@ -827,6 +823,58 @@ class HighsNodeLp {
     return (int)nz;
   }
 
+  // What btran does before the factor: the right-hand side for row p of B^{-1}
+  // and the first num updates, from the last one back. The result is in rho.a,
+  // at the positions rho.ix[0..returned value)
+  int btranUpdates(int p, int num) {
+    double* a = rho.a.data();
+    int* ix = rho.ix.data();
+    int nk = 0;
+    if (p >= CAP) {
+      const int i = p - CAP;
+      for (int q = ract[i]; q < rs[i + 1]; q++) {
+        const int l = pos[ri[q]];
+        if (l != Z) {
+          a[l] = -rv[q];
+          ix[nk++] = l;
+        }
+      }
+    } else {
+      a[p] = 1;
+      ix[nk++] = p;
+    }
+    if (num == 0) return nk;
+    // Whole blocks of eight updates: a loop that ends anywhere costs a branch
+    // miss. What the blocks add to the sums from e on is never read
+    double* G = aligned(g.data());
+    const int blocks = (num + 7) & ~7;
+    for (int k = 0; k < nk; k++)
+      addColumn(G, E + (size_t)ix[k] * S_, blocks, a[ix[k]]);
+    for (int e = num - 1; e >= 0; e--) {
+      const int r = er[e], before = (e + 7) & ~7;
+      const double old = a[r], s = G[e];
+      if (old == 0 && s == 0) continue;
+      double nw = (old - s) * einv[e];
+      if (std::fabs(nw) <= TINY) nw = 0;
+      ix[nk] = r;
+      nk += old == 0;
+      a[r] = nw == 0 ? MARK : nw;
+      addColumn(G, E + (size_t)r * S_, before, nw - old);
+      if (etype[e] && nw != 0)
+        for (int q = ers[e]; q < ers[e + 1]; q++) {
+          const int l = eri[q];
+          const double dv = -erv[q] * nw;
+          double t = a[l];
+          ix[nk] = l;
+          nk += t == 0;
+          t += dv;
+          a[l] = t == 0 ? MARK : t;
+          addColumn(G, E + (size_t)l * S_, before, dv);
+        }
+    }
+    std::fill_n(G, blocks, 0.0);
+    return nk;
+  }
   // The work of a btran whose updates leave nk positions. The search reads the
   // clock, so InverseRows counts each row as if it were solved alone
   void countBtran(int nk, bool dense) const {
@@ -841,49 +889,8 @@ class HighsNodeLp {
     double* a = rho.a.data();
     int* ix = rho.ix.data();
     uint64_t *b = B.data(), *b2 = B2.data();
-    int nk = 0;
     const bool S = p >= CAP;
-    if (S) {
-      const int i = p - CAP;
-      for (int q = ract[i]; q < rs[i + 1]; q++) {
-        const int l = pos[ri[q]];
-        if (l != Z) {
-          a[l] = -rv[q];
-          ix[nk++] = l;
-        }
-      }
-    } else {
-      a[p] = 1;
-      ix[nk++] = p;
-    }
-    const int ne = (int)er.size();
-    if (ne) {
-      double* G = g.data();
-      for (int k = 0; k < nk; k++)
-        axpy(G, a[ix[k]], E + (size_t)ix[k] * S_, ne);
-      for (int e = ne - 1; e >= 0; e--) {
-        const int r = er[e];
-        const double old = a[r], s = G[e];
-        G[e] = 0;
-        if (old == 0 && s == 0) continue;
-        double nw = (old - s) * einv[e];
-        if (std::fabs(nw) <= TINY) nw = 0;
-        if (old == 0) ix[nk++] = r;
-        a[r] = nw == 0 ? MARK : nw;
-        const double dl = nw - old;
-        axpy(G, dl, E + (size_t)r * S_, e);
-        if (etype[e] && nw != 0)
-          for (int q = ers[e]; q < ers[e + 1]; q++) {
-            const int l = eri[q];
-            const double dv = -erv[q] * nw;
-            double t = a[l];
-            if (t == 0) ix[nk++] = l;
-            t += dv;
-            a[l] = t == 0 ? MARK : t;
-            axpy(G, dv, E + (size_t)l * S_, e);
-          }
-      }
-    }
+    const int nk = btranUpdates(p, (int)er.size());
     // joined rows are final; the others go through the factor
     int out = 0;
     double nrm = 0;

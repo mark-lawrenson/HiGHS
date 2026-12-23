@@ -355,76 +355,25 @@ class InverseRows {
     extra_value_.push_back(v);
   }
 
-  // the right-hand side of the factor
+  // the right-hand side of the factor. Rows that joined after INVERT are final
   void prepare(HighsNodeLp& K, Job& r) {
     r.rhs = (int)rhs_pivot_.size();
     r.extra = (int)extra_row_.size();
-    if (r.num_update || r.p >= K.CAP)
-      r.touched = applyUpdates(K, r.p, r.num_update);
-    else {
-      rhs_pivot_.push_back(r.p);
-      rhs_value_.push_back(1);
-    }
-    r.rhs_end = (int)rhs_pivot_.size();
-    r.num_extra = (int)extra_row_.size() - r.extra;
-  }
-
-  // what btran does before the factor. Rows that joined after INVERT are final.
-  // Returns how many positions the updates leave
-  int applyUpdates(HighsNodeLp& K, int p, int num_update) {
     double* a = K.rho.a.data();
-    int* ix = K.rho.ix.data();
-    int nk = 0;
-    if (p >= K.CAP) {
-      const int i = p - K.CAP;
-      for (int q = K.ract[i]; q < K.rs[i + 1]; q++) {
-        const int l = K.pos[K.ri[q]];
-        if (l != K.Z) {
-          a[l] = -K.rv[q];
-          ix[nk++] = l;
-        }
-      }
-    } else {
-      a[p] = 1;
-      ix[nk++] = p;
-    }
-    double* G = K.g.data();
-    const double* E = K.E;
-    const size_t S = K.S_;
-    for (int k = 0; k < nk; k++)
-      HighsNodeLp::axpy(G, a[ix[k]], E + ix[k] * S, num_update);
-    for (int e = num_update - 1; e >= 0; e--) {
-      const int r = K.er[e];
-      const double old = a[r], s = G[e];
-      G[e] = 0;
-      if (old == 0 && s == 0) continue;
-      double nw = (old - s) * K.einv[e];
-      if (std::fabs(nw) <= TINY) nw = 0;
-      if (old == 0) ix[nk++] = r;
-      a[r] = nw == 0 ? MARK : nw;
-      HighsNodeLp::axpy(G, nw - old, E + r * S, e);
-      if (K.etype[e] && nw != 0)
-        for (int q = K.ers[e]; q < K.ers[e + 1]; q++) {
-          const int l = K.eri[q];
-          const double dv = -K.erv[q] * nw;
-          double t = a[l];
-          if (t == 0) ix[nk++] = l;
-          t += dv;
-          a[l] = t == 0 ? MARK : t;
-          HighsNodeLp::axpy(G, dv, E + l * S, e);
-        }
-    }
-    for (int k = 0; k < nk; k++) {
+    const int* ix = K.rho.ix.data();
+    r.touched = K.btranUpdates(r.p, r.num_update);
+    for (int k = 0; k < r.touched; k++) {
       const int l = ix[k];
       if (l < K.k0) {
         rhs_pivot_.push_back(l);
         rhs_value_.push_back(a[l]);
       } else
         addExtra(K, l, a[l]);
+      a[l] = 0;
     }
-    if (p >= K.CAP) addExtra(K, p, 1);
-    for (int k = 0; k < nk; k++) a[ix[k]] = 0;
-    return nk;
+    if (r.p >= K.CAP) addExtra(K, r.p, 1);
+    r.rhs_end = (int)rhs_pivot_.size();
+    r.num_extra = (int)extra_row_.size() - r.extra;
   }
 
   // the rows in todo_: the path in the highest bit, and the place in job_
