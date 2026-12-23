@@ -269,16 +269,19 @@ class HighsNodeLp {
     c0 = c;
     lo.resize(N);
     up.resize(N);
+    // Within the tolerance in the units of the LP and, as in HEkk, after
+    // scaling. With the first alone, a basic variable of a column with large
+    // entries could end further outside its bounds than HEkk leaves it
     pt.resize(N);
     for (int j = 0; j < n; j++) {
       lo[j] = cl[j] / scol[j];
       up[j] = cu[j] / scol[j];
-      pt[j] = 1e-6 / scol[j];
+      pt[j] = 1e-6 * std::min(1.0, 1.0 / scol[j]);
     }
     for (int i = 0; i < m; i++) {
       lo[n + i] = -ru[i] * srow[i];
       up[n + i] = -rl[i] * srow[i];
-      pt[n + i] = 1e-6 * srow[i];
+      pt[n + i] = 1e-6 * std::min(1.0, srow[i]);
     }
     x.assign(N, 0.0);
     d.assign(N, 0.0);

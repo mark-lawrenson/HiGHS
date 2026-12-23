@@ -6928,6 +6928,35 @@ TEST_CASE("node-lp-kernel-big-m-integers", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-scaled-tolerance", "[highs_test_mip_solver]") {
+  // max y subject to 9 x + y = 5, 0 <= x <= 1 and 0 <= y <= 5.000008. With y at
+  // its upper bound x is -8.9e-7. That is within the tolerance of 1e-6, but not
+  // once the column of x is scaled, so simplex goes on to x = 0. The node LP
+  // kernel used to stop
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // as the MIP solver sets it
+  h.setOptionValue("primal_feasibility_tolerance", 1e-6);
+  h.addCol(0, 0, 1, 0, {}, {});
+  h.addCol(-1, 0, 5.000008, 0, {}, {});
+  const std::vector<HighsInt> index = {0, 1};
+  const std::vector<double> value = {9, 1};
+  h.addRow(5, 5, 2, index.data(), value.data());
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  basis.useful = true;
+  basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kUpper};
+  basis.row_status = {HighsBasisStatus::kLower};
+  REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+  NodeLpHook kernel;
+  REQUIRE(kernel.solve(h, 1, false));
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getSolution().col_value[0]) < 1e-9);
+  REQUIRE(std::fabs(h.getSolution().col_value[1] - 5) < 1e-9);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-update-rows-same-bits", "[highs_test_mip_solver]") {
   // The node LP kernel applies its updates to several rows at once. The search
   // path stays the same only if each row gets the bits of its own sum, taken
