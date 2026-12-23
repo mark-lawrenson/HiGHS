@@ -343,6 +343,14 @@ class HighsNodeLp {
     hb.assign(m, 0);
     for (int i = 0; i < m; i++) hb[i] = n + i;
     hf.setup(hA, hb);
+    // setup reserves room for a factor and its updates, many times what this
+    // factor takes: it is copied out after each build and never updated
+    for (auto* v : {&hf.l_index, &hf.lr_index, &hf.u_index, &hf.ur_index,
+                    &hf.pf_index})
+      std::vector<HighsInt>().swap(*v);
+    for (auto* v : {&hf.l_value, &hf.lr_value, &hf.u_value, &hf.ur_value,
+                    &hf.pf_value})
+      std::vector<double>().swap(*v);
     perturbed = false;
     snaps.clear();
     store.clear();
