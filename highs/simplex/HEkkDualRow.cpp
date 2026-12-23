@@ -584,6 +584,17 @@ void HEkkDualRow::updateDual(double theta) {
   const HighsInt pack_count = packCount;
   const HighsInt* pack_index = packIndex.data();
   const double* pack_value = packValue.data();
+  // Between rebuilds, which compute the dual objective afresh, only the test
+  // against the objective bound reads the updated value (and the log of
+  // single iterations). The sum also makes each entry wait for the last
+  const bool needs_objective =
+      ekk_instance_.options_->objective_bound < kHighsInf;
+  if (!needs_objective) {
+    for (HighsInt i = 0; i < pack_count; i++)
+      workDual[pack_index[i]] -= theta * pack_value[i];
+    analysis->simplexTimerStop(UpdateDualClock);
+    return;
+  }
   double dual_objective_value_change = 0;
   for (HighsInt i = 0; i < pack_count; i++) {
     workDual[pack_index[i]] -= theta * pack_value[i];

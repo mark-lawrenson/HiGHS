@@ -9,6 +9,10 @@
  * @brief
  */
 #include "simplex/HEkk.h"
+
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 #include <cstring>
 
 #include "lp_data/HighsLpSolverObject.h"
@@ -4918,8 +4922,22 @@ double HEkk::getValueScale(const HighsInt count,
                            const vector<double>& value) const {
   if (count <= 0) return 1;
   double max_abs_value = 0;
-  for (HighsInt iX = 0; iX < count; iX++)
-    max_abs_value = std::max(fabs(value[iX]), max_abs_value);
+  HighsInt iX = 0;
+#ifdef __SSE2__
+  // Four entries at a time
+  const __m128d sign = _mm_set1_pd(-0.0);
+  __m128d max0 = _mm_setzero_pd();
+  __m128d max1 = max0;
+  for (; iX + 4 <= count; iX += 4) {
+    max0 = _mm_max_pd(_mm_andnot_pd(sign, _mm_loadu_pd(&value[iX])), max0);
+    max1 = _mm_max_pd(_mm_andnot_pd(sign, _mm_loadu_pd(&value[iX + 2])), max1);
+  }
+  max0 = _mm_max_pd(max0, max1);
+  max_abs_value =
+      std::max(_mm_cvtsd_f64(max0), _mm_cvtsd_f64(_mm_unpackhi_pd(max0, max0)));
+#endif
+  for (; iX < count; iX++)
+    max_abs_value = std::max(max_abs_value, fabs(value[iX]));
   return nearestPowerOfTwoScale(max_abs_value);
 }
 
