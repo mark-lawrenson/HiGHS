@@ -38,6 +38,10 @@
 // the round can end. It runs a little ahead, which makes it rare that anyone
 // waits for it, and rests when it is further ahead than that.
 //
+// Some windows are too short to offer a lane anything. In a small model all of
+// them can be, and waking the threads each time would take longer than its own
+// work does. So lanes stay closed while windows are that short on average.
+//
 // When the best known point is better than the best one of a lane that counts,
 // the lane goes back to its due and begins again there. What it did beyond its
 // due is dropped.
@@ -51,13 +55,17 @@ class HighsLanes {
       : mipsolver_(mipsolver),
         mipdata_(*mipsolver.mipdata_),
         lanes_(numLanes),
-        lp_points_(numLanes) {}
+        lp_points_(numLanes),
+        root_began_(HighsWorkClock::read()) {}
 
-  // Before a round, on the main thread. Returns whether any of the lanes from
-  // first to end - 1, which can run in it, has something to do.
+  // Before a round, on the main thread. Returns whether a window of average
+  // length offers lanes work, and any of those from first to end - 1, which can
+  // run in it, has something to do.
   bool open(HighsInt first, HighsInt end, double share = kShareOfRound) {
-    if (!turn()) return false;
     share_ = share;
+    // What the root did before its first window counts as one
+    if (num_windows_ == 0) count(HighsWorkClock::read() - root_began_);
+    if (offer(work_in_windows_ / num_windows_) == 0 || !turn()) return false;
     bool awake = false;
     for (Lane& lane : lanes_) lane.start = -1;
     for (HighsInt i = first; i != end; ++i) {
@@ -138,6 +146,13 @@ class HighsLanes {
     lane.clock = clock();
   }
 
+  // After every window, with lanes or without: the clock at which its longest
+  // worker finished
+  void count(int64_t longest) {
+    work_in_windows_ += longest;
+    ++num_windows_;
+  }
+
   // After a round whose longest worker finished at this clock, on the main
   // thread. The best point that counts and that the original model accepts
   // becomes the incumbent.
@@ -178,8 +193,10 @@ class HighsLanes {
   // with lanes on `num` other threads, if there are any, which have to be free.
   // Returns whether they have brought a better incumbent.
   bool beside(HighsInt num, const std::function<void()>& work) {
-    if (num <= 0 || !open(1, 1 + num, kShareOfRoot)) {
+    if (!open(1, 1 + std::max(HighsInt{0}, num), kShareOfRoot)) {
+      const int64_t before = HighsWorkClock::read();
       work();
+      count(HighsWorkClock::read() - before);
       return false;
     }
     HighsRoundEnd roundEnd(1, 1, 1 + num);
@@ -194,6 +211,7 @@ class HighsLanes {
       work();
     }
     tg.taskWait();
+    count(roundEnd.longest());
     const double old = mipdata_.upper_bound;
     close(roundEnd.longest());
     return mipdata_.upper_bound < old;
@@ -338,7 +356,12 @@ class HighsLanes {
   // What lanes begin with
   std::shared_ptr<const HighsLane::Inputs> inputs_;
   HighsInt num_inputs_ = 0;
-  double share_ = 0.0;      // in the current round
+  double share_ = 0.0;  // in the current round
+  // Counted work: of the main thread when the root began, and of all windows
+  // so far
+  const int64_t root_began_;
+  int64_t work_in_windows_ = 0;
+  int64_t num_windows_ = 0;
   std::mutex model_mutex_;  // while the first lane makes the model
   std::unique_ptr<HighsBoxModel> model_;
 };

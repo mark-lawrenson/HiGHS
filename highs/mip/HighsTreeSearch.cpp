@@ -831,6 +831,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
     numWorkersDone.fetch_add(1, std::memory_order_relaxed);
   };
   if (!roundEnd) {
+    std::vector<int64_t> finish(max_num_workers, 0);
     runTask(
         [&](const HighsInt i) {
           // A sub-MIP has one worker, whose work is that of the worker that
@@ -838,8 +839,10 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
           if (submip) return processWorkerNodes(i);
           HighsWorkClock::Scope clock;
           processWorkerNodes(i);
+          finish[i] = HighsWorkClock::read();
         },
         true, false, indices);
+    if (lanes) lanes->count(*std::max_element(finish.begin(), finish.end()));
     return;
   }
 
@@ -868,6 +871,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   takePart(0);
   others.taskWait();
   mipsolver.setParallelLock(false);
+  if (lanes) lanes->count(roundEnd->longest());
   if (withLanes) longestWorkerOfLanes = roundEnd->longest();
 }
 
