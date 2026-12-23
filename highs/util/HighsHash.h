@@ -17,6 +17,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1052,15 +1053,19 @@ class HighsHashTable {
 
   static constexpr u64 maxDistance() { return 127; }
 
+  // Changes nothing if there is no memory for the new table
   void makeEmptyTable(u64 capacity) {
+    decltype(metadata) newMetadata(new u8[capacity]{});
+    decltype(entries) newEntries(
+        (Entry*)::operator new(sizeof(Entry) * capacity));
+
     tableSizeMask = capacity - 1;
     numHashShift = 64 - HighsHashHelpers::log2i(capacity);
     assert(capacity == (u64{1} << (64 - numHashShift)));
     numElements = 0;
 
-    metadata = decltype(metadata)(new u8[capacity]{});
-    entries =
-        decltype(entries)((Entry*)::operator new(sizeof(Entry) * capacity));
+    metadata = std::move(newMetadata);
+    entries = std::move(newEntries);
   }
 
   bool occupied(u8 meta) const { return meta & 0x80; }
@@ -1084,27 +1089,27 @@ class HighsHashTable {
     return ((pos - metadata[pos])) & 0x7f;
   }
 
-  void growTable() {
+  // Changes nothing if there is no memory for the new table
+  void resizeTable(u64 capacity) {
     decltype(entries) oldEntries = std::move(entries);
     decltype(metadata) oldMetadata = std::move(metadata);
-    u64 oldCapactiy = tableSizeMask + 1;
+    u64 oldCapacity = tableSizeMask + 1;
 
-    makeEmptyTable(2 * oldCapactiy);
+    try {
+      makeEmptyTable(capacity);
+    } catch (...) {
+      entries = std::move(oldEntries);
+      metadata = std::move(oldMetadata);
+      throw;
+    }
 
-    for (u64 i = 0; i != oldCapactiy; ++i)
+    for (u64 i = 0; i != oldCapacity; ++i)
       if (occupied(oldMetadata[i])) insert(std::move(oldEntries.get()[i]));
   }
 
-  void shrinkTable() {
-    decltype(entries) oldEntries = std::move(entries);
-    decltype(metadata) oldMetadata = std::move(metadata);
-    u64 oldCapactiy = tableSizeMask + 1;
+  void growTable() { resizeTable(2 * (tableSizeMask + 1)); }
 
-    makeEmptyTable(oldCapactiy / 2);
-
-    for (u64 i = 0; i != oldCapactiy; ++i)
-      if (occupied(oldMetadata[i])) insert(std::move(oldEntries.get()[i]));
-  }
+  void shrinkTable() { resizeTable((tableSizeMask + 1) / 2); }
 
   bool findPosition(const KeyType& key, u8& meta, u64& startPos, u64& maxPos,
                     u64& pos) const {
@@ -1138,11 +1143,16 @@ class HighsHashTable {
         for (u64 i = 0; i < capacity; ++i)
           if (occupied(metadata[i])) entries.get()[i].~Entry();
       }
-      if (capacity == 128) {
-        std::memset(metadata.get(), 0, 128);
-        numElements = 0;
-      } else
-        makeEmptyTable(128);
+      if (capacity != 128) {
+        try {
+          makeEmptyTable(128);
+          return;
+        } catch (const std::bad_alloc&) {
+          // Keep the larger table instead, and empty it
+        }
+      }
+      std::memset(metadata.get(), 0, capacity);
+      numElements = 0;
     }
   }
 
