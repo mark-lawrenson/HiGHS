@@ -144,8 +144,10 @@ Int FactorHighsSolver::factorNE(const std::vector<double>& scaling) {
 
   kkt_.buildNEvalues(scaling);
 
-  // set static regularisation, since it may have changed
-  FH_.setRegularisation(regul_.primal, regul_.dual);
+  // set static regularisation, since it may have changed. Every pivot is
+  // positive here and would take the dual one, which is too much for the normal
+  // equations
+  FH_.setRegularisation(regul_.primal, regul_.primal);
 
   Clock clock;
   if (Int error = factoriseError(

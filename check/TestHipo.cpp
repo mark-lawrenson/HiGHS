@@ -1161,3 +1161,18 @@ TEST_CASE("test-hipo-dense-kernel-regularises-once", "[highs_hipo]") {
   REQUIRE(small.pivot(0) == 0.5);
   REQUIRE(small.totalreg[0] == 0.5);
 }
+
+// Pivots with positive expected sign take +reg_d and those with negative
+// expected sign -reg_p, as FactorHighs.h says. The kernel had them exchanged
+TEST_CASE("test-hipo-dense-kernel-regularisation-rule", "[highs_hipo]") {
+  const double reg_p = 0.5, reg_d = 0.25;
+  for (bool pivoting : {true, false}) {
+    DenseKernelTest positive({2.0}, {1}, reg_p, reg_d, pivoting);
+    REQUIRE(positive.pivot(0) == 2.0 + reg_d);
+    REQUIRE(positive.totalreg[0] == reg_d);
+
+    DenseKernelTest negative({-2.0}, {-1}, reg_p, reg_d, pivoting);
+    REQUIRE(negative.pivot(0) == -2.0 - reg_p);
+    REQUIRE(negative.totalreg[0] == -reg_p);
+  }
+}

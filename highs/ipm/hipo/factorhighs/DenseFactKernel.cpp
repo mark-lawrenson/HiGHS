@@ -46,9 +46,9 @@ static void staticReg(double& pivot, Int sign, const FHoptions& options,
   double old_pivot = pivot;
   if (sign == 0) sign = pivot > 0 ? 1 : -1;
   if (sign > 0)
-    pivot += options.reg_p;
+    pivot += options.reg_d;
   else
-    pivot -= options.reg_d;
+    pivot -= options.reg_p;
   totalreg = pivot - old_pivot;
 }
 
@@ -120,8 +120,8 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
     res = maxInCol(j, n, r, A, lda);
     double gamma_r = res.second;
     const Int sign_r = sign[r] != 0 ? sign[r] : (A[r + lda * r] > 0 ? 1 : -1);
-    double Arr = sign_r > 0 ? A[r + lda * r] + options.reg_p
-                            : A[r + lda * r] - options.reg_d;
+    double Arr = sign_r > 0 ? A[r + lda * r] + options.reg_d
+                            : A[r + lda * r] - options.reg_p;
 
     if ((std::abs(Ajj) >= kAlphaBK * gamma_j ||
          std::abs(Ajj) * gamma_r >= kAlphaBK * gamma_j * gamma_j)) {
