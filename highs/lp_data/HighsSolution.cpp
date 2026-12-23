@@ -370,6 +370,8 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
   // model
   active_cost_norm = 0.0;
 
+  const bool solved_as_mip = lp.isMip() && !options.solve_relaxation;
+
   // Pass twice through this loop, once to determine the bound and
   // cost norms, and once to use them to assess relative
   // infeasibilities and residual errors
@@ -472,6 +474,13 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
           mip_feasibility_tolerance, lower, upper, value, dual, integrality,
           primal_infeasibility, dual_infeasibility, semi_infeasibility,
           at_status, mid_status);
+      // As in the MIP solver, a row of a MIP has room for rounding errors. The
+      // MIP solver has the bounds of a semi-variable as rows
+      const bool mip_row_feasible =
+          solved_as_mip && (!is_col || semi_infeasibility > 0) &&
+          (mipRowFeasible(lower, value, upper, primal_feasibility_tolerance) ||
+           (is_col && mipRowFeasible(0, value, 0, mip_feasibility_tolerance)));
+      if (mip_row_feasible) semi_infeasibility = 0;
       if (pass == 0) {
         if (second_pass_listed &&
             (primal_infeasibility > 0 || semi_infeasibility > 0 ||
@@ -487,7 +496,8 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
       } else {
         if (primal_infeasibility > 0) {
           // Accumulate primal infeasibilities
-          if (primal_infeasibility > primal_feasibility_tolerance)
+          if (primal_infeasibility > primal_feasibility_tolerance &&
+              !mip_row_feasible)
             num_primal_infeasibility++;
           if (max_primal_infeasibility < primal_infeasibility)
             max_primal_infeasibility = primal_infeasibility;
@@ -518,7 +528,8 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
           double relative_primal_infeasibility =
               primal_infeasibility / (1.0 + relative_bound_measure);
 
-          if (relative_primal_infeasibility > primal_feasibility_tolerance)
+          if (relative_primal_infeasibility > primal_feasibility_tolerance &&
+              !mip_row_feasible)
             num_relative_primal_infeasibility++;
           if (max_relative_primal_infeasibility < relative_primal_infeasibility)
             max_relative_primal_infeasibility = relative_primal_infeasibility;

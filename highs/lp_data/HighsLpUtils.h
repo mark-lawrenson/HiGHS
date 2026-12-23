@@ -276,6 +276,13 @@ HighsStatus calculateRowValuesQuad(const HighsLp& lp,
 HighsStatus calculateRowValuesQuad(const HighsLp& lp, HighsSolution& solution,
                                    const HighsInt report_row = -1);
 
+// Whether the activity of a row of a MIP is feasible. A solution of a MIP can
+// miss a side by exactly the feasibility tolerance and, as the matrix values
+// and sides are rounded to doubles, then seem to miss it by more. So the
+// tolerance has room for rounding errors
+bool mipRowFeasible(const double lower, const double value, const double upper,
+                    const double tolerance);
+
 HighsStatus calculateColDualsQuad(const HighsLp& lp, HighsSolution& solution);
 
 void reportPresolveReductions(const HighsLogOptions& log_options,

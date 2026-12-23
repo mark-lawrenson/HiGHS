@@ -2770,6 +2770,9 @@ HighsStatus assessLpPrimalSolution(const std::string& message,
     } else if (primal > upper + kPrimalFeasibilityTolerance) {
       row_infeasibility = primal - upper;
     }
+    if (assess_as_mip &&
+        mipRowFeasible(lower, primal, upper, kPrimalFeasibilityTolerance))
+      row_infeasibility = 0;
     if (row_infeasibility > 0) {
       if (row_infeasibility > kPrimalFeasibilityTolerance) {
         if (row_infeasibility > 2 * max_row_infeasibility) {
@@ -3141,6 +3144,15 @@ HighsStatus calculateRowValuesQuad(const HighsLp& lp, HighsSolution& solution,
                                    const HighsInt report_row) {
   return calculateRowValuesQuad(lp, solution.col_value, solution.row_value,
                                 report_row);
+}
+
+bool mipRowFeasible(const double lower, const double value, const double upper,
+                    const double tolerance) {
+  auto withRoom = [&](const double side) {
+    return tolerance +
+           std::min(1e-13 * std::max(1.0, std::fabs(side)), tolerance);
+  };
+  return value >= lower - withRoom(lower) && value <= upper + withRoom(upper);
 }
 
 void reportPresolveReductions(const HighsLogOptions& log_options,

@@ -666,7 +666,9 @@ bool HighsMipSolver::solutionFeasible(const HighsLp* lp,
     assert(row_value_p);
 
     for (HighsInt i = 0; i != lp->num_row_; ++i)
-      updatePrimalViolationRow(row_value_p[i], i);
+      if (!mipRowFeasible(lp->row_lower_[i], row_value_p[i], lp->row_upper_[i],
+                          mip_feasibility_tolerance))
+        updatePrimalViolationRow(row_value_p[i], i);
   }
 
   const bool feasible = bound_violation <= mip_feasibility_tolerance &&

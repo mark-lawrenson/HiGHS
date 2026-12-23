@@ -5598,3 +5598,72 @@ TEST_CASE("implied-bound-of-integer-column-rounding",
   lp.a_matrix_.value_ = {5, 300000, -80, 7, -1000, 200000};
   checkOptimumOfPresolve(lp, 2);
 }
+
+TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
+  // If the data are rounded to six decimals, a solution can miss a row by
+  // exactly the tolerance of 1e-6. In doubles it then seems to miss the row by
+  // a little more, and HiGHS used to drop the solution
+  HighsLp lp;
+  lp.num_row_ = 1;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  auto checkSolution = [&](const std::vector<double>& solution) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getSolution().col_value == solution);
+    REQUIRE(h.getInfo().num_primal_infeasibilities == 0);
+    REQUIRE(h.getInfo().num_semi_infeasibilities == 0);
+    h.resetThreadScheduler(true);
+    if (lp.integrality_[0] == HighsVarType::kSemiContinuous) return;
+    // The miss is reported as it is, but it is no infeasibility
+    REQUIRE(h.getInfo().max_primal_infeasibility > 1e-6);
+    // The solution can be the start of the next solve. For the relaxation it is
+    // infeasible as before
+    bool valid, integral, feasible;
+    REQUIRE(h.assessPrimalSolution(valid, integral, feasible) ==
+            HighsStatus::kOk);
+    REQUIRE(feasible);
+    REQUIRE(h.setOptionValue("solve_relaxation", true) == HighsStatus::kOk);
+    h.assessPrimalSolution(valid, integral, feasible);
+    REQUIRE(!feasible);
+  };
+
+  // min x + y,  2.333333 x + 3.666667 y = 13.333333,  x binary,  y <= 3
+  lp.num_col_ = 2;
+  lp.col_cost_ = {1, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 3};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {13.333333};
+  lp.row_upper_ = {13.333333};
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {2.333333, 3.666667};
+  checkSolution({1, 3});
+
+  // min y,  4 x - 4 y = 0.079996,  x = 0 or 0.02 <= x <= 10,  y binary
+  // The MIP solver has the bounds of a semi-continuous variable as rows
+  lp.col_cost_ = {0, 1};
+  lp.col_lower_ = {0.02, 0};
+  lp.col_upper_ = {10, 1};
+  lp.integrality_[0] = HighsVarType::kSemiContinuous;
+  lp.row_lower_ = {0.079996};
+  lp.row_upper_ = {0.079996};
+  lp.a_matrix_.value_ = {4, -4};
+  checkSolution({0.019999, 0});
+
+  // min 5 x + 6 y,  3.999999 x + y + 9 z >= 13,  x <= 2,  y, z binary
+  lp.num_col_ = 3;
+  lp.col_cost_ = {5, 6, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {2, 1, 1};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {13};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {3.999999, 1, 9};
+  checkSolution({1, 0, 1});
+}
