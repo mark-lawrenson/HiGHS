@@ -1532,17 +1532,29 @@ try_again:
     // HiPO or IPX to solve an LP without a basis, use simplex
     tmpSolver.setOptionValue("solver", kSimplexString);
     tmpSolver.optimizeLp();
-    // Rounding in presolve can make a feasible LP look infeasible, or leave a
-    // point that violates a row after postsolve. So unless there is a feasible
-    // point, solve again without presolve, and not from the basis it left
-    if (use_presolve &&
-        tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
-        tmpSolver.getModelStatus() != HighsModelStatus::kTimeLimit) {
+    auto solveAgain = [&]() {
       this->total_repair_lp_iterations +=
           tmpSolver.getInfo().simplex_iteration_count;
       tmpSolver.clearSolver();
       tmpSolver.setOptionValue("presolve", kHighsOffString);
       tmpSolver.optimizeLp();
+    };
+    // Rounding in presolve can make a feasible LP look infeasible, or leave a
+    // point that violates a row after postsolve. So unless there is a feasible
+    // point, solve again without presolve, and not from the basis it left
+    if (use_presolve &&
+        tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
+        tmpSolver.getModelStatus() != HighsModelStatus::kTimeLimit)
+      solveAgain();
+    // Simplex can solve the scaled LP, find a row violated after unscaling, and
+    // stop because every pivot that would repair it is too small. That says
+    // nothing about whether the LP is feasible, so solve it without scaling
+    if (tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
+        (tmpSolver.getModelStatus() == HighsModelStatus::kUnknown ||
+         tmpSolver.getModelStatus() == HighsModelStatus::kSolveError)) {
+      tmpSolver.setOptionValue("simplex_scale_strategy",
+                               kSimplexScaleStrategyOff);
+      solveAgain();
     }
     this->total_repair_lp_iterations +=
         tmpSolver.getInfo().simplex_iteration_count;

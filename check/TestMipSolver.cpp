@@ -6389,3 +6389,37 @@ TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {0.09, 2e-12};
   checkOptimumOfPresolve(lp, 1);
 }
+
+TEST_CASE("mip-repair-lp-violated-after-unscaling", "[highs_test_mip_solver]") {
+  // With the integer columns fixed, simplex solves the scaled LP that repairs
+  // the point. A row is violated after unscaling, and no pivot is large enough
+  // to repair it, so the status is unknown. The point was then dropped, and the
+  // MIP was declared infeasible.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {0, 0, 0, 0, -1e-8, 2e-10, -4e-8, 0};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {1, 4, 3, 5, kHighsInf, kHighsInf, 5, 1};
+  lp.integrality_.assign(8, HighsVarType::kContinuous);
+  for (HighsInt iCol = 0; iCol < 4; iCol++)
+    lp.integrality_[iCol] = HighsVarType::kInteger;
+  lp.row_lower_ = {200070, -kHighsInf, 19078.9999507, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, -159691, kHighsInf, -112951.5, 500039.5};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 8, 14, 19, 22};
+  lp.a_matrix_.index_ = {1, 3, 6, 0, 1, 2, 3, 5, 1, 2, 3,
+                         5, 6, 7, 0, 3, 4, 6, 7, 4, 6, 7};
+  lp.a_matrix_.value_ = {8, 40000, 8,     9, 7000, -70000, -40,   9,
+                         5, 9,     5,     7, 300,  7,      -9000, -20000,
+                         2, 9,     -4000, 2, 8,    5e5};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+  h.resetThreadScheduler(true);
+}
