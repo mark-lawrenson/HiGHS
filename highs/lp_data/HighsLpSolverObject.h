@@ -64,6 +64,7 @@ class HighsReturnLpOnException {
       if (may_dualize_) return;
       lp_.moveBackLpAndUnapplyScaling(ekk_instance_.lp_);
       ekk_instance_.invalidate();
+      ekk_instance_.dropKeptData();
     } else if (!was_scaled_) {
       lp_.unapplyScale();
       // An LP with only some of its scaling factors would be refused

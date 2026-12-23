@@ -85,6 +85,7 @@ class HEkk {
   void clearRayRecords();
 
   void invalidate();
+  void dropKeptData();
   void invalidateBasisMatrix();
   void invalidateBasis();
   void invalidateBasisArtifacts();
