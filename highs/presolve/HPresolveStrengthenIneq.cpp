@@ -212,7 +212,11 @@ HPresolve::Result HPresolve::strengthenInequalities(
         slackupper += upper[cover[i]] * coefs[i];
         step = min(step, reducedcost[cover[i]] / coefs[i]);
       }
-      assert(slackupper >= 0.0);
+      // a row that can miss its side by less than the tolerance can give a cover
+      // whose right hand side was rounded up beyond what its members reach. the
+      // slack then has no feasible value, and the loop would take steps of zero
+      // without end. nothing has been changed yet, so stop with the last state
+      if (slackupper < 0.0) break;
       step = min(step, maxviolation / coverrhs);
       maxviolation -= step * coverrhs;
 

@@ -3721,6 +3721,34 @@ TEST_CASE("strengthen-inequalities-tiny-cover-ratio",
   checkOptimumOfPresolve(lp, 0.077512);
 }
 
+TEST_CASE("strengthen-inequalities-unreachable-cover",
+          "[highs_test_mip_solver]") {
+  // After the root restart the best activity of a row misses its side by 2.1e-7.
+  // The right hand side of a cover inequality was rounded up to 2, though its
+  // only member reaches 1, and presolve did not stop.
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {1, 1, 5, 3, 9, 7, 6, 9, 3};
+  lp.col_lower_.assign(9, 0);
+  lp.col_upper_ = {3, 1, 2, 1, 2, 1, 1, 2, 1};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  lp.row_lower_ = {16, 24, 7.249999999, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 24, kHighsInf, 17.999999997, 29.000014};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 12, 17, 20, 23, 25, 30, 32};
+  lp.a_matrix_.index_ = {0, 1, 3, 4, 1, 2, 3, 4, 0, 1, 3, 4, 0, 1, 2, 3,
+                         4, 2, 3, 4, 1, 3, 4, 0, 3, 0, 1, 2, 3, 4, 2, 3};
+  lp.a_matrix_.value_ = {
+      8,  16,         -1,           4,            9.0000000006, 4,
+      -6, 8,          -6,           -11.999999,   3,            2.000007,
+      6.9999999992,   13.9999999914, 8.999999991, 4.000000001,  -5,
+      -3.000000001,   -9.000000003, 7,            5,            8,
+      -4, 4,          4,            2,            4,            3,
+      9,  9.000007,   5,            6};
+  checkOptimumOfPresolve(lp, 37);
+}
+
 TEST_CASE("chvatal-gomory-row-weaker", "[highs_test_mip_solver]") {
   // 2.9999994 x + 5 y <= -26973.9946042 was rounded to 3 x + 5 y <= -26974.
   // Next to the side, a coefficient of the new row is weaker by less than 1e-9,
