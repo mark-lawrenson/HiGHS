@@ -18,6 +18,7 @@
 #include "parallel/HighsParallel.h"
 
 class HighsDomain;
+struct HighsCutCopy;
 struct HighsCutSet;
 class HighsPseudocost;
 class HighsMipWorker;
@@ -94,19 +95,14 @@ class HighsLpRelaxation {
   // on. Search keeps checkpoints as HighsBasis, so recoverBasis knows its
   // own by their deleter
   struct Checkpoint : HighsBasis {
-    std::vector<uint64_t> rowIds;
-    // With mip_warm_install: each row's cut pool and slot, or -1 and the
-    // model row
-    std::vector<std::pair<HighsInt, HighsInt>> rowSlots;
-    // Set by carryRows: copies of the nonbasic cut rows, so that a worker
-    // whose pools no longer hold one can add it back. carried[k] is the
-    // copy of row k, or -1
-    std::vector<HighsInt> carried;
-    std::vector<HighsInt> carriedStart;
-    std::vector<HighsInt> carriedIndex;
-    std::vector<double> carriedValue;
-    std::vector<double> carriedRhs;
-    std::vector<uint8_t> carriedIntegral;
+    // The model rows come first, with consecutive ids
+    uint64_t firstModelRowId = 0;
+    std::vector<uint64_t> cutIds;
+    // With mip_warm_install: the pool and slot of each cut row
+    std::vector<std::pair<HighsInt, HighsInt>> cutSlots;
+    // Set by carryRows: a copy of each nonbasic cut row, so that a worker
+    // whose pools no longer hold it can add it back, or null
+    std::vector<std::shared_ptr<const HighsCutCopy>> carried;
   };
   struct CheckpointDeleter {
     void operator()(Checkpoint* checkpoint) const { delete checkpoint; }

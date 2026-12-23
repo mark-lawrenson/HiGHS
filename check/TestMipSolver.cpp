@@ -6833,6 +6833,43 @@ TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
             std::vector<HighsBasisStatus>{basic, upper});
   }
 
+  SECTION("an open node keeps its cut when the pool gives the slot away") {
+    auto loseCut = [&](const std::vector<double>& point) {
+      worker_lp.removeCuts();
+      for (HighsInt i = 0; i <= age_limit; i++)
+        separate(worker_pool, point, false);
+      REQUIRE(!worker_pool.holdsCut(cut, worker_pool.getCutId(cut)));
+    };
+    const auto first = worker_lp.carryRows(storedBasis({basic, upper}));
+    loseCut(satisfying);
+
+    // -x - y <= -1 takes the slot
+    double other_value[] = {-1.0, -1.0};
+    REQUIRE(worker_pool.addCut(mipsolver, cut_index, other_value, 2, -1.0) ==
+            cut);
+    separate(worker_pool, satisfying, false);
+    REQUIRE(worker_lp.numRows() == 2);
+    const auto second = worker_lp.carryRows(storedBasis({basic, upper}));
+    loseCut(violating);
+
+    mipdata.parallel_lock = true;
+    HighsLpRelaxation& other_lp = mipdata.workers[1].getLpRelaxation();
+    for (const double sign : {1.0, -1.0}) {
+      other_lp.removeCuts();
+      REQUIRE(other_lp.warmInstall(sign > 0 ? first : second) ==
+              HighsLpRelaxation::WarmStart::kFull);
+      REQUIRE(other_lp.numRows() == 2);
+      HighsInt len;
+      const HighsInt* inds;
+      const double* vals;
+      other_lp.getRow(1, len, inds, vals);
+      REQUIRE(len == 2);
+      REQUIRE(vals[0] == sign);
+      REQUIRE(vals[1] == sign);
+      REQUIRE(other_lp.rowUpper(1) == sign);
+    }
+  }
+
   mipdata.parallel_lock = false;
   highs.resetThreadScheduler(true);
 }

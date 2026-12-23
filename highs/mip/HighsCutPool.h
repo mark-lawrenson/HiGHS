@@ -51,6 +51,14 @@ struct HighsCutSet {
   bool empty() const { return cutindices.empty(); }
 };
 
+// A cut copied out of its pool, which can outlive it there
+struct HighsCutCopy {
+  std::vector<HighsInt> index;
+  std::vector<double> value;
+  double rhs;
+  bool integral;
+};
+
 class HighsCutPool {
  private:
   HighsDynamicRowMatrix matrix_;
@@ -67,6 +75,8 @@ class HighsCutPool {
   // Id of the cut in a slot, from HighsLpRelaxation::takeRowIds: an LP row
   // added from the slot carries it, and a reused slot gets a new one
   std::vector<uint64_t> ids_;
+  // The copy that copyCut has given out of the cut in a slot, or null
+  mutable std::vector<std::shared_ptr<const HighsCutCopy>> copies_;
   // With mip_warm_install, in the global pool: the slot holding the cut of
   // an id, which is the slot's own id or that of a worker pool's cut synced
   // into it, with the slot's id when the entry was made to detect reuse
@@ -217,6 +227,11 @@ class HighsCutPool {
     cutinds = matrix_.getARindex() + start;
     cutvals = matrix_.getARvalue() + start;
   }
+
+  // A copy of the cut in a slot. Every caller gets the same one, so the open
+  // nodes that keep a cut share its copy. Workers may call this on one pool at
+  // the same time
+  std::shared_ptr<const HighsCutCopy> copyCut(HighsInt cut) const;
 
   void syncCutPool(const HighsMipSolver& mipsolver, HighsCutPool& syncpool);
 };

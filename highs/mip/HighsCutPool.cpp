@@ -638,6 +638,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     rowintegral.resize(rowindex + 1);
     isConflict_.resize(rowindex + 1);
     ids_.resize(rowindex + 1);
+    copies_.resize(rowindex + 1);
   }
   const bool mapIds = mipsolver.options_mip_->mip_warm_install &&
                       this == &mipsolver.mipdata_->getCutPool();
@@ -657,6 +658,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   rowintegral[rowindex] = integral;
   isConflict_[rowindex] = isConflict;
   ids_[rowindex] = HighsLpRelaxation::takeRowIds(1);
+  copies_[rowindex].reset();
   if (mapIds)
     slotOfId_.insert(ids_[rowindex], std::make_pair(rowindex, ids_[rowindex]));
   numLps_[rowindex] = 0;
@@ -680,6 +682,23 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   }
 
   return rowindex;
+}
+
+std::shared_ptr<const HighsCutCopy> HighsCutPool::copyCut(HighsInt cut) const {
+  std::shared_ptr<const HighsCutCopy> shared = std::atomic_load(&copies_[cut]);
+  if (shared) return shared;
+  HighsInt len;
+  const HighsInt* inds;
+  const double* vals;
+  getCut(cut, len, inds, vals);
+  const std::shared_ptr<const HighsCutCopy> copy(
+      new HighsCutCopy{std::vector<HighsInt>(inds, inds + len),
+                       std::vector<double>(vals, vals + len), rhs_[cut],
+                       cutIsIntegral(cut)});
+  // another worker's copy, if it came first
+  if (std::atomic_compare_exchange_strong(&copies_[cut], &shared, copy))
+    return copy;
+  return shared;
 }
 
 void HighsCutPool::syncCutPool(const HighsMipSolver& mipsolver,

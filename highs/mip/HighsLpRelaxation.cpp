@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <numeric>
 #include <tuple>
 
 #include "HighsExternalApi.h"
@@ -1306,13 +1307,16 @@ void HighsLpRelaxation::storeBasis() {
   std::shared_ptr<Checkpoint> checkpoint(new Checkpoint(),
                                          CheckpointDeleter());
   static_cast<HighsBasis&>(*checkpoint) = lpsolver.getBasis();
-  checkpoint->rowIds.reserve(lprows.size());
-  for (const LpRow& row : lprows) checkpoint->rowIds.push_back(row.id);
+  const size_t numModelRows = getNumModelRows();
+  if (numModelRows > 0) checkpoint->firstModelRowId = lprows[0].id;
+  checkpoint->cutIds.reserve(lprows.size() - numModelRows);
+  for (size_t k = numModelRows; k != lprows.size(); ++k)
+    checkpoint->cutIds.push_back(lprows[k].id);
   if (mipsolver.options_mip_->mip_warm_install) {
-    checkpoint->rowSlots.reserve(lprows.size());
-    for (const LpRow& row : lprows)
-      checkpoint->rowSlots.emplace_back(
-          row.origin == LpRow::kCutPool ? row.cutpoolindex : -1, row.index);
+    checkpoint->cutSlots.reserve(lprows.size() - numModelRows);
+    for (size_t k = numModelRows; k != lprows.size(); ++k)
+      checkpoint->cutSlots.emplace_back(lprows[k].cutpoolindex,
+                                        lprows[k].index);
   }
   basischeckpoint = std::move(checkpoint);
   currentbasisstored = true;
@@ -1368,7 +1372,9 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
   if (!basis || !std::get_deleter<CheckpointDeleter>(basis))
     return WarmStart::kCold;
   const Checkpoint& stored = static_cast<const Checkpoint&>(*basis);
-  if (stored.rowSlots.size() != stored.rowIds.size() ||
+  const size_t numModelRows = getNumModelRows();
+  if (stored.cutSlots.size() != stored.cutIds.size() ||
+      stored.row_status.size() != numModelRows + stored.cutIds.size() ||
       (HighsInt)stored.col_status.size() != lpsolver.getNumCol())
     return WarmStart::kCold;
 
@@ -1387,15 +1393,16 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
 
   // The stored rows' ids, with a cut synced from another worker's pool taking
   // the id of its copy in the global pool
-  std::vector<uint64_t> ids = stored.rowIds;
+  std::vector<uint64_t> ids(numModelRows);
+  std::iota(ids.begin(), ids.end(), stored.firstModelRowId);
+  ids.insert(ids.end(), stored.cutIds.begin(), stored.cutIds.end());
   HighsCutSet cutset;
   HighsInt nnz = 0;
   bool missing = false;
-  for (size_t k = 0; k != ids.size(); ++k) {
-    const HighsInt pool = stored.rowSlots[k].first;
-    if (pool < 0) continue;
+  for (size_t k = numModelRows; k != ids.size(); ++k) {
+    const HighsInt pool = stored.cutSlots[k - numModelRows].first;
     HighsInt from = -1;
-    HighsInt cut = stored.rowSlots[k].second;
+    HighsInt cut = stored.cutSlots[k - numModelRows].second;
     if (pool == own && pools[own].holdsCut(cut, ids[k])) {
       from = own;
     } else {
@@ -1406,19 +1413,15 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
       }
     }
     if (stored.row_status[k] == HighsBasisStatus::kBasic) continue;
-    if (from == -1 && carried && stored.carried[k] != -1) {
+    if (from == -1 && carried && stored.carried[k - numModelRows]) {
       // gone from the pools this worker can read: add the copy to its own
-      const HighsInt c = stored.carried[k];
-      const HighsInt start = stored.carriedStart[c];
-      const HighsInt len = stored.carriedStart[c + 1] - start;
-      inds.assign(stored.carriedIndex.begin() + start,
-                  stored.carriedIndex.begin() + start + len);
-      vals.assign(stored.carriedValue.begin() + start,
-                  stored.carriedValue.begin() + start + len);
+      const HighsCutCopy& copy = *stored.carried[k - numModelRows];
+      inds = copy.index;
+      vals = copy.value;
       std::pair<HighsInt, HighsInt> duplicate(-1, -1);
-      cut = ownPool.addCut(mipsolver, inds.data(), vals.data(), len,
-                           stored.carriedRhs[c], stored.carriedIntegral[c],
-                           true, false, false, &duplicate);
+      cut = ownPool.addCut(mipsolver, inds.data(), vals.data(), inds.size(),
+                           copy.rhs, copy.integral, true, false, false,
+                           &duplicate);
       from = own;
       if (cut == -1) std::tie(from, cut) = duplicate;
       if (cut != -1) ids[k] = pools[from].getCutId(cut);
@@ -1475,27 +1478,18 @@ std::shared_ptr<const HighsBasis> HighsLpRelaxation::carryRows(
     const std::shared_ptr<const HighsBasis>& basis) const {
   if (!basis || !std::get_deleter<CheckpointDeleter>(basis)) return basis;
   const Checkpoint& stored = static_cast<const Checkpoint&>(*basis);
-  if (stored.rowSlots.size() != stored.rowIds.size()) return basis;
+  const size_t numCuts = stored.cutSlots.size();
+  if (numCuts != stored.cutIds.size()) return basis;
+  const size_t numModelRows = stored.row_status.size() - numCuts;
   std::shared_ptr<Checkpoint> copy(new Checkpoint(stored), CheckpointDeleter());
-  copy->carried.assign(stored.rowIds.size(), -1);
-  copy->carriedStart.push_back(0);
-  for (size_t k = 0; k != stored.rowIds.size(); ++k) {
-    const HighsInt pool = stored.rowSlots[k].first;
-    const HighsInt cut = stored.rowSlots[k].second;
-    if (pool < 0 || stored.row_status[k] == HighsBasisStatus::kBasic ||
-        !mipsolver.mipdata_->cutpools[pool].holdsCut(cut, stored.rowIds[k]))
-      continue;
-    const HighsCutPool& cutpool = mipsolver.mipdata_->cutpools[pool];
-    HighsInt len;
-    const HighsInt* inds;
-    const double* vals;
-    cutpool.getCut(cut, len, inds, vals);
-    copy->carried[k] = copy->carriedRhs.size();
-    copy->carriedIndex.insert(copy->carriedIndex.end(), inds, inds + len);
-    copy->carriedValue.insert(copy->carriedValue.end(), vals, vals + len);
-    copy->carriedStart.push_back(copy->carriedIndex.size());
-    copy->carriedRhs.push_back(cutpool.getRhs()[cut]);
-    copy->carriedIntegral.push_back(cutpool.cutIsIntegral(cut));
+  copy->carried.resize(numCuts);
+  for (size_t i = 0; i != numCuts; ++i) {
+    const HighsInt cut = stored.cutSlots[i].second;
+    const HighsCutPool& pool =
+        mipsolver.mipdata_->cutpools[stored.cutSlots[i].first];
+    if (stored.row_status[numModelRows + i] != HighsBasisStatus::kBasic &&
+        pool.holdsCut(cut, stored.cutIds[i]))
+      copy->carried[i] = pool.copyCut(cut);
   }
   return copy;
 }
