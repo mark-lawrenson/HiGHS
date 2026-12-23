@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -83,6 +84,7 @@ class HighsNodeLp {
   int nnb = 0;
   double offset = 0, cutoff = INF, z = 0, dtol = 1e-7;
   bool perturbed = false;
+  std::function<bool()> outOfTime;  // asked at every INVERT: a solve then fails
   // basis by position
   std::vector<int> bv, rowOf, rowpos;
   std::vector<double> xb, lb, ub, w, inf, ptb;
@@ -711,6 +713,7 @@ class HighsNodeLp {
   // factor of the basis in force. Slacks that are basic in active positions
   // take their rows back; the other slack rows stay as they are
   bool refactorBasis() {
+    if (outOfTime && outOfTime()) return false;
     keep();
     int *cols = sbuf.data(), *rows = cols + CAP;
     int k = 0, num = 0;

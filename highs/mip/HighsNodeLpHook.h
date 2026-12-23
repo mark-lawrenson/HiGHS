@@ -56,8 +56,9 @@ struct NodeLpHook {
   // Bytes kept for them, with their factors. Every LP of every worker and
   // sub-MIP has a kernel, so this bounds what they take together
   static constexpr size_t kMaxStoreBytes = size_t{512} << 20;
-  // The kernel is for short re-solves: a longer one goes to HiGHS
-  static constexpr HighsInt kMaxIteration = 2000;
+  // A longer solve goes to HiGHS, which starts again. The root LPs of sub-MIPs
+  // can need several thousand iterations in both
+  static constexpr HighsInt kMaxIteration = 10000;
 
   NodeLpHook() {
     K.maxup = kMaxUpdate;
@@ -547,6 +548,12 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       (HighsInt)basis.row_status.size() != m)
     return false;
   NODE_LP_STAT(NodeLpStats::Timer timer);
+  // The clock of the LP solver runs here too, so that a long solve keeps to the
+  // time limit and HiGHS knows how much is left if it solves the LP again
+  highs.timer_.start();
+  K.outOfTime = [&highs]() {
+    return highs.timer_.read() > highs.options_.time_limit;
+  };
   // Highs::addRows can leave the LP row-wise. Separators and dual proofs read
   // it column-wise, which a solve by HiGHS would ensure
   lp.ensureColwise();
@@ -631,6 +638,8 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
     NODE_LP_STAT(gNodeLpStats.refused[(int)certificate]++);
     ok = false;
   }
+  K.outOfTime = nullptr;
+  highs.timer_.stop();
   // The kernel has invalidated what the simplex solver knew about the basis
   highs.ekk_instance_.updateStatus(LpAction::kNewBasis);
   if (!ok) {

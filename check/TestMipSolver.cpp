@@ -7396,6 +7396,44 @@ TEST_CASE("node-lp-kernel-wrong-signs", "[highs_test_mip_solver]") {
   REQUIRE(num_wrong > 40);
 }
 
+TEST_CASE("node-lp-kernel-time-limit", "[highs_test_mip_solver]") {
+  // A solve by the node LP kernel can take thousands of iterations. Once the
+  // time is up it has to hand the LP back at the next INVERT
+  std::mt19937_64 random(1);
+  int num_long = 0;
+  for (int trial = 0; trial < 20; trial++) {
+    const CoveringLp lp(random);
+    const std::vector<HighsInt> start(lp.start.begin(), lp.start.end());
+    const std::vector<HighsInt> index(lp.index.begin(), lp.index.end());
+    const std::vector<double> upper(lp.num_col, 1.0);
+    const std::vector<double> most(lp.num_row, kHighsInf);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.addRows(lp.num_row, lp.least.data(), most.data(), 0, nullptr,
+                      nullptr, nullptr) == HighsStatus::kOk);
+    REQUIRE(h.addCols(lp.num_col, lp.cost.data(), lp.lower.data(), upper.data(),
+                      start.back(), start.data(), index.data(),
+                      lp.value.data()) == HighsStatus::kOk);
+    HighsBasis basis;
+    basis.valid = true;
+    basis.alien = false;
+    basis.useful = true;
+    basis.col_status.assign(lp.num_col, HighsBasisStatus::kLower);
+    basis.row_status.assign(lp.num_row, HighsBasisStatus::kBasic);
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    NodeLpHook kernel;
+    REQUIRE(kernel.solve(h, 1, false));
+    if (kernel.K.its < NodeLpHook::kMaxUpdate) continue;
+
+    num_long++;
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    h.setOptionValue("time_limit", 0.0);
+    NodeLpHook late;
+    REQUIRE(!late.solve(h, 1, false));
+  }
+  REQUIRE(num_long > 10);
+}
+
 TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
   // The node LP kernel applies its updates column by column. The search path
   // stays the same only if each row gets the bits of its own sum, taken from
