@@ -1457,7 +1457,11 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
                            copy.rhs, copy.integral, true, false, false,
                            &duplicate);
       from = own;
-      if (cut == -1) std::tie(from, cut) = duplicate;
+      // the copy of a conflict cut needs its slack in propagation again
+      if (cut != -1)
+        ownPool.setCutIsConflict(cut, copy.conflict);
+      else
+        std::tie(from, cut) = duplicate;
       if (cut != -1) ids[k] = pools[from].getCutId(cut);
       else from = -1;
     }

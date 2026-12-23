@@ -694,7 +694,7 @@ std::shared_ptr<const HighsCutCopy> HighsCutPool::copyCut(HighsInt cut) const {
   const std::shared_ptr<const HighsCutCopy> copy(
       new HighsCutCopy{std::vector<HighsInt>(inds, inds + len),
                        std::vector<double>(vals, vals + len), rhs_[cut],
-                       cutIsIntegral(cut)});
+                       cutIsIntegral(cut), cutIsConflict(cut)});
   // another worker's copy, if it came first
   if (std::atomic_compare_exchange_strong(&copies_[cut], &shared, copy))
     return copy;

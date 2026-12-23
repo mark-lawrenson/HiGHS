@@ -57,6 +57,7 @@ struct HighsCutCopy {
   std::vector<double> value;
   double rhs;
   bool integral;
+  bool conflict;
 };
 
 class HighsCutPool {
@@ -197,6 +198,10 @@ class HighsCutPool {
   bool cutIsIntegral(HighsInt cut) const { return rowintegral[cut]; }
 
   bool cutIsConflict(HighsInt cut) const { return isConflict_[cut]; }
+
+  void setCutIsConflict(HighsInt cut, bool isConflict) {
+    isConflict_[cut] = isConflict;
+  }
 
   HighsInt getNumCuts() const {
     return matrix_.getNumRows() - matrix_.getNumDelRows();

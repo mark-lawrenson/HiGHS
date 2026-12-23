@@ -6769,11 +6769,12 @@ TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
   const std::vector<double> violating = {1.0, 1.0};
   const std::vector<double> satisfying = {0.0, 0.0};
 
-  // The first worker finds the cut and adds it to its LP
+  // The first worker finds the cut, from a conflict, and adds it to its LP
   HighsInt cut_index[] = {0, 1};
   double cut_value[] = {1.0, 1.0};
   const HighsInt cut =
-      worker_pool.addCut(mipsolver, cut_index, cut_value, 2, 1.0);
+      worker_pool.addCut(mipsolver, cut_index, cut_value, 2, 1.0, false, true,
+                         true, /* isConflict = */ true);
   REQUIRE(cut >= 0);
   const uint64_t cut_id = worker_pool.getCutId(cut);
   auto separate = [&](HighsCutPool& pool, const std::vector<double>& point,
@@ -6817,6 +6818,7 @@ TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
 
   SECTION("a cut and its global copy in one LP keep the parent basis") {
     worker_pool.syncCutPool(mipsolver, mipdata.getCutPool());
+    REQUIRE(mipdata.getCutPool().cutIsConflict(0));
     separate(mipdata.getCutPool(), violating, true);
     REQUIRE(worker_lp.numRows() == 3);
     // The worker's cut is basic and its global copy is tight
@@ -6868,6 +6870,9 @@ TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
       REQUIRE(vals[0] == sign);
       REQUIRE(vals[1] == sign);
       REQUIRE(other_lp.rowUpper(1) == sign);
+      // Only the first of the two cuts came from a conflict
+      REQUIRE(mipdata.workers[1].getCutPool().cutIsConflict(
+                  sign > 0 ? 0 : 1) == (sign > 0));
     }
   }
 
