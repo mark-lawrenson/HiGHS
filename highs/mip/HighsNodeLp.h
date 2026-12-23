@@ -2148,38 +2148,27 @@ class HighsNodeLp {
     }
     rho.clear();
   }
-  // what a MIP reads after a node LP: column values, reduced costs, row
-  // activities, row duals (unscaled)
+  // what a MIP reads after a node LP: column values, row activities and row
+  // duals (unscaled). NodeLpHook gets the reduced costs from the row duals
   void output(bool cut, double thd) {
     for (int p = 0; p < na; p++) x[bv[p]] = xb[p];
     for (int i = 0; i < m; i++)
       if (rowpos[i] >= CAP) x[n + i] = xb[CAP + i];
-    for (int j = 0; j < n; j++) {
-      ox[j] = x[j] * scol[j];
-      od[j] = d[j] / scol[j];
-    }
+    for (int j = 0; j < n; j++) ox[j] = x[j] * scol[j];
     for (int i = 0; i < m; i++) {
       ox[n + i] = -x[n + i] / srow[i];
       od[n + i] = -d[n + i] * srow[i];
     }
-    if (cut)
+    if (cut) {
       for (int k = 0; k < nt; k++) {
         const int j = tj[k];
-        const double v = d[j] - thd * ta[k];
-        od[j] = j < n ? v / scol[j] : -v * srow[j - n];
+        if (j >= n) od[j] = -(d[j] - thd * ta[k]) * srow[j - n];
       }
-    if (cut) {
       const int j = bv[cutRow];
-      od[j] = j < n ? -thd / scol[j] : thd * srow[j - n];
+      if (j >= n) od[j] = thd * srow[j - n];
     }
     if (offCost())
-      for (int j = 0; j < N; j++)
-        if (pos[j] == Z || j >= n)
-          od[j] = j < n ? od[j] - (c[j] - c0[j]) / scol[j]
-                        : od[j] + (c[j] - c0[j]) * srow[j - n];
-    if (!cut)
-      for (int j = 0; j < n; j++)
-        if (pos[j] == Z && nbp[j] < 0) od[j] = freshDual(j, c[j]) / scol[j];
+      for (int j = n; j < N; j++) od[j] += (c[j] - c0[j]) * srow[j - n];
   }
   double objective() const {
     double s = offset;
