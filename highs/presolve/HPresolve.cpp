@@ -134,6 +134,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okResize(implColUpper, model->num_col_, kHighsInf)) return false;
     if (!okResize(colImplSourceByRow, model->num_row_)) return false;
     if (!okResize(implRowDualSourceByCol, model->num_col_)) return false;
+    if (!okAssign(rowMagnitude, model->num_row_, 0.0)) return false;
     if (!okResize(rowDualLower, model->num_row_, -kHighsInf)) return false;
     if (!okResize(rowDualUpper, model->num_row_, kHighsInf)) return false;
     if (!okResize(implRowDualLower, model->num_row_, -kHighsInf)) return false;
@@ -843,7 +844,8 @@ HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
     if (model->integrality_[col] != HighsVarType::kContinuous) {
       const double error =
           kHighsTiny *
-          std::max({1.0, std::abs(rowBnd), std::abs(residualAct)}) /
+          std::max({1.0, std::abs(rowBnd), std::abs(residualAct),
+                    rowMagnitude[row]}) /
           std::abs(val);
       if (error > primal_feastol)
         impliedBound += direction * val > 0 ? error : -error;
@@ -1069,6 +1071,8 @@ void HPresolve::changeRowLower(HighsInt row, double newLower,
   double oldLower = model->row_lower_[row];
   if (oldLower == newLower) return;
   model->row_lower_[row] = newLower;
+  increaseRowMagnitude(row, oldLower);
+  increaseRowMagnitude(row, newLower);
 
   if (!skipRowDualUpdate) {
     if (oldLower == -kHighsInf && newLower != -kHighsInf) {
@@ -1099,6 +1103,8 @@ void HPresolve::changeRowUpper(HighsInt row, double newUpper,
   double oldUpper = model->row_upper_[row];
   if (oldUpper == newUpper) return;
   model->row_upper_[row] = newUpper;
+  increaseRowMagnitude(row, oldUpper);
+  increaseRowMagnitude(row, newUpper);
 
   if (!skipRowDualUpdate) {
     if (oldUpper == kHighsInf && newUpper != kHighsInf) {
@@ -1239,6 +1245,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         model->row_upper_[newRowIndex[i]] = model->row_upper_[i];
         assert(!std::isnan(model->row_lower_[newRowIndex[i]]));
         assert(!std::isnan(model->row_upper_[newRowIndex[i]]));
+        rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
         rowDualLower[newRowIndex[i]] = rowDualLower[i];
         rowDualUpper[newRowIndex[i]] = rowDualUpper[i];
         implRowDualLower[newRowIndex[i]] = implRowDualLower[i];
@@ -1294,6 +1301,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   rowDeleted.assign(model->num_row_, false);
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
+  rowMagnitude.resize(model->num_row_);
   rowDualLower.resize(model->num_row_);
   rowDualUpper.resize(model->num_row_);
   implRowDualLower.resize(model->num_row_);
@@ -1551,6 +1559,7 @@ bool HPresolve::addToMatrix(
                            row_upper.end());
 
   // initialise row sizes
+  if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
   if (!okResize(rowroot, model->num_row_, HighsInt{-1})) return false;
   if (!okResize(rowsize, model->num_row_, HighsInt{0})) return false;
   if (!okResize(rowsizeInteger, model->num_row_, HighsInt{0})) return false;
@@ -2367,6 +2376,9 @@ HPresolve::Result HPresolve::transformColumn(
     Aerror[coliter] *= std::abs(scale);
     HighsInt row = Arow[coliter];
     double rowConstant = val * constant;
+    increaseRowMagnitude(row, model->row_lower_[row]);
+    increaseRowMagnitude(row, model->row_upper_[row]);
+    increaseRowMagnitude(row, rowConstant);
     if (model->row_lower_[row] != -kHighsInf)
       model->row_lower_[row] -= rowConstant;
     if (model->row_upper_[row] != kHighsInf)
@@ -2396,6 +2408,7 @@ void HPresolve::scaleRow(HighsInt row, double scale, bool integral) {
 void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
   model->row_upper_[row] *= scale;
   model->row_lower_[row] *= scale;
+  rowMagnitude[row] *= std::abs(scale);
   implRowDualLower[row] /= scale;
   implRowDualUpper[row] /= scale;
   rowDualLower[row] /= std::copysign(1.0, scale);
@@ -5166,9 +5179,14 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
       updateCliqueTableSubstituteCol(substcol, staycol, offset, scale));
   markColDeleted(substcol);
   double scaleError = kCoefficientError;
+  double offsetMagnitude = 0.0;
   if (row != -1) {
-    // the scale is the ratio of the coefficients of the row
-    scaleError += relativeError(findNonzero(row, substcol)) +
+    // the offset is the side of the row divided by a coefficient, and the scale
+    // is the ratio of the coefficients of the row
+    const HighsInt substpos = findNonzero(row, substcol);
+    assert(substpos != -1);
+    offsetMagnitude = rowMagnitude[row] / std::abs(Avalue[substpos]);
+    scaleError += relativeError(substpos) +
                   relativeError(findNonzero(row, staycol));
     removeRow(row);
   }
@@ -5201,6 +5219,7 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     // adjust the sides
     addToRowLower(colrow, -static_cast<HighsCDouble>(colval) * offset);
     addToRowUpper(colrow, -static_cast<HighsCDouble>(colval) * offset);
+    increaseRowMagnitude(colrow, colval * offsetMagnitude);
 
     addToMatrix(colrow, staycol, scale * colval, error);
     // printf("after substitution: ");

@@ -808,6 +808,12 @@ HPresolve::Result HPresolve::fourierMotzkin(
     for (HighsInt k = 0; k < static_cast<HighsInt>(newRowOrigins.size()); ++k) {
       HighsInt newModelRow = firstNewRow + k;
       const auto& origin = newRowOrigins[k];
+      if (origin.plusRow >= 0)
+        increaseRowMagnitude(newModelRow,
+                             origin.plusScale * rowMagnitude[origin.plusRow]);
+      if (origin.minusRow >= 0)
+        increaseRowMagnitude(newModelRow,
+                             origin.minusScale * rowMagnitude[origin.minusRow]);
       HighsInt pIdx = findRowIndex(origin.plusRow, plusRows);
       HighsInt mIdx = findRowIndex(origin.minusRow, minusRows);
       inheritAncestry(rowAncestry, newModelRow, origin.plusRow, pIdx, stepIdx,

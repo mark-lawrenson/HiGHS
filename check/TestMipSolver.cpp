@@ -4023,6 +4023,27 @@ TEST_CASE("small-coefficient-magnifies-side-error", "[highs_test_mip_solver]") {
       18, 9, -21.000000005, 71.999999991, 7, 8.9999999999, 3, 3.999993,
       4.9999999997};
   checkRange(24, 28);
+
+  // A column with a large term is fixed. The side of its row falls from 54 to
+  // 5.4e-9 and keeps the rounding error of its former size. It used to be
+  // infeasible. The optimum is 42, and 31 within the tolerance
+  lp.col_cost_ = {3, 4, 7, 9, 9, 8, 3};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 2, 4, 3, 1, 1};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.row_lower_ = {-1.79992e-05, -1.79983e-05, -3.59975e-05, -0.0001079949,
+      -0.0003239847};
+  lp.row_upper_ = {-1.79992e-05, kHighsInf, -3.59975e-05, -0.0001079949,
+      -0.0003239847};
+  lp.a_matrix_.start_ = {0, 6, 12, 18, 24, 29};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5,
+      0, 1, 2, 3, 4, 5, 0, 1, 2, 4, 5};
+  lp.a_matrix_.value_ = {9, 3.0000000008, 2, 2, -1.000006, -9, 9.0000000003,
+      3.0000000008, 2, 2, -1.0000059998, -9, 18.0000000006, 6.0000000016, -4, 9,
+      -2.0000119999, -18, 54.0000000018, 18.0000000048, -12, 27.000009,
+      -6.0000360005, -54, 162.0000000054, 54.0000000144, -36, -18.0001080015,
+      -162};
+  checkRange(31, 42);
 }
 
 TEST_CASE("substitution-drops-small-coefficient", "[highs_test_mip_solver]") {

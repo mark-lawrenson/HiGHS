@@ -239,6 +239,7 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
 
       addToRowLower(row, static_cast<HighsCDouble>(scale) * rhs);
       addToRowUpper(row, static_cast<HighsCDouble>(scale) * rhs);
+      increaseRowMagnitude(row, scale * rowMagnitude[eqrow]);
 
       for (HighsInt pos : rowpositions)
         addToMatrix(row, Acol[pos], scale * Avalue[pos],

@@ -53,6 +53,10 @@ class HPresolve {
   // bound on the absolute error of each value, from the rounding of the input
   // and of the reductions that computed the value
   std::vector<double> Aerror;
+  // largest absolute value that the sides of each row have had, in the scale of
+  // the row. A side keeps the rounding error of its former values, also when a
+  // large term has moved to it and left a small one
+  std::vector<double> rowMagnitude;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 
@@ -473,6 +477,11 @@ class HPresolve {
   // coefficient that is kept although it is close to its error bound is still
   // accurate to a few percent
   static constexpr double kCoefficientError = 1e-14;
+
+  void increaseRowMagnitude(HighsInt row, double value) {
+    if (std::abs(value) != kHighsInf)
+      rowMagnitude[row] = std::max(rowMagnitude[row], std::abs(value));
+  }
 
   double relativeError(HighsInt pos) const {
     return pos == -1 ? kCoefficientError : Aerror[pos] / std::abs(Avalue[pos]);
