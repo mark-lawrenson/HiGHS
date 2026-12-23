@@ -8,6 +8,7 @@
 #ifndef HIGHS_UTIL_HASH_TREE_H_
 #define HIGHS_UTIL_HASH_TREE_H_
 
+#include <memory>
 #include <stdexcept>
 
 #include "util/HighsHash.h"
@@ -793,13 +794,15 @@ class HighsHashTree {
 
         int branchSize = occupation.num_set();
 
+        // the tree must stay intact when creating a child fails: the branch
+        // owns its children, which start out empty, and old owns the leaf
         BranchNode* branch = createBranchingNode(branchSize);
-        *insertNode = branch;
+        for (int i = 0; i < branchSize; ++i) branch->child(i) = nullptr;
         branch->occupation = occupation;
+        *insertNode = branch;
+        std::unique_ptr<InnerLeaf<4>> old(leaf);
 
         if (hashPos + 1 == kMaxDepth) {
-          for (int i = 0; i < branchSize; ++i) branch->child(i) = nullptr;
-
           for (int i = 0; i < leaf->size; ++i) {
             int pos =
                 occupation.num_set_until(get_first_chunk16(leaf->hashes[i])) -
@@ -814,8 +817,6 @@ class HighsHashTree {
               ++listLeaf->count;
             }
           }
-
-          delete leaf;
 
           ListLeaf* listLeaf;
 
@@ -854,8 +855,6 @@ class HighsHashTree {
                   compute_hash(leaf->entries[i].key()), hashPos + 1,
                   leaf->entries[i]);
             }
-
-            delete leaf;
 
             int pos =
                 occupation.num_set_until(get_hash_chunk(hash, hashPos)) - 1;
@@ -924,8 +923,6 @@ class HighsHashTree {
             }
           }
 
-          delete leaf;
-
           int pos = occupation.num_set_until(hashChunk) - 1;
           insertNode = branch->childPtr(pos);
           ++hashPos;
@@ -933,7 +930,7 @@ class HighsHashTree {
           // extremely unlikely that the new branch node only gets one
           // child in that case create it and defer the insertion into
           // the next depth
-          branch->child(0) = leaf;
+          branch->child(0) = old.release();
           insertNode = branch->childPtr(0);
           ++hashPos;
           leaf->rehash(hashPos);
@@ -1259,12 +1256,17 @@ class HighsHashTree {
       case kBranchNode: {
         BranchNode* branch = node.getBranchNode();
         int size = branch->occupation.num_set();
-        BranchNode* newBranch =
-            (BranchNode*)::operator new(getBranchNodeSize(size));
+        BranchNode* newBranch = createBranchingNode(size);
+        for (int i = 0; i < size; ++i) newBranch->child(i) = nullptr;
         newBranch->occupation = branch->occupation;
-        for (int i = 0; i < size; ++i) {
-          assert(branch->child(i).getType() != kEmpty);
-          newBranch->child(i) = copy_recurse(branch->child(i));
+        try {
+          for (int i = 0; i < size; ++i) {
+            assert(branch->child(i).getType() != kEmpty);
+            newBranch->child(i) = copy_recurse(branch->child(i));
+          }
+        } catch (...) {
+          destroy_recurse(newBranch);
+          throw;
         }
 
         return newBranch;
@@ -1461,7 +1463,8 @@ class HighsHashTree {
   }
 
   HighsHashTree& operator=(const HighsHashTree& other) {
-    destroy_recurse(root);
+    // clear, since the copy can fail, and root must not be left dangling
+    clear();
     root = copy_recurse(other.root);
     return *this;
   }

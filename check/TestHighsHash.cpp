@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <new>
 #include <numeric>
 
 #include "HCheckConfig.h"
@@ -123,6 +124,62 @@ TEST_CASE("Highs_HashTree", "[util]") {
     } else {
       REQUIRE(*a == *b);
     }
+  }
+}
+
+namespace {
+// A value that is counted while it exists, and whose construction can fail as
+// an allocation does
+struct FailingValue {
+  static int num_live;
+  static int constructions_until_failure;
+  FailingValue() { construct(); }
+  FailingValue(const FailingValue&) { construct(); }
+  FailingValue& operator=(const FailingValue&) = default;
+  ~FailingValue() { --num_live; }
+  static void construct() {
+    if (constructions_until_failure-- == 0) throw std::bad_alloc();
+    ++num_live;
+  }
+};
+int FailingValue::num_live = 0;
+int FailingValue::constructions_until_failure = -1;
+}  // namespace
+
+// A tree whose growth or copy fails can still be destroyed, and loses no node
+TEST_CASE("Highs_HashTree_failed_allocation", "[util]") {
+  const int num_key = 200;
+  using Tree = HighsHashTree<int, FailingValue>;
+  auto fill = [&](Tree& tree) {
+    for (int i = 0; i < num_key; ++i) tree.insert(i, FailingValue());
+  };
+  for (const bool copy : {false, true}) {
+    int num_failure = 0;
+    for (bool failed = true; failed; ++num_failure) {
+      FailingValue::constructions_until_failure = -1;
+      {
+        Tree tree, other;
+        if (copy) {
+          fill(tree);
+          fill(other);
+        }
+        FailingValue::constructions_until_failure = num_failure;
+        failed = false;
+        try {
+          if (copy)
+            tree = other;
+          else
+            fill(tree);
+        } catch (const std::bad_alloc&) {
+          failed = true;
+        }
+        FailingValue::constructions_until_failure = -1;
+      }
+      if (FailingValue::num_live != 0) break;
+    }
+    INFO("copy " << copy << " failure " << num_failure);
+    REQUIRE(FailingValue::num_live == 0);
+    REQUIRE(num_failure > num_key);
   }
 }
 
