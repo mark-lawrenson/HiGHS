@@ -474,20 +474,21 @@ void HighsDomain::CutpoolPropagation::recomputeCapacityThreshold(HighsInt cut) {
   HighsInt end = cutpool->getMatrix().getRowEnd(cut);
   const HighsInt* arindex = cutpool->getMatrix().getARindex();
   const double* arvalue = cutpool->getMatrix().getARvalue();
-  capacityThreshold_[cut] = -domain->feastol();
+  const double tolerance = domain->feastol();
+
+  double capacityThreshold = -tolerance;
   for (HighsInt i = start; i < end; ++i) {
     if (domain->col_upper_[arindex[i]] == domain->col_lower_[arindex[i]])
       continue;
 
-    double threshold =
-        std::fabs(arvalue[i]) * boundRange(domain->col_upper_[arindex[i]],
-                                           domain->col_lower_[arindex[i]],
-                                           domain->feastol(),
-                                           domain->variableType(arindex[i]));
+    double threshold = std::fabs(arvalue[i]) *
+                       boundRange(domain->col_upper_[arindex[i]],
+                                  domain->col_lower_[arindex[i]], tolerance,
+                                  domain->variableType(arindex[i]));
 
-    capacityThreshold_[cut] =
-        std::max({capacityThreshold_[cut], threshold, domain->feastol()});
+    capacityThreshold = std::max({capacityThreshold, threshold, tolerance});
   }
+  capacityThreshold_[cut] = capacityThreshold;
 }
 
 void HighsDomain::CutpoolPropagation::cutAdded(HighsInt cut, bool propagate) {
@@ -1764,6 +1765,22 @@ double HighsDomain::explanationSlack(HighsInt col, double side, double activity,
          boundError(col, side, activity, val, isConflictCut) * std::fabs(val);
 }
 
+// The room that a row leaves its entries: the distance from its smallest
+// activity to its upper side, or from its largest to its lower side. Taken a
+// little too small, so that fitsInRow() holds in exact arithmetic. If the row
+// misses its side, the room is negative and no entry fits
+static double roomInRow(const HighsCDouble& distance) {
+  return (1.0 - kHighsTiny) * static_cast<double>(distance);
+}
+
+// Whether the column can move over its whole range within the room of the row.
+// Then the row tightens no bound of it, and one product has shown that before
+// any exact arithmetic. If one entry can move without limit, the others tighten
+// nothing either, and that one doesn't fit
+static bool fitsInRow(double val, double lb, double ub, double room) {
+  return std::fabs(val) * (ub - lb) <= room;
+}
+
 HighsInt HighsDomain::propagateRowUpper(
     const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen, double Rupper,
     const HighsCDouble& minactivity, HighsInt ninfmin,
@@ -1777,8 +1794,13 @@ HighsInt HighsDomain::propagateRowUpper(
   // more than 1e-8, fix the columns at these bounds
   const bool fixColumns =
       ninfmin == 0 && minactivity > Rupper && minactivity - Rupper <= 1e-8;
+  const double room = roomInRow(Rupper - minactivity);
   HighsInt numchgs = 0;
   for (HighsInt i = 0; i != Rlen; ++i) {
+    if (fitsInRow(Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]],
+                  room))
+      continue;
+
     HighsCDouble minresact;
     HighsCDouble actcontribution = activityContributionMin(
         Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
@@ -1843,8 +1865,13 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
   // as in propagateRowUpper
   const bool fixColumns =
       ninfmax == 0 && maxactivity < Rlower && Rlower - maxactivity <= 1e-8;
+  const double room = roomInRow(maxactivity - Rlower);
   HighsInt numchgs = 0;
   for (HighsInt i = 0; i != Rlen; ++i) {
+    if (fitsInRow(Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]],
+                  room))
+      continue;
+
     HighsCDouble maxresact;
     HighsCDouble actcontribution = activityContributionMax(
         Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
@@ -2291,20 +2318,23 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
 void HighsDomain::recomputeCapacityThreshold(HighsInt row) {
   HighsInt start = mipsolver->mipdata_->ARstart_[row];
   HighsInt end = mipsolver->mipdata_->ARstart_[row + 1];
+  const HighsInt* ARindex = mipsolver->mipdata_->ARindex_.data();
+  const double* ARvalue = mipsolver->mipdata_->ARvalue_.data();
+  const double tolerance = feastol();
 
-  capacityThreshold_[row] = -feastol();
+  double capacityThreshold = -tolerance;
   for (HighsInt i = start; i < end; ++i) {
-    HighsInt col = mipsolver->mipdata_->ARindex_[i];
+    HighsInt col = ARindex[i];
 
     if (col_upper_[col] == col_lower_[col]) continue;
 
-    double threshold = std::fabs(mipsolver->mipdata_->ARvalue_[i]) *
-                       boundRange(col_upper_[col], col_lower_[col], feastol(),
-                                  variableType(col));
+    double threshold =
+        std::fabs(ARvalue[i]) * boundRange(col_upper_[col], col_lower_[col],
+                                           tolerance, variableType(col));
 
-    capacityThreshold_[row] =
-        std::max({capacityThreshold_[row], threshold, feastol()});
+    capacityThreshold = std::max({capacityThreshold, threshold, tolerance});
   }
+  capacityThreshold_[row] = capacityThreshold;
 }
 
 void HighsDomain::updateRedundantRows(HighsInt row) {
