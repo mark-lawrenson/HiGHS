@@ -5293,3 +5293,87 @@ TEST_CASE("row-missed-by-rounding-error", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {9e-12, 60};
   checkOptimumOfPresolve(lp, 1);
 }
+
+TEST_CASE("doubleton-equation-fixes-both-columns", "[highs_test_mip_solver]") {
+  // min x,  0.6 x + 10000 y = 1.8,  6000 x + 0.01 y = 18000,  x <= 3,  y binary
+  // The second row fixes x at 3 and y at 0. Presolve used to substitute y all
+  // the same. The side of the first row then became 1.8 - 1.8e10 and, with x
+  // removed, differed from 0 by the rounding error. Divided by the coefficients
+  // that was more than the tolerance, and the model ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {3, 1};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {1.8, 18000};
+  lp.row_upper_ = {1.8, 18000};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {0.6, 10000, 6000, 0.01};
+  checkOptimumOfPresolve(lp, 3);
+
+  // min x,  0.3 z + 0.6 w = 3,  4 x - 0.02 y = 3.96,  0.08 b + 200 y <= 400
+  // 900 z + 0.7 x = 0.7,  x <= 1,  y <= 2,  z <= 2 and w <= 5 integer,  b
+  // binary The only solution is x = 1, y = 2 and w = 5. Once w is fixed, an
+  // equation gives y its value, but with a rounding error, as 2.0000000004. If
+  // presolve took that, then the third row would leave -8e-8 for 0.08 b, and
+  // the model would end as infeasible
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 0, 1, 0};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 2, 5, 1, 2};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {3, 3.96, -kHighsInf, 0.7};
+  lp.row_upper_ = {3, 3.96, 400, 0.7};
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8};
+  lp.a_matrix_.index_ = {1, 2, 3, 4, 0, 4, 1, 3};
+  lp.a_matrix_.value_ = {0.3, 0.6, 4, -0.02, 0.08, 200, 900, 0.7};
+  checkOptimumOfPresolve(lp, 1);
+
+  // min w,  0.9 x + 9000 y = 2475015.3,  7000 x + w = 119005,  x <= 53
+  // y <= 930 and 2 <= w <= 6 integer
+  // The first row holds for x = 17 and y = 275 only. The value of x has the
+  // rounding error of the side, and 7000 x misses by more than the tolerance
+  // for it. So the second row must know the error
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 1};
+  lp.col_lower_ = {0, 0, 2};
+  lp.col_upper_ = {53, 930, 6};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {2475015.3, 119005};
+  lp.row_upper_ = {2475015.3, 119005};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 2};
+  lp.a_matrix_.value_ = {0.9, 9000, 7000, 1};
+  checkOptimumOfPresolve(lp, 5);
+
+  // 5 e + 40 f = 19610,  3 c + 3 d - 8.082 g - 2.822 i = 4090.416
+  // -3.746 a + 3.726 b - 0.005 d - 6.316 e + 60 g - 3 h - 10 i = -1839.454
+  // a = 681,  700 <= d <= 900,  e <= 3,  b <= 6, c <= 700, -1 <= f <= 900,
+  // 1 <= g <= 44, h <= 6 and i <= 1 integer
+  // The first row holds for e = 2 and f = 490 only. The rounding error of the
+  // second side is divided by 0.005 and rounds the bound of an integer column
+  lp.num_col_ = 9;
+  lp.num_row_ = 3;
+  lp.col_cost_.assign(9, 0);
+  lp.col_lower_ = {681, 0, 0, 700, 0, -1, 1, 0, 0};
+  lp.col_upper_ = {681, 6, 700, 900, 3, 900, 44, 6, 1};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  for (HighsInt col : {0, 3, 4})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {19610, -1839.454, 4090.416};
+  lp.row_upper_ = {19610, -1839.454, 4090.416};
+  lp.a_matrix_.start_ = {0, 2, 9, 13};
+  lp.a_matrix_.index_ = {4, 5, 0, 1, 3, 4, 6, 7, 8, 2, 3, 6, 8};
+  lp.a_matrix_.value_ = {5,  40,  -3.746, 3.726, -0.005, -6.316, 60,
+                         -3, -10, 3,      3,     -8.082, -2.822};
+  checkOptimumOfPresolve(lp, 0);
+}

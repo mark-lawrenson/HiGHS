@@ -483,14 +483,19 @@ class HPresolve {
       rowMagnitude[row] = std::max(rowMagnitude[row], std::abs(value));
   }
 
-  // bound on the rounding error of the sides of a row
-  double sideError(HighsInt row) const {
-    double magnitude = std::max(1.0, rowMagnitude[row]);
+  // the largest side that a row has had
+  double sideMagnitude(HighsInt row) const {
+    double magnitude = rowMagnitude[row];
     if (model->row_lower_[row] != -kHighsInf)
       magnitude = std::max(magnitude, std::abs(model->row_lower_[row]));
     if (model->row_upper_[row] != kHighsInf)
       magnitude = std::max(magnitude, std::abs(model->row_upper_[row]));
-    return kHighsTiny * magnitude;
+    return magnitude;
+  }
+
+  // bound on the rounding error of the sides of a row
+  double sideError(HighsInt row) const {
+    return kHighsTiny * std::max(1.0, sideMagnitude(row));
   }
 
   // how far a row may miss its sides: the feasibility tolerance, or the
@@ -505,6 +510,14 @@ class HPresolve {
   double roundingTolerance(HighsInt row, double scale = 1.0) const {
     return std::min(0.5,
                     std::max(primal_feastol, sideError(row) * std::abs(scale)));
+  }
+
+  // a row that gives a column its value passes its rounding error on to the
+  // other rows of the column. val is the coefficient of the column in the row
+  void passOnSideError(HighsInt row, HighsInt col, double val) {
+    const double magnitude = sideMagnitude(row) / val;
+    for (const HighsSliceNonzero& nonzero : getColumnVector(col))
+      increaseRowMagnitude(nonzero.index(), nonzero.value() * magnitude);
   }
 
   double relativeError(HighsInt pos) const {

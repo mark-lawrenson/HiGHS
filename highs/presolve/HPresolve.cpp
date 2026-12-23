@@ -2671,9 +2671,37 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
       model->col_cost_[substcol], lowerTightened, upperTightened, rowType,
       getColumnVector(substcol));
 
-  // finally modify matrix
-  HPRESOLVE_CHECKED_CALL(substitute(substcol, staycol, rhs / substcoef,
-                                    -staycoef / substcoef, row));
+  // finally modify matrix. if the column that stays is fixed, the equation only
+  // gives the other one its value, so remove it at that value. a substitution
+  // would move the sides of the other rows by their coefficients times
+  // rhs / substcoef, which can be far larger than the value, and removing the
+  // fixed column would move them back. the sides would keep the rounding error,
+  // and a small coefficient or the scaling of a row to integers can magnify it
+  // beyond the tolerance. an LP keeps the substitution, because the dual
+  // postsolve of the equation relies on it
+  double offset = rhs / substcoef;
+  double scale = -staycoef / substcoef;
+  if (mipsolver != nullptr &&
+      model->col_lower_[staycol] == model->col_upper_[staycol]) {
+    offset = static_cast<double>((rhs - static_cast<HighsCDouble>(staycoef) *
+                                            model->col_lower_[staycol]) /
+                                 substcoef);
+    // the value may miss an integer or a bound by the rounding error of the
+    // sides. the other rows must not see that
+    const double error =
+        std::min(primal_feastol, sideError(row) / std::abs(substcoef));
+    if (model->integrality_[substcol] != HighsVarType::kContinuous &&
+        fractionality(offset) <= primal_feastol)
+      offset = std::round(offset);
+    else if (std::abs(offset - substLower) <= error)
+      offset = substLower;
+    else if (std::abs(offset - substUpper) <= error)
+      offset = substUpper;
+    else
+      passOnSideError(row, substcol, substcoef);
+    scale = 0.0;
+  }
+  HPRESOLVE_CHECKED_CALL(substitute(substcol, staycol, offset, scale, row));
 
   analysis_.logging_on_ = logging_on;
   if (logging_on) analysis_.stopPresolveRuleLog(kPresolveRuleDoubletonEquation);
