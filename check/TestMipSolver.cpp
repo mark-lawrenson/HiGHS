@@ -4706,3 +4706,89 @@ TEST_CASE("mip-transformed-lp-tightened-bound", "[highs_test_mip_solver]") {
 
   highs.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-conflict-reason-in-reused-cut-slot", "[highs_test_mip_solver]") {
+  // A bound change names the cut that it comes from by the slot of the cut in
+  // its pool. The cut can age out while the bound change still stands, and the
+  // next cut takes the slot. Conflict analysis then explained x >= 1 with the
+  // new cut x + z <= 1, and learned that z = 1 implies x = 1. The point
+  // (0, 0, 1) satisfies both cuts
+  const HighsInt x = 0;
+  const HighsInt y = 1;
+  const HighsInt z = 2;
+  const std::vector<double> point = {0, 0, 1};
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_.assign(3, 0);
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_.assign(3, 1);
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  // a redundant row
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {3};
+  lp.a_matrix_.num_col_ = 3;
+  lp.a_matrix_.num_row_ = 1;
+  lp.a_matrix_.start_ = {0, 1, 2, 3};
+  lp.a_matrix_.index_ = {0, 0, 0};
+  lp.a_matrix_.value_ = {1, 1, 1};
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  // the domains refer to the pools until they are destroyed
+  HighsCutPool cutpool(3, 5, 100, 0);
+  HighsConflictPool conflictpool(5, 100);
+  HighsCallback callback(&highs);
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->feastol = 1e-6;
+  mipsolver.mipdata_->setupDomainPropagation();
+  mipsolver.mipdata_->nodequeue.setNumCol(3);
+  HighsDomain& globaldom = mipsolver.mipdata_->getDomain();
+  globaldom.addCutpool(cutpool);
+  globaldom.addConflictPool(conflictpool);
+
+  auto addCut = [&](std::vector<HighsInt> inds, std::vector<double> vals,
+                    double rhs) {
+    return cutpool.addCut(mipsolver, inds.data(), vals.data(), inds.size(),
+                          rhs);
+  };
+  const HighsInt slot = addCut({x, y}, {-1, 1}, 0);
+
+  // the cut y <= x gives x >= 1
+  HighsDomain localdom = globaldom;
+  localdom.changeBound(HighsBoundType::kLower, z, 1);
+  localdom.propagate();
+  localdom.changeBound(HighsBoundType::kLower, y, 1);
+  localdom.propagate();
+  REQUIRE(!localdom.infeasible());
+  REQUIRE(localdom.col_lower_[x] == 1);
+
+  while (cutpool.getNumCuts() > 0) cutpool.performAging();
+  REQUIRE(addCut({x, z}, {1, 1}, 1) == slot);
+  localdom.propagate();
+  REQUIRE(localdom.infeasible());
+
+  localdom.conflictAnalysis(conflictpool, globaldom,
+                            mipsolver.mipdata_->getPseudoCost());
+  REQUIRE(conflictpool.getNumConflicts() > 0);
+  // a conflict says that its bound changes cannot all hold
+  for (const std::pair<HighsInt, HighsInt>& range :
+       conflictpool.getConflictRanges()) {
+    bool allHold = true;
+    for (HighsInt i = range.first; i < range.second; i++) {
+      const HighsDomainChange& domchg =
+          conflictpool.getConflictEntryVector()[i];
+      allHold = allHold && (domchg.boundtype == HighsBoundType::kLower
+                                ? point[domchg.column] >= domchg.boundval
+                                : point[domchg.column] <= domchg.boundval);
+    }
+    REQUIRE(!allHold);
+  }
+
+  highs.resetThreadScheduler(true);
+}

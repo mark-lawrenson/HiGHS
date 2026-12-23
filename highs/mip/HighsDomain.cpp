@@ -3335,6 +3335,13 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
 
   if (domchgVal == 0) return false;
 
+  // The reason of a bound change names a cut by its slot in the pool. The cut
+  // can have aged out since, and the slot can hold another one. That cut is
+  // valid too, but it explains the bound only if it bounds the column on the
+  // same side
+  if ((domchgVal > 0) != (domchg.domchg.boundtype == HighsBoundType::kUpper))
+    return false;
+
   pdqsort(resolveBuffer.begin(), resolveBuffer.end());
 
   assert(domchgVal != 0);
