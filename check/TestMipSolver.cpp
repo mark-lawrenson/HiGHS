@@ -4543,3 +4543,94 @@ TEST_CASE("mip-fresh-lp-reports-to-worker", "[highs_test_mip_solver]") {
   mipsolver.setParallelLock(false);
   highs.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-orbitope-rounding", "[highs_test_mip_solver]") {
+  // An orbitope can move the branching column of a fractional column to another
+  // column of its row. Rounding the LP solution took the moved column, so the
+  // fractional one kept its value in the point that was offered
+  // objective: min -x0 - x1, binary
+  // row: 2 x0 + 2 x1 <= 1
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-1, -1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 1};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {1};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {2, 2};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  HighsProfiling profiling;
+  profiling.multi_threaded = false;
+  profiling.initialize(mipsolver.timer_, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  mipdata.feastol = 1e-6;
+  mipdata.epsilon = 1e-9;
+  mipdata.rowintegral.assign(lp.num_row_, false);
+  highs::parallel::initialize_scheduler(1);
+  mipdata.postSolveStack.initializeIndexMaps(lp.num_row_, lp.num_col_);
+  mipdata.setupDomainPropagation();
+  mipdata.integral_cols = {0, 1};
+  mipdata.uplocks = {1, 1};
+  mipdata.downlocks = {0, 0};
+
+  // two workers in a parallel round
+  for (HighsInt i = 0; i < 2; ++i)
+    mipdata.workers.emplace_back(mipsolver, &mipdata.getLp(),
+                                 &mipdata.getDomain(), &mipdata.getCutPool(),
+                                 &mipdata.getConflictPool(),
+                                 &mipdata.getPseudoCost());
+  HighsMipWorker& worker = mipdata.workers[1];
+  HighsLpRelaxation& lprelaxation = mipdata.getLp();
+  lprelaxation.setProfiling(&profiling);
+  lprelaxation.setMipWorker(worker);
+  lprelaxation.loadModel();
+  mipsolver.setParallelLock(true);
+  REQUIRE(mipdata.parallelLockActive());
+
+  // The LP solution has one column at 1/2. In one of the two orders of the
+  // orbitope the other column comes first
+  for (HighsInt first = 0; first < 2; ++first) {
+    HighsOrbitopeMatrix orbitope;
+    orbitope.rowLength = 2;
+    orbitope.numRows = 1;
+    orbitope.numSetPackingRows = 1;
+    orbitope.rowIsSetPacking = {HighsOrbitopeMatrix::kRowPacking};
+    orbitope.matrix = {first, 1 - first};
+    mipdata.symmetries.clear();
+    for (HighsInt i = 0; i < 2; ++i) {
+      orbitope.columnToRow.insert(i, 0);
+      mipdata.symmetries.columnToOrbitope.insert(i, 0);
+    }
+    mipdata.symmetries.orbitopes.push_back(std::move(orbitope));
+
+    worker.solutions_.clear();
+    worker.upper_bound = kHighsInf;
+    REQUIRE(lprelaxation.resolveLp() == HighsLpRelaxation::Status::kOptimal);
+    // branching is on the first column of the orbitope
+    REQUIRE(lprelaxation.getFractionalIntegers().size() == 1);
+    REQUIRE(lprelaxation.getFractionalIntegers()[0].first == first);
+
+    REQUIRE(worker.solutions_.size() == 1);
+    for (double value : std::get<0>(worker.solutions_[0]))
+      REQUIRE(value == std::round(value));
+    REQUIRE(worker.upper_bound == 0);
+  }
+
+  mipsolver.setParallelLock(false);
+  highs.resetThreadScheduler(true);
+}
