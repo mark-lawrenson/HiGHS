@@ -221,6 +221,9 @@ void HighsTreeSearch::syncGlobalDomain(std::vector<HighsInt>& indices) {
 }
 
 void HighsTreeSearch::doResetWorkerDomain(HighsInt i) {
+  // Any thread can take this task, so its work is not counted on the clock of
+  // the one that does
+  HighsWorkClock::Scope uncounted;
   HighsMipWorker& worker = mipdata_->workers[i];
   for (const HighsDomainChange& domchg :
        mipdata_->getDomain().getDomainChangeStack()) {
