@@ -2083,8 +2083,10 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
   // scaled to small_matrix_value or less is dropped, here or when the LP is
   // loaded, and a term that counts over a wide range is lost with it. So scale
   // down only as far as minAbsVal stays above that value.
+  // Do not scale up by more than 2^30, or rounding errors in the coefficients
+  // and sides become larger than the feasibility tolerance
   auto computeScale = [&](double minAbsVal, double maxAbsVal) {
-    double scale = std::exp2(std::round(-std::log2(maxAbsVal)));
+    double scale = std::exp2(std::min(30.0, std::round(-std::log2(maxAbsVal))));
     while (scale < 1.0 && minAbsVal * scale <= options->small_matrix_value)
       scale *= 2.0;
     return scale;

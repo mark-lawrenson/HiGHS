@@ -6367,3 +6367,25 @@ TEST_CASE("term-within-rounding-error", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().objective_function_value <= 82 + 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
+  // min x,  0.09 x + 2e-12 y = 0.090000000002,  x binary,  y = 1
+  // The optimum is 1. The row was scaled so that the coefficient of the only
+  // continuous column is about 1. That multiplied the row by 2^39. The rounding
+  // error of the side was then larger than the feasibility tolerance, and
+  // without presolve the model ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0};
+  lp.col_lower_ = {0, 1};
+  lp.col_upper_ = {1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {0.090000000002};
+  lp.row_upper_ = {0.090000000002};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {0.09, 2e-12};
+  checkOptimumOfPresolve(lp, 1);
+}
