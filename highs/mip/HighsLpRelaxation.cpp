@@ -281,6 +281,52 @@ double HighsLpRelaxation::certifiedBound(double lpobjective) const {
   return nodeLpSolved ? std::min(lpobjective, nodeLp->bound) : lpobjective;
 }
 
+// Simplex ends with values from a fresh factor, where an integer column is
+// mostly an exact integer. The kernel ends with updated values, which can be a
+// few units of rounding off, and a big-M coefficient turns 1e-16 into a visible
+// violation of a row. Larger misses are the LP's own and stay.
+void HighsLpRelaxation::roundNodeLpPoint(std::vector<double>& point,
+                                         const double obj) const {
+  if (!nodeLpSolved) return;
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const double upper_bound = mipdata.parallelLockActive() && worker_
+                                 ? worker_->upper_bound
+                                 : mipdata.upper_bound;
+  if (obj >= upper_bound) return;
+
+  std::vector<double> rounded = point;
+  // Not over integral_cols, which leaves out the columns fixed since
+  for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
+    if (!mipsolver.isColIntegral(i)) continue;
+    const double nearest = std::round(point[i]);
+    if (std::fabs(point[i] - nearest) <= mipdata.epsilon) rounded[i] = nearest;
+  }
+  if (rounded == point) return;
+
+  // A continuous column can lean on the error, as x <= M y does: no row may
+  // become violated, or more violated than it was
+  for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
+    HighsCDouble before = 0.0;
+    HighsCDouble after = 0.0;
+    for (HighsInt j = mipdata.ARstart_[i]; j != mipdata.ARstart_[i + 1]; ++j) {
+      const HighsCDouble value = mipdata.ARvalue_[j];
+      before += value * point[mipdata.ARindex_[j]];
+      after += value * rounded[mipdata.ARindex_[j]];
+    }
+    auto violation = [&](const HighsCDouble& activity) {
+      double worst = 0.0;
+      if (mipsolver.rowLower(i) != -kHighsInf)
+        worst = static_cast<double>(mipsolver.rowLower(i) - activity);
+      if (mipsolver.rowUpper(i) != kHighsInf)
+        worst = std::max(worst,
+                         static_cast<double>(activity - mipsolver.rowUpper(i)));
+      return worst;
+    };
+    if (violation(after) > std::max(violation(before), mipdata.epsilon)) return;
+  }
+  point = std::move(rounded);
+}
+
 bool HighsLpRelaxation::hasNodeLpInverse() const {
   return nodeLpSolved && nodeLp->live && nodeLp->version == nodeLpVersion;
 }
@@ -2200,6 +2246,7 @@ HighsLpRelaxation::Status HighsLpRelaxation::resolveLp(HighsDomain* domain) {
             objsum +=
                 static_cast<HighsCDouble>(roundsol[i]) * mipsolver.colCost(i);
 
+          roundNodeLpPoint(roundsol, static_cast<double>(objsum));
           if (!mipsolver.mipdata_->parallelLockActive() || !worker_) {
             mipsolver.mipdata_->addIncumbent(
                 roundsol, static_cast<double>(objsum), kSolutionSourceSolveLp);
@@ -2213,6 +2260,10 @@ HighsLpRelaxation::Status HighsLpRelaxation::resolveLp(HighsDomain* domain) {
         for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
           objsum += static_cast<HighsCDouble>(sol.col_value[i]) *
                     mipsolver.colCost(i);
+
+        if (fractionalints.empty() && unscaledPrimalFeasible(status))
+          roundNodeLpPoint(const_cast<std::vector<double>&>(sol.col_value),
+                           static_cast<double>(objsum));
 
         if (fractionalints.empty() && !unscaledPrimalFeasible(status)) {
           std::vector<double> fixSol = sol.col_value;

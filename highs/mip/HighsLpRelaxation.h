@@ -154,6 +154,10 @@ class HighsLpRelaxation {
   // itself, or the bound of the certified duals if the kernel solved the LP
   double certifiedBound(double lpobjective) const;
 
+  // Makes integer columns of a point from the node LP kernel exact integers, if
+  // the point can improve on the incumbent
+  void roundNodeLpPoint(std::vector<double>& point, double obj) const;
+
   HighsLpRelaxation(const HighsMipSolver& mip);
 
   HighsLpRelaxation(const HighsLpRelaxation& other);

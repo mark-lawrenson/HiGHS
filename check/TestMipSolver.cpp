@@ -6883,6 +6883,51 @@ TEST_CASE("node-lp-kernel-rounding", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-big-m-integers", "[highs_test_mip_solver]") {
+  // Fixed charges: min c'x + f'y with x <= upper y, each such row scaled, and
+  // the sum of x at least a demand. The node LP kernel used to return points
+  // with y at 1e-16, which the coefficients turn into violations of up to 1e-7
+  const std::vector<double> upper = {37, 25, 42, 27, 11, 17, 7, 38, 30, 28};
+  const std::vector<double> cost = {3, 1, 9, 5, 5, 4, 0, 1, 4, 2};
+  const std::vector<double> charge = {9, 48, 15, 37, 26, 45, 21, 31, 30, 47};
+  const std::vector<double> scale = {
+      0.015625, 0.03125, 0.015625, 0.015625, 1, 4, 0.015625, 1, 0.125, 0.5};
+  const HighsInt num_pair = 10;
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  for (HighsInt i = 0; i < num_pair; i++)
+    h.addCol(cost[i], 0, upper[i], 0, {}, {});
+  for (HighsInt i = 0; i < num_pair; i++) {
+    h.addCol(charge[i], 0, 1, 0, {}, {});
+    h.changeColIntegrality(num_pair + i, HighsVarType::kInteger);
+    const std::vector<HighsInt> index = {i, num_pair + i};
+    const std::vector<double> value = {scale[i], -1e8 * scale[i]};
+    h.addRow(-kHighsInf, 0, 2, index.data(), value.data());
+  }
+  const std::vector<HighsInt> all = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const std::vector<double> four(num_pair, 4.0);
+  h.addRow(0, kHighsInf, num_pair, all.data(), four.data());
+  for (HighsInt demand = 10; demand <= 260; demand += 5) {
+    h.changeRowBounds(num_pair, 4.0 * demand, kHighsInf);
+    double objective[2];
+    for (const bool kernel : {false, true}) {
+      h.clearSolver();
+      h.setOptionValue("mip_node_lp_kernel", kernel);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      objective[kernel] = h.getInfo().objective_function_value;
+    }
+    REQUIRE(std::fabs(objective[0] - objective[1]) < 1e-6);
+    for (HighsInt i = 0; i < num_pair; i++) {
+      const double y = h.getSolution().col_value[num_pair + i];
+      REQUIRE(y == std::round(y));
+    }
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-update-rows-same-bits", "[highs_test_mip_solver]") {
   // The node LP kernel applies its updates to several rows at once. The search
   // path stays the same only if each row gets the bits of its own sum, taken
