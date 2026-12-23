@@ -193,7 +193,7 @@ class HighsTaskExecutor {
       while (true) {
         for (int s = 0; s < numTries; ++s) {
           if (stolenTask->isFinished()) {
-            localDeque->popStolen();
+            localDeque->popStolenAndRethrow(stolenTask);
             return;
           }
           localDeque->yield();
@@ -214,7 +214,7 @@ class HighsTaskExecutor {
         localDeque->waitForTaskToFinish(stolenTask, stealer);
     }
 
-    localDeque->popStolen();
+    localDeque->popStolenAndRethrow(stolenTask);
   }
 };
 

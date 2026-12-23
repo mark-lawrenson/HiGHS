@@ -137,6 +137,13 @@ void Factorise::processSupernode(Int sn) {
   const bool parallel = FH_opt_.parallel_tree;
   const bool serial = !parallel;
 
+  // every exit syncs the children that are left; those not started are
+  // cancelled
+  auto leaveChildren = [&]() {
+    tg.cancel();
+    tg.taskWait();
+  };
+
   if (flag_stop_.load(std::memory_order_relaxed)) return;
   // Called from parallel tasks, so the stop callback must be thread safe
   if (FH_opt_.stopRequested()) {
@@ -218,7 +225,7 @@ void Factorise::processSupernode(Int sn) {
       // sync with spawned child, apart from the first one
       if (child_sn != first_child_reverse_[sn]) tg.sync();
 
-      if (flag_stop_.load(std::memory_order_relaxed)) return;
+      if (flag_stop_.load(std::memory_order_relaxed)) return leaveChildren();
 
       TSAN_ANNOTATE_HAPPENS_AFTER(&schur_contribution_[child_sn]);
 
@@ -228,7 +235,7 @@ void Factorise::processSupernode(Int sn) {
         if (logger_)
           logger_->printInfo("Missing child supernode contribution\n");
         flag_stop_.store(true, std::memory_order_relaxed);
-        return;
+        return leaveChildren();
       }
     } else {
       Int child;

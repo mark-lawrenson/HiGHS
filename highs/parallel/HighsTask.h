@@ -11,7 +11,9 @@
 #include <atomic>
 #include <cassert>
 #include <cstring>
+#include <exception>
 #include <type_traits>
+#include <utility>
 
 #include "parallel/HighsSpinMutex.h"
 
@@ -26,7 +28,9 @@ class HighsTask {
  private:
   static constexpr uint64_t kFinishedFlag = 1;
   static constexpr uint64_t kCancelFlag = 2;
-  static constexpr uint64_t kPtrMask = ~(kFinishedFlag | kCancelFlag);
+  static constexpr uint64_t kExceptionFlag = 4;
+  static constexpr uint64_t kPtrMask =
+      ~(kFinishedFlag | kCancelFlag | kExceptionFlag);
   struct Metadata {
     std::atomic<uintptr_t> stealer;
   };
@@ -62,9 +66,12 @@ class HighsTask {
     return *u.callablePtr;
   }
 
-  HighsSplitDeque* markAsFinished(HighsSplitDeque* stealer) {
-    uintptr_t state =
-        metadata.stealer.exchange(kFinishedFlag, std::memory_order_release);
+  /// mark the task as finished and return the owner's split deque if the owner
+  /// is waiting and needs to be signaled
+  HighsSplitDeque* markAsFinished(HighsSplitDeque* stealer, bool threw) {
+    uintptr_t state = metadata.stealer.exchange(
+        threw ? kFinishedFlag | kExceptionFlag : kFinishedFlag,
+        std::memory_order_release);
     HighsSplitDeque* waitingOwner =
         reinterpret_cast<HighsSplitDeque*>(state & kPtrMask);
     if (waitingOwner != stealer) return waitingOwner;
@@ -72,14 +79,32 @@ class HighsTask {
     return nullptr;
   }
 
-  /// run task as stealer and return the owner's split deque if the owner is
-  /// waiting and needs to be signaled
-  HighsSplitDeque* run(HighsSplitDeque* stealer) {
+  /// run task as stealer, which marks it as finished afterwards
+  void run(HighsSplitDeque* stealer) {
     uintptr_t state = metadata.stealer.fetch_or(
         reinterpret_cast<uintptr_t>(stealer), std::memory_order_acquire);
     if (state == 0) getCallable()();
+  }
 
-    return markAsFinished(stealer);
+  /// store the exception that ended the task, before it is marked as finished.
+  /// It takes the place of the callable, which was moved from when the task ran
+  /// and is trivially destructible
+  void setException(std::exception_ptr exception) {
+    static_assert(sizeof(std::exception_ptr) <= sizeof(taskData),
+                  "an exception pointer must fit in the task's data\n");
+    new (taskData) std::exception_ptr(std::move(exception));
+  }
+
+  /// remove and return the exception that ended the task, null if there is
+  /// none. To be called once, by the owner, after the task is seen as finished
+  std::exception_ptr takeException() {
+    using ExceptionPtr = std::exception_ptr;
+    if (!(metadata.stealer.load(std::memory_order_relaxed) & kExceptionFlag))
+      return nullptr;
+    ExceptionPtr* stored = reinterpret_cast<ExceptionPtr*>(taskData);
+    ExceptionPtr exception = std::move(*stored);
+    stored->~ExceptionPtr();
+    return exception;
   }
 
  public:

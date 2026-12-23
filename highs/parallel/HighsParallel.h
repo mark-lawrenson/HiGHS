@@ -8,6 +8,8 @@
 #ifndef HIGHS_PARALLEL_H_
 #define HIGHS_PARALLEL_H_
 
+#include <exception>
+
 #include "parallel/HighsMutex.h"
 #include "parallel/HighsTaskExecutor.h"
 
@@ -42,6 +44,8 @@ inline int thread_num() {
   return HighsTaskExecutor::getThisWorkerDeque()->getOwnerId();
 }
 
+// Prefer TaskGroup: a bare spawn/sync pair is not drained if an exception
+// passes between them
 template <typename F>
 void spawn(HighsSplitDeque* localDeque, F&& f) {
   localDeque->push(std::forward<F>(f));
@@ -71,9 +75,24 @@ inline void sync(HighsSplitDeque* localDeque) {
 }
 
 inline void sync() { sync(HighsTaskExecutor::getThisWorkerDeque()); }
+
+// Every exit from the scope of a TaskGroup, other than by an exception, must
+// sync all its tasks, with sync() or taskWait(). To drop the remaining tasks,
+// call cancel() and then taskWait().
 class TaskGroup {
   HighsSplitDeque* workerDeque;
   int dequeHead;
+
+#ifndef NDEBUG
+  // True if an exception is currently propagating
+  static bool exceptionUnwinding() {
+#if __cplusplus >= 201703L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
+    return std::uncaught_exceptions() > 0;
+#else
+    return std::uncaught_exception();
+#endif
+  }
+#endif
 
  public:
   TaskGroup() {
@@ -86,35 +105,38 @@ class TaskGroup {
     highs::parallel::spawn(workerDeque, std::forward<F>(f));
   }
 
+  // syncs the task spawned last; if it throws, the remaining tasks are left to
+  // the destructor
   void sync() const {
     assert(workerDeque->getCurrentHead() > dequeHead);
     highs::parallel::sync(workerDeque);
   }
 
+  // syncs all tasks of the group, the one spawned last first. If one throws,
+  // the remaining ones are cancelled and waited for before its exception
+  // propagates, and what they throw is dropped
   void taskWait() const {
-    while (workerDeque->getCurrentHead() > dequeHead)
-      highs::parallel::sync(workerDeque);
+    try {
+      while (workerDeque->getCurrentHead() > dequeHead)
+        highs::parallel::sync(workerDeque);
+      workerDeque->checkInterrupt();
+    } catch (...) {
+      workerDeque->cancelAndDrain(dequeHead);
+      throw;
+    }
   }
 
-  void cancel() {
-    for (int i = dequeHead; i < workerDeque->getCurrentHead(); ++i)
-      workerDeque->cancelTask(i);
-  }
+  void cancel() { workerDeque->cancelFrom(dequeHead); }
 
-  ~TaskGroup() noexcept(false) {
-    cancel();
-
-    // Setting the rootTask to null ensures that taskWait does not throw
-    // exceptions, so that all tasks can be successfully completed before
-    // destroying the object.
-    HighsTask* prevRoot = workerDeque->setRootTask(nullptr);
-
-    taskWait();
-
-    // Reinstate the original rootTask and potentially throw exception.
-    // dtor needs to be noexcept(false) for this to work.
-    workerDeque->setRootTask(prevRoot);
-    workerDeque->checkInterrupt();
+  // Tasks left here by an exception are cancelled and waited for, and what
+  // they throw is dropped: the destructor never throws
+  ~TaskGroup() {
+    if (workerDeque->getCurrentHead() > dequeHead) {
+      workerDeque->cancelAndDrain(dequeHead);
+      assert(exceptionUnwinding() &&
+             "TaskGroup left with unsynced tasks: call taskWait or sync "
+             "before leaving its scope");
+    }
   }
 };
 

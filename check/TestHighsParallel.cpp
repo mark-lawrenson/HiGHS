@@ -14,7 +14,11 @@
 #include <windows.h>
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <iostream>
+#include <new>
+#include <thread>
 
 #include "Highs.h"
 #include "catch.hpp"
@@ -291,12 +295,14 @@ TEST_CASE("FibonacciTasksOmp", "[parallel]") {
 // Test that consistently failed with
 // > terminating due to uncaught exception of type HighsTask::Interrupt
 // when compiled in debug.
-// This was fixed by catching and rethrowing in the TaskGroup destructor.
+// The outer group cancels its tasks; a cancelled task that is running throws
+// HighsTask::Interrupt from taskWait, which ends it.
 
 static void loseTime() {
-  long long total = 0;
+  // volatile, so that the loop is not optimised away
+  volatile long long total = 0;
   for (int i = 0; i < 1000; ++i) {
-    total += i * i * i;
+    total = total + i * i * i;
   }
 }
 
@@ -304,6 +310,7 @@ static void nestedTask() {
   highs::parallel::TaskGroup tg;
   tg.spawn([]() { loseTime(); });
   tg.spawn([]() { loseTime(); });
+  tg.taskWait();
 }
 
 TEST_CASE("CancelNestedTasks", "[parallel]") {
@@ -314,6 +321,8 @@ TEST_CASE("CancelNestedTasks", "[parallel]") {
     tg.spawn([]() { nestedTask(); });
     tg.spawn([]() { nestedTask(); });
     loseTime();
+    tg.cancel();
+    tg.taskWait();
   }
 
   HighsTaskExecutor::shutdown();
@@ -463,6 +472,111 @@ TEST_CASE("ParallelSchedulerIsPerThread", "[parallel]") {
   // A really was reset
   REQUIRE(a.threads_after_reset == num_threads_A_second);
   REQUIRE(a.sum_after_reset == expected_sum);
+}
+
+// Spawns and syncs empty tasks until count reaches target, for at most 10 s,
+// so that idle workers wake up and steal the older tasks of this thread
+static bool pushUntil(const std::atomic<int>& count, int target) {
+  const auto start = std::chrono::steady_clock::now();
+  while (count < target) {
+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(10))
+      return false;
+    highs::parallel::TaskGroup inner;
+    inner.spawn([]() {});
+    inner.taskWait();
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+struct NumberedBadAlloc : std::bad_alloc {
+  int number;
+  explicit NumberedBadAlloc(int number) : number(number) {}
+};
+
+struct CountWhileAlive {
+  std::atomic<int>& count;
+  explicit CountWhileAlive(std::atomic<int>& count) : count(count) { ++count; }
+  ~CountWhileAlive() { --count; }
+};
+
+// An exception in a stolen task terminated the process (issue 3946). It must
+// reach the thread that syncs the task, once no task of the group is running
+TEST_CASE("ExceptionInStolenTask", "[parallel]") {
+  const int num_tasks = 64;
+  for (const int num_threads : {8, 1}) {
+    HighsTaskExecutor::shutdown(true);
+    highs::parallel::initialize_scheduler(num_threads);
+    HighsSplitDeque* deque = HighsTaskExecutor::getThisWorkerDeque();
+    const int head_before = deque->getCurrentHead();
+
+    for (int round = 0; round < 100; ++round) {
+      std::atomic<int> num_started{0};
+      std::atomic<int> num_running{0};
+      int caught = -1;
+      int num_running_at_catch = -1;
+      highs::parallel::TaskGroup tg;
+      for (int i = 0; i < num_tasks; ++i)
+        // The outer task throws what its own subtask threw
+        tg.spawn([&num_started, &num_running, i]() {
+          CountWhileAlive running(num_running);
+          ++num_started;
+          highs::parallel::TaskGroup inner;
+          inner.spawn([i]() {
+            loseTime();
+            throw NumberedBadAlloc(i);
+          });
+          inner.taskWait();
+        });
+      // This thread runs no task of the group before taskWait, so a started
+      // one was stolen
+      if (num_threads > 1) REQUIRE(pushUntil(num_started, 1));
+      try {
+        tg.taskWait();
+      } catch (const NumberedBadAlloc& exception) {
+        num_running_at_catch = num_running;
+        caught = exception.number;
+      }
+      // The task spawned last is synced first, on any number of threads
+      REQUIRE(caught == num_tasks - 1);
+      REQUIRE(num_running_at_catch == 0);
+      REQUIRE(deque->getCurrentHead() == head_before);
+      // With one thread nothing is stolen, so the other tasks never start
+      if (num_threads == 1) REQUIRE(num_started == 1);
+    }
+
+    // The scheduler still runs all tasks of a new group
+    REQUIRE(parallelSum(1000) == 499500);
+  }
+  HighsTaskExecutor::shutdown(true);
+}
+
+// Once the deque is full, spawn runs the task itself, so spawn throws
+TEST_CASE("ExceptionInOverflownTask", "[parallel]") {
+  const int num_tasks = HighsSchedulerConstants::kTaskArraySize + 10;
+  for (const int num_threads : {8, 1}) {
+    HighsTaskExecutor::shutdown(true);
+    highs::parallel::initialize_scheduler(num_threads);
+    HighsSplitDeque* deque = HighsTaskExecutor::getThisWorkerDeque();
+    const int head_before = deque->getCurrentHead();
+    int num_spawned = 0;
+    bool caught = false;
+    try {
+      highs::parallel::TaskGroup tg;
+      for (; num_spawned < num_tasks; ++num_spawned)
+        tg.spawn([num_spawned]() {
+          if (num_spawned == num_tasks - 1) throw std::bad_alloc();
+        });
+      tg.taskWait();
+    } catch (const std::bad_alloc&) {
+      caught = true;
+    }
+    REQUIRE(caught);
+    REQUIRE(num_spawned == num_tasks - 1);
+    REQUIRE(deque->getCurrentHead() == head_before);
+    REQUIRE(parallelSum(1000) == 499500);
+  }
+  HighsTaskExecutor::shutdown(true);
 }
 
 TEST_CASE("issue-3637", "[parallel]") {

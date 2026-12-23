@@ -2463,6 +2463,13 @@ void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
   std::unique_ptr<SymmetryDetectionData> symData;
   highs::parallel::TaskGroup tg;
   HighsProfiling* profiling = mipsolver.profiling_;
+  // every normal exit syncs the group: tasks not started are cancelled, an
+  // exception of a started one is thrown here
+  auto leaveRootNode = [&]() {
+    clockOff(profiling);
+    tg.cancel();
+    tg.taskWait();
+  };
 restart:
   profiling->start(kMipClockEvaluateRootNode0);
 
@@ -2525,7 +2532,7 @@ restart:
 
   if (status == HighsLpRelaxation::Status::kInfeasible ||
       status == HighsLpRelaxation::Status::kUnbounded)
-    return clockOff(profiling);
+    return leaveRootNode();
 
   firstlpsol = getLp().getSolution().col_value;
   firstlpsolobj = getLp().getObjective();
@@ -2566,7 +2573,7 @@ restart:
     profiling->stop(kMipClockEvaluateRootLp);
     getLp().removeObsoleteRows();
     if (status == HighsLpRelaxation::Status::kInfeasible)
-      return clockOff(profiling);
+      return leaveRootNode();
   }
 
   getLp().setIterationLimit(std::max(10000, int(10 * avgrootlpiters)));
@@ -2588,8 +2595,7 @@ restart:
   profiling->start(kMipClockEvaluateRootLp);
   status = evaluateRootLp(worker);
   profiling->stop(kMipClockEvaluateRootLp);
-  if (status == HighsLpRelaxation::Status::kInfeasible)
-    return clockOff(profiling);
+  if (status == HighsLpRelaxation::Status::kInfeasible) return leaveRootNode();
 
   rootlpsolobj = firstlpsolobj;
   removeFixedIndices();
@@ -2611,7 +2617,7 @@ restart:
         goto restart;
       }
 
-      return clockOff(profiling);
+      return leaveRootNode();
     }
   }
 
@@ -2644,7 +2650,7 @@ restart:
 
     if (checkLimits()) {
       profiling->stop(kMipClockRootSeparation);
-      return clockOff(profiling);
+      return leaveRootNode();
     }
 
     if (nseparounds == maxSepaRounds) break;
@@ -2670,13 +2676,13 @@ restart:
     profiling->stop(kMipClockRootSeparationRound);
     if (root_separation_round_result) {
       profiling->stop(kMipClockRootSeparation);
-      return clockOff(profiling);
+      return leaveRootNode();
     }
     if (nseparounds >= 5 && !mipsolver.submip && !analyticCenterComputed &&
         compute_analytic_centre) {
       if (checkLimits()) {
         profiling->stop(kMipClockRootSeparation);
-        return clockOff(profiling);
+        return leaveRootNode();
       }
       profiling->start(kMipClockRootSeparationFinishAnalyticCentreComputation);
       finishAnalyticCenterComputation(tg);
@@ -2690,14 +2696,14 @@ restart:
 
       if (checkLimits()) {
         profiling->stop(kMipClockRootSeparation);
-        return clockOff(profiling);
+        return leaveRootNode();
       }
       profiling->start(kMipClockRootSeparationEvaluateRootLp);
       status = evaluateRootLp(worker);
       profiling->stop(kMipClockRootSeparationEvaluateRootLp);
       if (status == HighsLpRelaxation::Status::kInfeasible) {
         profiling->stop(kMipClockRootSeparation);
-        return clockOff(profiling);
+        return leaveRootNode();
       }
     }
 
@@ -2767,8 +2773,7 @@ restart:
   profiling->start(kMipClockEvaluateRootLp);
   status = evaluateRootLp(worker);
   profiling->stop(kMipClockEvaluateRootLp);
-  if (status == HighsLpRelaxation::Status::kInfeasible)
-    return clockOff(profiling);
+  if (status == HighsLpRelaxation::Status::kInfeasible) return leaveRootNode();
 
   rootlpsol = getLp().getLpSolver().getSolution().col_value;
   rootlpsolobj = getLp().getObjective();
@@ -2784,7 +2789,7 @@ restart:
   }
 
   if (!analyticCenterComputed && compute_analytic_centre) {
-    if (checkLimits()) return clockOff(profiling);
+    if (checkLimits()) return leaveRootNode();
 
     profiling->start(kMipClockFinishAnalyticCentreComputation);
     finishAnalyticCenterComputation(tg);
@@ -2798,20 +2803,20 @@ restart:
 
     // if there are new global bound changes we re-evaluate the LP and do one
     // more separation round
-    if (checkLimits()) return clockOff(profiling);
+    if (checkLimits()) return leaveRootNode();
     bool separate = !getDomain().getChangedCols().empty();
     profiling->start(kMipClockEvaluateRootLp);
     status = evaluateRootLp(worker);
     profiling->stop(kMipClockEvaluateRootLp);
     if (status == HighsLpRelaxation::Status::kInfeasible)
-      return clockOff(profiling);
+      return leaveRootNode();
     if (separate && getLp().scaledOptimal(status)) {
       HighsInt ncuts;
       profiling->start(kMipClockRootSeparationRound0);
       const bool root_separation_round_result =
           rootSeparationRound(worker, sepa, ncuts, status);
       profiling->stop(kMipClockRootSeparationRound0);
-      if (root_separation_round_result) return clockOff(profiling);
+      if (root_separation_round_result) return leaveRootNode();
       ++nseparounds;
       printDisplayLine();
     }
@@ -2828,7 +2833,7 @@ restart:
   if (!mipsolver.submip && mipsolver.callback_->user_callback &&
       mipsolver.callback_->callbackActive(kCallbackMipGetCutPool))
     mipsolver.callbackGetCutPool();
-  if (checkLimits()) return clockOff(profiling);
+  if (checkLimits()) return leaveRootNode();
 
   profiling->stop(kMipClockEvaluateRootNode0);
   profiling->start(kMipClockEvaluateRootNode1);
@@ -2843,7 +2848,7 @@ restart:
       heuristics.flushStatistics(mipsolver, worker);
     }
 
-    if (checkLimits()) return clockOff(profiling);
+    if (checkLimits()) return leaveRootNode();
 
     // if there are new global bound changes we re-evaluate the LP and do one
     // more separation round
@@ -2852,21 +2857,21 @@ restart:
     status = evaluateRootLp(worker);
     profiling->stop(kMipClockEvaluateRootLp);
     if (status == HighsLpRelaxation::Status::kInfeasible)
-      return clockOff(profiling);
+      return leaveRootNode();
     if (separate && getLp().scaledOptimal(status)) {
       HighsInt ncuts;
       profiling->start(kMipClockRootSeparationRound1);
       const bool root_separation_round_result =
           rootSeparationRound(worker, sepa, ncuts, status);
       profiling->stop(kMipClockRootSeparationRound1);
-      if (root_separation_round_result) return clockOff(profiling);
+      if (root_separation_round_result) return leaveRootNode();
       ++nseparounds;
       printDisplayLine();
     }
 
     if (upper_limit != kHighsInf && !moreHeuristicsAllowed()) break;
 
-    if (checkLimits()) return clockOff(profiling);
+    if (checkLimits()) return leaveRootNode();
     if (mipsolver.options_mip_->mip_heuristic_run_rens) {
       profiling->start(kMipClockRootHeuristicsRens);
       heuristics.RENS(worker, rootlpsol);
@@ -2874,7 +2879,7 @@ restart:
       heuristics.flushStatistics(mipsolver, worker);
     }
 
-    if (checkLimits()) return clockOff(profiling);
+    if (checkLimits()) return leaveRootNode();
     // if there are new global bound changes we re-evaluate the LP and do one
     // more separation round
     separate = !getDomain().getChangedCols().empty();
@@ -2882,14 +2887,14 @@ restart:
     status = evaluateRootLp(worker);
     profiling->stop(kMipClockEvaluateRootLp);
     if (status == HighsLpRelaxation::Status::kInfeasible)
-      return clockOff(profiling);
+      return leaveRootNode();
     if (separate && getLp().scaledOptimal(status)) {
       HighsInt ncuts;
       profiling->start(kMipClockRootSeparationRound2);
       const bool root_separation_round_result =
           rootSeparationRound(worker, sepa, ncuts, status);
       profiling->stop(kMipClockRootSeparationRound2);
-      if (root_separation_round_result) return clockOff(profiling);
+      if (root_separation_round_result) return leaveRootNode();
       ++nseparounds;
 
       printDisplayLine();
@@ -2902,18 +2907,18 @@ restart:
 
     if (upper_limit != kHighsInf || mipsolver.submip) break;
 
-    if (checkLimits()) return clockOff(profiling);
+    if (checkLimits()) return leaveRootNode();
     profiling->start(kMipClockRootFeasibilityPump);
     heuristics.feasibilityPump(worker);
     profiling->stop(kMipClockRootFeasibilityPump);
     heuristics.flushStatistics(mipsolver, worker);
 
-    if (checkLimits()) return clockOff(profiling);
+    if (checkLimits()) return leaveRootNode();
     profiling->start(kMipClockEvaluateRootLp);
     status = evaluateRootLp(worker);
     profiling->stop(kMipClockEvaluateRootLp);
     if (status == HighsLpRelaxation::Status::kInfeasible)
-      return clockOff(profiling);
+      return leaveRootNode();
   } while (false);
 
   profiling->stop(kMipClockEvaluateRootNode1);
@@ -2923,7 +2928,7 @@ restart:
     pruned_treeweight = 1.0;
     num_nodes += 1;
     num_leaves += 1;
-    return clockOff(profiling);
+    return leaveRootNode();
   }
 
   // if there are new global bound changes we re-evaluate the LP and do one
@@ -2932,15 +2937,14 @@ restart:
   profiling->start(kMipClockEvaluateRootLp);
   status = evaluateRootLp(worker);
   profiling->stop(kMipClockEvaluateRootLp);
-  if (status == HighsLpRelaxation::Status::kInfeasible)
-    return clockOff(profiling);
+  if (status == HighsLpRelaxation::Status::kInfeasible) return leaveRootNode();
   if (separate && getLp().scaledOptimal(status)) {
     HighsInt ncuts;
     profiling->start(kMipClockRootSeparationRound3);
     const bool root_separation_round_result =
         rootSeparationRound(worker, sepa, ncuts, status);
     profiling->stop(kMipClockRootSeparationRound3);
-    if (root_separation_round_result) return clockOff(profiling);
+    if (root_separation_round_result) return leaveRootNode();
     ++nseparounds;
     printDisplayLine();
   }
@@ -2987,7 +2991,7 @@ restart:
           clockOff(profiling);
           goto restart;
         }
-        return clockOff(profiling);
+        return leaveRootNode();
       }
     }
 
@@ -2997,7 +3001,7 @@ restart:
       status = evaluateRootLp(worker);
       profiling->stop(kMipClockEvaluateRootLp);
       if (status == HighsLpRelaxation::Status::kInfeasible)
-        return clockOff(profiling);
+        return leaveRootNode();
     }
 
     // add the root node to the nodequeue to initialize the search
@@ -3009,7 +3013,7 @@ restart:
                           std::vector<HighsInt>(), lower_bound, estimate, 1);
   }
   // End of HighsMipSolverData::evaluateRootNode()
-  clockOff(profiling);
+  leaveRootNode();
 }
 
 bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
