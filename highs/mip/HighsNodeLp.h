@@ -100,14 +100,14 @@ class HighsNodeLp {
   std::vector<double> sv;
   int stop_ = 0;
   // product-form updates
-  std::vector<int> er, es, ei, ers, eri, from;
+  std::vector<int> er, es, ei, ers, eri;
   std::vector<uint8_t> etype;
   std::vector<double> ev, einv, erv, g;
   std::vector<int> oss, ose,
       ostop;  // undo log of the slack-row lists, one entry per update
-  std::vector<double> Estore, X;
-  double* E = nullptr;
-  int S_ = 64;  // row stride
+  std::vector<double> Estore;
+  double* E = nullptr;  // by row, for BTRAN
+  int S_ = 64;          // row stride
   size_t Erows = 0;
   int nup = 0, maxup = 64;
   double etaDense = 0.15;
@@ -115,39 +115,114 @@ class HighsNodeLp {
     if ((size_t)rows <= Erows) return;
     Erows = rows + rows / 4 + 64;
     Estore.assign(Erows * S_ + 8, 0.0);
-    E = (double*)(((uintptr_t)Estore.data() + 63) & ~(uintptr_t)63);
+    E = aligned(Estore.data());
   }
-  static double dotn(const double* p, const double* q, int k) {
-    double r = 0;
-#pragma GCC ivdep
-    for (int i = 0; i < k; i++) r += p[i] * q[i];
-    return r;
+  static double* aligned(double* p) {
+    return (double*)(((uintptr_t)p + 63) & ~(uintptr_t)63);
   }
-  // y[i] -= rows[i]'q for num_row rows that lie stride apart, as dotn gives it
-  // to the last bit. The additions of one row wait on each other, so four rows
-  // are summed side by side, each in its own order.
-  static void subtractRows(double* y, const double* rows, size_t stride,
-                           int num_row, const double* q, int k) {
-    int i = 0;
-    for (; i + 4 <= num_row; i += 4) {
-      const double* p0 = rows + i * stride;
-      const double* p1 = p0 + stride;
-      const double* p2 = p1 + stride;
-      const double* p3 = p2 + stride;
-      double r0 = 0, r1 = 0, r2 = 0, r3 = 0;
-      for (int e = 0; e < k; e++) {
-        const double v = q[e];
-        r0 += p0[e] * v;
-        r1 += p1[e] * v;
-        r2 += p2[e] * v;
-        r3 += p3[e] * v;
-      }
-      y[i] -= r0;
-      y[i + 1] -= r1;
-      y[i + 2] -= r2;
-      y[i + 3] -= r3;
+  // The same updates by column, for the dense FTRAN. A row gets a slot when an
+  // update first has an entry in it, and a column has a value for each slot in
+  // use by then. Many rows never get one, so the columns are short and full.
+  // They are made when a solve needs them.
+  struct Column {
+    double inv;      // 1 / pivot
+    int pos, slot;   // of the pivot
+    int from, to;    // entries in eri of the row that joined, if one did
+    int slots;       // in use after this update. Slot 0 is for rows without one
+    int first, end;  // values in colVal, none if ei and ev do with less work
+  };
+  std::vector<Column> cols;
+  std::vector<int> slotOf, posOf;  // slot by position and position by slot
+  int nslot = 1;
+  std::unique_ptr<double[]> colStore;
+  std::vector<double> sumStore;
+  double *colVal = nullptr, *sums = nullptr;  // sums: zero between solves
+  size_t colSize = 0;
+  void packUpdates() {
+    const size_t most = ((size_t)k0 + maxup + 8) * maxup + 8;
+    if (cols.empty() && colSize < most) {
+      colSize = most + most / 4;
+      colStore.reset(new double[colSize]);
+      colVal = aligned(colStore.get());
     }
-    for (; i < num_row; i++) y[i] -= dotn(rows + i * stride, q, k);
+    int *so = slotOf.data(), *po = posOf.data();
+    int num = nslot, end = cols.empty() ? 0 : cols.back().end;
+    for (int e = (int)cols.size(); e < (int)er.size(); e++) {
+      const int first = end, slot = so[er[e]];
+      double* v = colVal + first;
+      std::fill_n(v, num, 0.0);
+      for (int q = es[e]; q < es[e + 1]; q++) {
+        const int p = ei[q];
+        int s = so[p];
+        if (s == 0) {
+          so[p] = s = num++;
+          po[s] = p;
+        }
+        v[s] = ev[q];
+      }
+      if (4 * (es[e + 1] - es[e]) >= num) {
+        end += (num + 7) & ~7;
+        std::fill(v + num, colVal + end, 0.0);
+      }
+      cols.push_back(
+          {einv[e], er[e], slot, ers[e], ers[e + 1], num, first, end});
+    }
+    nslot = num;
+  }
+  void unpackUpdates(int keep) {  // forget all but the first ones
+    if ((int)cols.size() <= keep) return;
+    cols.resize(keep);
+    const int slots = keep ? cols.back().slots : 1;
+    while (nslot > slots) slotOf[posOf[--nslot]] = 0;
+  }
+  // y += x * v. num is a multiple of eight, and y and v are aligned
+  static void addColumn(double* y, const double* v, int num, double x) {
+#if defined(__GNUC__)
+#if defined(__AVX__)
+    typedef double Lanes __attribute__((vector_size(32), may_alias));
+#else
+    typedef double Lanes __attribute__((vector_size(16), may_alias));
+#endif
+    const int width = sizeof(Lanes) / sizeof(double);
+#pragma GCC unroll 2
+    for (int k = 0; k < num; k += 8)
+      for (int l = k; l < k + 8; l += width)
+        *(Lanes*)(y + l) += *(const Lanes*)(v + l) * x;
+#else
+    for (int k = 0; k < num; k++) y[k] += v[k] * x;
+#endif
+  }
+  // Apply the updates to a. The terms of a row are summed up from the first
+  // update to the last, from zero again after its own pivot, and subtracted at
+  // once. Terms that are zero can be left out: a sum starts at 0.0, so it is
+  // never -0.0, and adding a zero of either sign keeps its bits.
+  void applyUpdates(double* a) {
+    if (cols.size() < er.size()) packUpdates();
+    double* s = sums;
+    const int *so = slotOf.data(), *po = posOf.data();
+    for (size_t e = 0; e < cols.size(); e++) {
+      const Column& c = cols[e];
+      double x = a[c.pos] - s[c.slot];
+      for (int q = c.from; q < c.to; q++)
+        x -= erv[q] * (a[eri[q]] - s[so[eri[q]]]);
+      x *= c.inv;
+      a[c.pos] = x;
+      s[c.slot] = 0;
+      if (x == 0) continue;
+      if (c.first < c.end)
+        addColumn(s, colVal + c.first, c.end - c.first, x);
+      else
+        for (int q = es[e]; q < es[e + 1]; q++) s[so[ei[q]]] += ev[q] * x;
+    }
+#pragma GCC unroll 4
+    for (int k = 1; k < nslot; k++) {
+      a[po[k]] -= s[k];
+      s[k] = 0;
+    }
+    // Slot 0 and the padding are zero already, unless this solve overflowed.
+    // That must not spoil later ones
+    s[0] = 0;
+    std::fill_n(s + nslot, 8, 0.0);
   }
   static void axpy(double* y, double f, const double* q, int k) {
 #pragma GCC ivdep
@@ -156,7 +231,7 @@ class HighsNodeLp {
   // work
   Vec rho, aq, tau, bf;
   std::vector<int> sbuf, tl, tj, tmpi;
-  std::vector<double> acc, ta, batch, ox, od, tmpw, tmp2;
+  std::vector<double> acc, ta, batch, ox, od, tmpw;
   int ntl = 0, nt = 0;
   struct Cand {
     double a, dj, range;
@@ -321,12 +396,15 @@ class HighsNodeLp {
     ox.assign(N, 0.0);
     od.assign(N, 0.0);
     tmpw.assign(N, 1.0);
-    tmp2.assign(maxup + 8, 0.0);
     ss.assign(CAP, 0);
     se.assign(CAP, 0);
-    from.assign(CAP, 0);
     g.assign(maxup + 8, 0.0);
-    X.assign(maxup + 8, 0.0);
+    cols.clear();
+    nslot = 1;
+    slotOf.assign(CAP, 0);
+    posOf.assign(CAP, 0);
+    sumStore.assign(CAP + 16, 0.0);
+    sums = aligned(sumStore.data());
     S_ = (maxup + 7) / 8 * 8;
     Erows = 0;
     er.clear();
@@ -608,42 +686,9 @@ class HighsNodeLp {
                           SL.size() + SU.size() + k0 + na);
     HighsWorkClock::add(HighsWorkClock::kNodeLpUpdateEntry,
                         denseUpdates ? int64_t{na} * ne : (int64_t)ei.size());
-    if (denseUpdates) {
-      double* x_ = X.data();
-      int* fr = from.data();
-      for (int e = 0; e < ne; e++) fr[er[e]] = 0;
-      auto cur = [&](int p, int e) {
-        return a[p] - dotn(E + (size_t)p * S_ + fr[p], x_ + fr[p], e - fr[p]);
-      };
-      for (int e = 0; e < ne; e++) {
-        const int r = er[e];
-        double xr;
-        if (etype[e]) {
-          xr = a[r];
-          for (int q = ers[e]; q < ers[e + 1]; q++)
-            xr -= erv[q] * cur(eri[q], e);
-        } else
-          xr = cur(r, e);
-        x_[e] = xr * einv[e];
-        a[r] = x_[e];
-        fr[r] = e + 1;
-      }
-      // rows that pivoted start after their last pivot; all others take the
-      // whole row
-      int* pv = tmpi.data();
-      double* sv_ = tmp2.data();
-      int npv = 0;
-      for (int e = 0; e < ne; e++) {
-        const int r = er[e];
-        if (fr[r] == e + 1) {
-          pv[npv] = r;
-          sv_[npv++] = cur(r, ne);
-          fr[r] = 0;
-        }
-      }
-      subtractRows(a, E, S_, na, x_, ne);
-      for (int k = 0; k < npv; k++) a[pv[k]] = sv_[k];
-    } else
+    if (denseUpdates)
+      applyUpdates(a);
+    else
       for (int e = 0; e < ne; e++) {
         const int r = er[e];
         double xr = a[r];
@@ -1025,6 +1070,7 @@ class HighsNodeLp {
     std::swap_ranges(f.rowOf.begin(), f.rowOf.end(), rowOf.begin());
   }
   void clearE(int from_) {
+    unpackUpdates(from_);
     if (Erows)
       for (int e = from_; e < (int)er.size(); e++)
         for (int q = es[e]; q < es[e + 1]; q++) E[(size_t)ei[q] * S_ + e] = 0;

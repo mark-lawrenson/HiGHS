@@ -7126,44 +7126,117 @@ TEST_CASE("node-lp-kernel-badly-scaled-bases", "[highs_test_mip_solver]") {
   REQUIRE(num_refused > 1000);
 }
 
-TEST_CASE("node-lp-update-rows-same-bits", "[highs_test_mip_solver]") {
-  // The node LP kernel applies its updates to several rows at once. The search
-  // path stays the same only if each row gets the bits of its own sum, taken
-  // from the first update to the last
+TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
+  // The node LP kernel applies its updates column by column. The search path
+  // stays the same only if each row gets the bits of its own sum, taken from
+  // the first update to the last, and from zero again after a pivot in the row
   std::mt19937_64 random(1);
   auto below = [&](int n) { return static_cast<int>(random() % n); };
+  bool few_values = false;
   auto value = [&]() {
-    // Sizes far apart, so that another order of additions shows
-    return std::ldexp(static_cast<double>(random() >> 11) + 1, below(40) - 72) *
-           (below(2) ? 1 : -1);
+    const double sign = below(2) ? 1 : -1;
+    // Few values, so that terms cancel, or sizes far apart, so that another
+    // order of additions shows
+    if (few_values) return sign * (1 + below(3));
+    return sign *
+           std::ldexp(static_cast<double>(random() >> 11) + 1, below(40) - 72);
   };
-  const int stride = 48;
-  for (int trial = 0; trial < 5000; trial++) {
-    const int num_row = trial < 20 ? trial : below(70);
-    const int num_update = below(stride + 1);
-    std::vector<double> rows(num_row * stride + 1, 0.0);
-    std::vector<double> x(stride);
-    std::vector<double> y(num_row + 4);
-    for (double& v : x) v = below(8) ? value() : 0;
-    for (double& v : y) v = below(4) ? value() : 0;
-    for (int i = 0; i < num_row; i++) {
-      // Empty rows, and rows that end early or have gaps
-      const int length = below(4) ? below(num_update + 1) : 0;
-      const bool gaps = below(2);
-      for (int e = 0; e < length; e++)
-        if (!gaps || below(3) == 0) rows[i * stride + e] = value();
+  const int max_update = 48;
+  for (int trial = 0; trial < 500; trial++) {
+    few_values = trial % 4 == 0;
+    const int num_row = 1 + (trial < 20 ? trial : below(150));
+    nodelp::HighsNodeLp kernel;
+    kernel.maxup = max_update;
+    kernel.load(0, num_row + max_update, {0}, {}, {}, {}, {}, {},
+                std::vector<double>(num_row + max_update, 0.0),
+                std::vector<double>(num_row + max_update, 0.0), 0.0);
+    kernel.k0 = kernel.na = num_row;
+    // rows from here on have no entry, as many do in practice
+    const int num_used = 1 + below(num_row);
+    std::vector<std::vector<double>> entry;  // by update, then row
+    for (int step = 0; step < 6; step++) {
+      // Forget some updates, as a return to a snapshot does, and add others
+      int num_update = static_cast<int>(entry.size());
+      if (step % 2) {
+        num_update = below(num_update + 1);
+        kernel.clearE(num_update);
+        for (size_t e = num_update; e < entry.size(); e++)
+          kernel.na -= kernel.etype[e];
+        entry.resize(num_update);
+        kernel.er.resize(num_update);
+        kernel.einv.resize(num_update);
+        kernel.etype.resize(num_update);
+        kernel.es.resize(num_update + 1);
+        kernel.ei.resize(kernel.es.back());
+        kernel.ev.resize(kernel.es.back());
+        kernel.ers.resize(num_update + 1);
+        kernel.eri.resize(kernel.ers.back());
+        kernel.erv.resize(kernel.ers.back());
+      } else if (num_update == 0) {
+        kernel.ers.assign(1, 0);
+      }
+      for (int more = below(max_update + 1 - num_update); more > 0; more--) {
+        const bool joins = below(3) == 0;
+        int pivot = below(num_row);
+        if (joins) {
+          for (int k = below(5); k > 0; k--) {
+            kernel.eri.push_back(below(kernel.na));
+            kernel.erv.push_back(value());
+          }
+          pivot = kernel.na++;
+        }
+        kernel.er.push_back(pivot);
+        kernel.einv.push_back(value());
+        kernel.etype.push_back(joins);
+        kernel.ers.push_back(static_cast<int>(kernel.eri.size()));
+        entry.emplace_back(num_row + max_update, 0.0);
+        const int one_in = 1 + below(12);
+        const bool backwards = below(4) == 0;
+        for (int k = 0; k < kernel.na; k++) {
+          const int i = backwards ? kernel.na - 1 - k : k;
+          if (i == pivot || (i >= num_used && i < num_row)) continue;
+          if (below(one_in)) continue;
+          entry.back()[i] = value();
+          kernel.ei.push_back(i);
+          kernel.ev.push_back(entry.back()[i]);
+        }
+        kernel.es.push_back(static_cast<int>(kernel.ei.size()));
+      }
+      if (below(4) == 0) {
+        // A solve that overflows leaves nothing behind for the next one
+        std::vector<double> broken(kernel.na + 8, kHighsInf);
+        kernel.applyUpdates(broken.data());
+      }
+      for (int solve = 0; solve < 2; solve++) {
+        std::vector<double> result(kernel.na + 8);
+        const int one_in = 1 + below(6);
+        for (double& v : result)
+          v = below(one_in) == 0 ? value() : below(2) ? 0.0 : -0.0;
+        std::vector<double> expected = result;
+        std::vector<double> x;
+        std::vector<int> first(kernel.na, 0);
+        auto current = [&](int i) {
+          double sum = 0;
+          for (size_t e = first[i]; e < x.size(); e++)
+            sum += entry[e][i] * x[e];
+          return expected[i] - sum;
+        };
+        for (size_t e = 0; e < entry.size(); e++) {
+          const int pivot = kernel.er[e];
+          double v = kernel.etype[e] ? expected[pivot] : current(pivot);
+          for (int k = kernel.ers[e]; k < kernel.ers[e + 1]; k++)
+            v -= kernel.erv[k] * current(kernel.eri[k]);
+          x.push_back(v * kernel.einv[e]);
+          expected[pivot] = x.back();
+          first[pivot] = static_cast<int>(e) + 1;
+        }
+        for (int i = 0; i < kernel.na; i++) expected[i] = current(i);
+        kernel.applyUpdates(result.data());
+        // The values after the last row have to be untouched too
+        REQUIRE(std::memcmp(result.data(), expected.data(),
+                            result.size() * sizeof(double)) == 0);
+      }
     }
-    std::vector<double> expected = y;
-    for (int i = 0; i < num_row; i++) {
-      double sum = 0;
-      for (int e = 0; e < num_update; e++) sum += rows[i * stride + e] * x[e];
-      expected[i] -= sum;
-    }
-    nodelp::HighsNodeLp::subtractRows(y.data(), rows.data(), stride, num_row,
-                                      x.data(), num_update);
-    // The values after the last row have to be untouched too
-    REQUIRE(std::memcmp(y.data(), expected.data(), y.size() * sizeof(double)) ==
-            0);
   }
 }
 
