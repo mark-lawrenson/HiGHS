@@ -228,7 +228,10 @@ HighsLpRelaxation::HighsLpRelaxation(const HighsLpRelaxation& other)
       basischeckpoint(other.basischeckpoint),
       currentbasisstored(other.currentbasisstored),
       adjustSymBranchingCol(other.adjustSymBranchingCol),
-      worker_(nullptr) {
+      worker_(nullptr),
+      pendingSolve(other.pendingSolve == PendingSolve::kNone
+                       ? PendingSolve::kNone
+                       : PendingSolve::kCopy) {
   lpsolver.setOptionValue("output_flag", false);
   lpsolver.passOptions(other.lpsolver.getOptions());
   lpsolver.passModel(other.lpsolver.getLp());
@@ -377,6 +380,7 @@ void HighsLpRelaxation::loadModel() {
 }
 
 void HighsLpRelaxation::resetToGlobalDomain(const HighsDomain& globaldom) {
+  solvePendingLp();
   lpsolver.changeColsBounds(0, mipsolver.numCol() - 1,
                             globaldom.col_lower_.data(),
                             globaldom.col_upper_.data());
@@ -749,13 +753,32 @@ void HighsLpRelaxation::removeWorkerSpecificRows() {
     HighsBasis root_basis = mipsolver.mipdata_->firstrootbasis;
     root_basis.row_status.resize(numRows(), HighsBasisStatus::kBasic);
     getLpSolver().setBasis(root_basis);
+    pendingSolve = PendingSolve::kOriginal;
   }
 
-  removeCuts(ndelcuts, deletemask);
+  removeCuts(ndelcuts, deletemask, false);
+}
+
+// Solves the LP if removeWorkerSpecificRows has put that off
+void HighsLpRelaxation::solvePendingLp() {
+  if (pendingSolve == PendingSolve::kNone) return;
+  const bool isCopy = pendingSolve == PendingSolve::kCopy;
+  pendingSolve = PendingSolve::kNone;
+  // The clock of the round leaves this solve out, as it is not for a node
+  HighsWorkClock::Scope uncounted;
+  mipsolver.profiling_->solveCall("LP0", mipsolver.submip);
+  if (!solveNodeLp()) lpsolver.optimizeLp();
+  if (!isCopy) return;
+  // As a copy of the solved LP: it has the basis and nothing else
+  const HighsBasis basis = lpsolver.getBasis();
+  nodeLp.reset();
+  lpsolver.clearSolver();
+  lpsolver.setBasis(basis);
 }
 
 void HighsLpRelaxation::removeCuts(HighsInt ndelcuts,
-                                   std::vector<HighsInt>& deletemask) {
+                                   std::vector<HighsInt>& deletemask,
+                                   const bool solve) {
   assert(lpsolver.getLp().num_row_ ==
          (HighsInt)lpsolver.getLp().row_lower_.size());
   if (ndelcuts > 0) {
@@ -779,6 +802,7 @@ void HighsLpRelaxation::removeCuts(HighsInt ndelcuts,
     assert(lpsolver.getLp().num_row_ == (HighsInt)lprows.size());
     basis.debug_origin_name = "HighsLpRelaxation::removeCuts";
     lpsolver.setBasis(basis);
+    if (!solve) return;
     mipsolver.profiling_->solveCall("LP0", mipsolver.submip);
     if (!solveNodeLp()) lpsolver.optimizeLp();
   }
@@ -1371,14 +1395,20 @@ bool HighsLpRelaxation::mapBasis(const HighsBasis& stored,
 
 HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
     const std::shared_ptr<const HighsBasis>& basis) {
-  if (!basis || !std::get_deleter<CheckpointDeleter>(basis))
+  if (!basis || !std::get_deleter<CheckpointDeleter>(basis)) {
+    solvePendingLp();
     return WarmStart::kCold;
+  }
+  // Its later solves can start from where this one ends
+  if (pendingSolve == PendingSolve::kOriginal) solvePendingLp();
   const Checkpoint& stored = static_cast<const Checkpoint&>(*basis);
   const size_t numModelRows = getNumModelRows();
   if (stored.cutSlots.size() != stored.cutIds.size() ||
       stored.row_status.size() != numModelRows + stored.cutIds.size() ||
-      (HighsInt)stored.col_status.size() != lpsolver.getNumCol())
+      (HighsInt)stored.col_status.size() != lpsolver.getNumCol()) {
+    solvePendingLp();
     return WarmStart::kCold;
+  }
 
   auto& pools = mipsolver.mipdata_->cutpools;
   const HighsCutPool& global = mipsolver.mipdata_->getCutPool();
@@ -1401,6 +1431,8 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
   HighsCutSet cutset;
   HighsInt nnz = 0;
   bool missing = false;
+  HighsHashTable<uint64_t> tight;
+  bool twice = false;
   for (size_t k = numModelRows; k != ids.size(); ++k) {
     const HighsInt pool = stored.cutSlots[k - numModelRows].first;
     HighsInt from = -1;
@@ -1433,6 +1465,7 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
       missing = true;
       continue;
     }
+    twice = !tight.insert(ids[k]) || twice;
     if (inLp.find(ids[k])) continue;
     inLp.insert(ids[k]);
     cutset.cutindices.push_back(cut);
@@ -1440,7 +1473,10 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
     nnz += pools[from].getRowLength(cut);
   }
 
-  // a basis without some of its tight rows is no start: leave master's
+  // a basis without some of its tight rows is no start, and neither is one with
+  // two nonbasic copies of a cut: the LP keeps its own
+  if (missing || twice) solvePendingLp();
+  pendingSolve = PendingSolve::kNone;
   if (missing) return WarmStart::kPartial;
 
   if (cutset.numCuts() > 0) {
@@ -1470,7 +1506,7 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
 
   HighsBasis mapped;
   const bool clean = mapBasis(stored, ids, mapped);
-  // two nonbasic copies of one cut: the LP keeps its own basis
+  assert(clean || twice);
   if (!clean) return WarmStart::kPartial;
   lpsolver.setBasis(mapped, "HighsLpRelaxation::warmInstall");
   return WarmStart::kFull;
@@ -1600,6 +1636,7 @@ void HighsLpRelaxation::optimizeIpm(Highs& ipm, const bool use_hipo,
 }
 
 HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
+  assert(pendingSolve == PendingSolve::kNone);
   const HighsInfo& info = lpsolver.getInfo();
   const double this_time_limit =
       std::max(lpsolver.getRunTime() + mipsolver.options_mip_->time_limit -

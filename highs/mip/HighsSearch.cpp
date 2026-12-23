@@ -1008,7 +1008,10 @@ void HighsSearch::installNode(HighsNodeQueue::OpenNode&& node) {
       globalSymmetriesValid ? mipsolver.mipdata_->globalOrbits : nullptr);
   subrootsol.clear();
   depthoffset = node.depth - 1;
-  if (node.warmBasis) lp->warmInstall(node.warmBasis);
+  if (node.warmBasis)
+    lp->warmInstall(node.warmBasis);
+  else
+    lp->coldInstall();
 }
 
 HighsSearch::NodeResult HighsSearch::evaluateNode() {

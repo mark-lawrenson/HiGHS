@@ -132,6 +132,13 @@ class HighsLpRelaxation {
   bool nodeLpSolved = false;
   bool inStrongBranching = false;
   bool solveNodeLp();
+  // Whether removeWorkerSpecificRows has left this LP, or the LP that this is a
+  // copy of, unsolved. The worker of the LP itself solves it when it installs
+  // its first node, beside the other workers. The worker of a copy would only
+  // take over the basis, and solves it if the node brings no basis of its own
+  enum class PendingSolve { kNone, kOriginal, kCopy };
+  PendingSolve pendingSolve = PendingSolve::kNone;
+  void solvePendingLp();
 
   void storeDualInfProof();
 
@@ -444,7 +451,11 @@ class HighsLpRelaxation {
 
   void removeWorkerSpecificRows();
 
-  void removeCuts(HighsInt ndelcuts, std::vector<HighsInt>& deletemask);
+  void removeCuts(HighsInt ndelcuts, std::vector<HighsInt>& deletemask,
+                  bool solve = true);
+
+  // For a node without a basis to start from
+  void coldInstall() { solvePendingLp(); }
 
   void removeCuts();
 
