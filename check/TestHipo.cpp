@@ -1176,3 +1176,28 @@ TEST_CASE("test-hipo-dense-kernel-regularisation-rule", "[highs_hipo]") {
     REQUIRE(negative.totalreg[0] == -reg_p);
   }
 }
+
+// A pivot that the search swaps in brings its expected sign along. The kernel
+// regularised it by the sign of the column that it replaced
+TEST_CASE("test-hipo-dense-kernel-swapped-sign", "[highs_hipo]") {
+  // the kernel needs BLAS from here on
+  if (FactorHighs_initialise(1) != 0) return;
+  const double reg_p = 0.02, reg_d = 0.01;
+  // Column 2 is the largest off-diagonal of column 0. Neither diagonal is large
+  // enough to be a pivot alone, so columns 0 and 2 make a 2x2 pivot
+  DenseKernelTest pair({0.1, 0, 0, 0, 0.05, 0, 100, 0, -0.03}, {1, 1, -1},
+                       reg_p, reg_d);
+  REQUIRE(pair.swaps[1] == 2);
+  REQUIRE(pair.pivot_2x2[0] != 0.0);
+  REQUIRE(std::vector<hipo::Int>{1, -1, 1} == pair.sign);
+  REQUIRE(pair.totalreg[0] == Approx(reg_d));
+  REQUIRE(pair.totalreg[1] == Approx(-reg_p));
+  REQUIRE(pair.totalreg[2] == Approx(reg_d));
+
+  // Here -0.05 - 1.5 is large enough alone, so column 1 replaces column 0
+  DenseKernelTest alone({0.1, 0, 100, -0.05}, {1, -1}, 1.5, reg_d);
+  REQUIRE(alone.swaps[0] == 1);
+  REQUIRE(alone.totalreg[0] == Approx(-1.5));
+  REQUIRE(alone.pivot(0) == Approx(-1.55));
+  FactorHighs_terminate();
+}
