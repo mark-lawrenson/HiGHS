@@ -269,6 +269,12 @@ restart:
   cleanupSolve();
 }
 
+bool HighsMipSolver::haveFeasibleSolution() const {
+  const double tolerance = options_mip_->mip_feasibility_tolerance;
+  return solution_objective_ != kHighsInf && bound_violation_ <= tolerance &&
+         integrality_violation_ <= tolerance && row_violation_ <= tolerance;
+}
+
 void HighsMipSolver::cleanupSolve() {
   for (HighsMipWorker& worker : mipdata_->workers) {
     assert(worker.solutions_.empty());
@@ -304,7 +310,7 @@ void HighsMipSolver::cleanupSolve() {
   if (mipdata_->unbounded_node_found.load(std::memory_order_relaxed) &&
       (modelstatus_ == HighsModelStatus::kNotset ||
        modelstatus_ == HighsModelStatus::kInfeasible)) {
-    modelstatus_ = solution_objective_ != kHighsInf
+    modelstatus_ = haveFeasibleSolution()
                        ? HighsModelStatus::kUnbounded
                        : HighsModelStatus::kUnboundedOrInfeasible;
     mipdata_->lower_bound = -kHighsInf;

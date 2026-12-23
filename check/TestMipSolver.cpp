@@ -5667,3 +5667,73 @@ TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {3.999999, 1, 9};
   checkSolution({1, 0, 1});
 }
+
+TEST_CASE("mip-violating-solution-in-hand", "[highs_test_mip_solver]") {
+  // 13.0000006 x + 13 y = 13.0000006,  26.0000012 x + 26 y = 26.0000012
+  // x binary,  y <= 2
+  // The only solution has x = 1. For x = 0 and y = 1 the first row misses by
+  // 6e-7, which is within the tolerance, and the second one by 1.2e-6. Presolve
+  // removes the second row as a multiple of the first one, so the MIP solver
+  // finds that point and keeps it until it has a feasible one
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.row_lower_ = {13.0000006, 26.0000012};
+  lp.row_upper_ = {13.0000006, 26.0000012};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26};
+  auto addRow = [&](const double lower, const double upper,
+                    const std::vector<HighsInt>& index,
+                    const std::vector<double>& value) {
+    lp.row_lower_.push_back(lower);
+    lp.row_upper_.push_back(upper);
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), index.begin(),
+                               index.end());
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), value.begin(),
+                               value.end());
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  };
+  const HighsLp two_rows = lp;
+
+  // min 4 x + 14 a + 16 b + 19 c
+  // a + 4 b + 8 c >= 5,  14 a + 8 b + 14 c >= 21,  a, b, c binary
+  // The optimum is 34, so no solution reaches a target of 32. HiGHS used to say
+  // that the violating point of objective 30 does
+  lp.col_cost_ = {4, 0, 14, 16, 19};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 2, 1, 1, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  addRow(5, kHighsInf, {2, 3, 4}, {1, 4, 8});
+  addRow(21, kHighsInf, {2, 3, 4}, {14, 8, 14});
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("objective_target", 32) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kObjectiveTarget);
+
+  // min x + a_0 + 2 a_1 + 3 a_2 + 4 a_3 + 5 a_4 - u - v
+  // x + a_i + a_j <= 2 for j = i + 1 modulo 5,  a_0 + ... + a_4 >= 3
+  // -3 <= u - v <= 3,  a_i binary,  u, v >= 0 integer
+  // There is no solution, since x = 1 leaves room for two of the a_i only.
+  // HiGHS used to say that the model is unbounded, because it had a violating
+  // point
+  lp = two_rows;
+  lp.num_col_ = 9;
+  lp.num_row_ = 9;
+  lp.col_cost_ = {1, 0, 1, 2, 3, 4, 5, -1, -1};
+  lp.col_lower_.assign(9, 0);
+  lp.col_upper_ = {1, 2, 1, 1, 1, 1, 1, kHighsInf, kHighsInf};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  for (HighsInt i = 0; i < 5; i++)
+    addRow(-kHighsInf, 2, {0, 2 + i, 2 + (i + 1) % 5}, {1, 1, 1});
+  addRow(3, kHighsInf, {2, 3, 4, 5, 6}, {1, 1, 1, 1, 1});
+  addRow(-3, 3, {7, 8}, {1, -1});
+  REQUIRE(h.setOptionValue("objective_target", -kHighsInf) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+  h.resetThreadScheduler(true);
+}

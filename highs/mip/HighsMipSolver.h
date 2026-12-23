@@ -146,6 +146,8 @@ class HighsMipSolver {
   HighsProfiling* profiling_ = nullptr;
 
   void cleanupSolve();
+  // Whether there is a solution, and it does not violate the model
+  bool haveFeasibleSolution() const;
   void solvingReport(const std::string& solutionstatus) const;
 
   void runMipPresolve(const HighsInt presolve_reduction_limit);

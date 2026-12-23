@@ -2245,10 +2245,10 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
                       lower_bound);
           return HighsLpRelaxation::Status::kError;
         }
-        if (mipsolver.solution_.empty())
-          mipsolver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
-        else
+        if (mipsolver.haveFeasibleSolution())
           mipsolver.modelstatus_ = HighsModelStatus::kUnbounded;
+        else
+          mipsolver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
 
         pruned_treeweight = 1.0;
         num_nodes += 1;
@@ -2915,15 +2915,16 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
   }
   // Possible termination due to objective being at least as good as
   // the target value
-  if (!mipsolver.submip && mipsolver.solution_objective_ < kHighsInf &&
-      options.objective_target > -kHighsInf) {
+  if (!mipsolver.submip && options.objective_target > -kHighsInf &&
+      mipsolver.haveFeasibleSolution()) {
     // Note:
     //
     // Whether the sense is ObjSense::kMinimize or
     // ObjSense::kMaximize, the undefined value of
     // mipsolver.solution_objective_ is kHighsInf, and the default
     // target value is -kHighsInf, so had to rule out these cases in
-    // the conditional statement above.
+    // the conditional statement above. A solution that violates the
+    // model does not reach the target.
     //
     // mipsolver.solution_objective_ is the actual objective of the
     // MIP - including the offset, and independent of objective sense
