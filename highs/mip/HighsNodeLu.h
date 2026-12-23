@@ -259,21 +259,23 @@ inline bool NodeLu::build(const int* start, const int* index,
       }
       // Write the entries behind those of the factors, as if this were a pivot
       const int j = cols[t];
-      int na = nl, u = nu, s = ns;
+      size_t end_l = nl, end_u = nu, end_s = ns;
       for (int e = start[j]; e < start[j + 1]; e++) {
+        // to all three, since which one it is can't be foreseen. Only one keeps
+        // it, and the others are overwritten
         const int i_row = index[e], p = at[i_row];
         const double v = value[e];
-        if (p < 0) {
-          li[na] = i_row;
-          lv[na++] = v;
-        } else if (p < slack) {
-          ui[u] = p;
-          uv[u++] = v;
-        } else {
-          si[s] = p;
-          sv[s++] = v;
-        }
+        li[end_l] = i_row;
+        lv[end_l] = v;
+        ui[end_u] = p;
+        uv[end_u] = v;
+        si[end_s] = p;
+        sv[end_s] = v;
+        end_l += p < 0;
+        end_u += (unsigned)p < (unsigned)slack;
+        end_s += p >= slack;
       }
+      const int na = (int)end_l, u = (int)end_u, s = (int)end_s;
       if (na == nl) return false;
       int e = nl;
       if (na - nl > 1) {

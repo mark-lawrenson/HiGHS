@@ -1644,38 +1644,85 @@ class HighsNodeLp {
       il[nil++] = p;
     }
   }
+  // The same for the positions at(0..num-1), without a branch on what is
+  // infeasible, which can't be foreseen
+  template <class At>
+  void setInfs(int num, At at) {
+    const double *x_ = xb.data(), *l_ = lb.data(), *u_ = ub.data(),
+                 *tol = ptb.data();
+    double* f_ = inf.data();
+    uint8_t* listed = inl.data();
+    int* list = il.data();
+    size_t end = nil;
+    for (int k = 0; k < num; k++) {
+      const int p = at(k);
+      const double v = x_[p], q = std::max(l_[p] - v, v - u_[p]), qq = q * q;
+      const double f = q > tol[p] ? qq : 0;
+      const bool out = f > 0;
+      f_[p] = f;
+      list[end] = p;
+      end += out & !listed[p];
+      listed[p] |= out;
+    }
+    nil = (int)end;
+  }
   void computePrimal() {
     double* a = aq.a.data();
-    for (int j = 0; j < n; j++)
-      if (pos[j] == Z && x[j] != 0) {
-        const double v = x[j];
-        for (int k = cs[j]; k < cs[j + 1]; k++) a[rowpos[ci[k]]] -= cv[k] * v;
-      }
-    for (int i = 0; i < m; i++)
-      if (pos[n + i] == Z) a[rowpos[i]] -= x[n + i];
-    aq.nz = 0;
-    for (int i = 0; i < m; i++)
-      if (a[rowpos[i]] != 0) aq.ix[aq.nz++] = rowpos[i];
+    // First lists, without a branch on what is basic or zero, then the loops
+    int* list = tj.data();
+    const int *at = pos.data(), *row = rowpos.data(), none = Z, end = n;
+    const double* value = x.data();
+    size_t num = 0;
+    for (int j = 0; j < end; j++) {
+      list[num] = j;
+      num += (at[j] == none) & (value[j] != 0);
+    }
+    for (size_t t = 0; t < num; t++) {
+      const int j = list[t];
+      const double v = value[j];
+      for (int k = cs[j]; k < cs[j + 1]; k++) a[row[ci[k]]] -= cv[k] * v;
+    }
+    for (int p = 0; p < na; p++) {
+      const int j = n + rowOf[p];
+      if (at[j] == none) a[p] -= value[j];
+    }
+    int* ix = aq.ix.data();
+    num = 0;
+    for (int i = 0; i < m; i++) {
+      ix[num] = row[i];
+      num += a[row[i]] != 0;
+    }
+    aq.nz = (int)num;
     double dn = 1;
     ftran(aq, dn);
     slackRows(aq);
     for (int k = 0; k < nil; k++) inl[il[k]] = 0;
     nil = 0;
-    for (int p = 0; p < na; p++) {
-      xb[p] = a[p];
-      setInf(p);
+    std::copy_n(a, na, xb.data());
+    setInfs(na, [](int p) { return p; });
+    num = 0;
+    for (int i = 0; i < m; i++) {
+      list[num] = CAP + i;
+      num += row[i] >= CAP;
     }
-    for (int i = 0; i < m; i++)
-      if (rowpos[i] >= CAP) {
-        const double v = a[CAP + i];
-        xb[CAP + i] = std::fabs(v) > TINY ? v : 0.0;
-        setInf(CAP + i);
-      }
+    for (size_t t = 0; t < num; t++) {
+      const double v = a[list[t]];
+      xb[list[t]] = std::fabs(v) > TINY ? v : 0.0;
+    }
+    setInfs((int)num, [=](int k) { return list[k]; });
     std::fill_n(a + CAP, m, 0.0);
     aq.clear();
+    // Terms that are zero don't change the sum, and most are
+    const double* dual = d.data();
+    double* term = ta.data();
+    num = 0;
+    for (int j = 0; j < N; j++) {
+      const double t = dual[j] * value[j];
+      term[num] = t;
+      num += (at[j] == none) & (t != 0);
+    }
     z = offset;
-    for (int j = 0; j < N; j++)
-      if (pos[j] == Z) z += d[j] * x[j];
+    for (size_t t = 0; t < num; t++) z += term[t];
   }
   void computeDuals() {
     double* y = tau.a.data();
