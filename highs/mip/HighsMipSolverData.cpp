@@ -1886,9 +1886,8 @@ void HighsMipSolverData::performRestart() {
     // Surely there must be a lower bound change
     updateLowerBound(upper_bound, true,
                      mipsolver.modelstatus_ != HighsModelStatus::kOptimal);
-    if (mipsolver.solution_objective_ != kHighsInf &&
-        mipsolver.modelstatus_ == HighsModelStatus::kInfeasible)
-      mipsolver.modelstatus_ = HighsModelStatus::kOptimal;
+    // If presolve found the rest of the search infeasible, cleanupSolve sets
+    // kOptimal if there is a feasible solution
     return;
   }
   // Bounds are currently in the original space since presolve will have

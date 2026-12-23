@@ -6468,3 +6468,102 @@ TEST_CASE("mip-repair-lp-violated-after-unscaling", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().mip_solved_again == 0);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-saved-solution-not-feasible", "[highs_test_mip_solver]") {
+  // While HiGHS has no feasible solution, it saves one that violates the
+  // tolerances. A restart whose presolve finds the MIP infeasible,
+  // objective_target and an unbounded root LP took it for a feasible solution
+  //
+  // The MIP is infeasible: no values of the integer columns x0, ..., x4 and x7
+  // leave room for the 8e-6 in rows 0 and 2. The user solution is feasible
+  // within the tolerances, but x0 + x7 is 3 + 9e-7. Presolve removes x0, and
+  // with x0 = 3 - x7 = 0 the solution violates row 0 by 7.2e-6
+  //
+  // The user solution is offered once. HiGHS solves the MIP again without
+  // presolve as it dropped a solution, and then the user solution is feasible.
+  // If it were offered again, kOptimal and kObjectiveTarget would be right
+  const double inf = kHighsInf;
+  const HighsVarType integer = HighsVarType::kInteger;
+  const HighsVarType continuous = HighsVarType::kContinuous;
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {8, 5, 3, 7, 2, 2, 2, 0};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {3, 2, 3, 2, 2, 9, 9, 3};
+  lp.integrality_ = {integer, integer,    integer,    integer,
+                     integer, continuous, continuous, integer};
+  lp.row_lower_ = {5.000008, -inf, 31.000008, -inf, 3};
+  lp.row_upper_ = {inf, 6, inf, 3, 3};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 10, 16, 21, 23};
+  lp.a_matrix_.index_ = {0, 1, 4, 5,        //
+                         1, 2, 3, 4, 5, 7,  //
+                         0, 1, 2, 3, 4, 6,  //
+                         1, 3, 4, 6, 7,     //
+                         0, 7};
+  lp.a_matrix_.value_ = {7, 3, 3, 1,          //
+                         2, 3, 2, 3, 1,  -3,  //
+                         2, 1, 3, 9, 2,  1,   //
+                         2, 1, 1, 1, -2,      //
+                         1, 1};
+  std::vector<double> user_solution = {9e-7, 9e-7,       2 - 9e-7,   2 + 9e-7,
+                                       9e-7, 5 - 4.6e-6, 7 - 2.7e-6, 3};
+
+  auto check = [&](const double objective_target,
+                   const HighsModelStatus model_status) {
+    for (HighsInt seed = 0; seed < 4; seed++) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("random_seed", seed);
+      h.setOptionValue("objective_target", objective_target);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      std::vector<double> offer = user_solution;
+      h.setCallback(
+          [](int, const std::string&, const HighsCallbackOutput*,
+             HighsCallbackInput* data_in, void* user_data) {
+            std::vector<double>& offer =
+                *static_cast<std::vector<double>*>(user_data);
+            if (offer.empty()) return;
+            data_in->user_has_solution = true;
+            data_in->user_solution = offer;
+            offer.clear();
+          },
+          &offer);
+      h.startCallback(kCallbackMipUserSolution);
+      h.run();
+      REQUIRE(offer.empty());
+      REQUIRE(h.getModelStatus() == model_status);
+      if (model_status == HighsModelStatus::kUnboundedOrInfeasible) {
+        // The MIP isn't solved again, so the user solution is still saved, and
+        // it violates the tolerances
+        REQUIRE(h.getSolution().value_valid);
+        REQUIRE(h.getInfo().primal_solution_status ==
+                kSolutionStatusInfeasible);
+      }
+    }
+  };
+  check(-inf, HighsModelStatus::kInfeasible);
+  // The objective of the user solution is 44
+  check(45, HighsModelStatus::kInfeasible);
+
+  // Add columns z0, z1 and z2 that can grow together, which presolve misses. An
+  // LP that is unbounded doesn't show that the MIP is feasible
+  lp.num_col_ += 3;
+  lp.num_row_ += 3;
+  lp.col_cost_.insert(lp.col_cost_.end(), {-1, 0, 0});
+  lp.col_lower_.resize(lp.num_col_, 0);
+  lp.col_upper_.resize(lp.num_col_, inf);
+  lp.integrality_.resize(lp.num_col_, continuous);
+  lp.row_lower_.insert(lp.row_lower_.end(), {-2, -3, -4});
+  lp.row_upper_.insert(lp.row_upper_.end(), {3, 2, 1});
+  lp.a_matrix_.start_.insert(lp.a_matrix_.start_.end(), {26, 29, 32});
+  lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(),
+                             {8, 9, 10, 8, 9, 10, 8, 9, 10});
+  lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(),
+                             {1, 1, -2, 2, -1, -1, -1, 2, -1});
+  user_solution.resize(lp.num_col_, 0);
+  check(-inf, HighsModelStatus::kUnboundedOrInfeasible);
+
+  Highs::resetThreadScheduler(true);
+}
