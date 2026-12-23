@@ -88,7 +88,7 @@ struct NodeLpHook {
   void load(const HighsLp& lp);
   void claimBasis();
   static void setFlags(const HighsBasis& basis, std::vector<uint8_t>& flags);
-  Certificate certify(const Highs& highs, int status);
+  Certificate certify(const Highs& highs, int status, bool branching);
   static double reducedCostError(const HighsLp& lp, HighsInt j, double spread);
   static double largestBound(const HighsLp& lp, HighsInt j);
   Certificate certifyRay(const HighsLp& lp, double primal_tolerance);
@@ -377,7 +377,8 @@ inline void NodeLpHook::infeasibilities(const HighsInt num, const double* value,
 //
 // Written so that a NaN fails: each test is of the form !(value <= limit).
 inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
-                                                   const int status) {
+                                                   const int status,
+                                                   const bool branching) {
   const HighsLp& lp = highs.model_.lp_;
   const HighsOptions& options = highs.options_;
   const HighsInt n = lp.num_col_;
@@ -426,7 +427,11 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   }
 
   // Reduced costs, activities and objective from the matrix. The entries of a
-  // column are counted up to zero
+  // column are counted up to zero.
+  // A column fixed at zero adds nothing to the bound or its error, and it
+  // passes every test. The search reads its reduced cost only at the optimum of
+  // a node
+  const bool all_duals = optimal && !branching;
   d_.resize(n);
   spread_.resize(n);
   if (optimal) row_activity_.assign(m, 0.0);
@@ -442,6 +447,13 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   std::ptrdiff_t begin = start[0];
   for (HighsInt j = 0; j < n; j++) {
     const std::ptrdiff_t end = start[j + 1];
+    if (!all_duals && col_lower[j] == 0 && col_upper[j] == 0 &&
+        (!optimal || x[j] == 0)) {
+      d[j] = 0;
+      spread[j] = 0;
+      begin = end;
+      continue;
+    }
     const HighsInt* index = a_index + end;
     const double* value = a_value + end;
     double dj = cost[j];
@@ -599,7 +611,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
     if (status == nodelp::kIter) break;
     NODE_LP_STAT(gNodeLpStats.corrupt(K, status, claim_));
     NODE_LP_STAT(NodeLpStats::Timer certify_timer);
-    certificate = certify(highs, status);
+    certificate = certify(highs, status, branching);
     NODE_LP_STAT(gNodeLpStats.certify_ticks += certify_timer.read());
     NODE_LP_STAT(if (gNodeLpStats.injectedNow()) {
       gNodeLpStats.injected_refused += certificate != Certificate::kOk;
