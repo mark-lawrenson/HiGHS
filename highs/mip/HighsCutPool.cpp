@@ -607,6 +607,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     rownormalization_.resize(rowindex + 1);
     maxabscoef_.resize(rowindex + 1);
     rowintegral.resize(rowindex + 1);
+    isConflict_.resize(rowindex + 1);
   }
 
   // set the right hand side and reset the age
@@ -614,6 +615,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   ages_[rowindex] = std::max(HighsInt{0}, agelim_ - 5);
   ++ageDistribution[ages_[rowindex]];
   rowintegral[rowindex] = integral;
+  isConflict_[rowindex] = isConflict;
   numLps_[rowindex] = 0;
   ageResetWhileLocked_[rowindex].store(0, std::memory_order_relaxed);
   hasSynced_[rowindex] = false;
@@ -655,8 +657,12 @@ void HighsCutPool::syncCutPool(const HighsMipSolver& mipsolver,
       // copy cut into something mutable (addCut reorders so can't take const)
       idxs.assign(Rindex, Rindex + Rlen);
       vals.assign(Rvalue, Rvalue + Rlen);
-      syncpool.addCut(mipsolver, idxs.data(), vals.data(), Rlen, rhs_[i],
-                      rowintegral[i]);
+      HighsInt cut = syncpool.addCut(mipsolver, idxs.data(), vals.data(), Rlen,
+                                     rhs_[i], rowintegral[i]);
+      // The copy of a conflict cut needs the same slack in propagation. It is
+      // marked here and not by addCut, which would also let denser cuts
+      // propagate. A cut that syncpool already has keeps its own mark
+      if (cut != -1) syncpool.isConflict_[cut] = isConflict_[i];
       hasSynced_[i] = true;
     }
   }

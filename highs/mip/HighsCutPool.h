@@ -63,6 +63,7 @@ class HighsCutPool {
   std::vector<double> rownormalization_;
   std::vector<double> maxabscoef_;
   std::vector<HighsBool> rowintegral;
+  std::vector<HighsBool> isConflict_;  // Was the cut derived from a conflict?
   std::unordered_multimap<uint64_t, HighsInt> hashToCutMap;
   std::vector<HighsDomain::CutpoolPropagation*> propagationDomains;
   std::set<std::pair<HighsInt, HighsInt>> propRows;
@@ -160,6 +161,8 @@ class HighsCutPool {
   void separateLpCutsAfterRestart(HighsCutSet& cutset);
 
   bool cutIsIntegral(HighsInt cut) const { return rowintegral[cut]; }
+
+  bool cutIsConflict(HighsInt cut) const { return isConflict_[cut]; }
 
   HighsInt getNumCuts() const {
     return matrix_.getNumRows() - matrix_.getNumDelRows();
