@@ -10,11 +10,9 @@
 #define HIGHS_NODE_QUEUE_H_
 
 #include <cassert>
-#include <cstddef>
 #include <functional>
 #include <memory>
 #include <queue>
-#include <set>
 #include <vector>
 
 #include "lp_data/HConst.h"
@@ -28,122 +26,26 @@ class HighsLpRelaxation;
 
 class HighsNodeQueue {
  public:
-  template <int S>
-  struct ChunkWithSize {
-    ChunkWithSize* next;
-    typename std::aligned_storage<S, alignof(std::max_align_t)>::type storage;
-  };
-
-  using Chunk =
-      ChunkWithSize<4096 - offsetof(ChunkWithSize<sizeof(void*)>, storage)>;
-
-  struct AllocatorState {
-    void* freeListHead = nullptr;
-    char* currChunkStart = nullptr;
-    char* currChunkEnd = nullptr;
-    Chunk* chunkListHead = nullptr;
-
-    AllocatorState() = default;
-    AllocatorState(const AllocatorState&) = delete;
-    AllocatorState(AllocatorState&& other)
-        : freeListHead(other.freeListHead),
-          currChunkStart(other.currChunkStart),
-          currChunkEnd(other.currChunkEnd),
-          chunkListHead(other.chunkListHead) {
-      other.chunkListHead = nullptr;
-    }
-
-    AllocatorState& operator=(const AllocatorState&) = delete;
-
-    AllocatorState& operator=(AllocatorState&& other) {
-      freeListHead = other.freeListHead;
-      currChunkStart = other.currChunkStart;
-      currChunkEnd = other.currChunkEnd;
-      chunkListHead = other.chunkListHead;
-
-      other.chunkListHead = nullptr;
-      return *this;
-    }
-
-    ~AllocatorState() {
-      while (chunkListHead) {
-        Chunk* delChunk = chunkListHead;
-        chunkListHead = delChunk->next;
-        delete delChunk;
-      }
-    }
-  };
-
-  template <typename T>
-  class NodesetAllocator {
-    union FreelistNode {
-      FreelistNode* next;
-      typename std::aligned_storage<sizeof(T), alignof(T)>::type storage;
+  // The open nodes that change one bound of a column, in no particular order
+  struct BoundNodes {
+    struct Entry {
+      double boundval;
+      int64_t node;
+      int64_t linkId;
     };
+    // Entries of nodes that left the queue stay until the vector is full
+    std::vector<Entry> entries;
+    int64_t numNodes = 0;
+    // No open node has a tighter bound: an upper limit of the lower bounds in
+    // colLowerNodes, and a lower limit of the upper bounds in colUpperNodes
+    double tightest;
 
-   public:
-    AllocatorState* state;
-    using value_type = T;
-    using size_type = std::size_t;
-    using propagate_on_container_move_assignment = std::true_type;
-
-    NodesetAllocator(AllocatorState* state) : state(state) {}
-    NodesetAllocator(const NodesetAllocator& other) noexcept = default;
-    template <typename U>
-    NodesetAllocator(const NodesetAllocator<U>& other) noexcept
-        : state(other.state) {}
-    NodesetAllocator(NodesetAllocator&& other) noexcept = default;
-    NodesetAllocator& operator=(const NodesetAllocator&) noexcept = default;
-    NodesetAllocator& operator=(NodesetAllocator&& other) noexcept = default;
-    ~NodesetAllocator() noexcept = default;
-
-    T* allocate(size_type n) {
-      if (n == 1) {
-        T* ptr = reinterpret_cast<T*>(state->freeListHead);
-        if (ptr) {
-          state->freeListHead =
-              reinterpret_cast<FreelistNode*>(state->freeListHead)->next;
-        } else {
-          ptr = reinterpret_cast<T*>(state->currChunkStart);
-          if (!ptr || state->currChunkStart + sizeof(FreelistNode) >
-                          state->currChunkEnd) {
-            auto newChunk = new Chunk;
-            newChunk->next = state->chunkListHead;
-            state->chunkListHead = newChunk;
-            state->currChunkStart = reinterpret_cast<char*>(&newChunk->storage);
-            state->currChunkEnd =
-                state->currChunkStart + sizeof(newChunk->storage);
-            ptr = reinterpret_cast<T*>(state->currChunkStart);
-            state->currChunkStart += sizeof(FreelistNode);
-          } else {
-            state->currChunkStart += sizeof(FreelistNode);
-          }
-        }
-        return ptr;
-      }
-
-      return static_cast<T*>(::operator new(n * sizeof(T)));
-    }
-
-    void deallocate(T* ptr, size_type n) noexcept {
-      if (n == 1) {
-        FreelistNode* node = reinterpret_cast<FreelistNode*>(ptr);
-        node->next = reinterpret_cast<FreelistNode*>(state->freeListHead);
-        state->freeListHead = node;
-      } else {
-        ::operator delete(ptr);
-      }
-    }
+    explicit BoundNodes(double loosest) : tightest(loosest) {}
   };
-
-  using NodeSet = std::set<std::pair<double, int64_t>,
-                           std::less<std::pair<double, int64_t>>,
-                           NodesetAllocator<std::pair<double, int64_t>>>;
 
   struct OpenNode {
     std::vector<HighsDomainChange> domchgstack;
     std::vector<HighsInt> branchings;
-    std::vector<NodeSet::iterator> domchglinks;
     double lower_bound;
     double estimate;
     HighsInt depth;
@@ -155,7 +57,6 @@ class HighsNodeQueue {
     OpenNode()
         : domchgstack(),
           branchings(),
-          domchglinks(),
           lower_bound(-kHighsInf),
           estimate(-kHighsInf),
           depth(0),
@@ -190,20 +91,16 @@ class HighsNodeQueue {
   class NodeHybridEstimRbTree;
   class SuboptimalNodeRbTree;
 
-  std::unique_ptr<AllocatorState> allocatorState;
   std::vector<OpenNode> nodes;
   std::priority_queue<int64_t, std::vector<int64_t>, std::greater<int64_t>>
       freeslots;
 
-  struct GlobalOperatorDelete {
-    template <typename T>
-    void operator()(T* x) const {
-      ::operator delete(x);
-    }
-  };
-  using NodeSetArray = std::unique_ptr<NodeSet, GlobalOperatorDelete>;
-  NodeSetArray colLowerNodesPtr;
-  NodeSetArray colUpperNodesPtr;
+  std::vector<BoundNodes> colLowerNodes;
+  std::vector<BoundNodes> colUpperNodes;
+  // By position in nodes: a number that is new each time a node is linked, or
+  // -1 for a free position. Tells the entries of open nodes from older ones.
+  std::vector<int64_t> linkIds;
+  int64_t numLinked = 0;
   int64_t lowerRoot = -1;
   int64_t lowerMin = -1;
   int64_t hybridEstimRoot = -1;
@@ -226,9 +123,16 @@ class HighsNodeQueue {
 
   void unlink_suboptimal(int64_t node);
 
+  bool isOpen(const BoundNodes::Entry& entry) const {
+    return linkIds[entry.node] == entry.linkId;
+  }
+
   void link_domchgs(int64_t node);
 
   void unlink_domchgs(int64_t node);
+
+  template <class F>
+  bool allTighten(BoundNodes& boundNodes, int64_t numOpen, F&& isTighter);
 
   double link(int64_t node);
 
@@ -252,36 +156,10 @@ class HighsNodeQueue {
 
   OpenNode&& popBestBoundNode();
 
-  int64_t numNodesUp(HighsInt col) const {
-    return colLowerNodesPtr.get()[col].size();
-  }
+  int64_t numNodesUp(HighsInt col) const { return colLowerNodes[col].numNodes; }
 
   int64_t numNodesDown(HighsInt col) const {
-    return colUpperNodesPtr.get()[col].size();
-  }
-
-  int64_t numNodesUp(HighsInt col, double val) const {
-    assert(numCol > col);
-    auto colLowerNodes = colLowerNodesPtr.get();
-    auto it = colLowerNodes[col].upper_bound(std::make_pair(val, kHighsIInf));
-    if (it == colLowerNodes[col].begin()) return colLowerNodes[col].size();
-    return std::distance(it, colLowerNodes[col].end());
-  }
-
-  int64_t numNodesDown(HighsInt col, double val) const {
-    assert(numCol > col);
-    auto colUpperNodes = colUpperNodesPtr.get();
-    auto it = colUpperNodes[col].lower_bound(std::make_pair(val, -1));
-    if (it == colUpperNodes[col].end()) return colUpperNodes[col].size();
-    return std::distance(colUpperNodes[col].begin(), it);
-  }
-
-  const NodeSet& getUpNodes(HighsInt col) const {
-    return colLowerNodesPtr.get()[col];
-  }
-
-  const NodeSet& getDownNodes(HighsInt col) const {
-    return colUpperNodesPtr.get()[col];
+    return colUpperNodes[col].numNodes;
   }
 
   double pruneInfeasibleNodes(HighsDomain& globaldomain, double feastol);
@@ -302,17 +180,5 @@ class HighsNodeQueue {
 
   bool empty() const { return numActiveNodes() == 0; }
 };
-
-template <typename T, typename U>
-bool operator==(const HighsNodeQueue::NodesetAllocator<T>&,
-                const HighsNodeQueue::NodesetAllocator<U>&) {
-  return true;
-}
-
-template <typename T, typename U>
-bool operator!=(const HighsNodeQueue::NodesetAllocator<T>&,
-                const HighsNodeQueue::NodesetAllocator<U>&) {
-  return false;
-}
 
 #endif

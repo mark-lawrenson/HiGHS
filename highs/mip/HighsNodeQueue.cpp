@@ -8,6 +8,7 @@
 #include "mip/HighsNodeQueue.h"
 
 #include <algorithm>
+#include <set>
 #include <tuple>
 
 #include "lp_data/HConst.h"
@@ -152,41 +153,40 @@ void HighsNodeQueue::unlink_suboptimal(int64_t node) {
 
 void HighsNodeQueue::link_domchgs(int64_t node) {
   assert(node != -1);
-  HighsInt numchgs = nodes[node].domchgstack.size();
-  nodes[node].domchglinks.resize(numchgs);
+  if (static_cast<int64_t>(linkIds.size()) <= node) linkIds.resize(node + 1);
+  linkIds[node] = numLinked++;
 
-  for (HighsInt i = 0; i != numchgs; ++i) {
-    double val = nodes[node].domchgstack[i].boundval;
-    HighsInt col = nodes[node].domchgstack[i].column;
-    switch (nodes[node].domchgstack[i].boundtype) {
-      case HighsBoundType::kLower:
-        nodes[node].domchglinks[i] =
-            colLowerNodesPtr.get()[col].emplace(val, node).first;
-        break;
-      case HighsBoundType::kUpper:
-        nodes[node].domchglinks[i] =
-            colUpperNodesPtr.get()[col].emplace(val, node).first;
-    }
+  for (const HighsDomainChange& domchg : nodes[node].domchgstack) {
+    const bool isLower = domchg.boundtype == HighsBoundType::kLower;
+    BoundNodes& boundNodes =
+        isLower ? colLowerNodes[domchg.column] : colUpperNodes[domchg.column];
+    std::vector<BoundNodes::Entry>& entries = boundNodes.entries;
+    // Make room by dropping the entries of closed nodes if they are half
+    if (entries.size() == entries.capacity() &&
+        2 * boundNodes.numNodes <= static_cast<int64_t>(entries.size()))
+      entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                   [&](const BoundNodes::Entry& entry) {
+                                     return !isOpen(entry);
+                                   }),
+                    entries.end());
+    entries.push_back({domchg.boundval, node, linkIds[node]});
+    ++boundNodes.numNodes;
+    boundNodes.tightest = isLower
+                              ? std::max(boundNodes.tightest, domchg.boundval)
+                              : std::min(boundNodes.tightest, domchg.boundval);
   }
 }
 
 void HighsNodeQueue::unlink_domchgs(int64_t node) {
   assert(node != -1);
-  HighsInt numchgs = nodes[node].domchgstack.size();
+  linkIds[node] = -1;
 
-  for (HighsInt i = 0; i != numchgs; ++i) {
-    HighsInt col = nodes[node].domchgstack[i].column;
-    switch (nodes[node].domchgstack[i].boundtype) {
-      case HighsBoundType::kLower:
-        colLowerNodesPtr.get()[col].erase(nodes[node].domchglinks[i]);
-        break;
-      case HighsBoundType::kUpper:
-        colUpperNodesPtr.get()[col].erase(nodes[node].domchglinks[i]);
-    }
+  for (const HighsDomainChange& domchg : nodes[node].domchgstack) {
+    if (domchg.boundtype == HighsBoundType::kLower)
+      --colLowerNodes[domchg.column].numNodes;
+    else
+      --colUpperNodes[domchg.column].numNodes;
   }
-
-  nodes[node].domchglinks.clear();
-  nodes[node].domchglinks.shrink_to_fit();
 }
 
 double HighsNodeQueue::link(int64_t node) {
@@ -218,44 +218,64 @@ void HighsNodeQueue::unlink(int64_t node) {
 void HighsNodeQueue::setNumCol(HighsInt numCol) {
   if (this->numCol == numCol) return;
   this->numCol = numCol;
-  allocatorState = std::unique_ptr<AllocatorState>(new AllocatorState());
-
-  if (numCol == 0) return;
-  colLowerNodesPtr =
-      NodeSetArray((NodeSet*)::operator new(sizeof(NodeSet) * numCol));
-  colUpperNodesPtr =
-      NodeSetArray((NodeSet*)::operator new(sizeof(NodeSet) * numCol));
-
-  NodesetAllocator<std::pair<double, int64_t>> allocator(allocatorState.get());
-  for (HighsInt i = 0; i < numCol; ++i) {
-    new (colLowerNodesPtr.get() + i) NodeSet(allocator);
-    new (colUpperNodesPtr.get() + i) NodeSet(allocator);
-  }
+  colLowerNodes.assign(numCol, BoundNodes(-kHighsInf));
+  colUpperNodes.assign(numCol, BoundNodes(kHighsInf));
 }
 
 void HighsNodeQueue::checkGlobalBounds(HighsInt col, double lb, double ub,
                                        double feastol,
                                        HighsCDouble& treeweight) {
+  const double maxLower = ub + feastol;
+  const double minUpper = lb - feastol;
+  BoundNodes& lowerNodes = colLowerNodes[col];
+  BoundNodes& upperNodes = colUpperNodes[col];
+  const bool checkLower = lowerNodes.tightest >= maxLower;
+  const bool checkUpper = upperNodes.tightest <= minUpper;
+  if (!checkLower && !checkUpper) return;
+
   std::set<int64_t> delnodes;
 
-  auto colLowerNodes = colLowerNodesPtr.get();
-  auto colUpperNodes = colUpperNodesPtr.get();
+  if (checkLower) {
+    lowerNodes.tightest = -kHighsInf;
+    for (const BoundNodes::Entry& entry : lowerNodes.entries) {
+      if (!isOpen(entry)) continue;
+      if (entry.boundval >= maxLower)
+        delnodes.insert(entry.node);
+      else
+        lowerNodes.tightest = std::max(lowerNodes.tightest, entry.boundval);
+    }
+  }
 
-  auto prunestart =
-      colLowerNodes[col].lower_bound(std::make_pair(ub + feastol, -1));
-  for (auto it = prunestart; it != colLowerNodes[col].end(); ++it)
-    delnodes.insert(it->second);
-
-  auto pruneend =
-      colUpperNodes[col].upper_bound(std::make_pair(lb - feastol, kHighsIInf));
-  for (auto it = colUpperNodes[col].begin(); it != pruneend; ++it)
-    delnodes.insert(it->second);
+  if (checkUpper) {
+    upperNodes.tightest = kHighsInf;
+    for (const BoundNodes::Entry& entry : upperNodes.entries) {
+      if (!isOpen(entry)) continue;
+      if (entry.boundval <= minUpper)
+        delnodes.insert(entry.node);
+      else
+        upperNodes.tightest = std::min(upperNodes.tightest, entry.boundval);
+    }
+  }
 
   for (int64_t delnode : delnodes) {
     if (nodes[delnode].estimate != kHighsInf)
       treeweight += std::ldexp(1.0, 1 - nodes[delnode].depth);
     unlink(delnode);
   }
+}
+
+// Whether each of the numOpen open nodes has a bound that isTighter. The first
+// bound found that is not moves to the front, to be found at once next time.
+template <class F>
+bool HighsNodeQueue::allTighten(BoundNodes& boundNodes, int64_t numOpen,
+                                F&& isTighter) {
+  if (boundNodes.numNodes != numOpen) return false;
+  for (BoundNodes::Entry& entry : boundNodes.entries) {
+    if (!isOpen(entry) || isTighter(entry.boundval)) continue;
+    std::swap(entry, boundNodes.entries.front());
+    return false;
+  }
+  return true;
 }
 
 double HighsNodeQueue::pruneInfeasibleNodes(HighsDomain& globaldomain,
@@ -276,29 +296,28 @@ double HighsNodeQueue::pruneInfeasibleNodes(HighsDomain& globaldomain,
                         globaldomain.col_upper_[i], feastol, treeweight);
     }
 
-    size_t numopennodes = numNodes();
+    const int64_t numopennodes = numNodes();
     if (numopennodes == 0) break;
 
-    auto colLowerNodes = colLowerNodesPtr.get();
-    auto colUpperNodes = colUpperNodesPtr.get();
-
     for (HighsInt i = 0; i < numCol; ++i) {
-      if (colLowerNodes[i].size() == numopennodes) {
-        double globallb = colLowerNodes[i].begin()->first;
-        if (globallb > globaldomain.col_lower_[i]) {
-          globaldomain.changeBound(HighsBoundType::kLower, i, globallb,
-                                   HighsDomain::Reason::unspecified());
-          if (globaldomain.infeasible()) break;
-        }
+      double globallb = kHighsInf;
+      if (allTighten(colLowerNodes[i], numopennodes, [&](double boundval) {
+            globallb = std::min(globallb, boundval);
+            return boundval > globaldomain.col_lower_[i];
+          })) {
+        globaldomain.changeBound(HighsBoundType::kLower, i, globallb,
+                                 HighsDomain::Reason::unspecified());
+        if (globaldomain.infeasible()) break;
       }
 
-      if (colUpperNodes[i].size() == numopennodes) {
-        double globalub = colUpperNodes[i].rbegin()->first;
-        if (globalub < globaldomain.col_upper_[i]) {
-          globaldomain.changeBound(HighsBoundType::kUpper, i, globalub,
-                                   HighsDomain::Reason::unspecified());
-          if (globaldomain.infeasible()) break;
-        }
+      double globalub = -kHighsInf;
+      if (allTighten(colUpperNodes[i], numopennodes, [&](double boundval) {
+            globalub = std::max(globalub, boundval);
+            return boundval < globaldomain.col_upper_[i];
+          })) {
+        globaldomain.changeBound(HighsBoundType::kUpper, i, globalub,
+                                 HighsDomain::Reason::unspecified());
+        if (globaldomain.infeasible()) break;
       }
     }
 
@@ -428,10 +447,11 @@ void HighsNodeQueue::clear() {
     *this = std::move(nodequeue);
   } else {
     (*this).nodes = std::move(nodequeue.nodes);
-    (*this).colLowerNodesPtr = std::move(nodequeue.colLowerNodesPtr);
-    (*this).colUpperNodesPtr = std::move(nodequeue.colUpperNodesPtr);
+    (*this).colLowerNodes = std::move(nodequeue.colLowerNodes);
+    (*this).colUpperNodes = std::move(nodequeue.colUpperNodes);
+    (*this).linkIds = std::move(nodequeue.linkIds);
+    (*this).numLinked = nodequeue.numLinked;
     (*this).freeslots = std::move(nodequeue.freeslots);
-    (*this).allocatorState = std::move(nodequeue.allocatorState);
     (*this).lowerRoot = nodequeue.lowerRoot;
     (*this).lowerMin = nodequeue.lowerMin;
     (*this).hybridEstimRoot = nodequeue.hybridEstimRoot;
