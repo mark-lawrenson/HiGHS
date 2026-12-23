@@ -1300,6 +1300,13 @@ HighsStatus Highs::run() {
   HighsUserScaleData user_scale_data;
   if (this->userScale(user_scale_data) == HighsStatus::kError)
     return HighsStatus::kError;
+  // An exception that leaves run() mustn't leave the incumbent model
+  // scaled. Otherwise userUnscale() has done this already
+  struct UnscaleOnException {
+    Highs& highs;
+    HighsUserScaleData& data;
+    ~UnscaleOnException() { highs.userUnscaleModelAndSolution(data); }
+  } unscale_on_exception{*this, user_scale_data};
 
   // Determine coefficient ranges and possibly warn the user about
   // excessive values, obtaining suggested values for user_objective_scale
@@ -1382,6 +1389,9 @@ HighsStatus Highs::optimizeModel() {
 
   const bool already_profiling = this->profiling_;
   HighsProfiling profiling;
+  // An exception must not leave this->profiling_ pointing to profiling
+  HighsUndoStack undo;
+  undo.save(this->profiling_);
   if (!already_profiling) this->initializeProfiling(&profiling);
   status = this->optimizeModelTryCatch();
   if (!already_profiling) {
@@ -1408,37 +1418,49 @@ HighsStatus Highs::optimizeModelTryCatch() {
   // returnFromOptimizeModel()
   OptimizeModelContext context;
   HighsStatus status;
-  auto handleCatch = [&]() {
+  const bool was_running = optimize_model_running_;
+  // Leaves this Highs instance fit for subsequent calls. Memory may
+  // still be out, so all that they rely on comes first, and allocates
+  // nothing
+  auto handleCatch = [&](const std::exception* exception) {
     // The exception may have been thrown while optimizeModel() was
     // running, in which case returnFromOptimizeModel() won't have
-    // been called, so clear the flag here to allow subsequent calls
-    optimize_model_running_ = false;
+    // cleared the flag, and subsequent calls would be refused as
+    // nested. A call that was itself nested leaves the flag set
+    optimize_model_running_ = was_running;
     // It also skipped stopping any clocks that were running
     for (HighsInt i = 0; i < timer_.num_clock; i++)
       if (timer_.running(i)) timer_.stop(i);
-    // Clear all solver data, since there may be nothing useful,
-    // retaining the model status set when the exception was caught
-    const HighsModelStatus model_status = model_status_;
-    this->clearSolver();
-    model_status_ = model_status;
-
+    invalidateSolverData();
     status = HighsStatus::kError;
     // Ensure that the incumbent model isn't left modified
     optimizeModelUndoMods(context, status);
+    try {
+      // Clear all solver data, since there may be nothing useful
+      this->clearSolver();
+      if (exception)
+        handleExceptionIsOom(options_.log_options, "calledOptimizeModel",
+                             *exception);
+    } catch (const std::bad_alloc&) {
+      // All that's lost is memory that could have been freed, or the
+      // message
+    }
+    model_status_ = dynamic_cast<const std::bad_alloc*>(exception)
+                        ? HighsModelStatus::kMemoryLimit
+                        : HighsModelStatus::kSolveError;
   };
   try {
     status = calledOptimizeModel(context);
   } catch (const std::exception& exception) {
-    model_status_ = handleExceptionIsOom(options_.log_options,
-                                         "calledOptimizeModel", exception)
-                        ? HighsModelStatus::kMemoryLimit
-                        : HighsModelStatus::kSolveError;
-    handleCatch();
+    handleCatch(&exception);
   } catch (const HighsTask::Interrupt&) {
+    handleCatch(nullptr);
     highsLogDev(options_.log_options, HighsLogType::kError,
                 "HighsTask interrupt in calledOptimizeModel\n");
-    model_status_ = HighsModelStatus::kSolveError;
-    handleCatch();
+  } catch (...) {
+    // Not from HiGHS, so it's for the caller
+    handleCatch(nullptr);
+    throw;
   }
   return status;
 }

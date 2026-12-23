@@ -1982,6 +1982,7 @@ class Highs {
 
   HighsStatus userScale(HighsUserScaleData& data);
   HighsStatus userUnscale(HighsUserScaleData& data);
+  void userUnscaleModelAndSolution(HighsUserScaleData& data);
   HighsStatus userScaleModel(HighsUserScaleData& data);
   HighsStatus userScaleSolution(HighsUserScaleData& data,
                                 bool update_kkt = false);

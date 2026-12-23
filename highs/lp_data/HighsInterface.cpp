@@ -3085,18 +3085,21 @@ HighsStatus Highs::userUnscale(HighsUserScaleData& data) {
   if (!data.applied) return HighsStatus::kOk;
   // Unscale the incumbent model and solution
   HighsStatus status = HighsStatus::kOk;
-  // Flip the scaling sign
-  data.user_objective_scale *= -1;
-  data.user_bound_scale *= -1;
-  HighsStatus unscale_status = this->userScaleModel(data);
+  // Flip the scaling sign, in a copy so that data says what was applied
+  // until it has been undone
+  HighsUserScaleData unscale_data = data;
+  unscale_data.user_objective_scale *= -1;
+  unscale_data.user_bound_scale *= -1;
+  HighsStatus unscale_status = this->userScaleModel(unscale_data);
   if (unscale_status == HighsStatus::kError) {
     highsLogUser(
         this->options_.log_options, HighsLogType::kError,
         "Unexpected error removing user scaling from the incumbent model\n");
     assert(unscale_status != HighsStatus::kError);
   }
+  data.applied = false;
   const bool update_kkt = true;
-  unscale_status = this->userScaleSolution(data, update_kkt);
+  unscale_status = this->userScaleSolution(unscale_data, update_kkt);
   highsLogUser(this->options_.log_options, HighsLogType::kInfo,
                "After solving the user-scaled model, the unscaled solution "
                "has objective value %.12g\n",
@@ -3112,6 +3115,18 @@ HighsStatus Highs::userUnscale(HighsUserScaleData& data) {
     status = HighsStatus::kWarning;
   }
   return status;
+}
+
+// Undoes any user scaling that userUnscale() hasn't. For use when an
+// exception is thrown, so checks nothing, and allocates nothing
+void Highs::userUnscaleModelAndSolution(HighsUserScaleData& data) {
+  if (!data.applied) return;
+  data.user_objective_scale *= -1;
+  data.user_bound_scale *= -1;
+  userScaleLp(this->model_.lp_, data);
+  userScaleHessian(this->model_.hessian_, data);
+  this->userScaleSolution(data);
+  data.applied = false;
 }
 
 HighsStatus Highs::userScaleModel(HighsUserScaleData& data) {

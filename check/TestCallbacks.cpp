@@ -483,6 +483,87 @@ TEST_CASE("highs-exception-then-solve-again", "[highs_callback]") {
   highs.resetThreadScheduler(true);
 }
 
+// The same when memory is still out while HiGHS cleans up, so that a second
+// exception is thrown, and when the exception isn't one that HiGHS catches.
+// Any user scaling must be undone too, or the later solve has the wrong answer
+TEST_CASE("highs-exception-in-clean-up-then-solve-again", "[highs_callback]") {
+  struct Throw {
+    const char* line;
+    bool out_of_memory;
+    bool user_scaling;
+    // Whether the callback changes the scaling options before it throws
+    bool change_options;
+    bool thrown;
+    bool active;
+    Highs* highs;
+  };
+  const char* line = "Solving the presolved LP";
+  for (Throw when : {Throw{line, true, false, false, false, true, nullptr},
+                     Throw{line, false, false, false, false, true, nullptr},
+                     Throw{line, true, true, false, false, true, nullptr},
+                     Throw{line, false, true, false, false, true, nullptr},
+                     Throw{line, true, true, true, false, true, nullptr},
+                     Throw{line, false, true, true, false, true, nullptr},
+                     Throw{"Coefficient ranges", false, true, false, false,
+                           true, nullptr}}) {
+    INFO(when.line << ", out of memory " << when.out_of_memory
+                   << ", user scaling " << when.user_scaling
+                   << ", options changed " << when.change_options);
+    Highs highs;
+    when.highs = &highs;
+    highs.setOptionValue("log_to_console", dev_run);
+    highs.setCallback(
+        [](int callback_type, const std::string& message,
+           const HighsCallbackOutput* data_out, HighsCallbackInput* data_in,
+           void* user_callback_data) {
+          Throw& when = *static_cast<Throw*>(user_callback_data);
+          if (!when.active) return;
+          if (!when.thrown && message.find(when.line) == std::string::npos)
+            return;
+          if (!when.out_of_memory && when.thrown) return;
+          if (when.change_options && !when.thrown) {
+            when.highs->setOptionValue("user_objective_scale", 0);
+            when.highs->setOptionValue("user_bound_scale", -1);
+          }
+          when.thrown = true;
+          if (when.out_of_memory) throw std::bad_alloc();
+          throw 1;
+        },
+        &when);
+    highs.startCallback(kCallbackLogging);
+    highs.readModel(std::string(HIGHS_DIR) + "/check/instances/adlittle.mps");
+    if (when.user_scaling) {
+      highs.setOptionValue("user_objective_scale", 3);
+      highs.setOptionValue("user_bound_scale", 2);
+    } else {
+      // run() fixes a column with infinite cost, and must undo this
+      highs.changeColCost(0, kHighsInf);
+    }
+    const HighsLp lp = highs.getLp();
+    if (!when.out_of_memory) {
+      REQUIRE_THROWS_AS(highs.run(), int);
+    } else if (when.user_scaling) {
+      // HiGHS logs after it has undone the scaling, so throws again
+      REQUIRE_THROWS_AS(highs.run(), std::bad_alloc);
+    } else {
+      REQUIRE(highs.run() == HighsStatus::kError);
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kMemoryLimit);
+    }
+    REQUIRE(when.thrown);
+    REQUIRE(highs.getLp().col_cost_ == lp.col_cost_);
+    REQUIRE(highs.getLp().col_upper_ == lp.col_upper_);
+    REQUIRE(highs.getLp().row_lower_ == lp.row_lower_);
+    when.active = false;
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    if (when.user_scaling)
+      REQUIRE(highs.getInfo().objective_function_value ==
+              Approx(225494.96316).epsilon(1e-9));
+
+    highs.resetThreadScheduler(true);
+  }
+}
+
 // Simplex moves the user's LP into its own data and scales it, and must give
 // it back when an exception ends the solve
 TEST_CASE("highs-exception-in-simplex-keeps-lp", "[highs_callback]") {
