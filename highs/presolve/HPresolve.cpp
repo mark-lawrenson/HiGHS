@@ -2574,9 +2574,13 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
   double rhs = model->row_upper_[row];
   if (model->integrality_[substcol] == HighsVarType::kInteger &&
       model->integrality_[staycol] == HighsVarType::kInteger) {
-    // check integrality conditions
+    // check integrality conditions. the ratio of the coefficients must be
+    // integral as well, since any ratio passes a test with a tolerance as large
+    // as substcoef
     double roundCoef = std::round(staycoef / substcoef) * substcoef;
-    if (std::fabs(roundCoef - staycoef) > options->small_matrix_value)
+    if (std::fabs(roundCoef - staycoef) >
+        std::min(options->small_matrix_value,
+                 primal_feastol * std::fabs(substcoef)))
       return Result::kOk;
     staycoef = roundCoef;
     double roundRhs = std::round(rhs / substcoef) * substcoef;

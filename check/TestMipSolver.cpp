@@ -5006,3 +5006,24 @@ TEST_CASE("mip-start-with-integral-objective", "[highs_test_mip_solver]") {
 
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("doubleton-equation-small-coefficient", "[highs_test_mip_solver]") {
+  // min y - x,  1.4e-9 x + 0.001 y = 0.0020000014,  x binary,  y <= 4
+  // Only x = 1 and y = 2 satisfy the equation. The ratio of the coefficients is
+  // 714285.71. Presolve used to take it as an integer, because the row then
+  // misses by less than 1e-9, and ended at 2 with x = 0
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-1, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 4};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {0.0020000014};
+  lp.row_upper_ = {0.0020000014};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {1.4e-9, 0.001};
+  checkOptimumOfPresolve(lp, 1);
+}
