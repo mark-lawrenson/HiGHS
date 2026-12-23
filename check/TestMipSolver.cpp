@@ -3822,3 +3822,40 @@ TEST_CASE("aggregator-side-rounding", "[highs_test_mip_solver]") {
 
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-cut-drops-small-coefficient", "[highs_test_mip_solver]") {
+  // Written back to the columns of the model, a tableau cut has a coefficient
+  // of -9.8e-10. It used to be dropped with an unchanged right hand side, and
+  // scaling the cut by 4096 and rounding then made >= 7 of >= 6. That cut off
+  // both solutions of value 9, and 10 was called optimal, depending on the seed
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {4, 2, 1, 1, 2, 1, 1, 3, 0};
+  lp.col_lower_.assign(9, 0);
+  lp.col_upper_ = {2, 1, 1, 1, 1, 1, 1, 1, 9};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  lp.integrality_[8] = HighsVarType::kContinuous;
+  lp.row_lower_ = {20.000008, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 8};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 2, 3, 3, 4, 6, 6, 8, 9, 11};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1};
+  lp.a_matrix_.value_ = {9, 3, 4, 2, 5, 3, 3, 1, 2, 1, 1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.resetThreadScheduler(true);
+  h.setOptionValue("threads", 1);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  for (HighsInt seed = 0; seed < 20; seed++) {
+    h.clearSolver();
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 9) < 1e-6);
+  }
+  h.resetThreadScheduler(true);
+}

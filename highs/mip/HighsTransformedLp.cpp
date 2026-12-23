@@ -548,17 +548,13 @@ bool HighsTransformedLp::untransform(std::vector<double>& vals,
     rhs = std::round(double(tmpRhs));
   } else {
     bool abort = false;
-    // termIsZero is false for values above both epsilon and the smallest
-    // normal double, so only smaller ones need the call.
-    const double maxZero =
-        std::max(mip.mipdata_->epsilon, std::numeric_limits<double>::min());
+    // A dropped coefficient relaxes the right hand side, however small its term
+    // is: postprocessing can scale the cut by thousands and round the right
+    // hand side down, which turns an error of 1e-9 into a whole unit.
     auto IsZero = [&](HighsInt col, double val) {
       assert(col < mip.numCol());
       double absval = std::abs(val);
-      if (absval <= maxZero &&
-          termIsZero(val, globaldom_.col_lower_[col],
-                     globaldom_.col_upper_[col], mip.mipdata_->epsilon))
-        return true;
+      if (absval <= std::numeric_limits<double>::min()) return true;
 
       if (absval <= mip.mipdata_->feastol) {
         if (val > 0) {
