@@ -5426,3 +5426,24 @@ TEST_CASE("propagation-small-coefficient", "[highs_test_mip_solver]") {
                          49,      2.7000000006, 9e-7, 3.6,  -63};
   checkOptimumOfPresolve(lp, 0);
 }
+
+TEST_CASE("implied-bound-small-coefficient", "[highs_test_mip_solver]") {
+  // min x,  1.5e-9 x - 870.2 y + 564.3 z + 305.9 w >= 0,  y + z + w >= 3
+  // all binary. The second row fixes y, z and w at 1. In doubles the first row
+  // then asks for 1.5e-9 x >= 1.1e-13, because its coefficients do not add up
+  // to zero. Presolve used to round that bound of x to 1. The optimum is 0
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0, 0, 0};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_.assign(4, 1);
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {0, 3};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 7};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 2, 3};
+  lp.a_matrix_.value_ = {1.5e-9, -870.2, 564.3, 305.9, 1, 1, 1};
+  checkOptimumOfPresolve(lp, 0);
+}

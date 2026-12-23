@@ -821,6 +821,17 @@ bool HPresolve::checkUpdateColImpliedBounds(HighsInt row, double* rowLower,
 
 HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
                                                     double val) {
+  // in a MIP, a row says nothing about an integer column if no value of the
+  // column changes the activity by more than the tolerance. take the range of a
+  // fixed column as 1: with a larger coefficient, its bounds can show that the
+  // row misses its side by the tolerance
+  if (mipsolver != nullptr &&
+      model->integrality_[col] != HighsVarType::kContinuous &&
+      std::abs(val) *
+              std::max(1.0, model->col_upper_[col] - model->col_lower_[col]) <=
+          primal_feastol)
+    return Result::kOk;
+
   // propagate implied column bound upper bound if row has an upper bound
   double rowLower, rowUpper;
   if (!checkUpdateColImpliedBounds(row, &rowLower, &rowUpper))
