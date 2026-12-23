@@ -1572,7 +1572,11 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // so we want to make it as easy as possible
     //
     // LP relaxation instantiation
+    //
+    // It reports to the worker, like the LP it stands in for: in a parallel
+    // round no worker may touch the shared incumbent
     HighsLpRelaxation lpCopy(mipsolver);
+    lpCopy.setMipWorker(mipworker);
     lpCopy.setProfiling(mipsolver.profiling_);
     lpCopy.loadModel();
     lpCopy.getLpSolver().changeColsBounds(0, mipsolver.numCol() - 1,

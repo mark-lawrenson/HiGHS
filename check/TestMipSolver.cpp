@@ -4469,3 +4469,77 @@ TEST_CASE("mip-integral-row-side-rounding", "[highs_test_mip_solver]") {
                          3.0000000009};
   checkOptimumOfPresolve(lp, 8);
 }
+
+TEST_CASE("mip-fresh-lp-reports-to-worker", "[highs_test_mip_solver]") {
+  // HighsSearch::branch solves a node whose integer columns are all fixed on a
+  // fresh LP when the LP of the worker has failed. If that LP is unbounded, its
+  // feasible point is a solution. In a parallel round it belongs to the worker,
+  // and it was written to the shared incumbent
+  // objective: min -y
+  // columns: x (integer, fixed at 1), y >= 0 (continuous)
+  // row: y - x >= 0
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, -1};
+  lp.col_lower_ = {1, 0};
+  lp.col_upper_ = {1, kHighsInf};
+  lp.row_lower_ = {0};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {-1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  HighsProfiling profiling;
+  profiling.multi_threaded = false;
+  profiling.initialize(mipsolver.timer_, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  mipdata.feastol = 1e-6;
+  mipdata.epsilon = 1e-9;
+  mipdata.rowintegral.assign(lp.num_row_, false);
+  highs::parallel::initialize_scheduler(1);
+  mipdata.postSolveStack.initializeIndexMaps(lp.num_row_, lp.num_col_);
+  mipdata.setupDomainPropagation();
+  mipdata.integral_cols = {0};
+  mipdata.continuous_cols = {1};
+
+  // two workers in a parallel round
+  for (HighsInt i = 0; i < 2; ++i)
+    mipdata.workers.emplace_back(mipsolver, &mipdata.getLp(),
+                                 &mipdata.getDomain(), &mipdata.getCutPool(),
+                                 &mipdata.getConflictPool(),
+                                 &mipdata.getPseudoCost());
+  HighsMipWorker& worker = mipdata.workers[1];
+  HighsLpRelaxation& lprelaxation = mipdata.getLp();
+  lprelaxation.setProfiling(&profiling);
+  lprelaxation.setMipWorker(worker);
+  lprelaxation.loadModel();
+  mipsolver.setParallelLock(true);
+  REQUIRE(mipdata.parallelLockActive());
+
+  // The LP of the worker is not solved, as after a failure
+  HighsSearch& search = *worker.search_ptr_;
+  search.createNewNode();
+  REQUIRE(search.branch() == HighsSearch::NodeResult::kLpInfeasible);
+  REQUIRE(mipdata.unbounded_node_found);
+
+  REQUIRE(worker.solutions_.size() == 1);
+  REQUIRE(worker.upper_bound < kHighsInf);
+  REQUIRE(mipdata.upper_bound == kHighsInf);
+  REQUIRE(mipdata.incumbent.empty());
+
+  mipsolver.setParallelLock(false);
+  highs.resetThreadScheduler(true);
+}
