@@ -5051,3 +5051,25 @@ TEST_CASE("substitution-leaves-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {2, 1, 4.0000000008, 2, 1e-4, 3, 5};
   checkOptimumOfPresolve(lp, 4);
 }
+
+TEST_CASE("load-small-coefficient", "[highs_test_mip_solver]") {
+  // min z + v + w,  8e-10 x + 1e-4 z + 3 v + 5 w = 8.0002000008
+  // x, v, w binary,  z <= 4
+  // The coefficient 8e-10 used to be dropped when the model was loaded. The row
+  // then asked for z >= 2.000008, which was rounded to 3, and the model ended
+  // as infeasible, also without presolve. The only solution has x = 1, z = 2
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 1, 1, 1};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {1, 4, 1, 1};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {8.0002000008};
+  lp.row_upper_ = {8.0002000008};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4};
+  lp.a_matrix_.index_ = {0, 1, 2, 3};
+  lp.a_matrix_.value_ = {8e-10, 1e-4, 3, 5};
+  checkOptimumOfPresolve(lp, 4);
+}

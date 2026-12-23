@@ -42,7 +42,13 @@ HighsStatus readBasisStream(const HighsLogOptions& log_options, HighsLp& lp,
                             HighsBasis& basis, std::ifstream& in_file);
 
 // Methods taking HighsLp as an argument
-HighsStatus assessLp(HighsLp& lp, const HighsOptions& options);
+// If the LP has been loaded, then it may be a MIP whose integrality has been
+// removed since
+HighsStatus assessLp(HighsLp& lp, const HighsOptions& options,
+                     const bool loaded = false);
+
+// Matrix values up to this are treated as zero when they are loaded
+double smallMatrixValue(const HighsOptions& options, const bool is_mip);
 
 HighsStatus assessCosts(const HighsOptions& options, const HighsInt ml_col_os,
                         const HighsIndexCollection& index_collection,

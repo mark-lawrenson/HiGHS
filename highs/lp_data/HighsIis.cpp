@@ -10,6 +10,7 @@
  */
 
 #include "Highs.h"
+#include "lp_data/HighsLpUtils.h"
 
 void HighsIis::clearData() {
   this->valid_ = false;
@@ -612,6 +613,8 @@ HighsStatus HighsIis::compute(const HighsLp& lp, const HighsOptions& options,
 
   Highs highs;
   highs.passOptions(options);
+  // The LP may be a MIP without its integrality, so keep its small values
+  highs.setOptionValue("small_matrix_value", smallMatrixValue(options, true));
   highs.setOptionValue("output_flag", kIisDevReport);
   highs.setOptionValue("presolve", kHighsOffString);
   highs.setOptionValue(
@@ -1212,6 +1215,7 @@ bool HighsIis::lpOk(const HighsOptions& options) const {
   assert(iis_lp.num_row_ == num_iis_row);
   Highs h;
   h.passOptions(options);
+  h.setOptionValue("small_matrix_value", smallMatrixValue(options, true));
   h.setOptionValue("output_flag", false);
   h.passModel(iis_lp);
   h.writeModel("");

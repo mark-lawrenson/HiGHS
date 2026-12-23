@@ -466,8 +466,10 @@ HighsStatus Highs::addColsInterface(
     // Assess the matrix rows
     return_status = interpretCallStatus(
         options_.log_options,
-        local_a_matrix.assess(options.log_options, options.small_matrix_value,
-                              options.large_matrix_value, sum_duplicates),
+        local_a_matrix.assess(
+            options.log_options,
+            smallMatrixValue(options, lp.integrality_.size() > 0),
+            options.large_matrix_value, sum_duplicates),
         return_status, "local_a_matrix.assess");
     if (return_status == HighsStatus::kError) return return_status;
   } else {
@@ -594,8 +596,10 @@ HighsStatus Highs::addRowsInterface(HighsInt ext_num_new_row,
     const bool sum_duplicates = false;
     return_status = interpretCallStatus(
         options_.log_options,
-        local_ar_matrix.assess(options.log_options, options.small_matrix_value,
-                               options.large_matrix_value, sum_duplicates),
+        local_ar_matrix.assess(
+            options.log_options,
+            smallMatrixValue(options, lp.integrality_.size() > 0),
+            options.large_matrix_value, sum_duplicates),
         return_status, "local_ar_matrix.assess");
     if (return_status == HighsStatus::kError) return return_status;
   } else {
@@ -1065,9 +1069,9 @@ HighsStatus Highs::changeCoeffInterface(const HighsInt ext_row,
   const double abs_ext_new_value = std::fabs(ext_new_value);
   assert(abs_ext_new_value < options_.large_matrix_value);
 
-  HighsStatus return_status =
-      changeLpMatrixCoeff(options_.log_options, lp, ext_row, ext_col,
-                          ext_new_value, options_.small_matrix_value);
+  HighsStatus return_status = changeLpMatrixCoeff(
+      options_.log_options, lp, ext_row, ext_col, ext_new_value,
+      smallMatrixValue(options_, lp.integrality_.size() > 0));
   assert(return_status != HighsStatus::kError);
   // Deduce the consequences of a changed element
   //
@@ -3198,7 +3202,7 @@ HighsStatus Highs::computeIllConditioning(
 
   //  if (dev_conditioning) conditioning.writeModel("");
 
-  assert(assessLp(ill_conditioning_lp, this->options_) == HighsStatus::kOk);
+  assert(ill_conditioning_lp.assess(this->options_) == HighsStatus::kOk);
   // Solve the ill-conditioning analysis LP
   HighsStatus return_status = conditioning.run();
   HighsModelStatus model_status = conditioning.getModelStatus();

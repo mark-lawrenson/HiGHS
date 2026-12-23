@@ -2673,6 +2673,81 @@ TEST_CASE("add-extreme-values", "[highs_test_lp_modification]") {
   h.resetGlobalScheduler(true);
 }
 
+TEST_CASE("small-matrix-value-of-mip", "[highs_test_lp_modification]") {
+  // By default, values up to 1e-9 are dropped from an LP, and up to 1e-12 from
+  // a MIP. Another value of the option holds for both
+  auto numNz = [](const HighsVarType type, const double small_matrix_value) {
+    HighsLp lp;
+    lp.num_col_ = 2;
+    lp.num_row_ = 1;
+    lp.col_cost_ = {0, 0};
+    lp.col_lower_ = {0, 0};
+    lp.col_upper_ = {1, 1};
+    lp.row_lower_ = {0};
+    lp.row_upper_ = {1};
+    lp.integrality_ = {type, HighsVarType::kContinuous};
+    lp.a_matrix_.start_ = {0, 1, 2};
+    lp.a_matrix_.index_ = {0, 0};
+    lp.a_matrix_.value_ = {1, 5e-10};
+    if (type == HighsVarType::kContinuous) lp.integrality_.clear();
+
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("small_matrix_value", small_matrix_value) ==
+            HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) != HighsStatus::kError);
+    // one value of the new row, one of the new column and one that is changed
+    const std::vector<HighsInt> index = {0, 1};
+    const std::vector<double> value = {1, 5e-10};
+    REQUIRE(h.addRow(0, 1, 2, index.data(), value.data()) !=
+            HighsStatus::kError);
+    REQUIRE(h.addCol(0, 0, 1, 2, index.data(), value.data()) !=
+            HighsStatus::kError);
+    REQUIRE(h.changeCoeff(0, 2, 5e-10) != HighsStatus::kError);
+    return h.getLp().numNz();
+  };
+  // in all, two values are 1 and four are 5e-10. The last of these replaces a 1
+  REQUIRE(numNz(HighsVarType::kContinuous, 1e-9) == 2);
+  REQUIRE(numNz(HighsVarType::kInteger, 1e-9) == 6);
+  REQUIRE(numNz(HighsVarType::kInteger, 1e-8) == 2);
+  REQUIRE(numNz(HighsVarType::kInteger, 2e-9) == 2);
+
+  // The LP that is left when the integrality of a MIP is removed keeps the
+  // values: min x + z,  x + 5e-10 y >= 2.5,  z - 5e-10 y >= -4,  y <= 1e10.
+  // Without them the optimal value would be 2.5
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0, 1};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {10, 1e10, 10};
+  lp.row_lower_ = {2.5, -4};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 1, 2};
+  lp.a_matrix_.value_ = {1, 5e-10, -5e-10, 1};
+  for (const bool clear : {false, true}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value) < 1e-6);
+    if (clear) {
+      REQUIRE(h.clearIntegrality() == HighsStatus::kOk);
+    } else {
+      REQUIRE(h.changeColIntegrality(0, HighsVarType::kContinuous) ==
+              HighsStatus::kOk);
+    }
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value) < 1e-6);
+    REQUIRE(h.getLp().numNz() == 4);
+  }
+}
+
 /*
 #include <chrono>
 TEST_CASE("issue-3476", "[highs_data]") {

@@ -863,8 +863,10 @@ class HighsOptions : public HighsOptionsStruct {
         "small_matrix_value",
         "Lower limit on |matrix entries|: values less than or equal to this "
         "will be "
-        "treated as zero",
-        advanced, &small_matrix_value, 1e-12, 1e-9, kHighsInf);
+        "treated as zero. When a MIP is loaded, 1e-12 is used in place of the "
+        "default",
+        advanced, &small_matrix_value, 1e-12, kDefaultSmallMatrixValue,
+        kHighsInf);
     records.push_back(record_double);
 
     record_double = new OptionRecordDouble(

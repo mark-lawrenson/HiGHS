@@ -223,7 +223,7 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
   if (options.highs_debug_level > kHighsDebugLevelMin) {
     // Shouldn't have to check validity of the LP since this is done when it is
     // loaded or modified
-    call_status = assessLp(solver_object.lp_, options);
+    call_status = solver_object.lp_.assess(options);
     // If any errors have been found or normalisation carried out,
     // call_status will be ERROR or WARNING, so only valid return is OK.
     assert(call_status == HighsStatus::kOk);

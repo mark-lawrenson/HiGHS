@@ -388,6 +388,11 @@ const double kDefaultKktTolerance = 1e-7;
 const double kMinimumMipTolerance = 1e-10;
 const double kDefaultMipTolerance = 1e-6;
 
+// Default of the option small_matrix_value, and the value that a MIP uses in
+// its place
+const double kDefaultSmallMatrixValue = 1e-9;
+const double kDefaultMipSmallMatrixValue = 1e-12;
+
 // Minimum and default IPM optimality tolerance
 const double kMinimumIpmTolerance = 1e-12;
 const double kDefaultIpmTolerance = 1e-1 * kDefaultKktTolerance;
