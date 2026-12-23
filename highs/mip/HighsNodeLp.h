@@ -1728,8 +1728,18 @@ class HighsNodeLp {
     for (size_t t = 0; t < num; t++) z += term[t];
   }
   void computeDuals() {
+    // The dual value of a row whose slack is basic in place is the cost of that
+    // slack. That is zero until a shift or a perturbation changes it
+    for (int j = 0; j < n; j++) d[j] = c[j];
+    for (int i = 0; i < m; i++) {
+      const double cost = c[n + i];
+      const bool inPlace = rowpos[i] >= CAP;
+      d[n + i] = inPlace ? 0 : cost;
+      if (!inPlace || cost == 0) continue;
+      for (int q = rs[i]; q < rs[i + 1]; q++) d[ri[q]] -= rv[q] * cost;
+    }
     double* y = tau.a.data();
-    for (int p = 0; p < na; p++) y[p] = c[bv[p]];
+    for (int p = 0; p < na; p++) y[p] = d[bv[p]];
     for (int e = (int)er.size() - 1; e >= 0; e--) {
       double s = y[er[e]];
       for (int q = es[e]; q < es[e + 1]; q++) s -= ev[q] * y[ei[q]];
@@ -1751,8 +1761,6 @@ class HighsNodeLp {
       if (v != 0)
         for (int e = lrs[t]; e < lrs[t + 1]; e++) y[lri[e]] -= lrv[e] * v;
     }
-    for (int j = 0; j < n; j++) d[j] = c[j];
-    for (int i = 0; i < m; i++) d[n + i] = c[n + i];
     for (int p = 0; p < na; p++) {
       const double v = y[p];
       y[p] = 0;

@@ -7290,6 +7290,73 @@ TEST_CASE("node-lp-snapshots-same-state", "[highs_test_mip_solver]") {
   REQUIRE(num_wrong_status == 0);
 }
 
+// For tests of the node LP kernel: min cost'x with rows that ask for more than
+// x = 0 gives. The slack basis is dual feasible and not optimal
+struct CoveringLp {
+  int num_row;
+  int num_col;
+  std::vector<int> start = {0};
+  std::vector<int> index;
+  std::vector<double> value;
+  std::vector<double> cost;
+  std::vector<double> least;
+  std::vector<double> lower;
+  std::vector<uint8_t> slack_basis;
+
+  explicit CoveringLp(std::mt19937_64& random) {
+    auto below = [&](int n) { return static_cast<int>(random() % n); };
+    num_row = 80 + below(80);
+    num_col = 2 * num_row;
+    for (int j = 0; j < num_col; j++) {
+      const int first = below(num_row);
+      for (int k = 0; k < 6; k++) {
+        index.push_back((first + 3 * k) % num_row);
+        value.push_back(1 + below(9));
+      }
+      start.push_back(static_cast<int>(index.size()));
+      cost.push_back(1 + below(20));
+    }
+    for (int i = 0; i < num_row; i++) least.push_back(1 + below(12));
+    lower.assign(num_col, 0.0);
+    slack_basis.assign(num_col + num_row, 0);
+    std::fill(slack_basis.begin() + num_col, slack_basis.end(), 1);
+  }
+  bool load(nodelp::HighsNodeLp& kernel, const std::vector<double>& costs,
+            const std::vector<double>& upper,
+            const std::vector<uint8_t>& basis) const {
+    kernel.load(num_col, num_row, start, index, value, costs, lower, upper,
+                least, std::vector<double>(num_row, kHighsInf), 0.0);
+    return kernel.cold(basis.data(), lower.data(), upper.data());
+  }
+};
+
+TEST_CASE("node-lp-kernel-shifted-costs", "[highs_test_mip_solver]") {
+  // The node LP kernel shifts and perturbs costs, those of slacks too. After an
+  // INVERT it used to work out the duals as if a basic slack had no cost. So it
+  // went on with another LP, and some solves did not end
+  std::mt19937_64 random(1);
+  int num_basic_slack = 0;
+  for (int trial = 0; trial < 50; trial++) {
+    const CoveringLp lp(random);
+    const std::vector<double> upper(lp.num_col, 1.0);
+    nodelp::HighsNodeLp kernel;
+    REQUIRE(lp.load(kernel, lp.cost, upper, lp.slack_basis));
+    // Slacks that have left the basis are perturbed, and some come back. An
+    // optimal basis has its true costs again and shows nothing
+    if (kernel.solve(lp.num_row / 4) != nodelp::kIter) continue;
+    kernel.perturb();
+    if (kernel.solve(lp.num_row / 4) != nodelp::kIter) continue;
+    for (int j = lp.num_col; j < lp.num_col + lp.num_row; j++)
+      num_basic_slack += kernel.pos[j] != kernel.Z && kernel.c[j] != 0;
+    const std::vector<double> updated = kernel.d;
+    REQUIRE(kernel.refactorNow());
+    for (int j = 0; j < lp.num_col + lp.num_row; j++)
+      REQUIRE(std::fabs(kernel.d[j] - updated[j]) < 1e-11);
+  }
+  INFO(num_basic_slack);
+  REQUIRE(num_basic_slack > 100);
+}
+
 TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
   // The node LP kernel applies its updates column by column. The search path
   // stays the same only if each row gets the bits of its own sum, taken from
