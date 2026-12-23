@@ -4792,3 +4792,115 @@ TEST_CASE("mip-conflict-reason-in-reused-cut-slot", "[highs_test_mip_solver]") {
 
   highs.resetThreadScheduler(true);
 }
+
+TEST_CASE("variable-bound-of-integer-column", "[highs_test_mip_solver]") {
+  // Cut generation replaces an integer column x by its distance to a variable
+  // bound c + a y and takes that distance for an integer. Bounds such as
+  // x >= 1.5 y were stored as they are, and a cut could then remove the
+  // optimum. Both values of the bound have to be integers.
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 1, 1};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {9, 1, 9};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {1};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 2, 3};
+  lp.a_matrix_.index_ = {0, 0, 0};
+  lp.a_matrix_.value_ = {1, 1, 1};
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+
+  using VarBound = HighsImplications::VarBound;
+  // adds one bound of column col on binary column 1 and returns what is stored
+  auto store = [&](const bool upper, const HighsInt col, const double coef,
+                   const double constant) {
+    HighsMipSolver mipsolver(callback, options, lp, solution);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    mipsolver.mipdata_->feastol = 1e-6;
+    mipsolver.mipdata_->setupDomainPropagation();
+    HighsImplications& implications = mipsolver.mipdata_->implications;
+    const HighsInt row = 0;
+    if (upper)
+      implications.addVUB(col, 1, coef, constant, row);
+    else
+      implications.addVLB(col, 1, coef, constant, row);
+    std::vector<VarBound> stored;
+    (upper ? implications.getVubs(col) : implications.getVlbs(col))
+        .for_each([&](HighsInt binCol, const VarBound& bound) {
+          REQUIRE(binCol == 1);
+          stored.push_back(bound);
+        });
+    REQUIRE(stored.size() == 1);
+    return stored[0];
+  };
+  auto check = [&](const VarBound& bound, const double coef,
+                   const double constant, const HighsInt origin = 0) {
+    REQUIRE(bound.coef == coef);
+    REQUIRE(bound.constant == constant);
+    REQUIRE(bound.origin == origin);
+  };
+
+  // an integer constant with a fractional coefficient
+  check(store(false, 0, 1.5, 0), 2, 0);
+  check(store(false, 0, -1.5, 4), -1, 4);
+  check(store(true, 0, 1.5, 4), 1, 4);
+  check(store(true, 0, -1.5, 4), -2, 4);
+  // both fractional: x <= 4 at y = 0 and x <= 2 at y = 1
+  check(store(true, 0, -1.7, 4.5), -2, 4);
+  check(store(false, 0, 1.7, 1.5), 2, 2);
+  // no finite bound at y = 1
+  check(store(true, 0, kHighsInf, 2.5), kHighsInf, 2);
+  // rounding errors do not move the bound by a unit. The row does not belong to
+  // a bound that allows more than the row
+  check(store(true, 0, -2, 5 - 1e-15), -2, 5);
+  check(store(true, 0, -2, 5 - 5e-7), -2, 5, -1);
+  check(store(false, 0, 2, 5e-7), 2, 0, -1);
+  // the bound of a continuous column stays
+  check(store(true, 2, -1.7, 4.5), -1.7, 4.5);
+
+  highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("variable-bound-cut-removes-optimum", "[highs_test_mip_solver]") {
+  // Columns 3 and 5 have no upper bound and get the bounds x3 >= 10/3 x6 and
+  // x5 >= 10 x7. A cut that took x3 - 10/3 x6 for an integer removed the
+  // optimum, 25, and the solve ended at 26. Probing hides this, since it finds
+  // x3 >= 4 x6 and that replaces the fractional bound.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 9;
+  lp.col_cost_ = {0, 4, 0, 3, 0, 5, -9, -32};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_.assign(6, kHighsInf);
+  lp.col_upper_.resize(8, 1);
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.row_lower_ = {0, 0, 10};
+  lp.row_lower_.resize(9, -kHighsInf);
+  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, 1, 2, 2, 2, 0, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18};
+  lp.a_matrix_.index_ = {3, 6, 5, 7, 0, 2, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 0};
+  lp.a_matrix_.value_ = {3,  -10, 1,  -10, 1,  1, 1,  -1, 1,
+                         -1, 1,   -1, 1,   -1, 1, -1, 1,  -1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("presolve_rule_off", 1 << kPresolveRuleProbing) ==
+          HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 25) < 1e-5);
+  h.resetThreadScheduler(true);
+}

@@ -518,23 +518,26 @@ void HighsImplications::addImplication(ImplIdx idx, HighsInt implCol,
 
 void HighsImplications::strengthenVarBound(VarBound& vbnd,
                                            HighsInt multiplier) const {
-  // try to strengthen variable bound constraint x + a * y <= b by computing
-  // MIR cut. since x is a general-integer variable (with integral bounds) and
-  // its coefficient is 1.0, it is not shifted (or complemented). similarly,
-  // since y is a binary variable (i.e., its lower bound is 0.0), it does not
-  // need to be shifted, and we also do not try to complement it.
-  if (std::abs(vbnd.coef) == kHighsInf || std::abs(vbnd.constant) == kHighsInf)
-    return;
-  constexpr double f0min = 0.005;
-  constexpr double f0max = 0.995;
-  double downrhs = std::floor(multiplier * vbnd.constant);
-  double f0 = multiplier * vbnd.constant - downrhs;
-  if (f0 < f0min || f0 > f0max) return;
-  double downaj = std::floor(-multiplier * vbnd.coef + kHighsTiny);
-  double fj = -multiplier * vbnd.coef - downaj;
-  vbnd.constant = multiplier * downrhs;
-  vbnd.coef = -multiplier * (downaj + std::max(fj - f0, 0.0) / (1.0 - f0));
-};
+  // x is integral, so its bound can be rounded at each value of the binary y.
+  // Both ends have to be integral: HighsTransformedLp replaces x by its
+  // distance to this bound and takes that distance for an integral variable.
+  if (std::abs(vbnd.constant) == kHighsInf) return;
+  bool loosened = false;
+  auto round = [&](const HighsCDouble& bound) {
+    const double value = static_cast<double>(multiplier * bound);
+    const double rounded = std::floor(value + mipsolver.mipdata_->feastol);
+    if (rounded > value + kHighsTiny * std::max(1.0, std::abs(value)))
+      loosened = true;
+    return multiplier * rounded;
+  };
+  const double atZero = round(vbnd.constant);
+  if (std::abs(vbnd.coef) != kHighsInf)
+    vbnd.coef =
+        round(static_cast<HighsCDouble>(vbnd.constant) + vbnd.coef) - atZero;
+  vbnd.constant = atZero;
+  // presolve must not replace the row by a bound that allows more
+  if (loosened) vbnd.origin = -1;
+}
 
 void HighsImplications::rowModified(HighsInt row) {
   rowToVarBounds[row].for_each([&](HighsInt col, HighsInt binaryCol) {
@@ -587,7 +590,7 @@ void HighsImplications::addVUB(HighsInt col, HighsInt vubcol, double vubcoef,
   } else
     numVarBounds++;
 
-  if (origin >= 0) rowToVarBounds[origin].insert(col, vubcol);
+  if (vub.origin >= 0) rowToVarBounds[vub.origin].insert(col, vubcol);
 }
 
 void HighsImplications::addVLB(HighsInt col, HighsInt vlbcol, double vlbcoef,
@@ -632,7 +635,7 @@ void HighsImplications::addVLB(HighsInt col, HighsInt vlbcol, double vlbcoef,
   } else
     numVarBounds++;
 
-  if (origin >= 0) rowToVarBounds[origin].insert(col, vlbcol);
+  if (vlb.origin >= 0) rowToVarBounds[vlb.origin].insert(col, vlbcol);
 }
 
 void HighsImplications::reindexRows(HighsInt nrows,
