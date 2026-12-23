@@ -12,6 +12,11 @@ const Int kMaxBadIter = 5;
 // iterations without a better point after which HiPO crosses over from a point
 // that is already optimal
 const Int kMaxStallOptimal = 3;
+// iterations in a row whose step is at least kFrozenMinStep and changes the
+// objectives and residuals by at most kFrozenTol of their size
+const Int kMaxFrozenIter = 3;
+const double kFrozenMinStep = 0.5;
+const double kFrozenTol = 1e-3;
 const double kDivergeTol = 1e3;
 const double kRayResidualTol = 1e-6;
 

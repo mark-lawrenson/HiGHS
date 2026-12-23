@@ -1,6 +1,7 @@
 #ifndef HIPO_ITERATE_H
 #define HIPO_ITERATE_H
 
+#include <array>
 #include <vector>
 
 #include "Info.h"
@@ -52,6 +53,9 @@ struct Iterate {
 
   // statistics for stagnation
   Int bad_iter_{};
+  // full steps in a row that changed none of the measures below
+  Int frozen_iter_{};
+  std::array<double, 5> last_measures_{};
   double largest_dx_x_{}, largest_dy_y_{};
   // the same, measured on the step taken, alpha * dx / x and alpha * dy / y,
   // and whether the last stagnation was only a direction that looked tiny next

@@ -796,6 +796,7 @@ bool Iterate::resetBest(Int iter) {
 
 void Iterate::resetStagnation() {
   bad_iter_ = 0;
+  frozen_iter_ = 0;
   best_pinf_ = kHighsInf;
   best_dinf_ = kHighsInf;
   largest_dx_x_ = 0;
@@ -809,6 +810,22 @@ bool Iterate::stagnation(std::stringstream& log_stream, double alpha_primal,
   // too many iterations in a row with small stepsize
   bool stagnation = (bad_iter_ >= kMaxBadIter);
   only_direction_stagnated_ = false;
+
+  // Long steps that leave the objectives and residuals as they were: the same
+  // iterate gives the same system and direction again, so nothing will change
+  const std::array<double, 5> measures = {pobj, dobj, pinf, dinf, pdgap};
+  bool unchanged = std::min(alpha_primal, alpha_dual) >= kFrozenMinStep;
+  for (size_t i = 0; i < measures.size(); ++i)
+    unchanged = unchanged &&
+                std::abs(measures[i] - last_measures_[i]) <=
+                    kFrozenTol * std::max(std::abs(measures[i]),
+                                          std::abs(last_measures_[i]));
+  frozen_iter_ = unchanged ? frozen_iter_ + 1 : 0;
+  last_measures_ = measures;
+  if (frozen_iter_ >= kMaxFrozenIter) {
+    stagnation = true;
+    log_stream << "No change in " << frozen_iter_ << " full steps\n";
+  }
 
   // the next tests are aimed at problems where things are going
   // catastrophically bad, which may continue iterating forever otherwise.
