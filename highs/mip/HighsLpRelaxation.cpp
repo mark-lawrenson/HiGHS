@@ -21,6 +21,7 @@
 #include "mip/HighsMipWorker.h"
 #include "mip/HighsNodeLpHook.h"
 #include "mip/HighsPseudocost.h"
+#include "mip/HighsRoundEnd.h"
 #include "mip/HighsWorkClock.h"
 #include "mip/MipTimer.h"
 #include "util/HighsCDouble.h"
@@ -1839,6 +1840,7 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
     itercount += handoff_iters;
     handoff_iters = 0;
     numlpiters += itercount;
+    HighsRoundEnd::publishWorkClock();
   }
 
   if (callstatus == HighsStatus::kError) {

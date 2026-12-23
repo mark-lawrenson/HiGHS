@@ -14,6 +14,8 @@
 #include "mip/HighsCutGeneration.h"
 #include "mip/HighsDomainChange.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsRoundEnd.h"
+#include "mip/HighsWorkClock.h"
 #include "util/HighsIntegers.h"
 
 HighsSearch::HighsSearch(HighsMipWorker& mipworker, HighsPseudocost& pseudocost)
@@ -1957,7 +1959,7 @@ HighsSearch::NodeResult HighsSearch::dive(int64_t nodeLim) {
   do {
     ++nnodes;
     NodeResult result = evaluateNode();
-    mipworker.publishWorkClock();
+    HighsRoundEnd::publishWorkClock();
 
     if (checkLimits(nnodes)) return result;
 
@@ -2029,9 +2031,9 @@ bool HighsSearch::checkLocalLimits() const {
   if (mipsolver.mipdata_->terminatorActive())
     if (mipsolver.mipdata_->terminatorTerminated()) return true;
 
-  const int64_t stop = mipsolver.mipdata_->worker_lp_iterations_stop.load(
-      std::memory_order_relaxed);
-  if (stop <= mipworker.getWorkClock()) {
+  const int64_t stop =
+      mipsolver.mipdata_->worker_clock_stop.load(std::memory_order_relaxed);
+  if (stop <= HighsWorkClock::read()) {
     return true;
   }
 

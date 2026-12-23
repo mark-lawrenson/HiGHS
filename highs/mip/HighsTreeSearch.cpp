@@ -22,6 +22,7 @@
 #include "mip/HighsRoundEnd.h"
 #include "mip/HighsSearch.h"
 #include "mip/HighsSeparation.h"
+#include "mip/HighsWorkClock.h"
 #include "mip/MipTimer.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsIntegers.h"
@@ -689,14 +690,14 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
       highs::parallel::thread_num() == 0 &&
       HighsTaskExecutor::getThisWorkerDeque()->getCurrentHead() == 0)
     roundEnd.reset(new HighsRoundEnd(numWorkersInRound, numFinishedToEndRound));
-  const int64_t lookBehind = static_cast<int64_t>(4 * std::max(1.0, avgiter));
+  const int64_t lookBehind = 1000000000;  // a millisecond of counted work
   auto processWorkerNodes = [&](const HighsInt i) {
     HighsMipWorker& worker = mipdata_->workers[i];
     auto roundOver = [&]() -> bool {
       if (roundEnd) {
-        worker.publishWorkClock();
-        const int64_t clock = worker.getWorkClock();
-        const int64_t stamp = clock - clock / 8 - lookBehind;
+        HighsRoundEnd::publishWorkClock();
+        const int64_t clock = HighsWorkClock::read();
+        const int64_t stamp = clock - clock / 16 - lookBehind;
         return stamp > 0 && roundEnd->endedBefore(i, stamp);
       }
       return numWorkersDone.load(std::memory_order_relaxed) >=
@@ -803,30 +804,27 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
     numWorkersDone.fetch_add(1, std::memory_order_relaxed);
   };
   if (!roundEnd) {
-    runTask(processWorkerNodes, true, false, indices);
+    runTask(
+        [&](const HighsInt i) {
+          // A sub-MIP has one worker, whose work is that of the worker that
+          // solves the sub-MIP
+          if (submip) return processWorkerNodes(i);
+          HighsWorkClock::Scope clock;
+          processWorkerNodes(i);
+        },
+        true, false, indices);
     return;
   }
 
   // This thread takes the first worker itself rather than sync, so the others
   // are all stolen
   auto takePart = [&](const HighsInt i) {
-    // Reports the finish however the worker ends, as others may wait for it
-    struct Participation {
-      HighsMipWorker& worker;
-      ~Participation() {
-        worker.roundEnd->finish(worker.roundEndIndex, worker.getWorkClock());
-        worker.roundEnd = nullptr;
-      }
-    };
-    Participation participation{mipdata_->workers[i]};
-    roundEnd->start();
+    HighsRoundEnd::Participation participation(*roundEnd, i);
     processWorkerNodes(i);
   };
-  for (const HighsInt i : indices) {
-    assert(i == indices[i]);
-    mipdata_->workers[i].roundEnd = roundEnd.get();
-    mipdata_->workers[i].roundEndIndex = i;
-  }
+#ifndef NDEBUG
+  for (const HighsInt i : indices) assert(i == indices[i]);
+#endif
   mipsolver.setParallelLock(true);
   // A group of this scope: an exception from takePart(0) must wait here for the
   // other workers, which use roundEnd and takePart
@@ -841,22 +839,21 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
 bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
                                std::vector<HighsInt>& stallNodesPerWorker) {
   // Check if one worker sent an early global termination signal
-  const int64_t early_termination_lp_iterations =
-      mipdata_->worker_lp_iterations_stop.load(std::memory_order_relaxed);
+  const int64_t stop =
+      mipdata_->worker_clock_stop.load(std::memory_order_relaxed);
   HighsInt early_terminated_worker = -1;
-  if (early_termination_lp_iterations != std::numeric_limits<int64_t>::max()) {
+  if (stop != std::numeric_limits<int64_t>::max()) {
     for (const HighsInt i : search_indices) {
       if (mipdata_->workers[i].early_termination &&
-          mipdata_->workers[i].getWorkClock() ==
-              early_termination_lp_iterations) {
+          mipdata_->workers[i].early_termination_clock == stop) {
         early_terminated_worker = i;
         break;
       }
     }
     assert(early_terminated_worker != -1);
     if (early_terminated_worker == -1) {
-      mipdata_->worker_lp_iterations_stop.store(
-          std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
+      mipdata_->worker_clock_stop.store(std::numeric_limits<int64_t>::max(),
+                                        std::memory_order_relaxed);
       for (const HighsInt i : search_indices) {
         mipdata_->workers[i].early_termination = false;
       }

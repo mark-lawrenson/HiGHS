@@ -21,6 +21,7 @@
 #include "mip/HighsModkSeparator.h"
 #include "mip/HighsNetworkCutSeparator.h"
 #include "mip/HighsPathSeparator.h"
+#include "mip/HighsRoundEnd.h"
 #include "mip/HighsTableauSeparator.h"
 #include "mip/HighsTransformedLp.h"
 #include "mip/HighsWorkClock.h"
@@ -154,6 +155,7 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
   for (const std::unique_ptr<HighsSeparator>& separator : separators) {
     if (skipModkAtNode && separator.get() == modkSeparator) continue;
     separator->run(*lp, lpAggregator, transLp, mipworker_.getCutPool());
+    HighsRoundEnd::publishWorkClock();
     if (mipworker_.getGlobalDomain().infeasible()) {
       status = HighsLpRelaxation::Status::kInfeasible;
       return 0;

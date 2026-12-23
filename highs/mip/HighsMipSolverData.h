@@ -27,6 +27,7 @@
 #include "mip/HighsRedcostFixing.h"
 #include "mip/HighsSearch.h"
 #include "mip/HighsSeparation.h"
+#include "mip/HighsWorkClock.h"
 #include "parallel/HighsParallel.h"
 #include "presolve/HighsPostsolveStack.h"
 #include "presolve/HighsSymmetry.h"
@@ -78,7 +79,7 @@ struct HighsMipSolverData {
   std::deque<HighsPseudocost> pseudocosts;
   std::deque<HighsMipWorker> workers;
   bool parallel_lock;
-  std::atomic<int64_t> worker_lp_iterations_stop;
+  std::atomic<int64_t> worker_clock_stop;
   // Set when the search finds a node whose integer columns are all fixed
   // and whose LP is unbounded at a feasible point: the MIP is unbounded
   std::atomic<bool> unbounded_node_found;
@@ -297,10 +298,11 @@ struct HighsMipSolverData {
   }
 
   void updateWorkerEarlyTermination(HighsMipWorker& worker) {
-    int64_t current = worker_lp_iterations_stop.load(std::memory_order_relaxed);
-    const int64_t candidate = worker.getWorkClock();
+    int64_t current = worker_clock_stop.load(std::memory_order_relaxed);
+    const int64_t candidate = HighsWorkClock::read();
+    if (!worker.early_termination) worker.early_termination_clock = candidate;
     while (candidate < current &&
-           !worker_lp_iterations_stop.compare_exchange_weak(
+           !worker_clock_stop.compare_exchange_weak(
                current, candidate, std::memory_order_relaxed,
                std::memory_order_relaxed)) {
     }

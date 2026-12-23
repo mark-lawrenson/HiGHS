@@ -28,6 +28,7 @@ HighsMipWorker::HighsMipWorker(const HighsMipSolver& mipsolver,
   optimality_limit = mipdata_.optimality_limit;
   heuristics_allowed = true;
   early_termination = false;
+  early_termination_clock = 0;
   search_ptr_ =
       std::unique_ptr<HighsSearch>(new HighsSearch(*this, getPseudocost()));
   sepa_ptr_ = std::unique_ptr<HighsSeparation>(new HighsSeparation(*this));
@@ -211,9 +212,4 @@ void HighsMipWorker::resetHeurStats() {
   heur_stats.numSuccessObservations = 0;
   heur_stats.infeasObservations = 0;
   heur_stats.numInfeasObservations = 0;
-}
-
-int64_t HighsMipWorker::getWorkClock() const {
-  return search_ptr_->getLocalLpIterations() + sepa_stats.sepa_lp_iterations +
-         heur_stats.lp_iterations;
 }

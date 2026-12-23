@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 
+#include "mip/HighsWorkClock.h"
 #include "parallel/HighsSchedulerConstants.h"
 #include "util/HighsInt.h"
 
@@ -44,6 +45,37 @@ class HighsRoundEnd {
       changed_.notify_all();
     else
       changed_.wait(lock, [&] { return numStarted_ == numWorkers_; });
+  }
+
+  // A worker's part in a round, on the thread that runs the worker. The work
+  // clock starts at zero, and the finish is reported however the worker ends,
+  // as others may wait for it.
+  class Participation {
+   public:
+    Participation(HighsRoundEnd& roundEnd, HighsInt worker)
+        : roundEnd_(roundEnd), worker_(worker) {
+      current() = this;
+      roundEnd_.start();
+    }
+    ~Participation() {
+      current() = nullptr;
+      roundEnd_.finish(worker_, HighsWorkClock::read());
+    }
+    Participation(const Participation&) = delete;
+    Participation& operator=(const Participation&) = delete;
+
+   private:
+    friend class HighsRoundEnd;
+    HighsWorkClock::Scope clock_;
+    HighsRoundEnd& roundEnd_;
+    const HighsInt worker_;
+  };
+
+  // Lets others see how far the worker on this thread has come, from any depth
+  // of its search. Nothing happens on a thread that has no part in a round.
+  static void publishWorkClock() {
+    if (const Participation* part = current())
+      part->roundEnd_.publish(part->worker_, HighsWorkClock::read());
   }
 
   // Publishes that the worker's clock has reached the given value
@@ -78,6 +110,11 @@ class HighsRoundEnd {
 
  private:
   enum class Answer { kNo, kYes, kOpen };
+
+  static Participation*& current() {
+    static thread_local Participation* current = nullptr;
+    return current;
+  }
 
   // Padded so that no two workers' clocks share a cache line
   struct Slot {

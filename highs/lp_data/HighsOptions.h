@@ -1566,7 +1566,7 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_search_early_round_end",
         "Whether a worker of the deterministic parallel MIP search stops "
         "after a dive once half of the workers, and at least four, had "
-        "finished their nodes, judged by LP iterations rather than time. Has "
+        "finished their nodes, judged by counted work rather than time. Has "
         "no effect with mip_search_simulate_concurrency",
         advanced, &mip_search_early_round_end, true);
     records.push_back(record_bool);

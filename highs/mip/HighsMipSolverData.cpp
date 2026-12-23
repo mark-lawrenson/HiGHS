@@ -87,8 +87,8 @@ HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
   getDomain().addCutpool(getCutPool());
   getDomain().addConflictPool(getConflictPool());
   cliquetable.setAllowParallel(!mipsolver.submip);
-  worker_lp_iterations_stop.store(std::numeric_limits<int64_t>::max(),
-                                  std::memory_order_relaxed);
+  worker_clock_stop.store(std::numeric_limits<int64_t>::max(),
+                          std::memory_order_relaxed);
   unbounded_node_found.store(false, std::memory_order_relaxed);
 }
 
@@ -849,8 +849,8 @@ void HighsMipSolverData::init() {
   upper_bound = kHighsInf;
   upper_limit = mipsolver.options_mip_->objective_bound;
   optimality_limit = mipsolver.options_mip_->objective_bound;
-  worker_lp_iterations_stop.store(std::numeric_limits<int64_t>::max(),
-                                  std::memory_order_relaxed);
+  worker_clock_stop.store(std::numeric_limits<int64_t>::max(),
+                          std::memory_order_relaxed);
   unbounded_node_found.store(false, std::memory_order_relaxed);
   primal_dual_integral.initialise();
   // The P-D integral is measured from the start of the MIP solver
