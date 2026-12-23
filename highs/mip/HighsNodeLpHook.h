@@ -21,7 +21,11 @@
 #ifndef HIGHS_NODE_LP_HOOK_H_
 #define HIGHS_NODE_LP_HOOK_H_
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "Highs.h"
@@ -71,6 +75,7 @@ struct NodeLpHook {
   enum class Certificate { kOk, kPrimal, kDual, kGap, kBound, kRay, kBasis };
 
   std::vector<double> cost_, row_activity_, y_, d_;
+  std::vector<double> spread_;  // of each d_j: |c_j| + sum_i |a_ij y_i|
   std::vector<uint8_t> flags_, stat_, now_;
   // of the kernel's final basis, columns and then rows
   std::vector<HighsBasisStatus> claim_;
@@ -87,6 +92,45 @@ struct NodeLpHook {
   static double reducedCostError(const HighsLp& lp, HighsInt j, double spread);
   static double largestBound(const HighsLp& lp, HighsInt j);
   Certificate certifyRay(const HighsLp& lp, double primal_tolerance);
+
+  // certify takes columns and rows in blocks of this many. In a block, terms
+  // and tests are worked out side by side, in loops without branches that the
+  // compiler vectorises. A sum is still taken term by term, and a block in
+  // which some test fails or some maximum grows is gone through one by one
+  static constexpr HighsInt kBlock = 64;
+
+  // A test as a mask, since only masks of the width of a double can be joined
+  // for several columns at once
+  static uint64_t mask(const bool test) { return test ? ~uint64_t{0} : 0; }
+
+  // A sum in the order of its terms, with what the additions round off
+  struct Sum {
+    double value;
+    double lost = 0;
+    double magnitude;
+    explicit Sum(const double start)
+        : value(start), magnitude(std::fabs(start)) {}
+    void add(const double term) {
+      // Exact, whichever of the two is larger
+      const double sum = value + term;
+      const double moved = sum - value;
+      lost += (value - (sum - moved)) + (term - moved);
+      value = sum;
+      magnitude += std::fabs(term);
+    }
+  };
+
+  static bool atClaims(HighsInt num, const HighsBasisStatus* claim,
+                       const double* value, const double* lower,
+                       const double* upper, double tolerance);
+  static bool columnTerms(HighsInt num, const HighsInt* start, const double* d,
+                          const double* spread, const double* lower,
+                          const double* upper, double dropped, double* term,
+                          double* charge);
+  static void infeasibilities(HighsInt num, const double* value,
+                              const double* multiplier, const double* lower,
+                              const double* upper, double tolerance,
+                              double& primal, double& dual, double& finite);
 };
 
 inline void NodeLpHook::load(const HighsLp& lp) {
@@ -221,6 +265,101 @@ inline NodeLpHook::Certificate NodeLpHook::certifyRay(
   return proven > required ? Certificate::kOk : Certificate::kRay;
 }
 
+// A nonbasic variable must have the bound that its status names and, if there
+// are values, be at it
+inline bool NodeLpHook::atClaims(const HighsInt num,
+                                 const HighsBasisStatus* claim,
+                                 const double* value, const double* lower,
+                                 const double* upper, const double tolerance) {
+  static const double kZero[kBlock] = {};
+  // Finite, so that no value is at an infinite bound
+  const double kLargest = std::numeric_limits<double>::max();
+  const double limit = value ? std::min(tolerance, kLargest) : kLargest;
+  for (HighsInt first = 0; first < num; first += kBlock) {
+    const HighsInt size = std::min(num - first, HighsInt{kBlock});
+    const HighsBasisStatus* status = claim + first;
+    const double* x = value ? value + first : kZero;
+    // Where a variable has to be, by HighsBasisStatus: a basic one anywhere
+    const double* const side[] = {lower + first, x, upper + first, kZero,
+                                  kZero};
+    uint64_t wrong = 0;
+    for (HighsInt k = 0; k < size; k++)
+      wrong |= mask(
+          !(std::fabs(x[k] - side[static_cast<int>(status[k])][k]) <= limit));
+    if (!wrong) continue;
+    // A basic variable without a finite value is not for this test to refuse
+    for (HighsInt k = 0; k < size; k++) {
+      if (status[k] == HighsBasisStatus::kBasic) continue;
+      const double bound = side[static_cast<int>(status[k])][k];
+      if (std::fabs(bound) >= kHighsInf) return false;
+      if (value && !(std::fabs(x[k] - bound) <= tolerance)) return false;
+    }
+  }
+  return true;
+}
+
+// For a block of columns, term is min(d_j x_j) over the bounds, or zero if the
+// bound is infinite, and charge the error of d_j times the larger bound.
+// Returns whether a multiplier on an infinite bound is larger than dropped
+inline bool NodeLpHook::columnTerms(const HighsInt num, const HighsInt* start,
+                                    const double* d, const double* spread,
+                                    const double* lower, const double* upper,
+                                    const double dropped, double* term,
+                                    double* charge) {
+  uint64_t larger = 0;
+  for (HighsInt k = 0; k < num; k++) {
+    // as reducedCostError and largestBound
+    const double error = 1.2e-16 * (start[k + 1] - start[k] + 2) * spread[k];
+    const bool has_lower = !(lower[k] <= -kHighsInf);
+    const bool has_upper = !(upper[k] >= kHighsInf);
+    const double low = has_lower ? lower[k] : 0;
+    const double up = has_upper ? upper[k] : 0;
+    const double low_size = std::fabs(low);
+    const double up_size = std::fabs(up);
+    charge[k] = error * (low_size < up_size ? up_size : low_size);
+    term[k] = d[k] * (d[k] > 0 ? low : up);
+    larger |= mask((!has_lower & (d[k] + error > dropped)) |
+                   (!has_upper & (error - d[k] > dropped)));
+  }
+  return larger != 0;
+}
+
+// Raises primal to the largest violation of a bound or side, and dual to the
+// largest multiplier of a variable that is away from the bound of its sign.
+// finite is spoiled by a value that is infinite or NaN
+inline void NodeLpHook::infeasibilities(const HighsInt num, const double* value,
+                                        const double* multiplier,
+                                        const double* lower,
+                                        const double* upper,
+                                        const double tolerance, double& primal,
+                                        double& dual, double& finite) {
+  for (HighsInt first = 0; first < num; first += kBlock) {
+    const HighsInt end = std::min(num, first + kBlock);
+    const double worst_primal = primal;
+    const double worst_dual = dual;
+    uint64_t violated = 0;
+    uint64_t away = 0;
+    for (HighsInt j = first; j < end; j++) {
+      const double under = lower[j] - value[j];
+      const double over = value[j] - upper[j];
+      // One of the two is infinite or NaN if the value is
+      violated |= mask(!(under <= worst_primal) | !(over <= worst_primal));
+      away |= mask(((multiplier[j] > worst_dual) & (under < -tolerance)) |
+                   ((multiplier[j] < -worst_dual) & (over < -tolerance)));
+    }
+    if (violated)
+      for (HighsInt j = first; j < end; j++) {
+        finite += 0 * value[j];
+        primal = std::max({primal, lower[j] - value[j], value[j] - upper[j]});
+      }
+    if (away)
+      for (HighsInt j = first; j < end; j++)
+        if (multiplier[j] > 0 ? value[j] - lower[j] > tolerance
+                              : upper[j] - value[j] > tolerance)
+          dual = std::max(dual, std::fabs(multiplier[j]));
+  }
+}
+
 // Checks the claim of the kernel against the LP of the Highs instance. Uses of
 // the kernel: its column values and row duals, or its ray. Everything else,
 // reduced costs, activities, objective and bound, is recomputed here.
@@ -252,124 +391,128 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   for (const HighsBasisStatus claim : claim_)
     num_basic += claim == HighsBasisStatus::kBasic;
   if (num_basic != m) return Certificate::kBasis;
-  // A nonbasic variable must have the bound that its status names and, in an
-  // optimal solution, be at it
-  auto atClaim = [&](const HighsBasisStatus claim, const double value,
-                     const double lower_bound, const double upper_bound) {
-    double side = 0;
-    if (claim == HighsBasisStatus::kBasic) return true;
-    if (claim == HighsBasisStatus::kLower) side = lower_bound;
-    if (claim == HighsBasisStatus::kUpper) side = upper_bound;
-    if (std::fabs(side) >= kHighsInf) return false;
-    return !optimal || std::fabs(value - side) <= primal_tolerance * (1 + 1e-7);
-  };
 
+  const double* col_lower = lp.col_lower_.data();
+  const double* col_upper = lp.col_upper_.data();
+  const double* row_lower = lp.row_lower_.data();
+  const double* row_upper = lp.row_upper_.data();
+  const double at_bound = primal_tolerance * (1 + 1e-7);
   y_.resize(m);
   if (status == nodelp::kInfeas) {
-    for (HighsInt j = 0; j < n + m; j++)
-      if (!atClaim(claim_[j], 0,
-                   j < n ? lp.col_lower_[j] : lp.row_lower_[j - n],
-                   j < n ? lp.col_upper_[j] : lp.row_upper_[j - n]))
-        return Certificate::kBasis;
+    if (!atClaims(n, claim_.data(), nullptr, col_lower, col_upper, at_bound) ||
+        !atClaims(m, claim_.data() + n, nullptr, row_lower, row_upper,
+                  at_bound))
+      return Certificate::kBasis;
     return certifyRay(lp, primal_tolerance);
   }
-  for (HighsInt i = 0; i < m; i++) y_[i] = K.od[n + i];
-
   // A multiplier on an infinite bound is dropped, so it must be negligible
-  double lower = lp.offset_;
-  double lost = 0;  // what the additions to lower have rounded off
-  double magnitude = std::fabs(lower);
+  Sum sum(lp.offset_);
   double cancelled = 0;  // error of the reduced costs, times the bounds
   double dropped = 0;
-  auto add = [&](const double multiplier, const double side) {
-    if (std::fabs(side) >= kHighsInf) {
-      dropped = std::max(dropped, std::fabs(multiplier));
-      return false;
-    }
-    const double term = multiplier * side;
-    const double sum = lower + term;
-    lost += std::fabs(lower) >= std::fabs(term) ? (lower - sum) + term
-                                                : (term - sum) + lower;
-    lower = sum;
-    magnitude += std::fabs(term);
-    return true;
-  };
+  const double* row_dual = K.od.data() + n;
+  double* y = y_.data();
   for (HighsInt i = 0; i < m; i++) {
-    if (y_[i] == 0) continue;
-    if (!add(y_[i], y_[i] > 0 ? lp.row_lower_[i] : lp.row_upper_[i])) {
-      if (!(std::fabs(y_[i]) <= dual_tolerance)) return Certificate::kDual;
-      y_[i] = 0;
+    const double yi = row_dual[i];
+    y[i] = yi;
+    if (yi == 0) continue;
+    const double side = yi > 0 ? row_lower[i] : row_upper[i];
+    if (std::fabs(side) >= kHighsInf) {
+      if (!(std::fabs(yi) <= dual_tolerance)) return Certificate::kDual;
+      dropped = std::max(dropped, std::fabs(yi));
+      y[i] = 0;
+    } else {
+      sum.add(yi * side);
     }
   }
 
+  // Reduced costs, activities and objective from the matrix. The entries of a
+  // column are counted up to zero
   d_.resize(n);
+  spread_.resize(n);
+  if (optimal) row_activity_.assign(m, 0.0);
   const double* x = K.ox.data();
+  const double* cost = lp.col_cost_.data();
+  const HighsInt* start = a.start_.data();
+  const HighsInt* a_index = a.index_.data();
+  const double* a_value = a.value_.data();
+  double* d = d_.data();
+  double* spread = spread_.data();
+  double* activity = row_activity_.data();
   double objective = lp.offset_;
+  std::ptrdiff_t begin = start[0];
+  for (HighsInt j = 0; j < n; j++) {
+    const std::ptrdiff_t end = start[j + 1];
+    const HighsInt* index = a_index + end;
+    const double* value = a_value + end;
+    double dj = cost[j];
+    double size = std::fabs(dj);
+    if (optimal && x[j] != 0) {
+      const double xj = x[j];
+      objective += dj * xj;
+      for (std::ptrdiff_t el = begin - end; el < 0; el++) {
+        const HighsInt i = index[el];
+        const double aij = value[el];
+        const double product = aij * y[i];
+        dj -= product;
+        size += std::fabs(product);
+        activity[i] += aij * xj;
+      }
+    } else {
+      for (std::ptrdiff_t el = begin - end; el < 0; el++) {
+        const double product = value[el] * y[index[el]];
+        dj -= product;
+        size += std::fabs(product);
+      }
+    }
+    d[j] = dj;
+    spread[j] = size;
+    begin = end;
+  }
+
   double primal = 0;
   double dual = 0;
   double finite = 0;  // stays zero unless a value is infinite or NaN
-  if (optimal) row_activity_.assign(m, 0.0);
-  for (HighsInt j = 0; j < n; j++) {
-    double d = lp.col_cost_[j];
-    double spread = std::fabs(d);
-    if (optimal && x[j] != 0) {
-      const double xj = x[j];
-      for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; el++) {
-        const double term = a.value_[el] * y_[a.index_[el]];
-        d -= term;
-        spread += std::fabs(term);
-        row_activity_[a.index_[el]] += a.value_[el] * xj;
+  for (HighsInt first = 0; first < n; first += kBlock) {
+    const HighsInt num = std::min(n - first, HighsInt{kBlock});
+    const double* lower = col_lower + first;
+    const double* upper = col_upper + first;
+    double term[kBlock];
+    double charge[kBlock];
+    if (columnTerms(num, start + first, d + first, spread + first, lower, upper,
+                    dropped, term, charge))
+      for (HighsInt k = 0; k < num; k++) {
+        const HighsInt j = first + k;
+        // On an infinite bound the error counts as a dropped multiplier
+        const double error = reducedCostError(lp, j, spread[j]);
+        if (lower[k] <= -kHighsInf) dropped = std::max(dropped, d[j] + error);
+        if (upper[k] >= kHighsInf) dropped = std::max(dropped, error - d[j]);
       }
-      objective += lp.col_cost_[j] * xj;
-    } else {
-      for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; el++) {
-        const double term = a.value_[el] * y_[a.index_[el]];
-        d -= term;
-        spread += std::fabs(term);
-      }
+    // A d_j that is infinite or NaN spoils the sum
+    for (HighsInt k = 0; k < num; k++) {
+      sum.add(term[k]);
+      cancelled += charge[k];
     }
-    finite += 0 * d;
-    const double error = reducedCostError(lp, j, spread);
-    cancelled += error * largestBound(lp, j);
-    // On an infinite bound the error counts as a dropped multiplier
-    if (lp.col_lower_[j] <= -kHighsInf) dropped = std::max(dropped, d + error);
-    if (lp.col_upper_[j] >= kHighsInf) dropped = std::max(dropped, error - d);
-    if (d != 0) add(d, d > 0 ? lp.col_lower_[j] : lp.col_upper_[j]);
-    if (optimal) {
-      finite += 0 * x[j];
-      primal =
-          std::max({primal, lp.col_lower_[j] - x[j], x[j] - lp.col_upper_[j]});
-      if (d > 0 ? x[j] - lp.col_lower_[j] > primal_tolerance
-                : lp.col_upper_[j] - x[j] > primal_tolerance)
-        dual = std::max(dual, std::fabs(d));
-    }
-    d_[j] = d;
-    if (!atClaim(claim_[j], x[j], lp.col_lower_[j], lp.col_upper_[j]))
+    if (!atClaims(num, claim_.data() + first, optimal ? x + first : nullptr,
+                  lower, upper, at_bound))
       return Certificate::kBasis;
+    if (optimal)
+      infeasibilities(num, x + first, d + first, lower, upper, primal_tolerance,
+                      primal, dual, finite);
   }
-  for (HighsInt i = 0; i < m; i++)
-    if (!atClaim(claim_[n + i], optimal ? row_activity_[i] : 0,
-                 lp.row_lower_[i], lp.row_upper_[i]))
-      return Certificate::kBasis;
-  if (optimal) {
-    for (HighsInt i = 0; i < m; i++) {
-      const double activity = row_activity_[i];
-      finite += 0 * activity;
-      primal = std::max(
-          {primal, lp.row_lower_[i] - activity, activity - lp.row_upper_[i]});
-      if (y_[i] > 0 ? activity - lp.row_lower_[i] > primal_tolerance
-                    : lp.row_upper_[i] - activity > primal_tolerance)
-        dual = std::max(dual, std::fabs(y_[i]));
-    }
-  }
+  if (!atClaims(m, claim_.data() + n, optimal ? activity : nullptr, row_lower,
+                row_upper, at_bound))
+    return Certificate::kBasis;
+  if (optimal)
+    infeasibilities(m, activity, y, row_lower, row_upper, primal_tolerance,
+                    primal, dual, finite);
   // Rounding in the sum, so that the bound is on the safe side
-  lower = lower + lost - 1e-15 * magnitude;
+  const double lower = sum.value + sum.lost - 1e-15 * sum.magnitude;
   // A unit of rounding is 1.11e-16. The gap of an optimal solution is judged
   // before this charge, which is no fault of the solution
   const double proven = lower - cancelled;
   NODE_LP_STAT(gNodeLpStats.margins(status, primal, dual, dropped,
                                     objective - lower, lower,
-                                    options.objective_bound, magnitude, 1));
+                                    options.objective_bound, sum.magnitude, 1));
   if (!(finite == 0) || !std::isfinite(proven)) return Certificate::kDual;
   if (!(dropped <= dual_tolerance)) return Certificate::kDual;
   if (!optimal) {
@@ -464,12 +607,11 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       if (gNodeLpStats.fault == 'x') certificate = Certificate::kGap;
     });
     // The kernel's own row activities say whether its factor is still good
-    double residual = 0;
+    uint64_t drifted = 0;
     if (certificate == Certificate::kOk && status == nodelp::kOpt)
       for (HighsInt i = 0; i < m; i++)
-        residual =
-            std::max(residual, std::fabs(row_activity_[i] - K.ox[n + i]));
-    if (certificate == Certificate::kOk && residual <= 1e-7) break;
+        drifted |= mask(std::fabs(row_activity_[i] - K.ox[n + i]) > 1e-7);
+    if (certificate == Certificate::kOk && !drifted) break;
     // Fresh factor and values, then on from there; the second time it must do
     if (pass == 0 && K.nup > 0 NODE_LP_STAT(&&!gNodeLpStats.injectedNow())) {
       NODE_LP_STAT(gNodeLpStats.retry++);
