@@ -1390,7 +1390,8 @@ class HighsOptions : public HighsOptionsStruct {
     record_bool = new OptionRecordBool(
         "mip_heuristic_run_lanes",
         "Search small neighbourhoods of the incumbent on threads that have no "
-        "work in a round of the deterministic parallel MIP search",
+        "work in the deterministic parallel MIP search, and skip the sub-MIPs "
+        "at the end of the root node if it has an incumbent by then",
         advanced, &mip_heuristic_run_lanes, true);
     records.push_back(record_bool);
 

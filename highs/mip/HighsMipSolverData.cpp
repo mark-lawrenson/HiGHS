@@ -7,12 +7,14 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsMipSolverData.h"
 
+#include <functional>
 #include <random>
 #include <sstream>
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
+#include "mip/HighsLanes.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/HighsRedcostFixing.h"
 #include "mip/MipTimer.h"
@@ -2472,7 +2474,26 @@ void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
     tg.cancel();
     tg.taskWait();
   };
+  const bool withLanes = mipsolver.options_mip_->mip_heuristic_run_lanes &&
+                         mipsolver.getMaxNumWorkers() > 1 &&
+                         mipsolver.ownThreads();
+  // Does a part of the root's work with lanes on the threads that it leaves
+  // idle. Returns whether they have brought a better incumbent.
+  const auto beside = [&](const std::function<void()>& work) -> bool {
+    if (!lanes) {
+      work();
+      return false;
+    }
+    // The other tasks of the root can take a thread each
+    const HighsInt numBusy = 1 + static_cast<HighsInt>(detectSymmetries) +
+                             static_cast<HighsInt>(compute_analytic_centre &&
+                                                   !analyticCenterComputed);
+    return lanes->beside(mipsolver.getMaxNumWorkers() - numBusy, work);
+  };
 restart:
+  lanes.reset(withLanes
+                  ? new HighsLanes(mipsolver, mipsolver.getMaxNumWorkers())
+                  : nullptr);
   profiling->start(kMipClockEvaluateRootNode0);
 
   if (detectSymmetries) {
@@ -2673,8 +2694,19 @@ restart:
     HighsInt ncuts;
 
     profiling->start(kMipClockRootSeparationRound);
-    const bool root_separation_round_result =
-        rootSeparationRound(worker, sepa, ncuts, status);
+    bool root_separation_round_result = false;
+    if (lanes)
+      lanes->notePoint(nseparounds % mipsolver.getMaxNumWorkers(),
+                       getLp().getSolution().col_value);
+    const bool new_incumbent = beside([&]() {
+      root_separation_round_result =
+          rootSeparationRound(worker, sepa, ncuts, status);
+    });
+    if (new_incumbent && !root_separation_round_result) {
+      status = evaluateRootLp(worker);
+      root_separation_round_result =
+          status == HighsLpRelaxation::Status::kInfeasible;
+    }
     profiling->stop(kMipClockRootSeparationRound);
     if (root_separation_round_result) {
       profiling->stop(kMipClockRootSeparation);
@@ -2841,11 +2873,12 @@ restart:
   profiling->start(kMipClockEvaluateRootNode1);
   do {
     if (rootlpsol.empty()) break;
-    if (upper_limit != kHighsInf && !moreHeuristicsAllowed()) break;
+    // Lanes replace the sub-MIPs of a root that has an incumbent by now
+    if (upper_limit != kHighsInf && (lanes || !moreHeuristicsAllowed())) break;
 
     if (mipsolver.options_mip_->mip_heuristic_run_root_reduced_cost) {
       profiling->start(kMipClockRootHeuristicsReducedCost);
-      heuristics.rootReducedCost(worker);
+      beside([&]() { heuristics.rootReducedCost(worker); });
       profiling->stop(kMipClockRootHeuristicsReducedCost);
       heuristics.flushStatistics(mipsolver, worker);
     }
@@ -2876,7 +2909,7 @@ restart:
     if (checkLimits()) return leaveRootNode();
     if (mipsolver.options_mip_->mip_heuristic_run_rens) {
       profiling->start(kMipClockRootHeuristicsRens);
-      heuristics.RENS(worker, rootlpsol);
+      beside([&]() { heuristics.RENS(worker, rootlpsol); });
       profiling->stop(kMipClockRootHeuristicsRens);
       heuristics.flushStatistics(mipsolver, worker);
     }

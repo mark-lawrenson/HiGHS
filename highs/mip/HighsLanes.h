@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -26,7 +27,8 @@
 #include "parallel/HighsParallel.h"
 
 // What the threads of a parallel round do while they have no worker: each has a
-// lane, which searches small boxes around the incumbent.
+// lane, which searches small boxes around the incumbent. The cut rounds of the
+// root have lanes too, on the threads that it leaves idle.
 //
 // Counted work alone decides which points count. A lane has a clock that runs
 // on its own work. A round offers it the time from the finish of its worker, or
@@ -51,24 +53,28 @@ class HighsLanes {
         lanes_(numLanes),
         lp_points_(numLanes) {}
 
-  // Before a round, on the main thread. Returns whether any lane has something
-  // to do.
-  bool open() {
+  // Before a round, on the main thread. Returns whether any of the lanes from
+  // first to end - 1, which can run in it, has something to do.
+  bool open(HighsInt first, HighsInt end, double share = kShareOfRound) {
     if (!turn()) return false;
+    share_ = share;
     bool awake = false;
-    for (const Lane& lane : lanes_)
+    for (Lane& lane : lanes_) lane.start = -1;
+    for (HighsInt i = first; i != end; ++i) {
+      const Lane& lane = lanes_[i];
       // A lane that has nothing left to do can have found that out ahead of its
       // due, in some runs only. So it is asleep once its due has come as far.
       awake |= lane.begin || !lane.search->done() || lane.clock > lane.due;
+    }
     return awake;
   }
 
-  // The LP point of a worker at its first node in the round
-  void notePoint(HighsInt worker, const std::vector<double>& point) {
+  // The LP point of a worker at its first node in the round, or of the root
+  // before one of its cut rounds
+  void notePoint(HighsInt i, const std::vector<double>& point) {
     // An LP that was solved again without success can have lost its point
     if (static_cast<HighsInt>(point.size()) >= mipsolver_.numCol())
-      lp_points_[worker].assign(point.begin(),
-                                point.begin() + mipsolver_.numCol());
+      lp_points_[i].assign(point.begin(), point.begin() + mipsolver_.numCol());
   }
 
   // Runs a lane on this thread, whose worker, if it had one, has finished. It
@@ -138,7 +144,7 @@ class HighsLanes {
   void close(int64_t longest) {
     std::vector<const Point*> found;
     for (Lane& lane : lanes_) {
-      lane.due += offer(longest - lane.start);
+      if (lane.start >= 0) lane.due += offer(longest - lane.start);
       size_t k = 0;
       while (k != lane.box_ends.size() && lane.box_ends[k].clock <= lane.due)
         ++k;
@@ -168,6 +174,31 @@ class HighsLanes {
     }
   }
 
+  // Does work() on the main thread, outside of the rounds of the tree search,
+  // with lanes on `num` other threads, if there are any, which have to be free.
+  // Returns whether they have brought a better incumbent.
+  bool beside(HighsInt num, const std::function<void()>& work) {
+    if (num <= 0 || !open(1, 1 + num, kShareOfRoot)) {
+      work();
+      return false;
+    }
+    HighsRoundEnd roundEnd(1, 1, 1 + num);
+    highs::parallel::TaskGroup tg;
+    for (HighsInt i = 1; i <= num; ++i)
+      tg.spawn([this, i, &roundEnd]() {
+        roundEnd.start();
+        run(i, roundEnd);
+      });
+    {
+      HighsRoundEnd::Participation participation(roundEnd, 0);
+      work();
+    }
+    tg.taskWait();
+    const double old = mipdata_.upper_bound;
+    close(roundEnd.longest());
+    return mipdata_.upper_bound < old;
+  }
+
  private:
   // The work that a box may take, in picoseconds: this in the first lane, and
   // twice, four and eight times as much in the next ones, since some models
@@ -178,6 +209,13 @@ class HighsLanes {
   // until it no longer is, and leaves the cache and the processor's power to
   // the workers. When a lane works depends on time, but never what it does.
   static constexpr int64_t kLead = 10000000000;
+
+  // The share of a window that a lane is held to. Work is not counted equally
+  // well everywhere: for the same counted work a lane can take 1.4 times as
+  // long as the longest worker of a round, and 2.3 times as long as the main
+  // thread at the root. With these shares it still arrives in time.
+  static constexpr double kShareOfRound = 0.5;
+  static constexpr double kShareOfRoot = 0.35;
 
   struct Point {
     int64_t clock = 0;  // of the lane when it was found
@@ -196,7 +234,7 @@ class HighsLanes {
     bool begin = false;         // with the inputs, before anything else
     int64_t clock = 0;          // how far the lane has come
     int64_t due = 0;            // how far it counts
-    int64_t start = 0;          // in the current round
+    int64_t start = -1;         // in the current round, or -1
     Point best;                 // of those that count, or where it began
     HighsLane::Sizes sizes;     // after the last box that counts
     std::vector<Point> points;  // beyond the due, or not looked at yet
@@ -227,12 +265,9 @@ class HighsLanes {
     std::chrono::steady_clock::time_point since_;
   };
 
-  // How much further a lane is held to after a window of counted time. Work is
-  // not counted equally well everywhere: for the same counted work a lane can
-  // take 1.4 times as long as the longest worker. With half of the window it
-  // still arrives in time.
-  static int64_t offer(int64_t window) {
-    return std::max(int64_t{0}, static_cast<int64_t>(0.5 * window - 2e8));
+  // How much further a lane is held to after a window of counted time
+  int64_t offer(int64_t window) const {
+    return std::max(int64_t{0}, static_cast<int64_t>(share_ * window - 2e8));
   }
 
   bool searchEnds() const {
@@ -303,6 +338,7 @@ class HighsLanes {
   // What lanes begin with
   std::shared_ptr<const HighsLane::Inputs> inputs_;
   HighsInt num_inputs_ = 0;
+  double share_ = 0.0;      // in the current round
   std::mutex model_mutex_;  // while the first lane makes the model
   std::unique_ptr<HighsBoxModel> model_;
 };

@@ -12,13 +12,11 @@
 #ifndef MIP_HIGHS_TREE_SEARCH_H_
 #define MIP_HIGHS_TREE_SEARCH_H_
 
-#include <memory>
 #include <vector>
 
 #include "mip/HighsMipSolver.h"
 #include "util/HighsCDouble.h"
 
-class HighsLanes;
 class HighsMipWorker;
 struct HighsMipSolverData;
 
@@ -31,7 +29,6 @@ class HighsTreeSearch {
   enum class Outcome { kFinished, kRestart };
 
   explicit HighsTreeSearch(HighsMipSolver& mipsolver);
-  ~HighsTreeSearch();
 
   Outcome run();
 
@@ -60,9 +57,7 @@ class HighsTreeSearch {
   bool moreWorkersWanted() const;
   void addWorkers();
 
-  // What threads do in a round while they have no worker, or nothing, and the
-  // clock of the longest worker in a round that had lanes, or -1
-  std::unique_ptr<HighsLanes> lanes;
+  // The clock of the longest worker in a round that had lanes, or -1
   int64_t longestWorkerOfLanes = -1;
 
   // What workers and the global data tell each other between rounds

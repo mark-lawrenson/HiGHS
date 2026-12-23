@@ -69,6 +69,8 @@ enum MipSolutionSource : int {
   kSolutionSourceCount
 };
 
+class HighsLanes;
+
 struct HighsMipSolverData {
   HighsMipSolver& mipsolver;
 
@@ -78,6 +80,8 @@ struct HighsMipSolverData {
   std::deque<HighsDomain> domains;
   std::deque<HighsPseudocost> pseudocosts;
   std::deque<HighsMipWorker> workers;
+  // What threads do while the root or a round has no work for them, or nothing
+  std::shared_ptr<HighsLanes> lanes;
   bool parallel_lock;
   std::atomic<int64_t> worker_clock_stop;
   // Set when the search finds a node whose integer columns are all fixed

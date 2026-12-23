@@ -216,6 +216,15 @@ class HighsMipSolver {
     }
     return highs::parallel::num_threads();
   }
+  // Whether tasks of the deterministic search can wait for each other, because
+  // each of them gets a thread of its own: no other task may be open in the
+  // scheduler, which holds when its first thread is here with no open task
+  bool ownThreads() const {
+    return !submip && !options_mip_->mip_opportunistic_search &&
+           !options_mip_->mip_search_simulate_concurrency &&
+           highs::parallel::thread_num() == 0 &&
+           HighsTaskExecutor::getThisWorkerDeque()->getCurrentHead() == 0;
+  }
 };
 
 std::array<char, 128> getGapString(const double gap_,

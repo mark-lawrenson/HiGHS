@@ -40,12 +40,7 @@ HighsTreeSearch::HighsTreeSearch(HighsMipSolver& mipsolver)
       nextCheck(mipdata_->num_nodes),
       upperLimLastCheck(mipdata_->upper_limit),
       lowerBoundLastCheck(mipdata_->lower_bound),
-      maxNodesPerWorkerLim(max_num_workers > 1 ? kMaxNodesPerWorker : 10000) {
-  if (!submip && max_num_workers > 1 && options_mip_->mip_heuristic_run_lanes)
-    lanes.reset(new HighsLanes(mipsolver, max_num_workers));
-}
-
-HighsTreeSearch::~HighsTreeSearch() = default;
+      maxNodesPerWorkerLim(max_num_workers > 1 ? kMaxNodesPerWorker : 10000) {}
 
 template <class F>
 void HighsTreeSearch::runTask(F&& f, bool parallel_lock, bool force_serial,
@@ -700,23 +695,19 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   // is done by work clocks. A worker asks who had finished a little before
   // its own clock, which the others have mostly passed, so that it seldom
   // waits for an answer. Workers wait for each other, so each needs a thread
-  // of its own: no other task may be open in the scheduler, which holds when
-  // its first thread is here with no open task.
+  // of its own.
   const HighsInt numWorkersInRound = static_cast<HighsInt>(indices.size());
   const HighsInt numFinishedToEndRound =
       std::max(HighsInt{4}, numWorkersInRound / 2);
-  const bool ownThreads =
-      !submip && !options_mip_->mip_opportunistic_search &&
-      !options_mip_->mip_search_simulate_concurrency &&
-      highs::parallel::thread_num() == 0 &&
-      HighsTaskExecutor::getThisWorkerDeque()->getCurrentHead() == 0;
+  const bool ownThreads = mipsolver.ownThreads();
   const bool endsEarly = ownThreads &&
                          numWorkersInRound > numFinishedToEndRound &&
                          options_mip_->mip_search_early_round_end;
   // With lanes every thread gets a task, in which a lane follows the worker, if
   // there is one. So no task is left that could end up on top of another one.
+  HighsLanes* const lanes = mipdata_->lanes.get();
   const bool withLanes = ownThreads && lanes && numWorkersInRound > 0 &&
-                         lanes->open();
+                         lanes->open(0, max_num_workers);
   const HighsInt numTasks = withLanes ? max_num_workers : numWorkersInRound;
   std::unique_ptr<HighsRoundEnd> roundEnd;
   if (endsEarly || withLanes)
@@ -963,7 +954,7 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
 
   syncSolutions();
   if (longestWorkerOfLanes >= 0 && early_terminated_worker == -1)
-    lanes->close(longestWorkerOfLanes);
+    mipdata_->lanes->close(longestWorkerOfLanes);
   longestWorkerOfLanes = -1;
 
   if (early_terminated_worker == -1) {
