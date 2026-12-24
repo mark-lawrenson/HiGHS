@@ -331,13 +331,13 @@ TEST_CASE("test-hipo-empty-ranged-row-infeas", "[highs_hipo]") {
 TEST_CASE("test-hipo-ray-stalls", "[highs_hipo]") {
   // An unbounded LP, maximised, on which HiPO and IPX both stall with the
   // primal residual stuck: their iterates move along no ray. A ray of the LP
-  // is found by minimising c^T d over the directions that keep every bound.
+  // is found by minimising c^T d over the directions that keep every bound,
+  // and the point at which they stall is feasible.
   Highs highs;
   highs.setOptionValue("threads", 1);
   highs.setOptionValue(kRunCrossoverString, kHighsOffString);
-  highs.setOptionValue("allow_unbounded_or_infeasible", true);
-  runHipoTest(highs, "hipo-ray-stalls.mps", 0,
-              HighsModelStatus::kUnboundedOrInfeasible, kHighsOffString);
+  runHipoTest(highs, "hipo-ray-stalls.mps", 0, HighsModelStatus::kUnbounded,
+              kHighsOffString);
   highs.resetThreadScheduler(true);
 }
 
@@ -493,6 +493,25 @@ TEST_CASE("test-hipo-scaling-overflow", "[highs_hipo]") {
     REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
     REQUIRE(std::abs(highs.getObjectiveValue() - 173.875) < 1e-6);
   }
+  highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("test-hipo-far-ray", "[highs_hipo]") {
+  // This LP is unbounded. HiPO stops at a point of size 1e8, which keeps every
+  // row and bound. But the row values it reported were its own, not those of the
+  // point, and at that size rounding alone sets them more than the tolerance
+  // apart, so HiGHS could only call the LP infeasible or unbounded
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.setOptionValue("hipo_system", kHipoAugmentedString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-far-ray.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
   highs.resetThreadScheduler(true);
 }
 

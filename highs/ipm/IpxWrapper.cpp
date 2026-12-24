@@ -14,6 +14,7 @@
 #include <cassert>
 
 #include "HighsExternalApi.h"
+#include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsOptions.h"
 #include "lp_data/HighsSolution.h"
 #include "util/stringutil.h"
@@ -606,6 +607,11 @@ HighsStatus solveHipo(const HighsOptions& options, HighsTimer& timer,
 
     getHipoNonVertexSolution(options, lp, num_col, num_row, rhs, constraints,
                              hipo, model_status, highs_solution);
+    // This point has run off along a ray, where rounding alone sets the row
+    // values that HiPO keeps apart from A * x. HiGHS calls the LP unbounded if
+    // the point is feasible, so give it the activities of the point itself
+    if (model_status == HighsModelStatus::kUnboundedOrInfeasible)
+      calculateRowValuesQuad(lp, highs_solution);
 
     return HighsStatus::kOk;
   }
