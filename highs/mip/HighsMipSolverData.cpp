@@ -3119,8 +3119,9 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
     return true;
   }
 
-  // The MIP is solved again to find a solution that the last run missed. The
-  // last run has a result without it, so do not search for it for long
+  // The MIP is solved again to find a solution that the last run missed. There
+  // may be none, and then the search can take long, or never end if an integer
+  // column has no bound. So do not search for long
   if (num_nodes + nodeOffset >= mipsolver.max_nodes_without_better_ &&
       !mipsolver.improvedOnLastRun()) {
     if (mipsolver.modelstatus_ == HighsModelStatus::kNotset)

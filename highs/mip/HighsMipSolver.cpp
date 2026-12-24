@@ -98,9 +98,11 @@ void HighsMipSolver::run(const bool again) {
       solution_objective_ = kHighsInf;
     }
     last_objective_ = solution_objective_;
-    if (last_status != HighsModelStatus::kSolveError)
-      max_nodes_without_better_ =
-          last_run->num_nodes + std::max(int64_t{100}, last_run->num_nodes);
+    // Do not give up as early if the last run has no result to fall back on
+    const int64_t min_nodes =
+        last_status == HighsModelStatus::kSolveError ? 1000 : 100;
+    max_nodes_without_better_ =
+        last_run->num_nodes + std::max(min_nodes, last_run->num_nodes);
     // A restart that solves the model leaves pointers to its own data
     rootbasis = nullptr;
     pscostinit = nullptr;
