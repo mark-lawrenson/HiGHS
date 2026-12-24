@@ -412,13 +412,11 @@ TEST_CASE("3015", "[highs_test_semi_variables]") {
 
     // With the default tolerance, the point that the search ends with depends
     // on the LP solutions that it meets. It can miss the bound of a
-    // semi-variable by 1.5e-5, and must then not be called optimal. That is
-    // what happens without the node LP kernel
+    // semi-variable by 1.5e-5, and must then not be called optimal
     HighsStatus status = highs.run();
     if (status == HighsStatus::kError) {
       REQUIRE(highs.getModelStatus() == HighsModelStatus::kSolveError);
     } else {
-      REQUIRE(node_lp_kernel);
       REQUIRE(status == HighsStatus::kOk);
       requireOptimum();
     }

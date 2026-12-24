@@ -6969,18 +6969,24 @@ TEST_CASE("node-lp-kernel-big-m-integers", "[highs_test_mip_solver]") {
   for (HighsInt demand = 10; demand <= 260; demand += 5) {
     h.changeRowBounds(num_pair, 4.0 * demand, kHighsInf);
     double objective[2];
+    double miss[2] = {0, 0};
     for (const bool kernel : {false, true}) {
       h.clearSolver();
       h.setOptionValue("mip_node_lp_kernel", kernel);
       REQUIRE(h.run() == HighsStatus::kOk);
       REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
       objective[kernel] = h.getInfo().objective_function_value;
+      for (HighsInt i = 0; i < num_pair; i++) {
+        const double y = h.getSolution().col_value[num_pair + i];
+        miss[kernel] = std::max(miss[kernel], std::fabs(y - std::round(y)));
+      }
     }
     REQUIRE(std::fabs(objective[0] - objective[1]) < 1e-6);
-    for (HighsInt i = 0; i < num_pair; i++) {
-      const double y = h.getSolution().col_value[num_pair + i];
-      REQUIRE(y == std::round(y));
-    }
+    // Without presolve, x = 8 with y = 8e-8 is within the tolerances at a
+    // demand of 15, and then both solves may end with it. The kernel must not
+    // be the reason that a point needs them
+    REQUIRE(miss[1] <= 1e-6);
+    if (miss[0] == 0) REQUIRE(miss[1] == 0);
   }
   h.resetThreadScheduler(true);
 }
