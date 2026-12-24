@@ -17,6 +17,7 @@
 #include "mip/HighsNodeLpHook.h"
 #include "mip/HighsTransformedLp.h"
 #include "util/HFactor.h"
+#include "util/HighsRandom.h"
 
 const bool dev_run = false;
 const double double_equal_tolerance = 1e-5;
@@ -1248,6 +1249,55 @@ TEST_CASE("mip-sub-solver-time", "[highs_test_mip_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
 }
 */
+
+TEST_CASE("mip-time-limit-in-randomized-rounding", "[highs_test_mip_solver]") {
+  // Randomized rounding fixes one integer column after another, and propagates
+  // after each. The first row holds all binaries, and two columns without an
+  // upper bound, so for each binary that is fixed the whole row is read again.
+  // This used to go on until the last binary, long after the time limit
+  const HighsInt num_binary = 30000;
+  const HighsInt num_cover = 100;
+  HighsRandom random(1);
+  HighsLp lp;
+  lp.num_col_ = num_binary + 2;
+  lp.num_row_ = 1 + num_cover;
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0};
+  auto add_column = [&](const double cost, const double upper,
+                        const HighsVarType type, const double value) {
+    lp.col_cost_.push_back(cost);
+    lp.col_lower_.push_back(0);
+    lp.col_upper_.push_back(upper);
+    lp.integrality_.push_back(type);
+    lp.a_matrix_.index_.push_back(0);
+    lp.a_matrix_.value_.push_back(value);
+    if (type == HighsVarType::kInteger) {
+      lp.a_matrix_.index_.push_back(1 + random.integer(num_cover));
+      lp.a_matrix_.value_.push_back(1 + random.integer(9));
+    }
+    lp.a_matrix_.start_.push_back(
+        static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+  };
+  for (HighsInt iCol = 0; iCol < num_binary; iCol++) {
+    const double cost = 1 + random.integer(99);
+    add_column(cost, 1, HighsVarType::kInteger, 1 + random.integer(99));
+  }
+  add_column(0.001, kHighsInf, HighsVarType::kContinuous, 1);
+  add_column(0.001, kHighsInf, HighsVarType::kContinuous, -1);
+  lp.row_lower_.assign(lp.num_row_, 50);
+  lp.row_upper_.assign(lp.num_row_, kHighsInf);
+  lp.row_lower_[0] = 0;
+  lp.row_upper_[0] = 0;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("time_limit", 1.0);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  highs.run();
+  // This leaves 4 s for a slow machine
+  REQUIRE(highs.getRunTime() < 5);
+  highs.resetThreadScheduler(true);
+}
 
 TEST_CASE("get-fixed-lp", "[highs_test_mip_solver]") {
   std::string model = "avgas";

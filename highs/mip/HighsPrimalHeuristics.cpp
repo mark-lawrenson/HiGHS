@@ -361,11 +361,10 @@ void HighsPrimalHeuristics::rootReducedCost(HighsMipWorker& worker) {
   double lower_bound =
       mipsolver.mipdata_->lower_bound + mipsolver.mipdata_->feastol;
 
-  const double time_limit = mipsolver.options_mip_->time_limit;
   for (const std::pair<double, HighsDomainChange>& domchg : lurkingBounds) {
     // Each bound propagates and may analyse a conflict, so the loop can run
     // for minutes on a model with many lurking bounds: stop at the time limit
-    if (time_limit < kHighsInf && mipsolver.timer_.read() >= time_limit) return;
+    if (timeLimitReached()) return;
     currCutoff = domchg.first;
 
     if (currCutoff <= lower_bound) break;
@@ -519,6 +518,10 @@ retry:
     const auto& relaxationsol = heurlp.getSolution().col_value;
     for (HighsInt i : intcols) {
       if (localdom.col_lower_[i] == localdom.col_upper_[i]) continue;
+      if (timeLimitReached()) {
+        worker.getHeurLpIterations() += heur.getLocalLpIterations();
+        return;
+      }
 
       double downval =
           std::floor(relaxationsol[i] + mipsolver.mipdata_->feastol);
@@ -588,6 +591,10 @@ retry:
       double change = 0.0;
       // select a set of fractional variables to fix
       for (auto fracint : heurlp.getFractionalIntegers()) {
+        if (timeLimitReached()) {
+          worker.getHeurLpIterations() += heur.getLocalLpIterations();
+          return;
+        }
         double fixval = getFixVal(fracint.first, fracint.second);
 
         if (localdom.col_lower_[fracint.first] < fixval) {
@@ -812,6 +819,10 @@ retry:
       const auto& currlpsol = heurlp.getSolution().col_value;
       for (HighsInt i : intcols) {
         if (localdom.col_lower_[i] == localdom.col_upper_[i]) continue;
+        if (timeLimitReached()) {
+          worker.getHeurLpIterations() += heur.getLocalLpIterations();
+          return;
+        }
 
         if (std::abs(currlpsol[i] - mipsolver.mipdata_->incumbent[i]) <=
             mipsolver.mipdata_->feastol) {
@@ -988,9 +999,11 @@ bool HighsPrimalHeuristics::tryRoundedPoint(HighsMipWorker& worker,
   HighsInt numintcols = intcols.size();
   for (HighsInt i = 0; i != numintcols; ++i) {
     // Fixing and propagating each column of a large model can take longer
-    // than the time limit, so poll the limits every 1024 columns
-    if (i != 0 && (i & 1023) == 0 &&
-        worker.search_ptr_->checkLimits(0, kRoundingLimitsMessage))
+    // than the time limit, so read the clock for each column, and poll the
+    // other limits every 1024 columns
+    if (timeLimitReached() ||
+        (i != 0 && (i & 1023) == 0 &&
+         worker.search_ptr_->checkLimits(0, kRoundingLimitsMessage)))
       return false;
     HighsInt col = intcols[i];
     double intval = point[col];
@@ -1132,6 +1145,11 @@ bool HighsPrimalHeuristics::linesearchRounding(
   return false;
 }
 
+bool HighsPrimalHeuristics::timeLimitReached() const {
+  const double time_limit = mipsolver.options_mip_->time_limit;
+  return time_limit < kHighsInf && mipsolver.timer_.read() >= time_limit;
+}
+
 void HighsPrimalHeuristics::randomizedRounding(
     HighsMipWorker& worker, const std::vector<double>& relaxationsol) {
   if (relaxationsol.size() != static_cast<size_t>(mipsolver.numCol())) return;
@@ -1141,6 +1159,7 @@ void HighsPrimalHeuristics::randomizedRounding(
       mipsolver.mipdata_->parallelLockActive() ? worker.randgen : this->randgen;
 
   for (HighsInt i : intcols) {
+    if (timeLimitReached()) return;
     double intval;
     if (mipsolver.mipdata_->uplocks[i] == 0)
       intval = std::ceil(relaxationsol[i] - mipsolver.mipdata_->feastol);
@@ -1632,9 +1651,10 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
     HighsDomain localdom = worker.getGlobalDomain();
     for (HighsInt i : mipsolver.mipdata_->integer_cols) {
       assert(mipsolver.isColInteger(i));
-      // As in tryRoundedPoint, poll the limits every 1024 columns
-      if (referencepoint.size() != 0 && (referencepoint.size() & 1023) == 0 &&
-          worker.search_ptr_->checkLimits(0, kPumpLimitsMessage))
+      // As in tryRoundedPoint
+      if (timeLimitReached() ||
+          (referencepoint.size() != 0 && (referencepoint.size() & 1023) == 0 &&
+           worker.search_ptr_->checkLimits(0, kPumpLimitsMessage)))
         return;
       double intval = std::floor(roundedsol[i] + randgen.real(0.4, 0.6));
       intval = std::max(intval, localdom.col_lower_[i]);

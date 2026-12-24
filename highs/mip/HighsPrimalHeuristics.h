@@ -60,6 +60,11 @@ class HighsPrimalHeuristics {
 
   void flushStatistics(HighsMipSolver& mipsolver, HighsMipWorker& worker);
 
+  // Whether the time limit has passed. A loop that fixes and propagates one
+  // column after another asks this for each column: on a model with long rows
+  // one column can take tens of milliseconds, and there can be 500,000
+  bool timeLimitReached() const;
+
   bool tryRoundedPoint(HighsMipWorker& worker, const std::vector<double>& point,
                        const int solution_source);
 
