@@ -762,8 +762,20 @@ struct HighsHashHelpers {
     // representation but are power of two multiples of the golden ratio and
     // therefore irrational, which we do not expect in non-artificial input
     // data.
-    int exponent;
-    double hashbits = std::frexp(val * golden_ratio_reciprocal(), &exponent);
+    const double scaled = val * golden_ratio_reciprocal();
+    u64 bits;
+    std::memcpy(&bits, &scaled, sizeof(bits));
+    int exponent = static_cast<int>((bits >> 52) & 0x7ff);
+    double hashbits;
+    if (exponent != 0 && exponent != 0x7ff) {
+      // the number is normal: take its exponent from the bits, and store the
+      // one that std::frexp followed by std::ldexp with 15 leads to
+      exponent -= 1022;
+      bits = (bits & ~(u64{0x7ff} << 52)) | (u64{1022 + 15} << 52);
+      std::memcpy(&hashbits, &bits, sizeof(bits));
+    } else {
+      hashbits = std::ldexp(std::frexp(scaled, &exponent), 15);
+    }
 
     // some extra casts to be more verbose about what is happening.
     // We want the exponent to use only 16bits so that the remaining 16 bits
@@ -780,7 +792,7 @@ struct HighsHashHelpers {
     // sign is encoded in the 16 lower bits of the hashcode and the upper 16bits
     // encode the sign and value of the exponent.
     u32 hashvalue = (u32)(u16)(i16)exponent;
-    hashvalue = (hashvalue << 16) | (u32)(u16)(i16)std::ldexp(hashbits, 15);
+    hashvalue = (hashvalue << 16) | (u32)(u16)(i16)hashbits;
 
     return hashvalue;
   }

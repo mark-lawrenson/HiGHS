@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <new>
 #include <numeric>
 
@@ -19,6 +20,39 @@ TEST_CASE("Highs_log2i", "[util]") {
   y = 1099511627776;
   REQUIRE(HighsHashHelpers::log2i(x) == 13);
   REQUIRE(HighsHashHelpers::log2i(y) == 40);
+}
+
+TEST_CASE("Highs_double_hash_code", "[util]") {
+  // the upper 16 bits are the exponent, the lower ones the leading 15 bits of
+  // the mantissa with the sign, of the value divided by the golden ratio
+  REQUIRE(HighsHashHelpers::double_hash_code(1.0) == 0x00004f1b);
+  REQUIRE(HighsHashHelpers::double_hash_code(0.5) == 0xffff4f1b);
+  REQUIRE(HighsHashHelpers::double_hash_code(-2.0) == 0x0001b0e5);
+  REQUIRE(HighsHashHelpers::double_hash_code(0.0) == 0);
+  REQUIRE(HighsHashHelpers::double_hash_code(-0.0) == 0);
+  // the smallest subnormal number
+  REQUIRE(HighsHashHelpers::double_hash_code(std::ldexp(1.0, -1074)) ==
+          0xfbcf4000);
+
+  // the exponent changes where the value is the golden ratio times a power of
+  // two
+  const double ratio = 1.6180339887498949;
+  HighsInt numDifferent = 0;
+  for (int exponent = -1074; exponent <= 1023; ++exponent) {
+    for (double mantissa :
+         {1.0, 1.25, ratio - 1e-15, ratio, ratio + 1e-15, 2.0 - 1e-15}) {
+      for (double sign : {-1.0, 1.0}) {
+        const double val = sign * std::ldexp(mantissa, exponent);
+        int e;
+        const double m = std::frexp(val * 0.61803398874989484, &e);
+        const uint32_t expected =
+            (static_cast<uint32_t>(static_cast<uint16_t>(e)) << 16) |
+            static_cast<uint16_t>(static_cast<int16_t>(std::ldexp(m, 15)));
+        if (HighsHashHelpers::double_hash_code(val) != expected) ++numDifferent;
+      }
+    }
+  }
+  REQUIRE(numDifferent == 0);
 }
 
 TEST_CASE("Highs_HashTree", "[util]") {
