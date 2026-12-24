@@ -172,6 +172,7 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   std::vector<std::pair<std::vector<HighsInt>, std::vector<double>>>
       aggregatedPath;
   std::vector<double> aggregatedPathRhs;
+  std::vector<double> aggregatedPathTerms;
   std::array<double, 2> scales;
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
     switch (rowtype[i]) {
@@ -296,6 +297,7 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
       aggregatedPath.clear();
       aggregatedPathRhs.clear();
+      aggregatedPathTerms.clear();
 
       while (currPathLen != maxPathLen) {
         double rhs;
@@ -353,17 +355,20 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         if (addedSubstitutionRows) continue;
 
         // generate cut
-        success = cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
+        success = cutGen.generateCut(transLp, lpAggregator, baseRowInds,
+                                     baseRowVals, rhs);
 
         lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, true);
         if (!aggregatedPath.empty() || bestOutArcCol != -1 ||
             bestInArcCol != -1) {
           aggregatedPath.emplace_back(baseRowInds, baseRowVals);
           aggregatedPathRhs.push_back(rhs);
+          aggregatedPathTerms.push_back(transLp.getTerms(lpAggregator));
         }
 
         // generate reverse cut
-        success |= cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
+        success |= cutGen.generateCut(transLp, lpAggregator, baseRowInds,
+                                      baseRowVals, rhs);
 
         if (success || (bestOutArcCol == -1 && bestInArcCol == -1)) break;
 
@@ -518,10 +523,17 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
               viol *= delta;
 
               if (viol > 10 * mip.mipdata_->feastol) {
+                double rowTerms =
+                    *std::max_element(aggregatedPathTerms.begin(),
+                                      aggregatedPathTerms.begin() + k + 1);
+
                 scale = -delta;
                 double rhs = double(cutRhs) * scale;
                 for (HighsInt j = 0; j < numInds; ++j) {
                   cutVals[j] *= scale;
+                  // 1 + gj is rounded by up to a quarter of epsilon
+                  if (isIntegral[j] && upper[j] != kHighsInf)
+                    rowTerms += 0.25 * delta * upper[j];
                 }
 
                 // drop only zeros: a tiny coefficient can still matter on a
@@ -539,8 +551,8 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
                 inds.resize(numInds);
 
                 if (transLp.untransform(cutVals, inds, rhs))
-                  success |= cutGen.finalizeAndAddCut(transLp.getGlobaldom(),
-                                                      inds, cutVals, rhs);
+                  success |= cutGen.finalizeAndAddCut(
+                      transLp.getGlobaldom(), inds, cutVals, rhs, rowTerms);
 
                 // printf("cut is violated for k = %d\n", k);
                 break;

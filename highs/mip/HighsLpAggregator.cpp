@@ -43,6 +43,7 @@ void HighsLpAggregator::addRow(HighsInt row, double weight) {
                                first + count);
 
   vectorsum.add(lprelaxation.getLp().num_col_ + row, -weight);
+  rows.emplace_back(row, weight);
 }
 
 void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
@@ -93,4 +94,5 @@ void HighsLpAggregator::clear() {
   vectorsum.clear();
   dropped = 0.0;
   droppedNegated = 0.0;
+  rows.clear();
 }

@@ -22,6 +22,7 @@
 #include "util/HighsSparseVectorSum.h"
 #include "util/HighsType.h"
 
+class HighsLpAggregator;
 class HighsLpRelaxation;
 
 /// Helper class to compute single-row relaxations from the current LP
@@ -48,6 +49,13 @@ class HighsTransformedLp {
   std::vector<BoundType> boundTypes;
   HighsSparseVectorSum vectorsum;
 
+  // For each LP row, the size of the products that are rounded if it is in an
+  // aggregation with weight 1. Negative until it is needed
+  std::vector<double> lpRowTerms;
+  size_t lpRowTermsBoundChanges = 0;
+
+  double computeLpRowTerms(HighsInt row) const;
+
  public:
   HighsTransformedLp(const HighsLpRelaxation& lprelaxation,
                      HighsImplications& implications,
@@ -62,6 +70,10 @@ class HighsTransformedLp {
 
   bool untransform(std::vector<double>& vals, std::vector<HighsInt>& inds,
                    double& rhs, bool integral = false);
+
+  /// the size of all products that are rounded to make the current aggregation,
+  /// to transform it and to transform it back. It bounds the rounding errors
+  double getTerms(const HighsLpAggregator& lpAggregator);
 
   const HighsDomain& getGlobaldom() const { return globaldom_; }
 

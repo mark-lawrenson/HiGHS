@@ -242,11 +242,11 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         lpSolver.getLp(), baseRowInds.data(), baseRowVals.data(),
         baseRowInds.size());
 
-    cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
+    cutGen.generateCut(transLp, lpAggregator, baseRowInds, baseRowVals, rhs);
     if (transLp.getGlobaldom().infeasible()) break;
 
     lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, true);
-    cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
+    cutGen.generateCut(transLp, lpAggregator, baseRowInds, baseRowVals, rhs);
     if (transLp.getGlobaldom().infeasible()) break;
 
     lpAggregator.clear();

@@ -22,6 +22,7 @@
 #include "util/HighsType.h"
 
 class HighsLpRelaxation;
+class HighsLpAggregator;
 class HighsTransformedLp;
 class HighsCutPool;
 class HighsDomain;
@@ -46,6 +47,8 @@ class HighsCutGeneration {
   double* vals;
   HighsInt* inds;
   HighsCDouble rhs;
+  // How far rounding can have moved the right hand side, in the scale of vals
+  double rhsError;
   bool integralSupport;
   bool integralCoefficients;
   HighsInt rowlen;
@@ -76,6 +79,8 @@ class HighsCutGeneration {
 
   bool postprocessCut(const HighsDomain& globaldom);
 
+  void relaxForRounding(double& cutrhs) const;
+
   bool preprocessBaseInequality(bool& hasUnboundedInts, bool& hasGeneralInts,
                                 bool& hasContinuous);
 
@@ -104,10 +109,12 @@ class HighsCutGeneration {
   HighsCutGeneration(const HighsLpRelaxation& lpRelaxation,
                      HighsCutPool& cutpool);
 
-  /// separates the LP solution for the given single row relaxation
-  bool generateCut(HighsTransformedLp& transLp, std::vector<HighsInt>& inds,
-                   std::vector<double>& vals, double& rhs,
-                   bool onlyInitialCMIRScale = false);
+  /// separates the LP solution for the given single row relaxation, which is
+  /// the current aggregation of the given aggregator or its negation
+  bool generateCut(HighsTransformedLp& transLp,
+                   const HighsLpAggregator& lpAggregator,
+                   std::vector<HighsInt>& inds, std::vector<double>& vals,
+                   double& rhs, bool onlyInitialCMIRScale = false);
 
   /// generate a conflict from the given proof constraint which cuts of the
   /// given local domain
@@ -117,10 +124,11 @@ class HighsCutGeneration {
                         std::vector<double>& proofvals, double& proofrhs);
 
   /// applies postprocessing to an externally generated cut and adds it to the
-  /// cutpool if it is violated enough
+  /// cutpool if it is violated enough. rowTerms is the largest
+  /// HighsTransformedLp::getTerms of the aggregations that the cut comes from
   bool finalizeAndAddCut(const HighsDomain& globaldom,
                          std::vector<HighsInt>& inds, std::vector<double>& vals,
-                         double& rhs);
+                         double& rhs, double rowTerms);
 };
 
 #endif

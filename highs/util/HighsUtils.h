@@ -210,6 +210,20 @@ double nearestPowerOfTwoScale(const double value);
 bool termIsZero(const double val, const double lb, const double ub,
                 const double epsilon);
 
+// returns |val| * max(|lb|, |ub|), where an infinite bound counts nothing
+inline double largestTerm(const double val, const double lb, const double ub) {
+  return std::fabs(val) * std::max(lb == -kHighsInf ? 0.0 : std::fabs(lb),
+                                   ub == kHighsInf ? 0.0 : std::fabs(ub));
+}
+
+// returns the size of the products that are rounded when the term val * x with
+// x in [lb, ub] is shifted to a bound, flipped, flipped back and shifted back
+inline double roundedTerms(const double val, const double lb, const double ub) {
+  const bool finite = lb != -kHighsInf && ub != kHighsInf;
+  return largestTerm(val, lb, ub) +
+         (finite ? 2 * std::fabs(val) * (ub - lb) : 0.0);
+}
+
 // If assert_condition is false then, if NDEBUG is defined message is
 // printed and abort() is called, otherwise assert is called
 void highsAssert(const bool assert_condition, const std::string& message = "");

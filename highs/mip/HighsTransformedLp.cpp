@@ -8,6 +8,7 @@
 
 #include "mip/HighsTransformedLp.h"
 
+#include "mip/HighsLpAggregator.h"
 #include "mip/HighsMipSolverData.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsIntegers.h"
@@ -129,6 +130,40 @@ HighsTransformedLp::HighsTransformedLp(const HighsLpRelaxation& lprelaxation,
 
     boundDist[slackIndex] = std::min(lbDist[slackIndex], ubDist[slackIndex]);
   }
+}
+
+double HighsTransformedLp::computeLpRowTerms(HighsInt row) const {
+  double terms = roundedTerms(1.0, lprelaxation.slackLower(row, globaldom_),
+                              lprelaxation.slackUpper(row, globaldom_));
+  HighsInt len;
+  const HighsInt* inds;
+  const double* vals;
+  lprelaxation.getRow(row, len, inds, vals);
+  for (HighsInt i = 0; i != len; ++i) {
+    // rounded when the row is added to an aggregation, and again when the
+    // aggregation is transformed
+    const double lb = globaldom_.col_lower_[inds[i]];
+    const double ub = globaldom_.col_upper_[inds[i]];
+    terms += largestTerm(vals[i], lb, ub) + roundedTerms(vals[i], lb, ub);
+  }
+  return terms;
+}
+
+double HighsTransformedLp::getTerms(const HighsLpAggregator& lpAggregator) {
+  // Bounds can change during cut generation
+  const size_t numBoundChanges = globaldom_.getDomainChangeStack().size();
+  if (lpRowTerms.empty() || numBoundChanges != lpRowTermsBoundChanges) {
+    lpRowTerms.assign(lprelaxation.numRows(), -1.0);
+    lpRowTermsBoundChanges = numBoundChanges;
+  }
+
+  double terms = 0.0;
+  for (const std::pair<HighsInt, double>& row : lpAggregator.getRows()) {
+    double& rowTerms = lpRowTerms[row.first];
+    if (rowTerms < 0.0) rowTerms = computeLpRowTerms(row.first);
+    terms += std::fabs(row.second) * rowTerms;
+  }
+  return terms;
 }
 
 bool HighsTransformedLp::transform(std::vector<double>& vals,

@@ -15,6 +15,7 @@
 #define MIP_HIGHS_LP_AGGREGATOR_H_
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "util/HighsSparseVectorSum.h"
@@ -34,6 +35,8 @@ class HighsLpAggregator {
   /// right-hand side of the aggregation, and to that of its negation
   double dropped;
   double droppedNegated;
+  /// the rows added since the last clear(), and their weights
+  std::vector<std::pair<HighsInt, double>> rows;
 
  public:
   HighsLpAggregator(const HighsLpRelaxation& lprelaxation);
@@ -48,6 +51,11 @@ class HighsLpAggregator {
   void getCurrentAggregation(std::vector<HighsInt>& inds,
                              std::vector<double>& vals, double& rhs,
                              bool negate);
+
+  /// returns the rows of the current aggregation and their weights
+  const std::vector<std::pair<HighsInt, double>>& getRows() const {
+    return rows;
+  }
 
   /// clear the current aggregation
   void clear();

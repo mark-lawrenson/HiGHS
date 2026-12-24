@@ -7,8 +7,11 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsCutGeneration.h"
 
+#include <limits>
+
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsDomain.h"
+#include "mip/HighsLpAggregator.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsTransformedLp.h"
 #include "util/HighsIntegers.h"
@@ -20,7 +23,8 @@ HighsCutGeneration::HighsCutGeneration(const HighsLpRelaxation& lpRelaxation,
       randgen(lpRelaxation.getMipSolver().options_mip_->random_seed +
               lpRelaxation.getNumLpIterations() + cutpool.getNumCuts()),
       feastol(lpRelaxation.getMipSolver().mipdata_->feastol),
-      epsilon(lpRelaxation.getMipSolver().mipdata_->epsilon) {}
+      epsilon(lpRelaxation.getMipSolver().mipdata_->epsilon),
+      rhsError(0.0) {}
 
 bool HighsCutGeneration::determineCover(bool lpSol) {
   if (rhs <= 10 * feastol) return false;
@@ -730,6 +734,9 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   HighsCDouble f0 = scalrhs - downrhs;
   HighsCDouble oneoveroneminusf0 = 1.0 / (1.0 - f0);
 
+  // an error in the row acts as a continuous column with coefficient -1
+  rhsError *= double(oneoveroneminusf0);
+
   rhs = downrhs * bestdelta;
   integralSupport = true;
   integralCoefficients = false;
@@ -785,6 +792,7 @@ double HighsCutGeneration::scale(double val) {
 
   // Scale rhs
   rhs = ldexp(rhs, expshift);
+  rhsError = std::ldexp(rhsError, expshift);
 
   // A normal power of two scales every coefficient exactly as ldexp does.
   // Avoid multiplying by a subnormal factor on flush-to-zero systems.
@@ -805,7 +813,10 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
 
   if (integralSupport && integralCoefficients) {
     // if the cut is known to be integral no postprocessing is needed and we
-    // simply remove zero coefficients
+    // simply remove zero coefficients. It is exact if rounding cannot have made
+    // the cover, which exceeds the row by at least 10 * feastol
+    if (rhsError > feastol) return false;
+    rhsError = 0.0;
     for (HighsInt i = rowlen - 1; i >= 0; --i) {
       if (vals[i] == 0.0) {
         --rowlen;
@@ -884,6 +895,7 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
       // by shifting the exponent.
       rhs.renormalize();
       rhs *= intscale;
+      rhsError *= intscale;
       maxAbsValue = HighsIntegers::nearestInteger(maxAbsValue * intscale);
       for (HighsInt i = 0; i != rowlen; ++i) {
         HighsCDouble scaleval = intscale * HighsCDouble(vals[i]);
@@ -915,7 +927,8 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
       // finally we can round down the right hand side. Therefore in most cases
       // small errors for which the upper bound constraints where used and the
       // right hand side was weakened, do not weaken the final cut.
-      rhs = floor(rhs + feastol);
+      rhs = floor(rhs + std::max(feastol, rhsError));
+      rhsError = 0.0;
 
       if (intscale * maxAbsValue * feastol < 0.5) {
         // integral scale leads to small enough values, accept scale
@@ -941,6 +954,18 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
   }
 
   return true;
+}
+
+void HighsCutGeneration::relaxForRounding(double& cutrhs) const {
+  // Propagation divides the right hand side by the coefficient of an integer
+  // column and forgives an error of feastol in the bound. If rounding can have
+  // moved it further, the cut gets the room that makes it valid
+  const double minCoef = rhsError / feastol;
+  bool relax = minCoef > 1.0;
+  for (HighsInt i = 0; !relax && i != rowlen; ++i)
+    relax = std::abs(vals[i]) < minCoef && lpRelaxation.isColIntegral(inds[i]);
+
+  if (relax) cutrhs += rhsError;
 }
 
 bool HighsCutGeneration::preprocessBaseInequality(bool& hasUnboundedInts,
@@ -1108,6 +1133,7 @@ static void checkNumerics(const double* vals, HighsInt len, double rhs) {
 #endif
 
 bool HighsCutGeneration::generateCut(HighsTransformedLp& transLp,
+                                     const HighsLpAggregator& lpAggregator,
                                      std::vector<HighsInt>& inds_,
                                      std::vector<double>& vals_, double& rhs_,
                                      bool onlyInitialCMIRScale) {
@@ -1162,6 +1188,9 @@ bool HighsCutGeneration::generateCut(HighsTransformedLp& transLp,
   this->inds = inds_.data();
   this->vals = vals_.data();
   this->rhs = rhs_;
+  // the error for terms of size 1. Few rows give a cut, so the size of the
+  // terms is computed once there is one
+  rhsError = std::numeric_limits<double>::epsilon();
   complementation.clear();
   bool hasUnboundedInts = false;
   bool hasGeneralInts = false;
@@ -1215,6 +1244,7 @@ bool HighsCutGeneration::generateCut(HighsTransformedLp& transLp,
   inds = inds_.data();
   vals = vals_.data();
   rhs = rhs_;
+  rhsError *= transLp.getTerms(lpAggregator);
 
   lpRelaxation.getMipSolver().mipdata_->debugSolution.checkCut(inds, vals,
                                                                rowlen, rhs_);
@@ -1236,6 +1266,7 @@ bool HighsCutGeneration::generateCut(HighsTransformedLp& transLp,
   if (violation <= 10 * feastol) return false;
 
   transLp.getGlobaldom().tightenCoefficients(inds, vals, rowlen, rhs_);
+  relaxForRounding(rhs_);
 
   // if the cut is violated by a small factor above the feasibility
   // tolerance, add it to the cutpool
@@ -1267,8 +1298,11 @@ bool HighsCutGeneration::generateConflict(const HighsDomain& localdomain,
   solval.resize(rowlen);
 
   double activity = 0.0;
+  double rowTerms = std::abs(proofrhs);
   for (HighsInt i = 0; i != rowlen; ++i) {
     HighsInt col = inds[i];
+    rowTerms += roundedTerms(vals[i], globaldom.col_lower_[col],
+                             globaldom.col_upper_[col]);
 
     upper[i] = globaldom.col_upper_[col] - globaldom.col_lower_[col];
 
@@ -1290,6 +1324,7 @@ bool HighsCutGeneration::generateConflict(const HighsDomain& localdomain,
 
     activity += solval[i] * vals[i];
   }
+  rhsError = rowTerms * std::numeric_limits<double>::epsilon();
 
   if (activity > rhs) {
     double solScale = double(rhs) / activity;
@@ -1332,6 +1367,7 @@ bool HighsCutGeneration::generateConflict(const HighsDomain& localdomain,
 
   globaldom.tightenCoefficients(proofinds.data(), proofvals.data(), rowlen,
                                 proofrhs);
+  relaxForRounding(proofrhs);
 
   HighsInt cutindex = cutpool.addCut(lpRelaxation.getMipSolver(),
                                      proofinds.data(), proofvals.data(), rowlen,
@@ -1345,7 +1381,7 @@ bool HighsCutGeneration::generateConflict(const HighsDomain& localdomain,
 bool HighsCutGeneration::finalizeAndAddCut(const HighsDomain& globaldom,
                                            std::vector<HighsInt>& inds_,
                                            std::vector<double>& vals_,
-                                           double& rhs_) {
+                                           double& rhs_, double rowTerms) {
   complementation.clear();
   rowlen = inds_.size();
   inds = inds_.data();
@@ -1362,8 +1398,11 @@ bool HighsCutGeneration::finalizeAndAddCut(const HighsDomain& globaldom,
       vals[i] = vals[rowlen];
     } else {
       integralSupport &= lpRelaxation.isColIntegral(inds[i]);
+      rowTerms += roundedTerms(vals[i], globaldom.col_lower_[inds[i]],
+                               globaldom.col_upper_[inds[i]]);
     }
   }
+  rhsError = rowTerms * std::numeric_limits<double>::epsilon();
 
   vals_.resize(rowlen);
   inds_.resize(rowlen);
@@ -1388,6 +1427,7 @@ bool HighsCutGeneration::finalizeAndAddCut(const HighsDomain& globaldom,
   if (violation <= 10 * feastol) return false;
 
   globaldom.tightenCoefficients(inds, vals, rowlen, rhs_);
+  relaxForRounding(rhs_);
 
   // if the cut is violated by a small factor above the feasibility
   // tolerance, add it to the cutpool

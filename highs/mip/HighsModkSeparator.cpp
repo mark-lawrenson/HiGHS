@@ -221,7 +221,7 @@ void HighsModkSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     }
 
     lpAggregator.getCurrentAggregation(inds, vals, rhs, false);
-    cutGen.generateCut(transLp, inds, vals, rhs, true);
+    cutGen.generateCut(transLp, lpAggregator, inds, vals, rhs, true);
 
     if (k != 2) {
       lpAggregator.clear();
@@ -233,7 +233,7 @@ void HighsModkSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     }
 
     lpAggregator.getCurrentAggregation(inds, vals, rhs, true);
-    cutGen.generateCut(transLp, inds, vals, rhs, true);
+    cutGen.generateCut(transLp, lpAggregator, inds, vals, rhs, true);
 
     lpAggregator.clear();
   };

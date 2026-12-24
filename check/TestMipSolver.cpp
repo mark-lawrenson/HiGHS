@@ -5796,6 +5796,46 @@ TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("cut-right-hand-side-rounding", "[highs_test_mip_solver]") {
+  // The path separator finds the cut
+  //   91.7 x2 - 3 x4 - 1.5 x5 - 0.016 x8 <= -93026.95
+  // from rows with terms of 1e9, where doubles are 1.2e-7 apart. The optimum
+  // satisfies it with equality, but the rounded cut was too tight for it by
+  // 6.4e-7. Divided by 0.016 that is 4e-5, so propagation fixed x8 at 1. HiGHS
+  // then ended at another point or as infeasible
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 0, -17, 0, 0, -16, 0, 0};
+  lp.col_lower_ = {-959, 0, -1000, 4.75, -46, -kHighsInf, -962, -47, 0};
+  lp.col_upper_ = {-957, 6, -999, 10, -45, 963, 99000, 46, 1};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  lp.integrality_[1] = lp.integrality_[3] = HighsVarType::kContinuous;
+  lp.row_lower_ = {958056809.358, -80552.75, -4980.751, -kHighsInf};
+  lp.row_upper_ = {958056809.358, -80552.75, kHighsInf, -670};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 13, 22, 26};
+  lp.a_matrix_.index_ = {0, 2, 4, 5, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+                         0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 4, 6, 8};
+  lp.a_matrix_.value_ = {-1e6, -56, 1,  0.906, 0.001, -1, 80, -13, -34,
+                         -3,   -1,  -3, 1,     1,     -2, 2,  3,   3,
+                         1,    3,   1,  1,     49,    -1, 1,  3};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  for (HighsInt seed = 0; seed != 10; ++seed) {
+    h.clearSolver();
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 587417.0 / 52) <
+            1e-5);
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   // If the data are rounded to six decimals, a solution can miss a row by
   // exactly the tolerance of 1e-6. In doubles it then seems to miss the row by
