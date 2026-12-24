@@ -180,20 +180,7 @@ bool HighsMipSolverData::checkSolution(
       return false;
   }
 
-  for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
-    double rowactivity = 0.0;
-
-    HighsInt start = ARstart_[i];
-    HighsInt end = ARstart_[i + 1];
-
-    for (HighsInt j = start; j != end; ++j)
-      rowactivity += solution[ARindex_[j]] * ARvalue_[j];
-
-    if (rowactivity > mipsolver.rowUpper(i) + feastol) return false;
-    if (rowactivity < mipsolver.rowLower(i) - feastol) return false;
-  }
-
-  return true;
+  return solutionRowFeasible(solution);
 }
 
 std::vector<std::tuple<HighsInt, HighsInt, double>>
@@ -237,6 +224,13 @@ bool HighsMipSolverData::trySolution(const std::vector<double>& solution,
     obj += static_cast<HighsCDouble>(mipsolver.colCost(i)) * solution[i];
   }
 
+  if (!solutionRowFeasible(solution)) return false;
+
+  return addIncumbent(solution, double(obj), solution_source);
+}
+
+bool HighsMipSolverData::solutionRowFeasible(
+    const std::vector<double>& solution) const {
   for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
     double rowactivity = 0.0;
 
@@ -246,28 +240,23 @@ bool HighsMipSolverData::trySolution(const std::vector<double>& solution,
     for (HighsInt j = start; j != end; ++j)
       rowactivity += solution[ARindex_[j]] * ARvalue_[j];
 
-    if (rowactivity > mipsolver.rowUpper(i) + feastol) return false;
-    if (rowactivity < mipsolver.rowLower(i) - feastol) return false;
-  }
+    if (rowactivity <= mipsolver.rowUpper(i) + feastol &&
+        rowactivity >= mipsolver.rowLower(i) - feastol)
+      continue;
 
-  return addIncumbent(solution, double(obj), solution_source);
-}
-
-bool HighsMipSolverData::solutionRowFeasible(
-    const std::vector<double>& solution) const {
-  for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
-    HighsCDouble c_double_rowactivity = HighsCDouble(0.0);
-
-    HighsInt start = ARstart_[i];
-    HighsInt end = ARstart_[i + 1];
-
-    for (HighsInt j = start; j != end; ++j)
-      c_double_rowactivity +=
+    // the row has the room for rounding errors that it has in the check of the
+    // solution in the original space
+    HighsCDouble activity = 0.0;
+    double sum = 0.0;
+    for (HighsInt j = start; j != end; ++j) {
+      activity +=
           static_cast<HighsCDouble>(solution[ARindex_[j]]) * ARvalue_[j];
-
-    double rowactivity = double(c_double_rowactivity);
-    if (rowactivity > mipsolver.rowUpper(i) + feastol) return false;
-    if (rowactivity < mipsolver.rowLower(i) - feastol) return false;
+      sum += std::fabs(solution[ARindex_[j]] * ARvalue_[j]);
+    }
+    if (!mipRowFeasible(mipsolver.rowLower(i), static_cast<double>(activity),
+                        mipsolver.rowUpper(i), feastol,
+                        kRowRoundingError * sum))
+      return false;
   }
   return true;
 }

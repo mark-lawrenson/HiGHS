@@ -3179,17 +3179,13 @@ bool mipRowFeasible(const HighsLp& lp, const std::vector<double>& col_value,
   const double upper = lp.row_upper_[iRow];
   if (mipRowFeasible(lower, value, upper, tolerance)) return true;
   if (rounding_errors.empty()) {
-    // The matrix value, the value of the column, the side and the activity are
-    // each rounded to doubles, with a relative error of at most half the
-    // machine precision
-    const double relative_error = 2 * kHighsMacheps;
     rounding_errors.assign(lp.num_row_, 0);
     assert(lp.a_matrix_.isColwise());
     for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
       for (HighsInt iEl = lp.a_matrix_.start_[iCol];
            iEl < lp.a_matrix_.start_[iCol + 1]; iEl++)
         rounding_errors[lp.a_matrix_.index_[iEl]] +=
-            relative_error *
+            kRowRoundingError *
             std::fabs(lp.a_matrix_.value_[iEl] * col_value[iCol]);
   }
   return mipRowFeasible(lower, value, upper, tolerance, rounding_errors[iRow]);

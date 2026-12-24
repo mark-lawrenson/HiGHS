@@ -5825,6 +5825,30 @@ TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
   checkOptimumOfPresolve(lp, -1337848507, true);
 }
 
+TEST_CASE("reduced-row-missed-by-rounding-of-large-terms",
+          "[highs_test_mip_solver]") {
+  // min 3 y,  602.9 x + 0.04 y = -245341870551.1
+  // x >= -406936259,  y <= 3,  x and y integer
+  // The only solution is x = -406936259, y = 0. In doubles it misses the row by
+  // 3e-5, the distance of two doubles there. So the LP of a node ended without
+  // a status, and the check in the reduced model refused its point. Without
+  // presolve, HiGHS returned infeasible
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 3};
+  lp.col_lower_ = {-406936259, 0};
+  lp.col_upper_ = {kHighsInf, 3};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {-245341870551.1};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {602.9, 0.04};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("node-closed-by-rounding-of-large-terms", "[highs_test_mip_solver]") {
   // min 4 x - y,  x and y integer,  x >= -502096176,  y <= 3
   // 72 x + 0.00004 y = -36150924671.99996,  -85 x + 0.004 y = 42678174960.004

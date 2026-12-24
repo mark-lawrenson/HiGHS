@@ -276,6 +276,12 @@ HighsStatus calculateRowValuesQuad(const HighsLp& lp,
 HighsStatus calculateRowValuesQuad(const HighsLp& lp, HighsSolution& solution,
                                    const HighsInt report_row = -1);
 
+// The room for rounding errors in a row, relative to the sum of its absolute
+// terms. The matrix value, the value of the column, the side and the activity
+// are each rounded to doubles, with a relative error of at most half the
+// machine precision
+const double kRowRoundingError = 2 * kHighsMacheps;
+
 // Whether the activity of a row of a MIP is feasible. A solution of a MIP can
 // miss a side by exactly the feasibility tolerance and, as the matrix values
 // and sides are rounded to doubles, then seem to miss it by more. So the

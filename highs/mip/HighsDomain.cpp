@@ -13,6 +13,7 @@
 #include <queue>
 
 #include "../extern/pdqsort/pdqsort.h"
+#include "lp_data/HighsLpUtils.h"
 #include "mip/HighsConflictPool.h"
 #include "mip/HighsCutPool.h"
 #include "mip/HighsMipSolverData.h"
@@ -1687,8 +1688,6 @@ double HighsDomain::adjustedLb(HighsInt col, HighsCDouble boundVal,
 }
 
 double HighsDomain::rowRoundingError(HighsInt row, bool minActivity) const {
-  // the matrix value, the bound, the side and the activity are each rounded to
-  // doubles, with a relative error of at most half the machine precision
   HighsInt len;
   const HighsInt* inds;
   const double* vals;
@@ -1698,7 +1697,7 @@ double HighsDomain::rowRoundingError(HighsInt row, bool minActivity) const {
     sum += std::fabs(vals[i] * ((vals[i] > 0) == minActivity
                                     ? col_lower_[inds[i]]
                                     : col_upper_[inds[i]]));
-  return 2 * kHighsMacheps * sum;
+  return kRowRoundingError * sum;
 }
 
 double HighsDomain::integralBoundError(HighsInt col, double side,
