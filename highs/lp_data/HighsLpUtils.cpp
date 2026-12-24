@@ -2770,6 +2770,7 @@ HighsStatus assessLpPrimalSolution(const std::string& message,
   if (return_status != HighsStatus::kOk) return return_status;
   const bool have_row_names =
       lp.row_names_.size() >= static_cast<size_t>(lp.num_row_);
+  std::vector<double> rounding_errors;
   for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) {
     const double primal = solution.row_value[iRow];
     const double lower = lp.row_lower_[iRow];
@@ -2784,7 +2785,8 @@ HighsStatus assessLpPrimalSolution(const std::string& message,
       row_infeasibility = primal - upper;
     }
     if (assess_as_mip &&
-        mipRowFeasible(lower, primal, upper, kPrimalFeasibilityTolerance))
+        mipRowFeasible(lp, solution.col_value, iRow, primal,
+                       kPrimalFeasibilityTolerance, rounding_errors))
       row_infeasibility = 0;
     if (row_infeasibility > 0) {
       if (row_infeasibility > kPrimalFeasibilityTolerance) {
@@ -3160,12 +3162,37 @@ HighsStatus calculateRowValuesQuad(const HighsLp& lp, HighsSolution& solution,
 }
 
 bool mipRowFeasible(const double lower, const double value, const double upper,
-                    const double tolerance) {
+                    const double tolerance, const double rounding_error) {
   auto withRoom = [&](const double side) {
     return tolerance +
-           std::min(1e-13 * std::max(1.0, std::fabs(side)), tolerance);
+           std::max(std::min(1e-13 * std::max(1.0, std::fabs(side)), tolerance),
+                    rounding_error);
   };
   return value >= lower - withRoom(lower) && value <= upper + withRoom(upper);
+}
+
+bool mipRowFeasible(const HighsLp& lp, const std::vector<double>& col_value,
+                    const HighsInt iRow, const double value,
+                    const double tolerance,
+                    std::vector<double>& rounding_errors) {
+  const double lower = lp.row_lower_[iRow];
+  const double upper = lp.row_upper_[iRow];
+  if (mipRowFeasible(lower, value, upper, tolerance)) return true;
+  if (rounding_errors.empty()) {
+    // The matrix value, the value of the column, the side and the activity are
+    // each rounded to doubles, with a relative error of at most half the
+    // machine precision
+    const double relative_error = 2 * kHighsMacheps;
+    rounding_errors.assign(lp.num_row_, 0);
+    assert(lp.a_matrix_.isColwise());
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
+      for (HighsInt iEl = lp.a_matrix_.start_[iCol];
+           iEl < lp.a_matrix_.start_[iCol + 1]; iEl++)
+        rounding_errors[lp.a_matrix_.index_[iEl]] +=
+            relative_error *
+            std::fabs(lp.a_matrix_.value_[iEl] * col_value[iCol]);
+  }
+  return mipRowFeasible(lower, value, upper, tolerance, rounding_errors[iRow]);
 }
 
 void reportPresolveReductions(const HighsLogOptions& log_options,

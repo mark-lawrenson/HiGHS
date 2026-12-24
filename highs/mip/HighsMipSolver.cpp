@@ -921,9 +921,10 @@ bool HighsMipSolver::solutionFeasible(const HighsLp* lp,
         pass_row_value ? (*pass_row_value).data() : row_value.data();
     assert(row_value_p);
 
+    std::vector<double> rounding_errors;
     for (HighsInt i = 0; i != lp->num_row_; ++i)
-      if (!mipRowFeasible(lp->row_lower_[i], row_value_p[i], lp->row_upper_[i],
-                          mip_feasibility_tolerance))
+      if (!mipRowFeasible(*lp, col_value, i, row_value_p[i],
+                          mip_feasibility_tolerance, rounding_errors))
         updatePrimalViolationRow(row_value_p[i], i);
   }
 

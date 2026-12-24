@@ -281,7 +281,16 @@ HighsStatus calculateRowValuesQuad(const HighsLp& lp, HighsSolution& solution,
 // and sides are rounded to doubles, then seem to miss it by more. So the
 // tolerance has room for rounding errors
 bool mipRowFeasible(const double lower, const double value, const double upper,
-                    const double tolerance);
+                    const double tolerance, const double rounding_error = 0);
+
+// As above for row iRow of lp. If the terms of a row are large, then the
+// solution can miss it by more than the tolerance only because it is rounded to
+// doubles. rounding_errors has the room for that in each row. It must be empty
+// for the first row of a solution, and is filled when a row needs it
+bool mipRowFeasible(const HighsLp& lp, const std::vector<double>& col_value,
+                    const HighsInt iRow, const double value,
+                    const double tolerance,
+                    std::vector<double>& rounding_errors);
 
 HighsStatus calculateColDualsQuad(const HighsLp& lp, HighsSolution& solution);
 

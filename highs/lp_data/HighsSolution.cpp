@@ -371,6 +371,7 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
   active_cost_norm = 0.0;
 
   const bool solved_as_mip = lp.isMip() && !options.solve_relaxation;
+  std::vector<double> rounding_errors;
 
   // Pass twice through this loop, once to determine the bound and
   // cost norms, and once to use them to assess relative
@@ -477,9 +478,14 @@ void getKktFailures(const HighsOptions& options, const bool is_qp,
       // As in the MIP solver, a row of a MIP has room for rounding errors. The
       // MIP solver has the bounds of a semi-variable as rows
       const bool mip_row_feasible =
-          solved_as_mip && (!is_col || semi_infeasibility > 0) &&
-          (mipRowFeasible(lower, value, upper, primal_feasibility_tolerance) ||
-           (is_col && mipRowFeasible(0, value, 0, mip_feasibility_tolerance)));
+          solved_as_mip &&
+          (is_col ? semi_infeasibility > 0 &&
+                        (mipRowFeasible(lower, value, upper,
+                                        primal_feasibility_tolerance) ||
+                         mipRowFeasible(0, value, 0, mip_feasibility_tolerance))
+                  : mipRowFeasible(lp, solution.col_value, iVar - lp.num_col_,
+                                   value, primal_feasibility_tolerance,
+                                   rounding_errors));
       if (mip_row_feasible) semi_infeasibility = 0;
       if (pass == 0) {
         if (second_pass_listed &&

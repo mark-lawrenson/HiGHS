@@ -5733,6 +5733,98 @@ TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   checkSolution({1, 0, 1});
 }
 
+TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
+          "[highs_test_mip_solver]") {
+  // If the terms of a row are large, then a solution can miss the row by more
+  // than the tolerance only because its values are rounded to doubles. HiGHS
+  // used to drop the solution, although the side of the row can be 0
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  // max b,  3.3 y = 90597209841.59999 b,  y >= 0,  b binary
+  // With b = 1 every double y misses the row by 4e-6 or more. HiGHS used to
+  // return 0
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {0, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {kHighsInf, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {0};
+  lp.row_upper_ = {0};
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {3.3, -90597209841.59999};
+  checkOptimumOfPresolve(lp, 1);
+
+  // The miss is reported as it is, but it is no infeasibility, and the solution
+  // can be the start of the next solve
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getInfo().max_primal_infeasibility > 1e-6);
+  REQUIRE(h.getInfo().num_primal_infeasibilities == 0);
+  bool valid, integral, feasible;
+  REQUIRE(h.assessPrimalSolution(valid, integral, feasible) ==
+          HighsStatus::kOk);
+  REQUIRE(feasible);
+
+  // The room is 2^-51 of the sum of the terms, 8e-5 here, and no more. With y
+  // six doubles above 27453699952 the row is missed by 7.98e-5, and with y
+  // seven doubles above it by 9.24e-5
+  HighsSolution solution;
+  solution.col_value = {27453699952, 1};
+  for (HighsInt step = 1; step <= 7; step++) {
+    solution.col_value[0] = std::nextafter(solution.col_value[0], kHighsInf);
+    REQUIRE(h.setSolution(solution) == HighsStatus::kOk);
+    h.assessPrimalSolution(valid, integral, feasible);
+    REQUIRE(integral);
+    REQUIRE(feasible == (step <= 6));
+  }
+  h.resetThreadScheduler(true);
+
+  // min -x0 - x1 - x2 + x3,  x0 to x3 integer
+  // Its solution misses the first row by 7.6e-6, the distance of two doubles
+  // there. Without presolve, HiGHS found no solution and no end
+  lp.num_col_ = 5;
+  lp.num_row_ = 5;
+  lp.sense_ = ObjSense::kMinimize;
+  lp.col_cost_ = {-1, -1, -1, 1, 0};
+  lp.col_lower_ = {-393606679, -kHighsInf, 0, -1e9, -14};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, 1e9, 61};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-39486621946.0800798, 146.8653795, -209807.685,
+                   -5667936177.6, -1.8};
+  lp.row_upper_ = lp.row_lower_;
+  lp.row_upper_[4] = kHighsInf;
+  lp.a_matrix_.start_ = {0, 3, 5, 7, 8, 9};
+  lp.a_matrix_.index_ = {0, 2, 4, 1, 3, 1, 3, 0, 2};
+  lp.a_matrix_.value_ = {100.32, 9.12, -0.000006, 0.0000007, -10.75,
+                         -0.001, -700, 14.4,      -0.18};
+  checkOptimumOfPresolve(lp, 183798984);
+
+  // min 2 x0 + x1 - x2 + 5 x3,  x integer
+  // The same with presolve as well. The solution misses the last row by 6.1e-5.
+  // Postsolve divides a rounding error by 2e-6, so x3 isn't integral, and the
+  // MIP is solved again
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {2, 1, -1, 5};
+  lp.col_lower_ = {-365706203, -1e7, -kHighsInf, -16};
+  lp.col_upper_ = {kHighsInf, 1e7, kHighsInf, kHighsInf};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, 51381159498, 656079623.099968,
+                   -371579637504.383874};
+  lp.row_upper_ = {-1192872041.299992, kHighsInf, 656079623.099968, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 7};
+  lp.a_matrix_.index_ = {1, 2, 0, 2, 2, 3, 2};
+  lp.a_matrix_.value_ = {0.0000004, -2, -72, 42, 1.1, 0.000002, -622.999994};
+  checkOptimumOfPresolve(lp, -1337848507, true);
+}
+
 TEST_CASE("repair-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   // min 5 x + 6 y + c w,  3.999999 x + y + 9 z + w >= 13
   // x <= 2 integer,  y, z binary,  w <= 1 continuous
@@ -6547,10 +6639,12 @@ TEST_CASE("mip-infeasible-by-propagation", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
-  auto solve = [&](const HighsLp& model, const HighsInt solved_again) {
+  auto solve = [&](const HighsLp& model, const HighsInt solved_again,
+                   const HighsModelStatus status =
+                       HighsModelStatus::kInfeasible) {
     REQUIRE(h.passModel(model) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
-    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+    REQUIRE(h.getModelStatus() == status);
     REQUIRE(h.getInfo().mip_solved_again == solved_again);
   };
   SECTION("bounds of the columns") { solve(lp, 0); }
@@ -6586,7 +6680,8 @@ TEST_CASE("mip-infeasible-by-propagation", "[highs_test_mip_solver]") {
   SECTION("bound that is much larger than the tolerance") {
     // 3 x >= 6e10 - 1  with x integer,  y <= 2e10,  x - y <= -1.5e-6
     // So x >= 2e10. The doubles next to 2e10 differ by 4e-6, and the miss of
-    // 1e-6 that x and y may have must not be lost in rounding
+    // 1e-6 that x and y may have must not be lost in rounding. The second solve
+    // finds x = y = 2e10, as the row has room for rounding errors of its terms
     lp.num_row_ = 2;
     lp.col_lower_ = {0, 0, 0};
     lp.col_upper_[1] = 2e10;
@@ -6596,7 +6691,7 @@ TEST_CASE("mip-infeasible-by-propagation", "[highs_test_mip_solver]") {
     lp.a_matrix_.start_ = {0, 1, 3};
     lp.a_matrix_.index_ = {0, 0, 1};
     lp.a_matrix_.value_ = {3, 1, -1};
-    solve(lp, 1);
+    solve(lp, 1, HighsModelStatus::kOptimal);
   }
   h.resetThreadScheduler(true);
 }
