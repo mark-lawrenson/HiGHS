@@ -560,17 +560,17 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
     if (degenerateColDual == kHighsInf && getdualproof) {
       computeRowAp(true);
 
-      // small coefficients are dropped. where the term can still count over the
-      // range of its column, its least value relaxes the right-hand side of the
-      // proof below, and there is no proof if that is infinite
+      // small coefficients are dropped. the least value of the term over the
+      // range of its column relaxes the right-hand side of the proof below, and
+      // there is no proof if that is infinite. as in computeDualProof, only a
+      // sum that cancelled is no term
       HighsCDouble droppedActivity = 0.0;
       bool validProof = true;
       row_ap.cleanup([&](HighsInt col, double val) {
         if (std::fabs(val) > eps) return false;
-        const double lb = globaldom.col_lower_[col];
-        const double ub = globaldom.col_upper_[col];
-        if (!termIsZero(val, lb, ub, eps)) {
-          const double bound = sign * val > 0 ? lb : ub;
+        if (std::fabs(val) > std::numeric_limits<double>::min()) {
+          const double bound = sign * val > 0 ? globaldom.col_lower_[col]
+                                              : globaldom.col_upper_[col];
           if (std::fabs(bound) == kHighsInf)
             validProof = false;
           else
@@ -1095,10 +1095,6 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
   vals.clear();
   inds.reserve(lp.num_col_);
   vals.reserve(lp.num_col_);
-  // termIsZero is false for values above both epsilon and the smallest normal
-  // double, so only smaller ones need the call.
-  const double maxZero =
-      std::max(mipsolver.mipdata_->epsilon, std::numeric_limits<double>::min());
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
     HighsInt start = lp.a_matrix_.start_[i];
     HighsInt end = lp.a_matrix_.start_[i + 1];
@@ -1114,10 +1110,11 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
 
     double val = static_cast<double>(exactVal);
 
-    if (std::fabs(val) <= maxZero &&
-        termIsZero(val, globaldomain.col_lower_[i], globaldomain.col_upper_[i],
-                   mipsolver.mipdata_->epsilon))
-      continue;
+    // A value this small marks a sum that cancelled, so there is no term. Any
+    // other small coefficient relaxes the right-hand side below, however small
+    // its term is: all coefficients of a proof can be small, and then an error
+    // of 1e-9 removes feasible points when the proof is scaled up.
+    if (std::fabs(val) <= std::numeric_limits<double>::min()) continue;
 
     bool removeValue = std::fabs(val) <= mipsolver.mipdata_->feastol;
 
@@ -1243,9 +1240,8 @@ void HighsLpRelaxation::storeDualInfProof() {
     const HighsCDouble exactVal = row_ap.getValue<HighsCDouble>(i);
     double val = static_cast<double>(exactVal);
 
-    if (termIsZero(val, globaldomain.col_lower_[i], globaldomain.col_upper_[i],
-                   mipsolver.mipdata_->epsilon))
-      continue;
+    // As in computeDualProof, only a sum that cancelled is no term
+    if (std::abs(val) <= std::numeric_limits<double>::min()) continue;
 
     bool removeValue = std::abs(val) <= mipsolver.mipdata_->feastol;
 

@@ -7518,6 +7518,214 @@ TEST_CASE("node-lp-kernel-ray-units", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("dual-proof-dropped-terms", "[highs_test_mip_solver]") {
+  // In the proof of a node LP the coefficient of the column y in [0, 900]
+  // cancels to -9.1e-13. Its term is at least -8.2e-10, which is small, but the
+  // other coefficients of the proof are 4.9e-4. So a proof that drops the term
+  // and keeps its right-hand side is off by 1.7e-6 of them. In both models the
+  // points with y = 900 and one of b and d at 1 are feasible, without slack in
+  // the proof
+  const double kTiny = std::ldexp(1.0, -40);
+  const double kSmall = std::ldexp(1.0, -11);
+  const double kTop = 900;
+
+  for (const bool kernel : {false, true}) {
+    for (const bool infeasible : {false, true}) {
+      // Columns y, b, d and w
+      HighsLp lp;
+      lp.num_col_ = 4;
+      lp.col_lower_ = {0, 0, 0, 0};
+      lp.col_upper_ = {kTop, 1, 1, 2000};
+      lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                         HighsVarType::kInteger, HighsVarType::kContinuous};
+      if (infeasible) {
+        // y + w + kSmall (b + d) <= 1900 + kSmall and (1 + kTiny) y + w >=
+        // 1900 + 900 kTiny. With w eliminated that is b + d <= 1
+        lp.num_row_ = 2;
+        lp.col_cost_ = {0, 0, 0, 1};
+        lp.row_lower_ = {-kHighsInf, kTop + 1000 + kTop * kTiny};
+        lp.row_upper_ = {kTop + 1000 + kSmall, kHighsInf};
+        lp.a_matrix_.start_ = {0, 2, 3, 4, 6};
+        lp.a_matrix_.index_ = {0, 1, 0, 0, 0, 1};
+        lp.a_matrix_.value_ = {1, 1 + kTiny, kSmall, kSmall, 1, 1};
+      } else {
+        // min y + w + kSmall (b + d) for (1 + kTiny) y + w >= 1000. With y at
+        // 900 and b + d at 1 the objective is the limit below
+        lp.num_row_ = 1;
+        lp.col_cost_ = {1, kSmall, kSmall, 1};
+        lp.row_lower_ = {1000};
+        lp.row_upper_ = {kHighsInf};
+        lp.a_matrix_.start_ = {0, 1, 1, 1, 2};
+        lp.a_matrix_.index_ = {0, 0};
+        lp.a_matrix_.value_ = {1 + kTiny, 1};
+      }
+      const double limit = 1000 + (kSmall - kTop * kTiny);
+
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("mip_node_lp_kernel", kernel);
+      highs.passModel(lp);
+
+      HighsCallback callback(&highs);
+      const HighsOptions& options = highs.getOptions();
+      HighsSolution solution;
+      HighsMipSolver mipsolver(callback, options, lp, solution);
+      HighsProfiling profiling;
+      profiling.multi_threaded = false;
+      profiling.initialize(mipsolver.timer_, true);
+      mipsolver.setProfiling(&profiling);
+      mipsolver.mipdata_ = std::unique_ptr<HighsMipSolverData>(
+          new HighsMipSolverData(mipsolver));
+      HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+      mipdata.feastol = 1e-6;
+      mipdata.epsilon = 1e-9;
+      mipdata.rowintegral.assign(lp.num_row_, false);
+      highs::parallel::initialize_scheduler(1);
+      mipdata.setupDomainPropagation();
+      mipdata.integral_cols = {0, 1, 2};
+      mipdata.continuous_cols = {3};
+      mipdata.getPseudoCost() = HighsPseudocost(mipsolver);
+      mipdata.nodequeue.setNumCol(lp.num_col_);
+
+      HighsLpRelaxation& lprelaxation = mipdata.getLp();
+      lprelaxation.setProfiling(&profiling);
+      lprelaxation.loadModel();
+      lprelaxation.getLpSolver().setOptionValue("presolve", kHighsOffString);
+      REQUIRE(lprelaxation.resolveLp() == HighsLpRelaxation::Status::kOptimal);
+
+      HighsDomain& domain = mipdata.getDomain();
+      std::vector<HighsInt> inds;
+      std::vector<double> vals;
+      double rhs;
+      if (infeasible) {
+        // The node b = d = 1
+        HighsDomain localdom = domain;
+        localdom.changeBound({1.0, 1, HighsBoundType::kLower});
+        localdom.changeBound({1.0, 2, HighsBoundType::kLower});
+        REQUIRE(lprelaxation.resolveLp(&localdom) ==
+                HighsLpRelaxation::Status::kInfeasible);
+        REQUIRE(lprelaxation.computeDualInfProof(domain, inds, vals, rhs));
+      } else {
+        REQUIRE(lprelaxation.computeDualProof(domain, limit, inds, vals, rhs,
+                                              false));
+      }
+
+      // The proof is kSmall (b + d) <= kSmall, or a multiple of it
+      REQUIRE(inds == std::vector<HighsInt>{1, 2});
+      REQUIRE(vals[0] == vals[1]);
+      REQUIRE(vals[0] > 0);
+      REQUIRE(rhs >= vals[0] * (1 - 1e-9));
+      REQUIRE(rhs <= vals[0] * (1 + 1e-9));
+      highs.resetThreadScheduler(true);
+    }
+  }
+}
+
+TEST_CASE("degenerate-dual-proof-dropped-terms", "[highs_test_mip_solver]") {
+  // The row is x + b + (1 - kSum) d - kTiny (y_1 + ... + y_n) <= 2 - kSum,
+  // times kScale. The term of each y in [0, 900] is at least -8.2e-10 in the
+  // row of the tableau for x, and all of them together are at least -kSum =
+  // -1.34e-5. That is more than the 1e-5 that the analysis of a conflict leaves
+  // for rounding. So a proof that drops the terms and keeps its right-hand side
+  // says that x is 0 where b is 1. But the point with x and b at 1, d at 0 and
+  // each y at 900 is feasible, without slack in the row
+  const HighsInt kNumY = 1 << 14;
+  const double kTiny = std::ldexp(1.0, -40);
+  const double kScale = std::ldexp(1.0, 14);
+  const double kTop = 900;
+  const double kSum = kNumY * (kTiny * kTop);
+
+  // Columns x, b, d and then the y
+  HighsLp lp;
+  lp.num_col_ = 3 + kNumY;
+  lp.num_row_ = 1;
+  lp.col_cost_.assign(lp.num_col_, 1e-3);
+  lp.col_cost_[0] = -1;
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, kTop);
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+  for (HighsInt i = 0; i < 3; ++i) {
+    lp.col_upper_[i] = 1;
+    lp.integrality_[i] = HighsVarType::kInteger;
+  }
+  // The root LP has x basic, and so has the LP of the node
+  lp.col_upper_[0] = 2;
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {kScale * (2 - kSum)};
+  lp.a_matrix_.index_.assign(lp.num_col_, 0);
+  lp.a_matrix_.value_.assign(lp.num_col_, -kScale * kTiny);
+  lp.a_matrix_.value_[0] = kScale;
+  lp.a_matrix_.value_[1] = kScale;
+  lp.a_matrix_.value_[2] = kScale * (1 - kSum);
+  lp.a_matrix_.start_.resize(lp.num_col_ + 1);
+  std::iota(lp.a_matrix_.start_.begin(), lp.a_matrix_.start_.end(), 0);
+
+  for (const bool kernel : {false, true}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_node_lp_kernel", kernel);
+    highs.passModel(lp);
+
+    HighsCallback callback(&highs);
+    const HighsOptions& options = highs.getOptions();
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, options, lp, solution);
+    HighsProfiling profiling;
+    profiling.multi_threaded = false;
+    profiling.initialize(mipsolver.timer_, true);
+    mipsolver.setProfiling(&profiling);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+    mipdata.feastol = 1e-6;
+    mipdata.epsilon = 1e-9;
+    mipdata.rowintegral.assign(lp.num_row_, false);
+    highs::parallel::initialize_scheduler(1);
+    mipdata.setupDomainPropagation();
+    // Locks that keep the fractional point of the root LP from being rounded
+    mipdata.uplocks.assign(lp.num_col_, 1);
+    mipdata.downlocks.assign(lp.num_col_, 1);
+    mipdata.integral_cols = {0, 1, 2};
+    mipdata.continuous_cols.resize(kNumY);
+    std::iota(mipdata.continuous_cols.begin(), mipdata.continuous_cols.end(),
+              3);
+    mipdata.getPseudoCost() = HighsPseudocost(mipsolver);
+    mipdata.nodequeue.setNumCol(lp.num_col_);
+
+    HighsLpRelaxation& lprelaxation = mipdata.getLp();
+    lprelaxation.setProfiling(&profiling);
+    lprelaxation.loadModel();
+    lprelaxation.getLpSolver().setOptionValue("presolve", kHighsOffString);
+    REQUIRE(lprelaxation.resolveLp() == HighsLpRelaxation::Status::kOptimal);
+
+    // At the node b = d = 1 the LP has x at 0
+    HighsDomain& domain = mipdata.getDomain();
+    HighsDomain localdom = domain;
+    localdom.changeBound({1.0, 1, HighsBoundType::kLower});
+    localdom.changeBound({1.0, 2, HighsBoundType::kLower});
+    REQUIRE(lprelaxation.resolveLp(&localdom) ==
+            HighsLpRelaxation::Status::kOptimal);
+    REQUIRE(lprelaxation.hasNodeLpInverse() == kernel);
+    HighsConflictPool& pool = mipdata.getConflictPool();
+    REQUIRE(pool.getNumConflicts() == 0);
+    lprelaxation.computeBasicDegenerateDuals(kHighsInf, localdom, domain, pool,
+                                             mipdata.getPseudoCost(), true);
+
+    // x = 1 needs b = 0 or d = 0. So the conflict names all three columns
+    REQUIRE(pool.getNumConflicts() == 1);
+    const std::pair<HighsInt, HighsInt> range = pool.getConflictRanges()[0];
+    std::set<HighsInt> cols;
+    for (HighsInt i = range.first; i < range.second; ++i) {
+      const HighsDomainChange& domchg = pool.getConflictEntryVector()[i];
+      REQUIRE(domchg.boundtype == HighsBoundType::kLower);
+      REQUIRE(domchg.boundval == 1);
+      cols.insert(domchg.column);
+    }
+    REQUIRE(cols == std::set<HighsInt>{0, 1, 2});
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("node-lp-kernel-nearly-singular", "[highs_test_mip_solver]") {
   // x + y = 8 and x + (1 + delta) y = 8 + 5 delta, so that x = 3 and y = 5. The
   // second pivot is delta. HFactor takes a pivot of at least 1e-10, and the
