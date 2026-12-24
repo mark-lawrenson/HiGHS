@@ -216,6 +216,11 @@ struct HighsMipSolverData {
   double limitsToGap(const double use_lower_bound, const double use_upper_bound,
                      double& lb, double& ub) const;
 
+  // By how much the bound of an LP may exceed a multiple of the step of an
+  // integral objective and still stand for that multiple
+  double integralObjectiveTolerance() const {
+    return feastol * std::max(1.0, 1.0 / objectiveFunction.integralScale());
+  }
   double computeNewUpperLimit(double upper_bound, double mip_abs_gap,
                               double mip_rel_gap) const;
   bool moreHeuristicsAllowed() const;

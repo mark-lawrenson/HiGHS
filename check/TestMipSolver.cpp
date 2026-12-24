@@ -5916,6 +5916,79 @@ TEST_CASE("integral-objective-with-large-steps", "[highs_test_mip_solver]") {
   checkOptimum(4);
 }
 
+TEST_CASE("integral-objective-lp-bound-error", "[highs_test_mip_solver]") {
+  // max x1 + x2 - 3 x0 - 3 x3,  x1 + x2 - 2 x3 <= 1e5
+  // 2 x0 + x1 + x2 + 2 x3 <= 100001 (twice),  2 x1 + (2 + 2e-9) x2 <= 100002
+  // -2 x0 + x1 + x2 <= 1e5,  x integer in [0, 1e5]
+  // The optimum is 50001 at x1 = 50001. A basis with x2 = 50001 is optimal for
+  // the LP within the dual tolerance, although its objective is 5e-5 less.
+  // HiGHS used to take that for a proof that 50001 is out of reach, and
+  // returned 50000
+  HighsLp lp;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.num_col_ = 4;
+  lp.num_row_ = 5;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7, 11, 13, 16};
+  lp.a_matrix_.index_ = {1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {1, 1, -2, 2, 1,           1,  2, 2,
+                         1, 1, 2,  2, 2.000000002, -2, 1, 1};
+  lp.col_cost_ = {-3, 1, 1, -3};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_.assign(4, 1e5);
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, 0, -kHighsInf};
+  lp.row_upper_ = {1e5, 100001, 100001, 100002, 1e5};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  for (HighsInt seed = 0; seed < 10; seed++) {
+    REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+    REQUIRE(h.clearSolver() == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value == 50001);
+  }
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("small-reduced-costs-of-lp-bound", "[highs_test_mip_solver]") {
+  // min 5e-7 x0 - 5.6e-7 x1,  x1 - x2 <= 2e6,  x1 + x2 - x0 <= 1e6
+  // 0 <= x0 <= 1.5e6,  x1 >= 0,  0 <= x2 <= 1e6,  y binary
+  // The optimum is -0.62, with x0 = 1e6 and x1 = 2e6. At x0 = 0 and x1 = 1e6
+  // the reduced cost of x0 is -6e-8, which is within the dual tolerance, so
+  // the LP was optimal there. HiGHS took its objective for a lower bound, and
+  // returned -0.56 as optimal with no gap
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 5};
+  lp.a_matrix_.index_ = {1, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {-1, 1, 1, -1, 1};
+  lp.col_cost_ = {5e-7, -5.6e-7, 0, 0};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {1.5e6, kHighsInf, 1e6, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_.assign(2, -kHighsInf);
+  lp.row_upper_ = {2e6, 1e6};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.clearSolver() == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value == Approx(-0.62));
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("root-lp-infeasible-in-presolve", "[highs_test_mip_solver]") {
   // min x + 2 y + 3 z,  7 x + 14 y + 3 z >= 49
   // 7 x + 13.9999999999 y + 3.000001 z = 48.9999999997

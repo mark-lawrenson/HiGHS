@@ -528,9 +528,9 @@ void HighsMipSolver::cleanupSolve() {
   if (mipdata_->objectiveFunction.isIntegral() &&
       modelstatus_ != HighsModelStatus::kSolveError) {
     double rounded_lower_bound =
-        std::ceil(mipdata_->lower_bound *
-                      mipdata_->objectiveFunction.integralScale() -
-                  mipdata_->feastol) /
+        std::ceil(
+            (mipdata_->lower_bound - mipdata_->integralObjectiveTolerance()) *
+            mipdata_->objectiveFunction.integralScale()) /
         mipdata_->objectiveFunction.integralScale();
     dual_bound_ = std::max(dual_bound_, rounded_lower_bound);
   }

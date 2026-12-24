@@ -91,6 +91,7 @@ class HighsLpRelaxation {
   double dualproofrhs;
   bool hasdualproof;
   double objective;
+  double objective_bound;
   // A basis stored by storeBasis with the ids of the rows it was taken
   // on. Search keeps checkpoints as HighsBasis, so recoverBasis knows its
   // own by their deleter
@@ -345,6 +346,17 @@ class HighsLpRelaxation {
 
   int64_t getNumLpIterations() const { return numlpiters; }
 
+  // The bound that the duals of an optimal LP prove, or its objective if they
+  // prove it within the tolerance that the search allows for
+  double computeObjectiveBound(double lp_objective) const;
+
+  // Whether the objective of the last LP exceeds a limit that the bound which
+  // its duals prove does not exceed
+  bool objectiveUnproven(double limit) const;
+
+  // Go on from the optimal basis of the last LP for more accurate duals
+  Status improveDuals(HighsDomain* domain);
+
   bool integerFeasible() const {
     if ((status == Status::kOptimal ||
          status == Status::kUnscaledPrimalFeasible) &&
@@ -503,6 +515,13 @@ class HighsLpRelaxation {
   }
 
   double getObjective() const { return objective; }
+
+  // What the last LP gives as a lower bound, if it is dual feasible. After
+  // strong branching the LP is solved again, and the node LP kernel then has
+  // another bound, that of the new duals
+  double getObjectiveBound() const {
+    return nodeLpSolved ? certifiedBound(objective) : objective_bound;
+  }
 
   void setIterationLimit(HighsInt limit = kHighsIInf) {
     lpsolver.setOptionValue("simplex_iteration_limit", limit);

@@ -211,6 +211,7 @@ HighsLpRelaxation::HighsLpRelaxation(const HighsMipSolver& mipsolver)
   maxNumFractional = 0;
   lastAgeCall = 0;
   objective = -kHighsInf;
+  objective_bound = -kHighsInf;
   currentbasisstored = false;
   adjustSymBranchingCol = true;
   solved_first_lp = true;
@@ -246,6 +247,7 @@ HighsLpRelaxation::HighsLpRelaxation(const HighsLpRelaxation& other)
   maxNumFractional = 0;
   lastAgeCall = 0;
   objective = -kHighsInf;
+  objective_bound = -kHighsInf;
   solved_first_lp = true;
   row_ep.size = 0;
 }
@@ -1565,6 +1567,91 @@ std::shared_ptr<const HighsBasis> HighsLpRelaxation::carryRows(
   return copy;
 }
 
+double HighsLpRelaxation::computeObjectiveBound(
+    const double lp_objective) const {
+  // The node LP kernel has a certified bound
+  if (nodeLpSolved) return certifiedBound(lp_objective);
+  const HighsLp& lp = lpsolver.getLp();
+  const HighsSolution& solution = lpsolver.getSolution();
+  if (!solution.dual_valid) return lp_objective;
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const bool integral = mipdata.objectiveFunction.isIntegral();
+  const bool improved =
+      lpsolver.getOptions().dual_feasibility_tolerance <= kMinimumKktTolerance;
+  // A dual may have the wrong sign by up to the dual tolerance. The objective
+  // can then fall by the size of the dual times the distance to the bound that
+  // its sign selects, until the dual is too small for the LP solver to improve
+  double error = 0.0;
+  double size = 0.0;
+  auto add = [&](const double dual, const double value, const double bound) {
+    size += std::fabs(dual * value);
+    if (value == bound || std::fabs(dual) <= kMinimumKktTolerance) return;
+    const double distance = std::fabs(value - bound);
+    if (distance < kHighsInf || !improved) error += std::fabs(dual) * distance;
+  };
+  for (HighsInt iCol = 0; iCol != lp.num_col_; ++iCol) {
+    const double dual = solution.col_dual[iCol];
+    if (dual != 0)
+      add(dual, solution.col_value[iCol],
+          dual > 0 ? lp.col_lower_[iCol] : lp.col_upper_[iCol]);
+  }
+  for (HighsInt iRow = 0; iRow != lp.num_row_; ++iRow) {
+    const double dual = solution.row_dual[iRow];
+    if (dual == 0) continue;
+    double bound = dual > 0 ? lp.row_lower_[iRow] : lp.row_upper_[iRow];
+    if (std::fabs(bound) == kHighsInf) {
+      // The bounds of the columns limit the activity of the row
+      HighsInt len;
+      const HighsInt* inds;
+      const double* vals;
+      getRow(iRow, len, inds, vals);
+      bound = 0.0;
+      for (HighsInt i = 0; i != len; ++i)
+        bound +=
+            vals[i] * ((dual > 0) == (vals[i] > 0) ? lp.col_lower_[inds[i]]
+                                                   : lp.col_upper_[inds[i]]);
+    }
+    add(dual, solution.row_value[iRow], bound);
+  }
+  // Large duals also magnify the rounding errors of the model. The next
+  // multiple of an integral objective must not be lost to them
+  if (integral) error += 1e-15 * size;
+  const double tolerance =
+      integral ? mipdata.integralObjectiveTolerance()
+               : std::max(mipdata.feastol, 1e-9 * std::fabs(lp_objective));
+  return error > tolerance ? lp_objective - error : lp_objective;
+}
+
+bool HighsLpRelaxation::objectiveUnproven(double limit) const {
+  // The node LP kernel would only give the same certified bound again
+  if (nodeLpSolved || !unscaledDualFeasible(status) ||
+      objective_bound == objective)
+    return false;
+  // No other LP solution takes the place of a missing bound
+  if (objective_bound == -kHighsInf) return true;
+  // An integral solution closes the node, because only better ones are of
+  // interest then
+  if (fractionalints.empty())
+    limit = std::min(
+        limit, mipsolver.mipdata_->computeNewUpperLimit(objective, 0.0, 0.0));
+  return objective > limit && objective_bound <= limit;
+}
+
+HighsLpRelaxation::Status HighsLpRelaxation::improveDuals(HighsDomain* domain) {
+  const HighsBasis basis = lpsolver.getBasis();
+  const double dual_tolerance =
+      lpsolver.getOptions().dual_feasibility_tolerance;
+  lpsolver.setOptionValue("dual_feasibility_tolerance", kMinimumKktTolerance);
+  resolveLp(domain);
+  lpsolver.setOptionValue("dual_feasibility_tolerance", dual_tolerance);
+  if (status == Status::kError) {
+    // No result, such as at an iteration limit, so return to the first one
+    lpsolver.setBasis(basis, "HighsLpRelaxation::improveDuals");
+    resolveLp(domain);
+  }
+  return status;
+}
+
 void HighsLpRelaxation::recoverBasis() {
   if (basischeckpoint) {
     lpsolver.setBasis(*basischeckpoint, "HighsLpRelaxation::recoverBasis");
@@ -2361,10 +2448,14 @@ HighsLpRelaxation::Status HighsLpRelaxation::resolveLp(HighsDomain* domain) {
         }
 
         objective = static_cast<double>(objsum);
+        objective_bound = unscaledDualFeasible(status)
+                              ? computeObjectiveBound(objective)
+                              : -kHighsInf;
         break;
       }
       case Status::kInfeasible:
         objective = kHighsInf;
+        objective_bound = kHighsInf;
         break;
       default:
         break;

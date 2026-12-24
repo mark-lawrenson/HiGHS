@@ -724,7 +724,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
         }
 
         if (lp->unscaledDualFeasible(status)) {
-          const double solbound = lp->certifiedBound(solobj);
+          const double solbound = lp->computeObjectiveBound(solobj);
           if (upbranch) {
             upbound[candidate] = solbound;
           } else {
@@ -1078,6 +1078,8 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
 #endif
     int64_t oldnumiters = lp->getNumLpIterations();
     HighsLpRelaxation::Status status = lp->resolveLp(&localdom);
+    if (!inheuristic && lp->objectiveUnproven(getCutoffBound()))
+      status = lp->improveDuals(&localdom);
     lpiterations += lp->getNumLpIterations() - oldnumiters;
 
     currnode.lower_bound =
@@ -1129,13 +1131,14 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
 
       if (result == NodeResult::kOpen) {
         if (lp->unscaledDualFeasible(status)) {
-          currnode.lower_bound = std::max(
-              lp->certifiedBound(currnode.lp_objective), currnode.lower_bound);
+          currnode.lower_bound =
+              std::max(lp->getObjectiveBound(), currnode.lower_bound);
 
           // There is nothing to branch on at an integral solution, so the
-          // objective closes the node there. The certified bound is below it by
-          // a charge for rounding errors, and the objective itself may be a
-          // rounding error below that of the incumbent
+          // objective closes the node there, even if the duals can't prove it.
+          // The certified bound is below it by a charge for rounding errors,
+          // and the objective itself may be a rounding error below that of the
+          // incumbent
           if (currnode.lower_bound > getCutoffBound() ||
               (lp->getFractionalIntegers().empty() &&
                currnode.lp_objective +
@@ -1145,8 +1148,7 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
             addBoundExceedingConflict();
           } else if (getUpperLimit() != kHighsInf) {
             if (!inheuristic) {
-              double gap =
-                  getUpperLimit() - lp->certifiedBound(lp->getObjective());
+              double gap = getUpperLimit() - lp->getObjectiveBound();
               lp->computeBasicDegenerateDuals(
                   gap + std::max(10 * getFeasTol(), getEpsilon() * gap),
                   localdom, getDomain(), getConflictPool(),

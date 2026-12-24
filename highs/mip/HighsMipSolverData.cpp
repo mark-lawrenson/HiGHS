@@ -696,8 +696,7 @@ double HighsMipSolverData::computeNewUpperLimit(double ub, double mip_abs_gap,
     // relative to the step: the LP bounds of large costs have rounding errors
     // above feastol, and cleanupSolve rounds the dual bound with the same
     // tolerance
-    new_upper_limit +=
-        feastol * std::max(1.0, 1.0 / objectiveFunction.integralScale());
+    new_upper_limit += integralObjectiveTolerance();
   } else {
     new_upper_limit = std::min(ub - feastol, std::nextafter(ub, -kHighsInf));
 
@@ -2359,6 +2358,8 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
         getLp().getLpSolver().getModelStatus() == HighsModelStatus::kNotset) {
       int64_t lpIters = -getLp().getNumLpIterations();
       status = getLp().resolveLp(&getDomain());
+      if (getLp().objectiveUnproven(upper_limit))
+        status = getLp().improveDuals(&getDomain());
       lpIters += getLp().getNumLpIterations();
       total_lp_iterations += lpIters;
       avgrootlpiters = getLp().getAvgSolveIters();
@@ -2416,12 +2417,12 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
     }
 
     if (getLp().unscaledDualFeasible(getLp().getStatus())) {
-      const double lpbound = getLp().certifiedBound(getLp().getObjective());
-      updateLowerBound(std::max(lpbound, lower_bound));
+      updateLowerBound(std::max(getLp().getObjectiveBound(), lower_bound));
 
       if (lpWasSolved) {
         redcostfixing.addRootRedcost(
-            mipsolver, getLp().getLpSolver().getSolution().col_dual, lpbound);
+            mipsolver, getLp().getLpSolver().getSolution().col_dual,
+            getLp().getObjectiveBound());
         if (upper_limit != kHighsInf)
           redcostfixing.propagateRootRedcost(mipsolver);
       }
