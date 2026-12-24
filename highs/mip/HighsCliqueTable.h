@@ -214,9 +214,7 @@ class HighsCliqueTable {
   HighsInt nfixings;
   HighsInt numEntries;
   HighsInt maxEntries;
-  HighsInt minEntriesForParallelism;
   bool inPresolveProbing;
-  bool allowParallel;
 
   void unlink(HighsInt pos, HighsInt cliqueid);
 
@@ -325,9 +323,7 @@ class HighsCliqueTable {
     numNeighbourhoodQueries = 0;
     numEntries = 0;
     maxEntries = kHighsIInf;
-    minEntriesForParallelism = kHighsIInf;
     inPresolveProbing = false;
-    allowParallel = true;
     edgeEpoch = 0;
     addingKnownEdges = false;
     setEpoch = 0;
@@ -418,10 +414,6 @@ class HighsCliqueTable {
 
   void setMaxEntries(HighsInt numNz) {
     this->maxEntries = 2000000 + 10 * numNz;
-  }
-
-  void setMinEntriesForParallelism(HighsInt minEntriesForParallelism) {
-    this->minEntriesForParallelism = minEntriesForParallelism;
   }
 
   bool isFull() const { return numEntries >= maxEntries; }
@@ -525,10 +517,6 @@ class HighsCliqueTable {
 
   HighsInt numCliques(HighsInt col, bool val) const {
     return numcliquesvar[CliqueVar(col, val).index()];
-  }
-
-  void setAllowParallel(const bool allowParallel) {
-    this->allowParallel = allowParallel;
   }
 };
 

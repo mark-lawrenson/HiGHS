@@ -88,7 +88,6 @@ HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
                         mipsolver.options_mip_->mip_pool_soft_limit, 0);
   getDomain().addCutpool(getCutPool());
   getDomain().addConflictPool(getConflictPool());
-  cliquetable.setAllowParallel(!mipsolver.submip);
   worker_clock_stop.store(std::numeric_limits<int64_t>::max(),
                           std::memory_order_relaxed);
   unbounded_node_found.store(false, std::memory_order_relaxed);
@@ -791,10 +790,6 @@ void HighsMipSolverData::init() {
   epsilon = mipsolver.options_mip_->small_matrix_value;
   if (mipsolver.clqtableinit)
     cliquetable.buildFrom(mipsolver.orig_model_, *mipsolver.clqtableinit);
-  cliquetable.setMinEntriesForParallelism(
-      highs::parallel::num_threads() > 1
-          ? mipsolver.options_mip_->mip_min_cliquetable_entries_for_parallelism
-          : kHighsIInf);
   if (mipsolver.implicinit) implications.buildFrom(*mipsolver.implicinit);
   heuristic_effort = mipsolver.options_mip_->mip_heuristic_effort;
   detectSymmetries = mipsolver.options_mip_->mip_detect_symmetry;

@@ -1341,9 +1341,8 @@ class HighsOptions : public HighsOptionsStruct {
 
     record_int = new OptionRecordInt(
         "mip_min_cliquetable_entries_for_parallelism",
-        "Minimal number of entries in the MIP solver cliquetable before "
-        "neighbourhood "
-        "queries of the conflict graph use parallel processing",
+        "Deprecated and without effect: neighbourhood queries of the conflict "
+        "graph run on one thread",
         advanced, &mip_min_cliquetable_entries_for_parallelism, 0, 100000,
         kHighsIInf);
     records.push_back(record_int);

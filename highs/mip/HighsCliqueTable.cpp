@@ -17,8 +17,6 @@
 #include "mip/HighsDomain.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
-#include "parallel/HighsCombinable.h"
-#include "parallel/HighsParallel.h"
 #include "presolve/HighsPostsolveStack.h"
 #include "util/HighsSplay.h"
 
@@ -869,10 +867,6 @@ HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
     markChangedClique(cliqueid);
   return cliqueid;
 }
-struct ThreadNeighbourhoodQueryData {
-  int64_t numQueries;
-  std::vector<HighsInt> neighbourhoodInds;
-};
 
 void HighsCliqueTable::queryNeighbourhood(
     std::vector<HighsInt>& neighbourhoodInds, int64_t& numQueries, CliqueVar v,
@@ -888,7 +882,7 @@ void HighsCliqueTable::queryNeighbourhood(
   // and the count of queries are those of querying every candidate.
   HighsInt numCliqueEntries = 0;
   HighsInt numSizeTwoCliques = numcliquesvar[v.index()];
-  const HighsInt maxCliqueEntries = 8 * N;
+  const HighsInt maxCliqueEntries = 16 * N;
   if (!invertedHashList[v.index()].for_each([&](HighsInt cliqueid) {
         numCliqueEntries += cliques[cliqueid].end - cliques[cliqueid].start;
         --numSizeTwoCliques;
@@ -919,37 +913,8 @@ void HighsCliqueTable::queryNeighbourhood(
     return;
   }
 
-  if (!allowParallel ||
-      numEntries - sizeTwoCliques.size() * 2 < minEntriesForParallelism) {
-    for (HighsInt i = 0; i < N; ++i) {
-      if (haveCommonClique(numQueries, v, q[i])) neighbourhoodInds.push_back(i);
-    }
-  } else {
-    auto neighbourhoodData =
-        makeHighsCombinable<ThreadNeighbourhoodQueryData>([N]() {
-          ThreadNeighbourhoodQueryData d;
-          d.neighbourhoodInds.reserve(N);
-          d.numQueries = 0;
-          return d;
-        });
-    highs::parallel::for_each(
-        0, N,
-        [this, &neighbourhoodData, v, q](HighsInt start, HighsInt end) {
-          ThreadNeighbourhoodQueryData& d = neighbourhoodData.local();
-          for (HighsInt i = start; i < end; ++i) {
-            if (haveCommonClique(d.numQueries, v, q[i]))
-              d.neighbourhoodInds.push_back(i);
-          }
-        },
-        10);
-
-    neighbourhoodData.combine_each([&](ThreadNeighbourhoodQueryData& d) {
-      neighbourhoodInds.insert(neighbourhoodInds.end(),
-                               d.neighbourhoodInds.begin(),
-                               d.neighbourhoodInds.end());
-      numQueries += d.numQueries;
-    });
-    pdqsort(neighbourhoodInds.begin(), neighbourhoodInds.end());
+  for (HighsInt i = 0; i < N; ++i) {
+    if (haveCommonClique(numQueries, v, q[i])) neighbourhoodInds.push_back(i);
   }
 }
 
@@ -2917,7 +2882,6 @@ void HighsCliqueTable::rebuild(
     const std::vector<HighsInt>& orig2reducedrow) {
   HighsCliqueTable newCliqueTable(ncols);
   newCliqueTable.setinPresolveProbingFlag(inPresolveProbing);
-  newCliqueTable.setMinEntriesForParallelism(minEntriesForParallelism);
   // the new table has a subset of the edges of this one, so the literals keep
   // their epochs and the cliques that keep all members their searches
   newCliqueTable.edgeEpoch = edgeEpoch;
@@ -2998,7 +2962,6 @@ void HighsCliqueTable::rebuild(
   newCliqueTable.addingKnownEdges = false;
   newCliqueTable.addingKnownSet = false;
 
-  newCliqueTable.setAllowParallel(allowParallel);
   *this = std::move(newCliqueTable);
 }
 
@@ -3008,7 +2971,6 @@ void HighsCliqueTable::buildFrom(const HighsLp* origModel,
   HighsInt ncols = init.colsubstituted.size();
   HighsCliqueTable newCliqueTable(ncols);
   newCliqueTable.setinPresolveProbingFlag(inPresolveProbing);
-  newCliqueTable.setMinEntriesForParallelism(minEntriesForParallelism);
   HighsInt ncliques = init.cliques.size();
   std::vector<CliqueVar> clqBuffer;
   clqBuffer.reserve(2 * static_cast<size_t>(origModel->num_col_));
@@ -3036,7 +2998,5 @@ void HighsCliqueTable::buildFrom(const HighsLp* origModel,
 
   newCliqueTable.colsubstituted = init.colsubstituted;
   newCliqueTable.substitutions = init.substitutions;
-  // Currently assume buildFrom is always used for sub-mips
-  newCliqueTable.setAllowParallel(false);
   *this = std::move(newCliqueTable);
 }
