@@ -996,6 +996,36 @@ TEST_CASE("infeasibility-proof-rounded-multipliers", "[highs_lp_solver]") {
   requireNotInfeasible();
 }
 
+TEST_CASE("infeasibility-proof-perturbed-costs", "[highs_lp_solver]") {
+  // The rows x0 - x1 <= -1 and x1 - x0 <= -1 can't both hold, and the cost of
+  // x2 makes the LP dual infeasible, so dual simplex passes it to phase 1 of
+  // primal simplex. The perturbed costs of phase 1 leave x0 or x1 a small dual
+  // value of either sign. If it is within the tolerance phase 1 is optimal, but
+  // with an infinite bound it spoiled the proof of infeasibility, and the model
+  // status was unknown for about four in ten random seeds
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, -1};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf};
+  lp.row_upper_ = {-1, -1};
+  lp.a_matrix_.start_ = {0, 2, 4, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1, -1, -1, 1};
+  for (HighsInt seed = 0; seed < 20; ++seed) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("solver", kSimplexString);
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  }
+}
+
 TEST_CASE("kkt-check-wrong-result", "[highs_lp_solver]") {
   // A right LP result with a basis is found optimal, and each result that is
   // wrong in one way is not

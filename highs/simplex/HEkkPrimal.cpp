@@ -1863,22 +1863,30 @@ bool HEkkPrimal::phase1ProofOfInfeasibility() {
   // At an optimal basis of phase 1, the multipliers of the phase 1 costs
   // of the basic variables give a proof of primal infeasibility
   const HighsSimplexInfo& info = ekk_instance_.info_;
-  HVector multipliers;
-  multipliers.setup(num_row);
-  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
-    const double cost = info.workCost_[ekk_instance_.basis_.basicIndex_[iRow]];
-    if (!cost) continue;
-    multipliers.array[iRow] = cost;
-    multipliers.index[multipliers.count++] = iRow;
-  }
-  ekk_instance_.fullBtran(multipliers);
-  // Indices aren't maintained if the solution is dense
-  multipliers.count = 0;
-  for (HighsInt iRow = 0; iRow < num_row; iRow++)
-    if (multipliers.array[iRow]) multipliers.index[multipliers.count++] = iRow;
-  const HighsInt move_out = 1;
-  return ekk_instance_.proofOfPrimalInfeasibility(multipliers, move_out,
-                                                  kNoRayIndex);
+  const auto isProof = [&](const bool perturbed) {
+    HVector multipliers;
+    multipliers.setup(num_row);
+    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+      const double cost =
+          info.workCost_[ekk_instance_.basis_.basicIndex_[iRow]];
+      if (!cost) continue;
+      multipliers.array[iRow] = perturbed ? cost : cost > 0 ? 1 : -1;
+      multipliers.index[multipliers.count++] = iRow;
+    }
+    ekk_instance_.fullBtran(multipliers);
+    // Indices aren't maintained if the solution is dense
+    multipliers.count = 0;
+    for (HighsInt iRow = 0; iRow < num_row; iRow++)
+      if (multipliers.array[iRow])
+        multipliers.index[multipliers.count++] = iRow;
+    const HighsInt move_out = 1;
+    return ekk_instance_.proofOfPrimalInfeasibility(multipliers, move_out,
+                                                    kNoRayIndex);
+  };
+  // The perturbation of the costs can leave a small dual value where the exact
+  // one is zero, and a proof has no use for one of a column without bounds. So
+  // if the perturbed costs give no proof, try the costs without perturbation
+  return isProof(true) || isProof(false);
 }
 
 void HEkkPrimal::phase1UpdatePrimal() {
