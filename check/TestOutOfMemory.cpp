@@ -7,7 +7,9 @@
 #include <functional>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "HCheckConfig.h"
 #include "Highs.h"
@@ -251,6 +253,129 @@ TEST_CASE("mip-strong-branching-restore-fails", "[highs_test_mip_solver]") {
     // It is reported once
     relaxation.rethrowRestoreException();
   }
+  Highs::resetThreadScheduler(true);
+}
+
+// Lets one allocation of a MIP solve fail, in one solve after the other: the
+// first one after a message, or of the solve, and then every step-th. The
+// result must be right about the MIP wherever that is
+static void failMipAllocations(const HighsLp& lp,
+                               const std::vector<double>& start,
+                               const double optimal_objective,
+                               const std::string& message,
+                               const HighsInt step) {
+  failure_lasts = false;
+  allocation_failed = true;
+  for (HighsInt num_allocation = 0; allocation_failed; num_allocation += step) {
+    INFO("allocation " << num_allocation << " after \"" << message << "\"");
+    Highs h;
+    h.setOptionValue("log_to_console", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("mip_rel_gap", 0);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    if (!start.empty()) {
+      HighsSolution solution;
+      solution.col_value = start;
+      REQUIRE(h.setSolution(solution) == HighsStatus::kOk);
+    }
+    bool armed = message.empty();
+    h.setCallback([&](int, const std::string& log, const HighsCallbackOutput*,
+                      HighsCallbackInput*, void*) {
+      if (armed || log.find(message) == std::string::npos) return;
+      armed = true;
+      num_allocation_before_failure = num_allocation;
+    });
+    h.startCallback(kCallbackLogging);
+    allocation_failed = false;
+    if (armed) num_allocation_before_failure = num_allocation;
+    try {
+      h.run();
+    } catch (const std::bad_alloc&) {
+      // Highs::run() doesn't catch every exception
+    }
+    num_allocation_before_failure = -1;
+    REQUIRE(armed);
+    const HighsInfo& info = h.getInfo();
+    if (h.getModelStatus() == HighsModelStatus::kOptimal) {
+      REQUIRE(std::fabs(info.objective_function_value - optimal_objective) <
+              1e-6);
+    } else {
+      REQUIRE(allocation_failed);
+      REQUIRE((h.getModelStatus() == HighsModelStatus::kMemoryLimit ||
+               h.getModelStatus() == HighsModelStatus::kNotset));
+    }
+    if (info.valid) {
+      REQUIRE(info.mip_dual_bound <= optimal_objective + 1e-6);
+      REQUIRE(info.objective_function_value >= optimal_objective - 1e-6);
+    }
+  }
+}
+
+TEST_CASE("mip-solve-again-out-of-memory", "[highs_test_mip_solver]") {
+  // When memory runs out before the doubt about the first result is settled,
+  // that result must not be returned
+  Highs::resetThreadScheduler(true);
+  // The MIP of mip-solve-again-if-infeasible-in-doubt
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 0, 1, 1};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {300, 0, 5, 2, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[3] = HighsVarType::kContinuous;
+  lp.row_lower_ = {1000, 300, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 300, 0.006};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {1, 3, 0, 2, 2, 3};
+  lp.a_matrix_.value_ = {1, 1000, 1, 0.2, 50, 0.006};
+  const std::string again = "again without presolve";
+  failMipAllocations(lp, {}, 1, "", 97);
+  failMipAllocations(lp, {}, 1, again, 97);
+
+  // The MIP of mip-solve-again-from-start
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {1, 0, 7, 12, 6, 11};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {1, 2, 1, 1, 1, 1};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.row_lower_ = {13.0000006, 26.0000012, 8, 9, 10};
+  lp.row_upper_ = {13.0000006, 26.0000012, kHighsInf, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4, 8, 12, 16};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5};
+  lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26, 6, 2, 6, 2,
+                         3,          4,  3,          9,  4, 6, 9, 1};
+  const std::vector<double> start = {1, 0, 1, 1, 1, 1};
+  failMipAllocations(lp, start, 18, "", 997);
+  failMipAllocations(lp, start, 18, again, 997);
+
+  // The first solve drops all solutions better than 37. Its dual bound then
+  // passes 18, and that must not be returned either
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("threads", 1);
+  h.setOptionValue("mip_rel_gap", 0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  HighsSolution solution;
+  solution.col_value = start;
+  REQUIRE(h.setSolution(solution) == HighsStatus::kOk);
+  bool passed_optimum = false;
+  h.setCallback([&](int, const std::string&, const HighsCallbackOutput* out,
+                    HighsCallbackInput*, void*) {
+    if (out->mip_dual_bound < 19) return;
+    passed_optimum = true;
+    throw std::bad_alloc();
+  });
+  h.startCallback(kCallbackMipInterrupt);
+  REQUIRE(h.run() == HighsStatus::kError);
+  REQUIRE(passed_optimum);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kMemoryLimit);
+  REQUIRE(h.getInfo().valid);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+  REQUIRE(h.getInfo().objective_function_value == 37);
+  REQUIRE(h.getInfo().mip_dual_bound <= 18);
   Highs::resetThreadScheduler(true);
 }
 

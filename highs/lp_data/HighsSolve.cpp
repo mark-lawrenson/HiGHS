@@ -1199,15 +1199,23 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         // solution of the reduced model that violates the model. If the result
         // does not account for it, then it says nothing about the model. A
         // rounding error in presolve can also cut off every solution. An error
-        // in that check leaves no doubt
+        // in that check leaves no doubt, unless memory ran out
         bool infeasible_in_doubt = false;
         HighsModelStatus check_status = HighsModelStatus::kNotset;
         solveCatchCall(options.log_options, "MIP presolve", check_status, [&] {
           infeasible_in_doubt = solver.infeasibleInDoubt();
           return HighsStatus::kOk;
         });
+        if (check_status == HighsModelStatus::kMemoryLimit) {
+          solver.global_lower_bound_ = -kHighsInf;
+          solver.modelstatus_ = check_status;
+          return HighsStatus::kError;
+        }
         solved_again = infeasible_in_doubt || solver.resultInDoubt();
         if (solved_again) {
+          // An exception from here on must not return the bound of a result
+          // that is in doubt
+          solver.global_lower_bound_ = -kHighsInf;
           const HighsModelStatus status = solver.modelstatus_;
           const double dual_bound = solver.dual_bound_;
           const double gap = solver.gap_;
@@ -1225,6 +1233,10 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
                 solver.run(true);
                 return HighsStatus::kOk;
               });
+          // When memory runs out, the doubt remains, so the first result must
+          // not stand
+          if (solver.modelstatus_ == HighsModelStatus::kMemoryLimit)
+            return HighsStatus::kError;
           if (status == HighsModelStatus::kSolveError) {
             // The error stands if this solve gives up without a feasible
             // solution. If its only solution violates the MIP as well, then the

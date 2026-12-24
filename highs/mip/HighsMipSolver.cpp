@@ -90,8 +90,6 @@ void HighsMipSolver::run(const bool again) {
   std::unique_ptr<HighsMipSolverData> last_run;
   if (again) {
     last_run = std::move(mipdata_);
-    // The bound of the last run is in doubt like the rest of its result
-    global_lower_bound_ = -kHighsInf;
     model_ = orig_model_;
     if (!haveFeasibleSolution()) {
       solution_.clear();
@@ -611,6 +609,10 @@ void HighsMipSolver::returnAfterException() {
   primal_bound_ = solution_objective_ != kHighsInf ? sense * solution_objective_
                                                    : kHighsInf;
   dual_bound_ = std::min(global_lower_bound_, primal_bound_);
+  // As in cleanupSolve, the model may have solutions where presolve led to one
+  // that was dropped
+  if (mipdata_ && options_mip_->presolve != kHighsOffString)
+    dual_bound_ = std::min(dual_bound_, mipdata_->dropped_objective);
   if (orig_model_->sense_ == ObjSense::kMaximize) {
     dual_bound_ = -dual_bound_;
     primal_bound_ = -primal_bound_;
