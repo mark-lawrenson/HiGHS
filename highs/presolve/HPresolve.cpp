@@ -3314,6 +3314,15 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           rowCoefsInt.push_back(nonz.value());
         }
 
+        // a coefficient that the scale would round to zero is not integral: its
+        // column can have a large value, and that would be left out of the row
+        const size_t numIntCoefs = rowCoefsInt.size();
+        auto roundsToZero = [&](double intScale) {
+          return std::any_of(
+              rowCoefsInt.begin(), rowCoefsInt.begin() + numIntCoefs,
+              [&](double coef) { return std::abs(coef * intScale) < 0.5; });
+        };
+
         if (continuousCoef != 0.0) {
           rowCoefsInt.push_back(rowUpper);
 
@@ -3321,7 +3330,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               rowCoefsInt, options->small_matrix_value,
               options->small_matrix_value);
 
-          if (intScale != 0 && intScale <= 1e3) {
+          if (intScale != 0 && intScale <= 1e3 && !roundsToZero(intScale)) {
             double scale = 1.0 / std::abs(continuousCoef * intScale);
             if (scale != 1.0) {
               // printf(
@@ -3372,7 +3381,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               rowCoefsInt, options->small_matrix_value,
               options->small_matrix_value);
 
-          if (intScale != 0.0 && intScale <= 1e3) {
+          if (intScale != 0.0 && intScale <= 1e3 && !roundsToZero(intScale)) {
             // the scale magnifies the rounding error of the side as well
             double rhs = rowUpper * intScale;
             if (fractionality(rhs) > roundingTolerance(row, intScale))

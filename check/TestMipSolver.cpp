@@ -7022,6 +7022,52 @@ TEST_CASE("term-within-rounding-error", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("integral-scale-rounds-to-zero", "[highs_test_mip_solver]") {
+  // min x - y + 2 z - u
+  // x + 1.0000000000015 y + 0.5 z + w = 5,  y + w = 0,  x - z + u >= -4
+  // x <= 9,  y <= 1e8,  u <= 5,  all integer,  -3 <= z <= 20,  w free
+  // The optimum is -100000003.0006, with y = 1e8. Presolve substitutes w, and
+  // y keeps the coefficient 1.5e-12 in the first row. A scale that rounded it
+  // to zero made z a multiple of 2, and only y = 0 was left. HiGHS returned -3
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, -1, 2, 0, -1};
+  lp.col_lower_ = {0, 0, -3, -kHighsInf, 0};
+  lp.col_upper_ = {9, 1e8, 20, kHighsInf, 5};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {5, 0, -4};
+  lp.row_upper_ = {5, 0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 6, 9};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 3, 0, 2, 4};
+  lp.a_matrix_.value_ = {1, 1.0000000000015, 0.5, 1, 1, 1, 1, -1, 1};
+  checkOptimumOfPresolve(lp, -100000003.0006);
+
+  // min x,  x + 0.999999999999 y + 1.0000000000003 w + z + v = 3
+  // y + z = 3,  w + v = 0,  -x + 6 y <= 13
+  // x <= 9,  y, w <= 1e6,  all integer,  z, v free
+  // The optimum is 0. Presolve substitutes z and v, and y and w keep
+  // coefficients of 1e-12 and 3e-13. As the scale rounded both to zero, HiGHS
+  // took the residue of the side modulo 0, and crashed
+  lp.num_row_ = 4;
+  lp.col_cost_ = {1, 0, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {9, 1e6, 1e6, kHighsInf, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {3, 3, 0, -kHighsInf};
+  lp.row_upper_ = {3, 3, 0, 13};
+  lp.a_matrix_.start_ = {0, 5, 7, 9, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 1, 3, 2, 4, 0, 1};
+  lp.a_matrix_.value_ = {
+      1, 0.999999999999, 1.0000000000003, 1, 1, 1, 1, 1, 1, -1, 6};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   // min x,  0.09 x + 2e-12 y = 0.090000000002,  x binary,  y = 1
   // The optimum is 1. The row was scaled so that the coefficient of the only
