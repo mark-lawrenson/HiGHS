@@ -47,13 +47,19 @@ class HighsCDouble {
 
   /// performs an exact transformation such that x + y = a * b
   /// and x = double(a * b). The operation uses 10 flops for
-  /// addition/subtraction and 7 flops for multiplication.
+  /// addition/subtraction and 7 flops for multiplication, or one
+  /// multiplication and one fused multiply-add if the target has an
+  /// instruction for it (elsewhere std::fma is a slow library call).
   static void two_product(double& x, double& y, double a, double b) {
     x = a * b;
+#ifdef FP_FAST_FMA
+    y = std::fma(a, b, -x);
+#else
     double a1, a2, b1, b2;
     split(a1, a2, a);
     split(b1, b2, b);
     y = a2 * b2 - (((x - a1 * b1) - a2 * b1) - a1 * b2);
+#endif
   }
 
   HighsCDouble(double hi_, double lo_) : hi(hi_), lo(lo_) {}
