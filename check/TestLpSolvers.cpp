@@ -836,6 +836,26 @@ TEST_CASE("primal-ratio-test-large-side", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("dual-ratio-test-large-cost", "[highs_lp_solver]") {
+  // min 1584893192 x,  2.7 x >= 9.2,  x >= 0
+  // The dual value of 1.6e9 doesn't change when the feasibility tolerance is
+  // added to it, and it exceeds 2.7 times its ratio with 2.7 by one rounding
+  // error. So the ratio test of the dual simplex solver found no candidate, and
+  // HiGHS returned a solve error
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  REQUIRE(highs.addCol(1584893192, 0, kHighsInf, 0, nullptr, nullptr) ==
+          HighsStatus::kOk);
+  const HighsInt index = 0;
+  const double value = 2.7;
+  REQUIRE(highs.addRow(9.2, kHighsInf, 1, &index, &value) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(highs.getInfo().objective_function_value ==
+          Approx(1584893192 * 9.2 / 2.7));
+}
+
 TEST_CASE("limit-basic-point-feasibility", "[highs_lp_solver]") {
   // At a limit the simplex solver reports its basic point. Its row values
   // say x0 + x1 >= 1 holds, but x gives A*x = 0.99999, as error in the solves

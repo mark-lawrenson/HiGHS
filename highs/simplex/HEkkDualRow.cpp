@@ -345,6 +345,7 @@ bool HEkkDualRow::chooseFinalWorkGroupQuad() {
 
   while (selectTheta < kMaxSelectTheta) {
     double remainTheta = kInitialRemainTheta;
+    HighsInt remainIndex = -1;
     for (HighsInt i = workCount; i < fullCount; i++) {
       HighsInt iCol = workData[i].first;
       double value = workData[i].second;
@@ -355,7 +356,16 @@ bool HEkkDualRow::chooseFinalWorkGroupQuad() {
         totalChange += value * (workRange[iCol]);
       } else if (dual + Td < remainTheta * value) {
         remainTheta = (dual + Td) / value;
+        remainIndex = i;
       }
+    }
+    // A dual value can be so large that it doesn't change when the tolerance is
+    // added. Then the candidate that gave selectTheta can fail the test above,
+    // by the rounding of selectTheta
+    if (workCount == prev_workCount && remainTheta == selectTheta) {
+      totalChange +=
+          workData[remainIndex].second * workRange[workData[remainIndex].first];
+      swap(workData[workCount++], workData[remainIndex]);
     }
     workGroup.push_back(workCount);
 
