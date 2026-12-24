@@ -2192,8 +2192,8 @@ HighsStatus formSimplexLpBasisAndFactorReturn(
   return return_status;
 }
 
-HighsStatus formSimplexLpBasisAndFactor(HighsLpSolverObject& solver_object,
-                                        const bool only_from_known_basis) {
+static HighsStatus formBasisAndFactor(HighsLpSolverObject& solver_object,
+                                      const bool only_from_known_basis) {
   // Ideally, forms a SimplexBasis from the HighsBasis in the
   // HighsLpSolverObject
   //
@@ -2214,7 +2214,6 @@ HighsStatus formSimplexLpBasisAndFactor(HighsLpSolverObject& solver_object,
   HighsSimplexStatus& ekk_status = ekk_instance.status_;
   lp.ensureColwise();
   const bool passed_scaled = lp.is_scaled_;
-  const HighsReturnLpOnException return_lp(solver_object);
   // Consider scaling the LP
   if (!passed_scaled) considerScaling(options, lp);
   const bool check_basis = basis.alien || (!basis.valid && basis.useful);
@@ -2255,6 +2254,19 @@ HighsStatus formSimplexLpBasisAndFactor(HighsLpSolverObject& solver_object,
                                              solver_object);
   // Once the invert is formed, move back the LP and remove any scaling.
   return formSimplexLpBasisAndFactorReturn(HighsStatus::kOk, solver_object);
+}
+
+HighsStatus formSimplexLpBasisAndFactor(HighsLpSolverObject& solver_object,
+                                        const bool only_from_known_basis) {
+  HEkk& ekk_instance = solver_object.ekk_instance_;
+  ekk_instance.resetIfIncomplete();
+  try {
+    return formBasisAndFactor(solver_object, only_from_known_basis);
+  } catch (...) {
+    // For example, std::bad_alloc
+    ekk_instance.recoverLp(solver_object.lp_);
+    throw;
+  }
 }
 
 void accommodateAlienBasis(HighsLpSolverObject& solver_object) {

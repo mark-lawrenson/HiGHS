@@ -883,18 +883,27 @@ void scaleLp(const HighsOptions& options, HighsLp& lp,
     // factors may be assumed by the scaling method, but also because
     // scaling factors may not be computed for empty rows/columns
     HighsScale& scale = lp.scale_;
-    scale.col.assign(numCol, 1);
-    scale.row.assign(numRow, 1);
     const bool equilibration_scaling =
         use_scale_strategy == kSimplexScaleStrategyEquilibration ||
         use_scale_strategy == kSimplexScaleStrategyForcedEquilibration;
-    // Try scaling. Value of scaled_matrix indicates whether scaling
-    // was considered valuable (and performed). If it's not valuable
-    // then the matrix remains unscaled
-    if (equilibration_scaling) {
-      scaled_matrix = equilibrationScaleMatrix(options, lp, use_scale_strategy);
-    } else {
-      scaled_matrix = maxValueScaleMatrix(options, lp, use_scale_strategy);
+    try {
+      scale.col.assign(numCol, 1);
+      scale.row.assign(numRow, 1);
+      // Try scaling. Value of scaled_matrix indicates whether scaling
+      // was considered valuable (and performed). If it's not valuable
+      // then the matrix remains unscaled
+      if (equilibration_scaling) {
+        scaled_matrix =
+            equilibrationScaleMatrix(options, lp, use_scale_strategy);
+      } else {
+        scaled_matrix = maxValueScaleMatrix(options, lp, use_scale_strategy);
+      }
+    } catch (...) {
+      // For example, std::bad_alloc. Leave the LP as it was, without
+      // scaling: has_scaling says whether the matrix has been scaled
+      if (scale.has_scaling) lp.a_matrix_.unapplyScale(scale);
+      lp.clearScale();
+      throw;
     }
     if (scaled_matrix) {
       // Matrix is scaled, so scale the bounds and costs
@@ -1086,6 +1095,7 @@ bool equilibrationScaleMatrix(const HighsOptions& options, HighsLp& lp,
     sum_log_col_equilibration += log(col_equilibration);
     max_col_equilibration = max(col_equilibration, max_col_equilibration);
   }
+  scale.has_scaling = true;
 
   for (HighsInt iRow = 0; iRow < numRow; iRow++) {
     const double original_row_equilibration =
@@ -1206,6 +1216,7 @@ bool equilibrationScaleMatrix(const HighsOptions& options, HighsLp& lp,
         Avalue[k] /= (colScale[iCol] * rowScale[iRow]);
       }
     }
+    scale.has_scaling = false;
     if (options.log_dev_level)
       highsLogDev(options.log_options, HighsLogType::kInfo,
                   "Scaling: Improvement factor %0.4g < %0.4g required, so no "
@@ -1353,6 +1364,7 @@ bool maxValueScaleMatrix(const HighsOptions& options, HighsLp& lp,
       }
     }
   }
+  scale.has_scaling = true;
   const double matrix_value_ratio = matrix_max_value / matrix_min_value;
   const double original_matrix_value_ratio =
       original_matrix_max_value / original_matrix_min_value;
@@ -1373,6 +1385,7 @@ bool maxValueScaleMatrix(const HighsOptions& options, HighsLp& lp,
         Avalue[k] /= (colScale[iCol] * rowScale[iRow]);
       }
     }
+    scale.has_scaling = false;
     if (options.log_dev_level)
       highsLogDev(options.log_options, HighsLogType::kInfo,
                   "Scaling: Improvement factor %0.4g < %0.4g required, so no "

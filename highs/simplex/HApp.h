@@ -9,6 +9,7 @@
 #define SIMPLEX_HAPP_H_
 
 #include <cmath>
+#include <memory>
 // todo: clear includes.
 // #include <cstring>
 // #include <fstream>
@@ -92,7 +93,9 @@ inline HighsStatus returnFromSolveLpSimplex(HighsLpSolverObject& solver_object,
   return return_status;
 }
 
-inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
+// If the LP is dualized, original_lp becomes a copy of it from before
+inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object,
+                                  std::unique_ptr<HighsLp>& original_lp) {
   HighsStatus return_status = HighsStatus::kOk;
   HighsStatus call_status;
   HighsOptions& options = solver_object.options_;
@@ -166,7 +169,6 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
   // unscaled and not moved
   assert(!incumbent_lp.is_scaled_);
   assert(!incumbent_lp.is_moved_);
-  const HighsReturnLpOnException return_lp(solver_object);
   // Consider scaling the LP - either with any existing scaling, or by
   // considering computing scaling factors if there are none - and
   // then move to EKK
@@ -215,7 +217,10 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
           if (incumbent_lp.num_row_ < 10 * incumbent_lp.num_col_)
             dualize_lp = false;
         }
-        if (dualize_lp) ekk_instance.dualize();
+        if (dualize_lp) {
+          original_lp.reset(new HighsLp(ekk_lp));
+          ekk_instance.dualize();
+        }
       }
       if (options.simplex_permute_strategy == kHighsOptionChoose ||
           options.simplex_permute_strategy == kHighsOptionOn) {
@@ -530,4 +535,18 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
   return_status = highsStatusFromHighsModelStatus(model_status);
   return returnFromSolveLpSimplex(solver_object, return_status);
 }
+
+inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
+  HEkk& ekk_instance = solver_object.ekk_instance_;
+  ekk_instance.resetIfIncomplete();
+  std::unique_ptr<HighsLp> original_lp;
+  try {
+    return solveLpSimplex(solver_object, original_lp);
+  } catch (...) {
+    // For example, std::bad_alloc
+    ekk_instance.recoverLp(solver_object.lp_, original_lp.get());
+    throw;
+  }
+}
+
 #endif

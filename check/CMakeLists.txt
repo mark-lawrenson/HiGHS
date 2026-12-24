@@ -69,6 +69,7 @@ if ((NOT FAST_BUILD OR ALL_TESTS) AND NOT (BUILD_EXTRA_UNIT_ONLY))
       TestMultiObjective.cpp
       TestNames.cpp
       TestOptions.cpp
+      TestOutOfMemory.cpp
       TestPdlp.cpp
       TestPresolve.cpp
       TestPresolveRules.cpp

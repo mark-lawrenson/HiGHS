@@ -290,29 +290,6 @@ void HEkk::invalidate() {
   this->simplex_stats_.initialise();
 }
 
-// Drops what is kept from one solve to the next. For use when an exception
-// has ended a solve, so that any of it may be only half changed, and memory
-// may be out: allocates nothing
-void HEkk::dropKeptData() {
-  HEkkDualWorkspace& workspace = this->dual_workspace_;
-  for (HVector* buffer :
-       {&workspace.row_ep, &workspace.row_ap, &workspace.col_aq,
-        &workspace.col_BFRT, &workspace.col_DSE, &compute_primal_col_,
-        &compute_dual_col_, &compute_dual_row_, &factor_btran_rhs_,
-        &factor_ftran_rhs_}) {
-    // Without values the buffer is set up again before its next use
-    buffer->array.clear();
-    buffer->cwork.clear();
-  }
-  factor_solution_nonzero_.clear();
-  factor_btran_scattered_rhs_.clear();
-  primal_reuse_.valid = false;
-  dual_reuse_.valid = false;
-  dual_edge_weight_record_.clear();
-  ar_matrix_as_built_ = false;
-  price_start_.clear();
-}
-
 void HEkk::invalidateBasisMatrix() {
   // When the constraint matrix changes - dimensions or just (basic)
   // values, the simplex NLA becomes invalid, the simplex basis is
@@ -585,6 +562,27 @@ void HEkk::moveLp(HighsLpSolverObject& solver_object) {
   // if moveLp hasn't been called for this instance of HiGHS, or if
   // the Ekk instance is junked due to removing rows from the LP
   this->initialiseEkk();
+}
+
+void HEkk::recoverLp(HighsLp& incumbent_lp, HighsLp* original_lp) {
+  if (original_lp) {
+    incumbent_lp = std::move(*original_lp);
+  } else if (incumbent_lp.is_moved_) {
+    incumbent_lp = std::move(lp_);
+  }
+  assert(!incumbent_lp.is_moved_);
+  incumbent_lp.unapplyScale();
+  // clear() allocates memory, and leaves buffers that are kept from one
+  // solve to the next, any of which may be incomplete. So clear just the
+  // status values, and have resetIfIncomplete() drop everything before
+  // the next solve
+  status_ = HighsSimplexStatus();
+  clearRayRecords();
+  incomplete_ = true;
+}
+
+void HEkk::resetIfIncomplete() {
+  if (incomplete_) *this = HEkk();
 }
 
 void HEkk::setPointers(HighsCallback* callback, HighsOptions* options,

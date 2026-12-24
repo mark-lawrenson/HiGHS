@@ -85,7 +85,6 @@ class HEkk {
   void clearRayRecords();
 
   void invalidate();
-  void dropKeptData();
   void invalidateBasisMatrix();
   void invalidateBasis();
   void invalidateBasisArtifacts();
@@ -109,6 +108,13 @@ class HEkk {
   void moveLp(HighsLpSolverObject& solver_object);
   void setPointers(HighsCallback* callback, HighsOptions* options,
                    HighsTimer* timer);
+  // Give the incumbent LP back, unscaled, when an exception has left a
+  // method that moves it, and drop all other data: original_lp is the LP
+  // as it was before dualize(), or nullptr if it wasn't called. Doesn't
+  // allocate memory, since there may be none left
+  void recoverLp(HighsLp& incumbent_lp, HighsLp* original_lp = nullptr);
+  // Start again with a new instance if recoverLp() has been called
+  void resetIfIncomplete();
   HighsSparseMatrix* getScaledAMatrixPointer();
   HighsScale* getScalePointer();
 
@@ -398,6 +404,10 @@ class HEkk {
   HEkkDualWorkspace dual_workspace_;
 
   HighsSimplexStats simplex_stats_;
+
+  // Whether an exception has left a solve, so that any data may be
+  // incomplete
+  bool incomplete_ = false;
 
  private:
   bool isUnconstrainedLp() const;
