@@ -1854,6 +1854,7 @@ void HighsMipSolverData::performRestart() {
       restart_presolve_reduction_limit >= 0
           ? num_reductions + restart_presolve_reduction_limit
           : -1;
+  const double previous_lower_bound = lower_bound;
   runMipPresolve(further_presolve_reduction_limit);
 
   if (mipsolver.modelstatus_ != HighsModelStatus::kNotset) {
@@ -1868,9 +1869,11 @@ void HighsMipSolverData::performRestart() {
               std::vector<double>(), 0) == kHighsInf) {
         // Solution is not feasible (due to an error in presolve), as in
         // HighsMipSolver::run(). Its bound is then wrong as well, so keep the
-        // bounds and any incumbent from before the restart
+        // bounds and any incumbent from before the restart. Presolve sets the
+        // lower bound to zero when it reduces the model to empty
         mipsolver.modelstatus_ = HighsModelStatus::kSolveError;
         upper_bound = previous_upper_bound;
+        lower_bound = previous_lower_bound;
       }
     }
     if (mipsolver.modelstatus_ != HighsModelStatus::kOptimal)

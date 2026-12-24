@@ -5972,6 +5972,26 @@ TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
                          -17.999995, 20.9999999999, 18.0000000002, 2.9999999993,
                          -8,         15, 9,  -5};
   checkOptimumOfPresolve(lp, 3.7499964, true);
+
+  // The bounds are then those from before the restart. The dual bound used to
+  // be the zero that presolve sets when it reduces the model to empty
+  lp.offset_ = -10;
+  Highs h;
+  // The callback needs output_flag
+  h.setOptionValue("log_to_console", dev_run);
+  double largest_dual_bound = -kHighsInf;
+  REQUIRE(h.setCallback(
+              [&](int, const std::string&, const HighsCallbackOutput* data_out,
+                  HighsCallbackInput*, void*) {
+                largest_dual_bound =
+                    std::max(largest_dual_bound, data_out->mip_dual_bound);
+              },
+              nullptr) == HighsStatus::kOk);
+  REQUIRE(h.startCallback(kCallbackMipLogging) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(largest_dual_bound < -6.2500036 + 1e-6);
 }
 
 TEST_CASE("repair-lp-small-coefficient", "[highs_test_mip_solver]") {
