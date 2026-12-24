@@ -752,6 +752,35 @@ void HighsDomain::DualFixProbingPropagation::recomputeLocks() {
   }
 }
 
+void HighsDomain::DualFixProbingPropagation::updateRedundantSides(
+    HighsInt start, HighsInt end, bool lowerTightened) {
+  const HighsLp& model = *mipsolver->model_;
+  const HighsInt* Aindex = model.a_matrix_.index_.data();
+  const double* Avalue = model.a_matrix_.value_.data();
+  const double* rowLower = model.row_lower_.data();
+  const double* rowUpper = model.row_upper_.data();
+  const HighsCDouble* minAct = domain->activitymin_.data();
+  const HighsCDouble* maxAct = domain->activitymax_.data();
+  const HighsInt* minInf = domain->activitymininf_.data();
+  const HighsInt* maxInf = domain->activitymaxinf_.data();
+  const HighsBool* flags = redundantRowFlags_.data();
+  const HighsBool skipMask = skipMask_;
+  const double tol = domain->feastol();
+
+  for (HighsInt i = start; i != end; ++i) {
+    const HighsInt row = Aindex[i];
+    const RowSide idx{row, (Avalue[i] > 0) != lowerTightened};
+    if ((flags[idx] & skipMask) || (idx.isRhs ? maxInf : minInf)[row] != 0)
+      continue;
+    const double side = idx.isRhs ? rowUpper[row] : rowLower[row];
+    if (std::fabs(side) == kHighsInf) continue;
+    const HighsCDouble miss =
+        idx.isRhs ? maxAct[row] - side : side - minAct[row];
+    // No miss above feastol is negligible, and most are far above it
+    if (miss <= tol && isMissNegligible(miss, side)) addRedundantRow(idx);
+  }
+}
+
 void HighsDomain::DualFixProbingPropagation::cacheGlobalRedundantRows() {
   // Go through rows made redundant via domain changes made while
   // dualFixProbingPropagation was not enabled
@@ -1949,6 +1978,148 @@ void HighsDomain::updateThresholdUbChange(HighsInt col, double newbound,
   }
 }
 
+bool HighsDomain::isRowActivityExact(HighsInt row, bool isMin) const {
+  HighsInt ninf;
+  HighsCDouble activity;
+  const HighsMipSolverData& mipdata = *mipsolver->mipdata_;
+  const HighsInt start = mipdata.ARstart_[row];
+  const HighsInt end = mipdata.ARstart_[row + 1];
+  if (isMin)
+    computeMinActivity(start, end, mipdata.ARindex_.data(),
+                       mipdata.ARvalue_.data(), ninf, activity);
+  else
+    computeMaxActivity(start, end, mipdata.ARindex_.data(),
+                       mipdata.ARvalue_.data(), ninf, activity);
+  return ninf == (isMin ? activitymininf_[row] : activitymaxinf_[row]) &&
+         abs((isMin ? activitymin_[row] : activitymax_[row]) - activity) <=
+             feastol();
+}
+
+// Moves the activities of the rows of a column from the old to the new value of
+// one of its bounds and marks the rows that may now propagate. Returns the end
+// of the entries that were visited: all of them, or those up to a row that has
+// become infeasible.
+// What the loops do not change is read before them. The compiler must assume
+// that a write to an activity changes it, and would read it again for each row.
+template <bool kLower, bool kFlip>
+HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
+                                          double newbound) {
+  const HighsLp& model = *mipsolver->model_;
+  const HighsInt start = model.a_matrix_.start_[col];
+  const HighsInt end = model.a_matrix_.start_[col + 1];
+  const HighsInt* Aindex = model.a_matrix_.index_.data();
+  const double* Avalue = model.a_matrix_.value_.data();
+  HighsCDouble* minAct = activitymin_.data();
+  HighsCDouble* maxAct = activitymax_.data();
+  double* threshold = capacityThreshold_.data();
+  const double tol = feastol();
+  const bool recordRows = recordRedundantRows_ &&
+                          !dualFixProbingPropagation.isZeroCostFixingActive();
+
+  // An activity changes by the coefficient times step. Fixing or releasing a
+  // binary column (kFlip) changes it by exactly the coefficient.
+  const double inf = kLower ? -kHighsInf : kHighsInf;
+  const HighsInt addedInfs = oldbound == inf ? -1 : newbound == inf ? 1 : 0;
+  const HighsCDouble step =
+      oldbound == inf   ? static_cast<HighsCDouble>(newbound)
+      : newbound == inf ? static_cast<HighsCDouble>(-oldbound)
+                        : static_cast<HighsCDouble>(newbound) -
+                              static_cast<HighsCDouble>(oldbound);
+  const double sign = newbound - oldbound;
+
+  // The range of the column, for the rows whose capacity grows
+  const double otherbound = kLower ? col_upper_[col] : col_lower_[col];
+  const bool hasRange = newbound != otherbound;
+  const double range =
+      !hasRange ? 0.0
+      : kLower  ? boundRange(otherbound, newbound, tol, variableType(col))
+                : boundRange(newbound, otherbound, tol, variableType(col));
+
+  // A bound that is released by a finite amount can make no row infeasible or
+  // propagate, so that only the activities and the thresholds are left to do
+  if (addedInfs == 0 && !recordRows && (kLower ? sign < 0 : sign > 0)) {
+    for (HighsInt i = start; i != end; ++i) {
+      const HighsInt row = Aindex[i];
+      const double val = Avalue[i];
+      const bool isMin = (val > 0) == kLower;
+      (isMin ? minAct : maxAct)[row] +=
+          kFlip ? static_cast<HighsCDouble>(sign * val) : step * val;
+      assert(isRowActivityExact(row, isMin));
+      if (hasRange)
+        threshold[row] =
+            std::max({threshold[row], std::fabs(val) * range, tol});
+    }
+    return end;
+  }
+
+  const double* rowLower = model.row_lower_.data();
+  const double* rowUpper = model.row_upper_.data();
+  HighsInt* minInf = activitymininf_.data();
+  HighsInt* maxInf = activitymaxinf_.data();
+  HighsBool* marked = propagateflags_.data();
+  for (HighsInt i = start; i != end; ++i) {
+    const HighsInt row = Aindex[i];
+    const double val = Avalue[i];
+    const double lower = rowLower[row];
+    const double upper = rowUpper[row];
+    const bool isMin = (val > 0) == kLower;
+    const HighsCDouble delta =
+        kFlip ? static_cast<HighsCDouble>(sign * val) : step * val;
+    if (!kFlip) (isMin ? minInf : maxInf)[row] += addedInfs;
+    (isMin ? minAct : maxAct)[row] += delta;
+    assert(isRowActivityExact(row, isMin));
+
+    if (recordRows && (lower != -kHighsInf) == isMin &&
+        (upper == kHighsInf) == isMin)
+      updateRedundantRows(row);
+
+    if (isMin ? delta <= 0 : delta >= 0) {
+      if (hasRange)
+        threshold[row] =
+            std::max({threshold[row], std::fabs(val) * range, tol});
+      continue;
+    }
+
+    // The room that the activity leaves to the side of the row that it has come
+    // closer to. A row without this side has nothing to propagate.
+    const HighsInt ninf = (isMin ? minInf : maxInf)[row];
+    if (ninf > 1 || (isMin ? upper == kHighsInf : lower == -kHighsInf))
+      continue;
+    const double room = isMin ? static_cast<double>(upper - minAct[row])
+                              : static_cast<double>(maxAct[row] - lower);
+    // A row whose terms are large can miss the side by more than the tolerance
+    // only because of rounding errors
+    if (ninf == 0 && room < -tol &&
+        room < -tol - rowRoundingError(row, isMin)) {
+      mipsolver->mipdata_->debugSolution.nodePruned(*this);
+      infeasible_ = true;
+      infeasible_pos = domchgstack_.size();
+      infeasible_reason =
+          isMin ? Reason::modelRowUpper(row) : Reason::modelRowLower(row);
+      return i + 1;
+    }
+
+    // As markPropagate, but whether a side is redundant is asked last, since
+    // most rows have too much room for it to matter
+    if (marked[row]) continue;
+    const bool nearUpper =
+        isMin ? ninf == 1 || room <= threshold[row]
+              : upper != kHighsInf &&
+                    (minInf[row] == 1 || upper - minAct[row] <= threshold[row]);
+    const bool nearLower =
+        isMin ? lower != -kHighsInf &&
+                    (maxInf[row] == 1 || maxAct[row] - lower <= threshold[row])
+              : ninf == 1 || room <= threshold[row];
+    if ((nearLower && !isRowLowerRedundant(row)) ||
+        (nearUpper && !isRowUpperRedundant(row))) {
+      propagateinds_.push_back(row);
+      marked[row] = true;
+    }
+  }
+
+  return end;
+}
+
 void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
                                          double newbound) {
   auto mip = mipsolver->model_;
@@ -1967,113 +2138,16 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
 
   const bool trackRedundancy = newbound > oldbound && getDualFixProbingActive();
 
-  for (HighsInt i = start; i != end; ++i) {
-    const HighsInt row = Aindex[i];
-    const double val = Avalue[i];
-    if (val > 0) {
-      HighsCDouble deltamin =
-          computeDelta(val, oldbound, newbound, -kHighsInf,
-                       activitymininf_[row]);
-      activitymin_[row] += deltamin;
+  // The change of a binary column to one of its bounds, or back
+  const bool isFlip = (oldbound == 0.0 && newbound == 1.0) ||
+                      (oldbound == 1.0 && newbound == 0.0);
+  end = isFlip ? updateRowActivities<true, true>(col, oldbound, newbound)
+               : updateRowActivities<true, false>(col, oldbound, newbound);
 
-#ifndef NDEBUG
-      {
-        HighsInt tmpinf;
-        HighsCDouble tmpminact;
-        computeMinActivity(
-            mipsolver->mipdata_->ARstart_[row],
-            mipsolver->mipdata_->ARstart_[row + 1],
-            mipsolver->mipdata_->ARindex_.data(),
-            mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(abs(activitymin_[row] - tmpminact) <=
-               feastol());
-        assert(tmpinf == activitymininf_[row]);
-      }
-#endif
-      if (recordRedundantRows_ &&
-          !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[row] != -kHighsInf &&
-          mip->row_upper_[row] == kHighsInf)
-        updateRedundantRows(row);
-
-      if (deltamin <= 0) {
-        updateThresholdLbChange(col, newbound, val,
-                                capacityThreshold_[row]);
-        continue;
-      }
-
-      if (isRowUpperInfeasible(row)) {
-        mipsolver->mipdata_->debugSolution.nodePruned(*this);
-        infeasible_ = true;
-        infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowUpper(row);
-        end = i + 1;
-        break;
-      }
-
-      if (activitymininf_[row] <= 1 &&
-          !propagateflags_[row] &&
-          mip->row_upper_[row] != kHighsInf)
-        markPropagate(row);
-    } else {
-      HighsCDouble deltamax =
-          computeDelta(val, oldbound, newbound, -kHighsInf,
-                       activitymaxinf_[row]);
-      activitymax_[row] += deltamax;
-
-#ifndef NDEBUG
-      {
-        HighsInt tmpinf;
-        HighsCDouble tmpmaxact;
-        computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[row],
-            mipsolver->mipdata_->ARstart_[row + 1],
-            mipsolver->mipdata_->ARindex_.data(),
-            mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(abs(activitymax_[row] - tmpmaxact) <=
-               feastol());
-        assert(tmpinf == activitymaxinf_[row]);
-      }
-#endif
-      if (recordRedundantRows_ &&
-          !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[row] == -kHighsInf &&
-          mip->row_upper_[row] != kHighsInf)
-        updateRedundantRows(row);
-
-      if (deltamax >= 0) {
-        updateThresholdLbChange(col, newbound, val,
-                                capacityThreshold_[row]);
-        continue;
-      }
-
-      if (isRowLowerInfeasible(row)) {
-        mipsolver->mipdata_->debugSolution.nodePruned(*this);
-        infeasible_ = true;
-        infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowLower(row);
-        end = i + 1;
-        break;
-      }
-
-      if (activitymaxinf_[row] <= 1 &&
-          !propagateflags_[row] &&
-          mip->row_lower_[row] != -kHighsInf)
-        markPropagate(row);
-    }
-  }
-
-  // Rows that the change may have made redundant for dual-fix probing,
-  // checked after the loop so that it carries no inlined check. The
-  // activities they are checked with and the order are the same.
-  if (trackRedundancy) {
-    for (HighsInt i = start; i != end; ++i) {
-      if (Avalue[i] > 0)
-        dualFixProbingPropagation.updateLhsRedundant(Aindex[i]);
-      else
-        dualFixProbingPropagation.updateRhsRedundant(Aindex[i]);
-    }
-  }
+  // Rows that the change may have made redundant for dual-fix probing, checked
+  // after the loop with the activities that it leaves
+  if (trackRedundancy)
+    dualFixProbingPropagation.updateRedundantSides(start, end, true);
 
   if (infeasible_) {
     assert(infeasible_reason.type == Reason::kModelRowLower ||
@@ -2147,119 +2221,16 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
 
   const bool trackRedundancy = newbound < oldbound && getDualFixProbingActive();
 
-  for (HighsInt i = start; i != end; ++i) {
-    const HighsInt row = Aindex[i];
-    const double val = Avalue[i];
-    if (val > 0) {
-      HighsCDouble deltamax =
-          computeDelta(val, oldbound, newbound, kHighsInf,
-                       activitymaxinf_[row]);
-      activitymax_[row] += deltamax;
+  // The change of a binary column to one of its bounds, or back
+  const bool isFlip = (oldbound == 0.0 && newbound == 1.0) ||
+                      (oldbound == 1.0 && newbound == 0.0);
+  end = isFlip ? updateRowActivities<false, true>(col, oldbound, newbound)
+               : updateRowActivities<false, false>(col, oldbound, newbound);
 
-#ifndef NDEBUG
-      {
-        HighsInt tmpinf;
-        HighsCDouble tmpmaxact;
-        computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[row],
-            mipsolver->mipdata_->ARstart_[row + 1],
-            mipsolver->mipdata_->ARindex_.data(),
-            mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(abs(activitymax_[row] - tmpmaxact) <=
-               feastol());
-        assert(tmpinf == activitymaxinf_[row]);
-      }
-#endif
-      if (recordRedundantRows_ &&
-          !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[row] == -kHighsInf &&
-          mip->row_upper_[row] != kHighsInf)
-        updateRedundantRows(row);
-
-      if (deltamax >= 0) {
-        updateThresholdUbChange(col, newbound, val,
-                                capacityThreshold_[row]);
-        continue;
-      }
-
-      if (isRowLowerInfeasible(row)) {
-        mipsolver->mipdata_->debugSolution.nodePruned(*this);
-        infeasible_ = true;
-        infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowLower(row);
-        end = i + 1;
-        break;
-      }
-
-      if (activitymaxinf_[row] <= 1 &&
-          !propagateflags_[row] &&
-          mip->row_lower_[row] != -kHighsInf) {
-        markPropagate(row);
-        // propagateflags_[row] = 1;
-        // propagateinds_.push_back(row);
-      }
-    } else {
-      HighsCDouble deltamin =
-          computeDelta(val, oldbound, newbound, kHighsInf,
-                       activitymininf_[row]);
-      activitymin_[row] += deltamin;
-
-#ifndef NDEBUG
-      {
-        HighsInt tmpinf;
-        HighsCDouble tmpminact;
-        computeMinActivity(
-            mipsolver->mipdata_->ARstart_[row],
-            mipsolver->mipdata_->ARstart_[row + 1],
-            mipsolver->mipdata_->ARindex_.data(),
-            mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(abs(activitymin_[row] - tmpminact) <=
-               feastol());
-        assert(tmpinf == activitymininf_[row]);
-      }
-#endif
-      if (recordRedundantRows_ &&
-          !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[row] != -kHighsInf &&
-          mip->row_upper_[row] == kHighsInf)
-        updateRedundantRows(row);
-
-      if (deltamin <= 0) {
-        updateThresholdUbChange(col, newbound, val,
-                                capacityThreshold_[row]);
-        continue;
-      }
-
-      if (isRowUpperInfeasible(row)) {
-        mipsolver->mipdata_->debugSolution.nodePruned(*this);
-        infeasible_ = true;
-        infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowUpper(row);
-        end = i + 1;
-        break;
-      }
-
-      if (activitymininf_[row] <= 1 &&
-          !propagateflags_[row] &&
-          mip->row_upper_[row] != kHighsInf) {
-        markPropagate(row);
-        // propagateflags_[row] = 1;
-        // propagateinds_.push_back(row);
-      }
-    }
-  }
-
-  // Rows that the change may have made redundant for dual-fix probing,
-  // checked after the loop so that it carries no inlined check. The
-  // activities they are checked with and the order are the same.
-  if (trackRedundancy) {
-    for (HighsInt i = start; i != end; ++i) {
-      if (Avalue[i] > 0)
-        dualFixProbingPropagation.updateRhsRedundant(Aindex[i]);
-      else
-        dualFixProbingPropagation.updateLhsRedundant(Aindex[i]);
-    }
-  }
+  // Rows that the change may have made redundant for dual-fix probing, checked
+  // after the loop with the activities that it leaves
+  if (trackRedundancy)
+    dualFixProbingPropagation.updateRedundantSides(start, end, false);
 
   if (infeasible_) {
     assert(infeasible_reason.type == Reason::kModelRowLower ||

@@ -404,9 +404,12 @@ class HighsDomain {
       return miss <=
              std::min(domain->feastol(), 5e-15 * std::max(1.0, std::abs(side)));
     }
-    // Called for every row of a column whose bound tightens while dual-fix
-    // probing is active, so defined here to be inlined into the activity
-    // updates.
+    // Records the sides that a tighter bound of a column has made redundant,
+    // among the rows of its entries from start to end
+    void updateRedundantSides(HighsInt start, HighsInt end,
+                              bool lowerTightened);
+
+    // Record a side of a row if its activity makes it redundant
     void updateRhsRedundant(HighsInt row) {
       RowSide idx{row, true};
       if (domain->activitymaxinf_[row] != 0 ||
@@ -531,6 +534,12 @@ class HighsDomain {
   HighsInt infeasible_pos;
   HighsInt implicationDepth_ = 0;
   std::vector<HighsInt> pendingImplications_;
+
+  // Whether an activity is what the bounds give, for assertions
+  bool isRowActivityExact(HighsInt row, bool isMin) const;
+
+  template <bool kLower, bool kFlip>
+  HighsInt updateRowActivities(HighsInt col, double oldbound, double newbound);
 
   void updateActivityLbChange(HighsInt col, double oldbound, double newbound);
 
@@ -937,23 +946,6 @@ class HighsDomain {
     return mipsolver->rowUpper(row) == kHighsInf ||
            (activitymaxinf_[row] == 0 &&
             activitymax_[row] - mipsolver->rowUpper(row) <= feastol());
-  }
-
-  // a row whose terms are large can miss a side by more than the tolerance only
-  // because of rounding errors
-  bool isRowLowerInfeasible(HighsInt row) const {
-    return mipsolver->rowLower(row) != -kHighsInf &&
-           activitymaxinf_[row] == 0 &&
-           mipsolver->rowLower(row) - activitymax_[row] > feastol() &&
-           mipsolver->rowLower(row) - activitymax_[row] >
-               feastol() + rowRoundingError(row, false);
-  }
-
-  bool isRowUpperInfeasible(HighsInt row) const {
-    return mipsolver->rowUpper(row) != kHighsInf && activitymininf_[row] == 0 &&
-           activitymin_[row] - mipsolver->rowUpper(row) > feastol() &&
-           activitymin_[row] - mipsolver->rowUpper(row) >
-               feastol() + rowRoundingError(row, true);
   }
 
   double getMinCutActivity(const HighsCutPool& cutpool, HighsInt cut) const;
