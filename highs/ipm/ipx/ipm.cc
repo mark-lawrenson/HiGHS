@@ -1,5 +1,6 @@
 #include "ipm/ipx/ipm.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cassert>
 #include <limits>
@@ -53,6 +54,8 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
     num_bad_iter_ = 0;
     num_gap_stalls_ = 0;
     stalled_gap_ = INFINITY;
+    num_iter_no_progress_ = 0;
+    best_measures_.fill(INFINITY);
 
     while (true) {
         if (iterate->term_crit_reached()) {
@@ -94,6 +97,13 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
         if (num_gap_stalls_ >= 5) {
             // The iterate is feasible, so the model is not infeasible, and
             // its objectives are no evidence that it is unbounded.
+            info->status_ipm = IPX_STATUS_no_progress;
+            break;
+        }
+        if (num_iter_no_progress_ >= kMaxIterNoProgress) {
+            // Nothing has improved, though too few of these iterations in a
+            // row were bad for the tests above. That is no evidence that the
+            // model is infeasible or unbounded.
             info->status_ipm = IPX_STATUS_no_progress;
             break;
         }
@@ -767,6 +777,21 @@ void IPM::MakeStep(const Step& step, bool isCentring) {
         }
         best_complementarity_ =
             std::min(best_complementarity_, iterate_->complementarity());
+
+        // The tests above start to count again after a step of medium length,
+        // also if it changed nothing. Rounding can keep a residual where it is
+        // while the step sizes vary, and IPM would go on until the time limit.
+        const std::array<double, 4> measures{
+            std::max(iterate_->presidual(), tol * (1.0+model.norm_bounds())),
+            std::max(iterate_->dresidual(), tol * (1.0+model.norm_c())),
+            iterate_->complementarity(), gap};
+        num_iter_no_progress_++;
+        for (size_t i = 0; i < measures.size(); i++) {
+            if (measures[i] < reduction_thresh * best_measures_[i]) {
+                best_measures_[i] = measures[i];
+                num_iter_no_progress_ = 0;
+            }
+        }
     }
 }
 

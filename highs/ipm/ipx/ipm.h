@@ -1,6 +1,7 @@
 #ifndef IPX_IPM_H_
 #define IPX_IPM_H_
 
+#include <array>
 #include <cmath>
 #include "ipm/ipx/control.h"
 #include "ipm/ipx/kkt_solver.h"
@@ -46,6 +47,8 @@ private:
     // exceeds kDivergeTol times the smallest complementarity gap of all
     // iterates so far.
     static constexpr double kDivergeTol = 1e6;
+    // IPM terminates after this many iterations in a row without progress.
+    static constexpr Int kMaxIterNoProgress = 50;
 
     void ComputeStartingPoint();
     void Predictor(Step& step);
@@ -84,6 +87,12 @@ private:
     // since its objective gap last fell to 0.9 of stalled_gap_.
     Int num_gap_stalls_{0};
     double stalled_gap_{INFINITY};
+    // Counts the iterations since a residual above its tolerance, the
+    // complementarity gap or the objective gap last fell to 0.9 of the
+    // smallest value it had, whatever the step sizes. The values are kept in
+    // best_measures_ in that order.
+    Int num_iter_no_progress_{0};
+    std::array<double, 4> best_measures_;
     // Smallest complementarity gap of all iterates so far.
     double best_complementarity_{0.0};
 
