@@ -284,8 +284,7 @@ void Solver::runIpm() {
 
   while (iter_ < options_.max_iter) {
     if (prepareIter()) break;
-    if (predictor()) break;
-    if (correctors()) break;
+    if (directions()) break;
     makeStep();
     printOutput();
   }
@@ -358,6 +357,28 @@ shouldTerminate Solver::prepareIter() {
 
   info_.times[kPrepareTime] += clock.stop();
   return false;
+}
+
+isFailure Solver::directions() {
+  // A direction that fails makes HiPO switch to another linear solver, once to
+  // each. The system that failed can't be solved again on its own: the
+  // right-hand side of a corrector is built from the predictor, and a predictor
+  // that is finite but broken makes it nan, so that every solver would fail on
+  // it. So compute the directions of this iteration again from the predictor
+  while (true) {
+    const LinearSolver* solver = LS_.get();
+    if (!predictor() && !correctors()) return false;
+    if (LS_.get() == solver) return true;
+
+    // The best iterate may be an earlier one, with other residuals and scaling
+    resetToBestIter(iter_ - 1);
+    model_.adjustFreeVars(it_->x, it_->xl, it_->xu, logger_);
+    it_->residual1234();
+    it_->computeScaling();
+    it_->clearDir();
+    it_->data.back().factorisation_used = LS_->type();
+    it_->data.back().omega = 0.0;
+  }
 }
 
 isFailure Solver::predictor() {
@@ -583,28 +604,16 @@ isFailure Solver::solveNewtonSystem(NewtonDir& delta) {
   }
 
   // If the time limit is reached, the failure may be due to the factorisation
-  // being interrupted, so don't try again with another factorisation.
+  // being interrupted, so don't try again with another factorisation. After a
+  // switch, directions() starts the iteration again.
   if (terminate && !control_.timeLimitReached()) {
     if (switchToMultifrontal()) {
       // try FactorHighs factorisation before giving up
-      it_->data.back().factorisation_used = LS_->type();
       logger_.printInfo("Switching to FactorHighs because of bad direction\n");
-      resetToBestIter(iter_ - 1);
-
-      // Solve again. This does not create an infinite loop, as
-      // switchToMultifrontal() is false in the second solve.
-      delta.clear();
-      it_->data.back().omega = 0.0;
-      terminate = solveNewtonSystem(delta);
     } else if (switchToAugmented()) {
       // The normal equations lost the direction with every factorisation
-      it_->data.back().factorisation_used = LS_->type();
       logger_.printInfo(
           "Switching to the augmented system because of bad direction\n");
-      resetToBestIter(iter_ - 1);
-      delta.clear();
-      it_->data.back().omega = 0.0;
-      terminate = solveNewtonSystem(delta);
     } else if (info_.error == kErrorNan) {
       // Every linear solver lost the direction, which happens when the
       // Newton system is close to singular. The best iterate is still good,

@@ -430,6 +430,29 @@ TEST_CASE("test-hipo-normaleq-stalls", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-broken-predictor", "[highs_hipo]") {
+  // Near the optimum of this LP, of 140.25, the up-looking factorisation of the
+  // normal equations gives a predictor that is finite but broken, with entries
+  // up to 1e289. The right-hand side of the corrector is built from it and is
+  // nan. HiPO switched the linear solver but solved that same system again, so
+  // every solver failed, and it stopped with no answer. Seen on OpenBLAS
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  for (const std::string system : {kHighsChooseString, kHipoNormalEqString}) {
+    highs.setOptionValue("hipo_system", system);
+    highs.readModel(std::string(HIGHS_DIR) +
+                    "/check/instances/hipo-broken-predictor.mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::abs(highs.getObjectiveValue() - 140.25) < 1e-6);
+  }
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-blown-direction-step", "[highs_hipo]") {
   // Near the optimum of this LP, of 32.125, one direction blew up and HiPO
   // took almost no step along it. The next, good step looked tiny next to

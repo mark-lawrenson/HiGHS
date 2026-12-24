@@ -123,6 +123,7 @@ class Solver {
   void runIpm();
   isFailure initialise();
   shouldTerminate prepareIter();
+  isFailure directions();
   isFailure predictor();
   isFailure correctors();
 
