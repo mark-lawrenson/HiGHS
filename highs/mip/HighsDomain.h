@@ -632,6 +632,10 @@ class HighsDomain {
 
   double adjustedLb(HighsInt col, HighsCDouble boundVal, bool& accept) const;
 
+  // the rounding error in the difference between a side of a row and its least
+  // or greatest activity
+  double rowRoundingError(HighsInt row, bool minActivity) const;
+
   // the error that the rounding of a row can cause in the bound of an integer
   // column derived from it
   double integralBoundError(HighsInt col, double side,
@@ -918,15 +922,21 @@ class HighsDomain {
             activitymax_[row] - mipsolver->rowUpper(row) <= feastol());
   }
 
+  // a row whose terms are large can miss a side by more than the tolerance only
+  // because of rounding errors
   bool isRowLowerInfeasible(HighsInt row) const {
     return mipsolver->rowLower(row) != -kHighsInf &&
            activitymaxinf_[row] == 0 &&
-           mipsolver->rowLower(row) - activitymax_[row] > feastol();
+           mipsolver->rowLower(row) - activitymax_[row] > feastol() &&
+           mipsolver->rowLower(row) - activitymax_[row] >
+               feastol() + rowRoundingError(row, false);
   }
 
   bool isRowUpperInfeasible(HighsInt row) const {
     return mipsolver->rowUpper(row) != kHighsInf && activitymininf_[row] == 0 &&
-           activitymin_[row] - mipsolver->rowUpper(row) > feastol();
+           activitymin_[row] - mipsolver->rowUpper(row) > feastol() &&
+           activitymin_[row] - mipsolver->rowUpper(row) >
+               feastol() + rowRoundingError(row, true);
   }
 
   double getMinCutActivity(const HighsCutPool& cutpool, HighsInt cut) const;

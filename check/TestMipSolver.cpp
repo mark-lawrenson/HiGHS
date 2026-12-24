@@ -5825,6 +5825,31 @@ TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
   checkOptimumOfPresolve(lp, -1337848507, true);
 }
 
+TEST_CASE("node-closed-by-rounding-of-large-terms", "[highs_test_mip_solver]") {
+  // min 4 x - y,  x and y integer,  x >= -502096176,  y <= 3
+  // 72 x + 0.00004 y = -36150924671.99996,  -85 x + 0.004 y = 42678174960.004
+  // The solution is x = -502096176, y = 1. As the sides are rounded to doubles,
+  // it seems to miss them by 2e-6. Propagation used to close the root node for
+  // that, and HiGHS returned infeasible
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {4, -1};
+  lp.col_lower_ = {-502096176, 0};
+  lp.col_upper_ = {kHighsInf, 3};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  // The other side of each row is missed if its signs are changed
+  for (const double sign : {1, -1}) {
+    lp.a_matrix_.value_ = {sign * 72, sign * 0.00004, sign * -85, sign * 0.004};
+    lp.row_lower_ = {sign * -36150924671.99996, sign * 42678174960.004};
+    lp.row_upper_ = lp.row_lower_;
+    checkOptimumOfPresolve(lp, -2008384705);
+  }
+}
+
 TEST_CASE("repair-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   // min 5 x + 6 y + c w,  3.999999 x + y + 9 z + w >= 13
   // x <= 2 integer,  y, z binary,  w <= 1 continuous

@@ -1686,6 +1686,21 @@ double HighsDomain::adjustedLb(HighsInt col, HighsCDouble boundVal,
   return bound;
 }
 
+double HighsDomain::rowRoundingError(HighsInt row, bool minActivity) const {
+  // the matrix value, the bound, the side and the activity are each rounded to
+  // doubles, with a relative error of at most half the machine precision
+  HighsInt len;
+  const HighsInt* inds;
+  const double* vals;
+  mipsolver->mipdata_->getRow(row, len, inds, vals);
+  double sum = 0.0;
+  for (HighsInt i = 0; i < len; ++i)
+    sum += std::fabs(vals[i] * ((vals[i] > 0) == minActivity
+                                    ? col_lower_[inds[i]]
+                                    : col_upper_[inds[i]]));
+  return 2 * kHighsMacheps * sum;
+}
+
 double HighsDomain::integralBoundError(HighsInt col, double side,
                                        const HighsCDouble& activity, double val,
                                        bool isConflictCut) const {
