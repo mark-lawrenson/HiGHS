@@ -636,11 +636,11 @@ class HighsDomain {
   // or greatest activity
   double rowRoundingError(HighsInt row, bool minActivity) const;
 
-  // the error that the rounding of a row can cause in the bound of an integer
-  // column derived from it
-  double integralBoundError(HighsInt col, double side,
-                            const HighsCDouble& activity, double val,
-                            bool isConflictCut = false) const;
+  // How far to widen the bound of a column that is derived from a row, because
+  // of the rounding errors of the side and the activity. Zero if they do not
+  // matter
+  double boundError(HighsInt col, double side, const HighsCDouble& activity,
+                    double val, bool isConflictCut = false) const;
 
   // How much more than its right-hand side a conflict cut must allow for a
   // column with this coefficient. The cut is scaled up when it is built, by up

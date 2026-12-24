@@ -1266,6 +1266,8 @@ void HighsMipSolverData::runSetup() {
     maxAbsRowCoef[i] = maxabsval;
   }
 
+  setupBoundErrorFactors();
+
   // round the same coefficients in the column-wise matrix
   if (roundCoefs) {
     HighsSparseMatrix& matrix = presolvedModel.a_matrix_;
@@ -3192,9 +3194,25 @@ void HighsMipSolverData::setupDomainPropagation() {
 
     maxAbsRowCoef[i] = maxabsval;
   }
+  setupBoundErrorFactors();
 
   getDomain() = HighsDomain(mipsolver);
   getDomain().computeRowActivities();
+}
+
+void HighsMipSolverData::setupBoundErrorFactors() {
+  boundErrorFactor.assign(mipsolver.numCol(), 1.0);
+  for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
+    double minIntegralCoef = kHighsInf;
+    for (HighsInt j = ARstart_[i]; j != ARstart_[i + 1]; ++j)
+      if (mipsolver.isColIntegral(ARindex_[j]))
+        minIntegralCoef = std::min(minIntegralCoef, std::abs(ARvalue_[j]));
+    for (HighsInt j = ARstart_[i]; j != ARstart_[i + 1]; ++j)
+      if (!mipsolver.isColIntegral(ARindex_[j])) {
+        double& factor = boundErrorFactor[ARindex_[j]];
+        factor = std::max(factor, std::abs(ARvalue_[j]) / minIntegralCoef);
+      }
+  }
 }
 
 void HighsMipSolverData::saveReportMipSolution(const double new_upper_limit) {

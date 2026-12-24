@@ -5714,6 +5714,59 @@ TEST_CASE("implied-bound-of-integer-column-rounding",
   checkOptimumOfPresolve(lp, 2);
 }
 
+TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  double optimum;
+  SECTION("magnified by another row") {
+    // max w,  8e7 x + 0.7 y = 240000007.14,  1000 y + 0.001 w >= 10200.005
+    // with x and w integer up to 5 and 0 <= y <= 100. The only solution is
+    // x = 3, y = 10.2 and w = 5. The double next to the side of the first row
+    // is 1.4e-8 below it, which moves y by 2e-8. The second row multiplies that
+    // by 1e6, and the lower bound of w became 6
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0, -1};
+    lp.col_lower_ = {0, 0, 0};
+    lp.col_upper_ = {5, 100, 5};
+    lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                       HighsVarType::kInteger};
+    lp.row_lower_ = {240000007.14, 10200.005};
+    lp.row_upper_ = {240000007.14, kHighsInf};
+    lp.a_matrix_.start_ = {0, 2, 4};
+    lp.a_matrix_.index_ = {0, 1, 1, 2};
+    lp.a_matrix_.value_ = {8e7, 0.7, 1000, 0.001};
+    optimum = -5;
+  }
+  SECTION("above the tolerance") {
+    // min x,  100 x - 0.0007 y = 47944700.0098,  x integer,  -14 <= y <= 1
+    // The only solution is x = 479447 and y = -14. The row gives y an upper
+    // bound that is 2.8e-6 below -14
+    lp.num_col_ = 2;
+    lp.num_row_ = 1;
+    lp.col_cost_ = {1, 0};
+    lp.col_lower_ = {0, -14};
+    lp.col_upper_ = {kHighsInf, 1};
+    lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+    lp.row_lower_ = {47944700.0098};
+    lp.row_upper_ = {47944700.0098};
+    lp.a_matrix_.start_ = {0, 2};
+    lp.a_matrix_.index_ = {0, 1};
+    lp.a_matrix_.value_ = {100, -0.0007};
+    optimum = 479447;
+  }
+  // HiGHS used to end as infeasible
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   // If the data are rounded to six decimals, a solution can miss a row by
   // exactly the tolerance of 1e-6. In doubles it then seems to miss the row by

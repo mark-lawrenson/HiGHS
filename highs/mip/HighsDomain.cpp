@@ -1700,19 +1700,26 @@ double HighsDomain::rowRoundingError(HighsInt row, bool minActivity) const {
   return kRowRoundingError * sum;
 }
 
-double HighsDomain::integralBoundError(HighsInt col, double side,
-                                       const HighsCDouble& activity, double val,
-                                       bool isConflictCut) const {
-  // a small coefficient magnifies the rounding errors of the row side and the
-  // activity. they must not move the bound of an integer column past an integer
-  if (!mipsolver->isColIntegral(col)) return 0.0;
-  const double error =
+double HighsDomain::boundError(HighsInt col, double side,
+                               const HighsCDouble& activity, double val,
+                               bool isConflictCut) const {
+  double error =
       kHighsTiny * std::max({1.0, std::fabs(side),
                              std::fabs(static_cast<double>(activity))});
-  // the slack of a conflict cut already covers this much
-  return std::max(0.0,
-                  error - (isConflictCut ? conflictCutSlack(col, val) : 0.0)) /
-         std::fabs(val);
+  if (mipsolver->isColIntegral(col)) {
+    // a small coefficient magnifies the error. it must not move the bound of an
+    // integer column past an integer. the slack of a conflict cut already
+    // covers some of it
+    if (isConflictCut) error -= conflictCutSlack(col, val);
+    error /= std::fabs(val);
+    return error > feastol() ? error : 0.0;
+  }
+  // the bound of a continuous column is not rounded. its error matters if it is
+  // above the tolerance, or gets there in the bound that another row derives
+  // from it for an integer column
+  error /= std::fabs(val);
+  return error * mipsolver->mipdata_->boundErrorFactor[col] > feastol() ? error
+                                                                        : 0.0;
 }
 
 bool HighsDomain::withinRowTolerance(HighsInt col, double colBound,
@@ -1735,10 +1742,8 @@ double HighsDomain::conflictCutSlack(HighsInt col, double val) const {
 
 double HighsDomain::explanationSlack(HighsInt col, double side, double activity,
                                      double val, bool isConflictCut) const {
-  const double error =
-      integralBoundError(col, side, activity, val, isConflictCut);
   return (isConflictCut ? conflictCutSlack(col, val) : 0.0) +
-         (error > feastol() ? error * std::fabs(val) : 0.0);
+         boundError(col, side, activity, val, isConflictCut) * std::fabs(val);
 }
 
 HighsInt HighsDomain::propagateRowUpper(
@@ -1780,9 +1785,9 @@ HighsInt HighsDomain::propagateRowUpper(
                !withinRowTolerance(Rindex[i], col_upper_[Rindex[i]],
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
-        const double error = integralBoundError(Rindex[i], Rupper, minresact,
-                                                Rvalue[i], isConflictCut);
-        if (error > feastol())
+        const double error =
+            boundError(Rindex[i], Rupper, minresact, Rvalue[i], isConflictCut);
+        if (error > 0.0)
           bound = adjustedUb(Rindex[i], boundVal + error, accept);
       }
       if (accept)
@@ -1796,9 +1801,9 @@ HighsInt HighsDomain::propagateRowUpper(
                !withinRowTolerance(Rindex[i], col_lower_[Rindex[i]],
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
-        const double error = integralBoundError(Rindex[i], Rupper, minresact,
-                                                Rvalue[i], isConflictCut);
-        if (error > feastol())
+        const double error =
+            boundError(Rindex[i], Rupper, minresact, Rvalue[i], isConflictCut);
+        if (error > 0.0)
           bound = adjustedLb(Rindex[i], boundVal - error, accept);
       }
       if (accept)
@@ -1846,8 +1851,8 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
-            integralBoundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
-        if (error > feastol())
+            boundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
+        if (error > 0.0)
           bound = adjustedUb(Rindex[i], boundVal + error, accept);
       }
       if (accept)
@@ -1861,8 +1866,8 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
-            integralBoundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
-        if (error > feastol())
+            boundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
+        if (error > 0.0)
           bound = adjustedLb(Rindex[i], boundVal - error, accept);
       }
       if (accept)

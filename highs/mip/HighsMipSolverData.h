@@ -113,6 +113,9 @@ struct HighsMipSolverData {
   std::vector<HighsInt> ARindex_;
   std::vector<double> ARvalue_;
   std::vector<double> maxAbsRowCoef;
+  // for a continuous column, the largest factor by which a row magnifies an
+  // error in its bounds when the row bounds an integer column, and at least 1
+  std::vector<double> boundErrorFactor;
   std::vector<HighsBool> rowintegral;
   std::vector<HighsInt> uplocks;
   std::vector<HighsInt> downlocks;
@@ -233,6 +236,7 @@ struct HighsMipSolverData {
   // aggregatorLosesSymmetry set
   bool runMipPresolve(const HighsInt presolve_reduction_limit);
   void setupDomainPropagation();
+  void setupBoundErrorFactors();
   void saveReportMipSolution(const double new_upper_limit);
   void checkAddSolution(const bool from_cleanup_solve = false);
   void runSetup();
