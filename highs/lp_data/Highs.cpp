@@ -3330,6 +3330,9 @@ HighsStatus Highs::putIterate() {
   if (!ekk_instance_.status_.has_invert) {
     highsLogUser(options_.log_options, HighsLogType::kError,
                  "putIterate: no simplex iterate to put\n");
+    // Any iterate stored earlier isn't the one that the caller expects back,
+    // and can be of an LP with other rows
+    ekk_instance_.dropIterate();
     return HighsStatus::kError;
   }
   ekk_instance_.putIterate();

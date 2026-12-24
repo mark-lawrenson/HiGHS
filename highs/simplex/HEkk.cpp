@@ -4398,9 +4398,18 @@ void HEkk::putIterate() {
   }
 }
 
+void HEkk::dropIterate() { this->simplex_nla_.simplex_iterate_.clear(); }
+
 HighsStatus HEkk::getIterate() {
   SimplexIterate& iterate = this->simplex_nla_.simplex_iterate_;
   if (!iterate.valid_) return HighsStatus::kError;
+  // Solves with the factor of an LP with other dimensions access memory
+  // beyond the vectors of this one
+  const size_t num_row = this->lp_.num_row_;
+  const size_t num_tot = num_row + this->lp_.num_col_;
+  if (iterate.basis_.basicIndex_.size() != num_row ||
+      iterate.basis_.nonbasicFlag_.size() != num_tot)
+    return HighsStatus::kError;
   this->simplex_nla_.getInvert();
   this->factor_version_++;
   this->basis_ = iterate.basis_;

@@ -122,6 +122,7 @@ class HEkk {
   HighsStatus setBasis(const HighsBasis& highs_basis);
 
   void putIterate();
+  void dropIterate();
   HighsStatus getIterate();
 
   void addCols(const HighsLp& lp, const HighsSparseMatrix& scaled_a_matrix);

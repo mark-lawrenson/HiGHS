@@ -137,6 +137,44 @@ TEST_CASE("Factor-put-get-iterate-updates", "[highs_test_factor]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("Factor-get-iterate-of-another-lp", "[highs_test_factor]") {
+  // An iterate stored for an LP must not be restored once its rows have
+  // changed: solves with the old factor are wrong, or access memory beyond
+  // the vectors of the new LP
+  Highs highs;
+  if (!dev_run) highs.setOptionValue("output_flag", false);
+  highs.readModel(std::string(HIGHS_DIR) + "/check/instances/adlittle.mps");
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(highs.putIterate() == HighsStatus::kOk);
+  const HighsInt last_row = highs.getNumRow() - 1;
+  highs.deleteRows(last_row, last_row);
+  SECTION("One row fewer") {}
+  SECTION("Another row and a refused store") {
+    const std::vector<HighsInt> index = {0, 1, 2};
+    const std::vector<double> value = {1, 1, 1};
+    highs.addRow(1, kHighsInf, 3, index.data(), value.data());
+    // There is no factor to store until the LP has been solved
+    REQUIRE(highs.putIterate() == HighsStatus::kError);
+  }
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  const double objective = highs.getInfo().objective_function_value;
+  REQUIRE(highs.getIterate() == HighsStatus::kError);
+  // Solve again from the basis that is still there
+  const double cost = highs.getLp().col_cost_[0];
+  highs.changeColCost(0, cost + 100);
+  highs.run();
+  highs.changeColCost(0, cost);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value - objective) <=
+          1e-8 * std::max(1.0, std::fabs(objective)));
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("Factor-get-set-invert", "[highs_test_factor]") {
   std::string filename;
   const bool avgas = false;  // true;//
