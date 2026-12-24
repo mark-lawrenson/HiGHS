@@ -606,11 +606,12 @@ isFailure Solver::solveNewtonSystem(NewtonDir& delta) {
   // If the time limit is reached, the failure may be due to the factorisation
   // being interrupted, so don't try again with another factorisation. After a
   // switch, directions() starts the iteration again.
-  if (terminate && !control_.timeLimitReached()) {
-    if (switchToMultifrontal()) {
+  if (terminate) {
+    const bool try_switch = !control_.timeLimitReached();
+    if (try_switch && switchToMultifrontal()) {
       // try FactorHighs factorisation before giving up
       logger_.printInfo("Switching to FactorHighs because of bad direction\n");
-    } else if (switchToAugmented()) {
+    } else if (try_switch && switchToAugmented()) {
       // The normal equations lost the direction with every factorisation
       logger_.printInfo(
           "Switching to the augmented system because of bad direction\n");

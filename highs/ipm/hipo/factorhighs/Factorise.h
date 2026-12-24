@@ -6,6 +6,7 @@
 #include "CliqueStack.h"
 #include "FactorHighsOptions.h"
 #include "Numeric.h"
+#include "ReturnValues.h"
 #include "Symbolic.h"
 #include "ipm/hipo/auxiliary/IntConfig.h"
 #include "ipm/hipo/auxiliary/Logger.h"
@@ -67,8 +68,8 @@ class Factorise {
   // regularisation
   std::vector<double> total_reg_{};
 
-  // flag to stop computation
-  std::atomic<bool> flag_stop_{false};
+  // reason to stop the computation, or kRetOk. See ReturnValues.h
+  std::atomic<Int> flag_stop_{kRetOk};
 
   const Logger* logger_;
   DataCollector& data_;
@@ -86,7 +87,7 @@ class Factorise {
             DataCollector& data, std::vector<std::vector<double>>& sn_columns,
             CliqueStack* stack, PermutedPattern& pattern);
 
-  bool run(Numeric& num);
+  Int run(Numeric& num);
 };
 
 }  // namespace hipo

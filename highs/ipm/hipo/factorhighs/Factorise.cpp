@@ -147,7 +147,7 @@ void Factorise::processSupernode(Int sn) {
   if (flag_stop_.load(std::memory_order_relaxed)) return;
   // Called from parallel tasks, so the stop callback must be thread safe
   if (FH_opt_.stopRequested()) {
-    flag_stop_.store(true, std::memory_order_relaxed);
+    flag_stop_.store(kRetGeneric, std::memory_order_relaxed);
     return;
   }
 
@@ -234,7 +234,7 @@ void Factorise::processSupernode(Int sn) {
       if (!child_clique) {
         if (logger_)
           logger_->printInfo("Missing child supernode contribution\n");
-        flag_stop_.store(true, std::memory_order_relaxed);
+        flag_stop_.store(kRetGeneric, std::memory_order_relaxed);
         return leaveChildren();
       }
     } else {
@@ -267,7 +267,7 @@ void Factorise::processSupernode(Int sn) {
   const double reg_thresh = M_norm1_ * kDynamicDiagCoeff;
 
   if (Int flag = FH->denseFactorise(reg_thresh)) {
-    flag_stop_.store(true, std::memory_order_relaxed);
+    flag_stop_.store(flag, std::memory_order_relaxed);
 
     if (logger_ && flag == kRetInvalidInput)
       logger_->printInfo("DenseFact: invalid input\n");
@@ -296,7 +296,7 @@ void Factorise::processSupernode(Int sn) {
 void Factorise::processTreeSerial() {
   if (!stack_) {
     // processing the tree in serial requires a CliqueStack
-    flag_stop_.store(true, std::memory_order_relaxed);
+    flag_stop_.store(kRetGeneric, std::memory_order_relaxed);
     return;
   }
   if (stack_->empty()) stack_->init(S_.maxStackSize());
@@ -316,7 +316,7 @@ void Factorise::processTreeParallel() {
   tg.taskWait();
 }
 
-bool Factorise::run(Numeric& num) {
+Int Factorise::run(Numeric& num) {
   HIPO_CLOCK_CREATE;
 
   total_reg_.assign(n_, 0.0);
@@ -336,7 +336,7 @@ bool Factorise::run(Numeric& num) {
     processTreeSerial();
   }
 
-  if (flag_stop_.load(std::memory_order_relaxed)) return true;
+  if (Int flag = flag_stop_.load(std::memory_order_relaxed)) return flag;
 
   permuteVector(total_reg_, S_.iperm());
 
@@ -349,11 +349,11 @@ bool Factorise::run(Numeric& num) {
   num.data_ = &data_;
   num.options_ = &FH_opt_;
 
-  if (num.prepare()) return true;
+  if (Int flag = num.prepare()) return flag;
 
   HIPO_CLOCK_STOP(1, data_, kTimeFactorise);
 
-  return false;
+  return kRetOk;
 }
 
 }  // namespace hipo

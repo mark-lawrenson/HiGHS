@@ -7,6 +7,7 @@
 #include "Status.h"
 #include "ipm/hipo/auxiliary/Auxiliary.h"
 #include "ipm/hipo/auxiliary/Logger.h"
+#include "ipm/hipo/factorhighs/ReturnValues.h"
 #include "parallel/HighsParallel.h"
 #include "util/HighsAvailableMemory.h"
 #include "util/stringutil.h"
@@ -101,6 +102,14 @@ Int FactorHighsSolver::analyseNE(Symbolic& S, bool amd_only) {
 // Factorise phase
 // =========================================================================
 
+static Int factoriseError(Int status) {
+  // FactorHighs rejects a pivot only if it is nan. The values of the Newton
+  // system cause that, as they cause a direction that is nan. Any other failure
+  // comes from the time limit or from a wrong call
+  if (status == kRetOk) return kOk;
+  return status == kRetInvalidPivot ? kErrorNan : kErrorFactorise;
+}
+
 Int FactorHighsSolver::factorAS(const std::vector<double>& scaling) {
   assert(!this->valid_);
   if (!kkt_.isAS()) return kErrorFactorise;
@@ -111,9 +120,10 @@ Int FactorHighsSolver::factorAS(const std::vector<double>& scaling) {
   FH_.setRegularisation(regul_.primal, regul_.dual);
 
   Clock clock;
-  if (FH_.factorise(kkt_.S, kkt_.n(), kkt_.nz(), kkt_.rowsAS.data(),
-                    kkt_.ptrAS.data(), kkt_.valAS.data()))
-    return kErrorFactorise;
+  if (Int error = factoriseError(
+          FH_.factorise(kkt_.S, kkt_.n(), kkt_.nz(), kkt_.rowsAS.data(),
+                        kkt_.ptrAS.data(), kkt_.valAS.data())))
+    return error;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
 
@@ -138,9 +148,10 @@ Int FactorHighsSolver::factorNE(const std::vector<double>& scaling) {
   FH_.setRegularisation(regul_.primal, regul_.dual);
 
   Clock clock;
-  if (FH_.factorise(kkt_.S, kkt_.n(), kkt_.nz(), kkt_.rowsNE.data(),
-                    kkt_.ptrNE.data(), kkt_.valNE.data()))
-    return kErrorFactorise;
+  if (Int error = factoriseError(
+          FH_.factorise(kkt_.S, kkt_.n(), kkt_.nz(), kkt_.rowsNE.data(),
+                        kkt_.ptrNE.data(), kkt_.valNE.data())))
+    return error;
   info_.times[kFactoriseTime] += clock.stop();
   info_.factor_number++;
 

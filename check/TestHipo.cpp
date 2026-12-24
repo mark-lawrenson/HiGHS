@@ -453,6 +453,27 @@ TEST_CASE("test-hipo-broken-predictor", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-invalid-pivot", "[highs_hipo]") {
+  // Just past the optimum of this LP, of 283.625, HiPO stagnates on the
+  // up-looking factorisation of the augmented system and switches to
+  // FactorHighs, which rejects a pivot that is nan. No linear solver is left,
+  // and HiPO ended with an error although its best iterate is optimal. Seen on
+  // OpenBLAS
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.setOptionValue("hipo_system", kHipoAugmentedString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-invalid-pivot.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getObjectiveValue() - 283.625) < 1e-6);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-blown-direction-step", "[highs_hipo]") {
   // Near the optimum of this LP, of 32.125, one direction blew up and HiPO
   // took almost no step along it. The next, good step looked tiny next to
@@ -967,6 +988,29 @@ TEST_CASE("test-hipo-linear-solver", "[highs_hipo]") {
   // terminate
   FactorHighs_symbolic_destroy(S);
   FactorHighs_destroy(FH);
+  FactorHighs_terminate();
+}
+
+TEST_CASE("test-hipo-factorise-error", "[highs_hipo]") {
+  // HiPO goes on after a pivot that is nan and ends with an error after any
+  // other failure, so the two must differ
+  const hipo::Int n = 2, nz = 3;
+  const hipo::Int ptr[n + 1] = {0, 2, 3}, rows[nz] = {0, 1, 1};
+  const hipo::Int signs[n] = {1, 1}, perm[n] = {0, 1};
+  const double vals[nz] = {4, 1, 3}, nan_vals[nz] = {4, std::nan(""), 3};
+  if (FactorHighs_initialise(1) != 0) return;
+  for (const bool parallel : {false, true}) {
+    hipo::Symbolic S;
+    hipo::FHsolver FH;
+    FH.setParallel(parallel, parallel);
+    REQUIRE(FH.analyse(S, n, nz, rows, ptr, signs, perm) == hipo::kRetOk);
+    REQUIRE(FH.factorise(S, n, nz, rows, ptr, nan_vals) ==
+            hipo::kRetInvalidPivot);
+    FH.setStopCallback([](void*) -> int { return 1; });
+    REQUIRE(FH.factorise(S, n, nz, rows, ptr, nan_vals) == hipo::kRetGeneric);
+    FH.setStopCallback(nullptr);
+    REQUIRE(FH.factorise(S, n, nz, rows, ptr, vals) == hipo::kRetOk);
+  }
   FactorHighs_terminate();
 }
 
