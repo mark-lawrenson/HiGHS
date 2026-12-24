@@ -139,12 +139,7 @@ struct NodeLpHook {
 
 inline void NodeLpHook::load(const HighsLp& lp) {
   const HighsSparseMatrix& a = lp.a_matrix_;
-  const HighsInt num_nz = a.start_[lp.num_col_];
-  const std::vector<int> start(a.start_.begin(),
-                               a.start_.begin() + lp.num_col_ + 1);
-  const std::vector<int> index(a.index_.begin(), a.index_.begin() + num_nz);
-  const std::vector<double> value(a.value_.begin(), a.value_.begin() + num_nz);
-  K.load(lp.num_col_, lp.num_row_, start, index, value, lp.col_cost_,
+  K.load(lp.num_col_, lp.num_row_, a.start_, a.index_, a.value_, lp.col_cost_,
          lp.col_lower_, lp.col_upper_, lp.row_lower_, lp.row_upper_,
          lp.offset_);
   cost_ = lp.col_cost_;

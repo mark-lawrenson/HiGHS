@@ -370,94 +370,110 @@ class HighsNodeLp {
     return (rng >> 11) * (1.0 / 9007199254740992.0);
   }
 
-  void load(int nc, int nr, const std::vector<int>& st,
-            const std::vector<int>& idx, const std::vector<double>& val,
+  // Geometric scaling by powers of two, only when the entries are spread as
+  // HiGHS's test has it
+  template <class Int>
+  void newScales(const std::vector<Int>& st, const std::vector<Int>& idx,
+                 const std::vector<double>& val) {
+    scol.assign(n, 1.0);
+    srow.assign(m, 1.0);
+    const int nz = (int)st[n];
+    double mn = INF, mx = 0;
+    for (int k = 0; k < nz; k++) {
+      const double v = std::fabs(val[k]);
+      if (v > 0) {
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
+      }
+    }
+    if (mn >= 0.2 && mx <= 5) return;
+    std::vector<double> lo1(m), hi1(m);
+    for (int pass = 0; pass < 4; pass++) {
+      std::fill(lo1.begin(), lo1.end(), INF);
+      std::fill(hi1.begin(), hi1.end(), 0.0);
+      for (int j = 0; j < n; j++)
+        for (Int k = st[j]; k < st[j + 1]; k++) {
+          const double v = std::fabs(val[k]) * scol[j];
+          lo1[idx[k]] = std::min(lo1[idx[k]], v);
+          hi1[idx[k]] = std::max(hi1[idx[k]], v);
+        }
+      for (int i = 0; i < m; i++)
+        srow[i] = hi1[i] > 0 ? 1.0 / std::sqrt(lo1[i] * hi1[i]) : 1.0;
+      for (int j = 0; j < n; j++) {
+        double a = INF, b = 0;
+        for (Int k = st[j]; k < st[j + 1]; k++) {
+          const double v = std::fabs(val[k]) * srow[idx[k]];
+          a = std::min(a, v);
+          b = std::max(b, v);
+        }
+        scol[j] = b > 0 ? 1.0 / std::sqrt(a * b) : 1.0;
+      }
+    }
+    for (int i = 0; i < m; i++)
+      srow[i] = std::exp2(std::round(std::log2(srow[i])));
+    for (int j = 0; j < n; j++) {
+      double b = 0;
+      for (Int k = st[j]; k < st[j + 1]; k++)
+        b = std::max(b, std::fabs(val[k]) * srow[idx[k]]);
+      scol[j] = b > 0 ? std::exp2(std::round(std::log2(1.0 / b))) : 1.0;
+    }
+  }
+  template <class Int = int>
+  void load(int nc, int nr, const std::vector<Int>& st,
+            const std::vector<Int>& idx, const std::vector<double>& val,
             const std::vector<double>& cost, const std::vector<double>& cl,
             const std::vector<double>& cu, const std::vector<double>& rl,
             const std::vector<double>& ru, double off) {
+    clearE(0);
     n = nc;
     m = nr;
     N = n + m;
     offset = off;
     CAP = m + maxup + 8;
     Z = CAP - 1;
-    cs = st;
-    ci = idx;
-    cv = val;
+    cs.assign(st.begin(), st.begin() + n + 1);
     const int nz = cs[n];
-    // geometric scaling by powers of two, only when the entries are spread as
-    // HiGHS's test has it
-    scol.assign(n, 1.0);
-    srow.assign(m, 1.0);
-    double mn = INF, mx = 0;
-    for (int k = 0; k < nz; k++) {
-      const double v = std::fabs(cv[k]);
-      if (v > 0) {
-        mn = std::min(mn, v);
-        mx = std::max(mx, v);
-      }
-    }
-    if (mn < 0.2 || mx > 5) {
-      std::vector<double> lo1(m), hi1(m);
-      for (int pass = 0; pass < 4; pass++) {
-        std::fill(lo1.begin(), lo1.end(), INF);
-        std::fill(hi1.begin(), hi1.end(), 0.0);
-        for (int j = 0; j < n; j++)
-          for (int k = cs[j]; k < cs[j + 1]; k++) {
-            const double v = std::fabs(cv[k]) * scol[j];
-            lo1[ci[k]] = std::min(lo1[ci[k]], v);
-            hi1[ci[k]] = std::max(hi1[ci[k]], v);
-          }
-        for (int i = 0; i < m; i++)
-          srow[i] = hi1[i] > 0 ? 1.0 / std::sqrt(lo1[i] * hi1[i]) : 1.0;
-        for (int j = 0; j < n; j++) {
-          double a = INF, b = 0;
-          for (int k = cs[j]; k < cs[j + 1]; k++) {
-            const double v = std::fabs(cv[k]) * srow[ci[k]];
-            a = std::min(a, v);
-            b = std::max(b, v);
-          }
-          scol[j] = b > 0 ? 1.0 / std::sqrt(a * b) : 1.0;
-        }
-      }
-      for (int i = 0; i < m; i++)
-        srow[i] = std::exp2(std::round(std::log2(srow[i])));
-      for (int j = 0; j < n; j++) {
-        double b = 0;
-        for (int k = cs[j]; k < cs[j + 1]; k++)
-          b = std::max(b, std::fabs(cv[k]) * srow[ci[k]]);
-        scol[j] = b > 0 ? std::exp2(std::round(std::log2(1.0 / b))) : 1.0;
-      }
-      for (int j = 0; j < n; j++)
-        for (int k = cs[j]; k < cs[j + 1]; k++) cv[k] *= scol[j] * srow[ci[k]];
-      // from here on, at most the smallest nonzero entry
-      mn *= *std::min_element(scol.begin(), scol.end()) *
-            *std::min_element(srow.begin(), srow.end());
-    }
-    plainSums = mn > 1e-19;
+    newScales(st, idx, val);
+    // One pass counts the entries of the rows, the next one scales them and
+    // puts them in place
+    ci.resize(nz);
     rs.assign(m + 1, 0);
+    double least = INF;
+    for (int k = 0; k < nz; k++) {
+      const int i = (int)idx[k];
+      const double v = std::fabs(val[k]);
+      ci[k] = i;
+      rs[i + 1]++;
+      least = v > 0 && v < least ? v : least;
+    }
+    for (int i = 0; i < m; i++) rs[i + 1] += rs[i];
+    cv.resize(nz);
     ri.resize(nz + 4);  // price() reads up to four entries too many
     rv.resize(nz + 4);
     c2r.resize(nz);
     r2c.resize(nz);
-    for (int k = 0; k < nz; k++) rs[ci[k] + 1]++;
-    for (int i = 0; i < m; i++) rs[i + 1] += rs[i];
-    std::vector<int> p(rs.begin(), rs.end() - 1);
-    for (int j = 0; j < n; j++)
-      for (int k = cs[j]; k < cs[j + 1]; k++) {
-        const int q = p[ci[k]]++;
-        ri[q] = j;
-        rv[q] = cv[k];
-        c2r[k] = q;
-        r2c[q] = k;
-      }
-    ract.assign(rs.begin(), rs.end() - 1);
+    ract.assign(rs.begin(), rs.end() - 1);  // for now the next place in a row
     wfl.assign(N, 1.0);
     for (int j = 0; j < n; j++) {
       double q = 0;
-      for (int k = cs[j]; k < cs[j + 1]; k++) q += cv[k] * cv[k];
-      wfl[j] = q > 0 ? 1.0 / q : 1.0;
+      for (int k = cs[j]; k < cs[j + 1]; k++) {
+        const int i = ci[k], p = ract[i]++;
+        const double v = val[k] * (scol[j] * srow[i]);
+        cv[k] = v;
+        ri[p] = j;
+        rv[p] = v;
+        c2r[k] = p;
+        r2c[p] = k;
+        q += v * v;
+      }
+      if (q > 0) wfl[j] = 1.0 / q;
     }
+    std::copy(rs.begin(), rs.end() - 1, ract.begin());
+    // at most the smallest nonzero entry
+    for (const std::vector<double>* scale : {&scol, &srow})
+      if (!scale->empty())
+        least *= *std::min_element(scale->begin(), scale->end());
+    plainSums = least > 1e-19;
     ul = cl;
     uu = cu;
     c.assign(N, 0.0);
@@ -514,11 +530,11 @@ class HighsNodeLp {
     aq.sl.assign(m + 1, 0.0);
     bf.sl = aq.sl;
     // slackRows lists at most each row that was loaded and each entry
-    sbuf.assign(std::max<size_t>(2 * sz + 2, (size_t)m + nz + 1), 0);
+    sbuf.resize(std::max<size_t>(2 * sz + 2, (size_t)m + nz + 1));
     tmpi.assign(4 * sz + 8, 0);
     acc.assign(n + 1, 0.0);
-    tl.assign(nz + 4, 0);
-    tv.assign(nz + 4, 0.0);
+    tl.resize(nz + 4);
+    tv.resize(nz + 4);
     tj.assign(N + 1, 0);
     ta.assign(N + 1, 0.0);
     cand.resize(N + 1);
@@ -538,9 +554,10 @@ class HighsNodeLp {
     posOf.assign(CAP, 0);
     sumStore.assign(CAP + 16, 0.0);
     sums = aligned(sumStore.data());
-    S_ = (maxup + 7) / 8 * 8;
+    const int stride = (maxup + 7) / 8 * 8;
+    if (stride != S_) Erows = 0;
+    S_ = stride;
     g.assign(S_ + 8, 0.0);
-    Erows = 0;
     er.clear();
     es.assign(1, 0);
     ei.clear();
@@ -598,6 +615,7 @@ class HighsNodeLp {
         pool.pop_back();
       }
     }
+    er.clear();  // E is empty, which load() has to see if this fails
     ver = ++vers;
     HighsWorkClock::add(HighsWorkClock::kNodeLpFactorRow, m);
     us.resize(k + 1);
