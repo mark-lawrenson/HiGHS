@@ -2100,6 +2100,97 @@ TEST_CASE("test-probing-inherited-clique-table",
   HighsTaskExecutor::shutdown(true);
 }
 
+// Presolves a binary model as after a restart, when the clique table holds the
+// given cliques (literals, and whether one of them has to be 1) and what
+// follows from them. Requires that presolve solves the model, and returns the
+// objective
+static double presolveWithCliqueTable(
+    const HighsLp& lp, const HighsInt num_substitutions,
+    const std::vector<
+        std::pair<std::vector<HighsCliqueTable::CliqueVar>, bool>>& cliques) {
+  highs::parallel::initialize_scheduler(1);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsProfiling profiling;
+
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.timer_.start();
+  profiling.initialize(mipsolver.timer_, true, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->init();
+  mipsolver.mipdata_->setupDomainPropagation();
+
+  HighsCliqueTable& cliquetable = mipsolver.mipdata_->cliquetable;
+  for (const auto& clique : cliques) {
+    std::vector<HighsCliqueTable::CliqueVar> literals = clique.first;
+    cliquetable.addClique(mipsolver, literals.data(),
+                          static_cast<HighsInt>(literals.size()),
+                          clique.second);
+  }
+  REQUIRE(static_cast<HighsInt>(cliquetable.getSubstitutions().size()) ==
+          num_substitutions);
+  mipsolver.mipdata_->cliquesExtracted = true;
+
+  presolve::HPresolve presolve;
+  presolve.setInput(mipsolver, -1);
+  REQUIRE(presolve.okSetupPresolveDataStructures());
+  HighsModelStatus status = presolve.run(mipsolver.mipdata_->postSolveStack);
+  REQUIRE(status == HighsModelStatus::kOptimal);
+  REQUIRE(mipsolver.model_->num_col_ == 0);
+
+  HighsTaskExecutor::shutdown(true);
+  return mipsolver.model_->offset_;
+}
+
+TEST_CASE("test-clique-loses-all-members", "[highs_test_presolve_rules]") {
+  // the clique table holds x2 = 1 - x0 and x3 = 1 - x1. presolve applies rows 0
+  // and 1 the other way round and removes x0 and x1. the clique of row 2 loses
+  // x4 = x5, and is added again with x0 and x1 for x2 and x3. then x6 and x7
+  // are fixed to zero, and none of its columns is left
+  //   min -x2 - 2 x3 - x4 - x5 - 3 x6 - 3 x7
+  //   x0 + x2 = 1
+  //   x1 + x3 = 1
+  //   x2 + x3 + x4 + x5 + x6 + x7 <= 1
+  //   x4 - x5 = 0
+  //   x6 - x4 <= 0
+  //   x7 - x4 <= 0
+  //   x0, ..., x7 binary
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {0.0, 0.0, -1.0, -2.0, -1.0, -1.0, -3.0, -3.0};
+  lp.col_lower_.assign(8, 0.0);
+  lp.col_upper_.assign(8, 1.0);
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.row_lower_ = {1.0, 1.0, -kHighsInf, 0.0, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {1.0, 1.0, 1.0, 0.0, 0.0, 0.0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.num_col_ = 8;
+  lp.a_matrix_.num_row_ = 6;
+  lp.a_matrix_.start_ = {0, 2, 4, 10, 12, 14, 16};
+  lp.a_matrix_.index_ = {0, 2, 1, 3, 2, 3, 4, 5, 6, 7, 4, 5, 4, 6, 4, 7};
+  lp.a_matrix_.value_ = {1.0, 1.0, 1.0, 1.0,  1.0,  1.0, 1.0,  1.0,
+                         1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0};
+  lp.a_matrix_.ensureColwise();
+
+  REQUIRE(presolveWithCliqueTable(
+              lp, 2,
+              {{{{0, 0}, {2, 0}}, false},
+               {{{0, 1}, {2, 1}}, false},
+               {{{1, 0}, {3, 0}}, false},
+               {{{1, 1}, {3, 1}}, false},
+               {{{2, 1}, {3, 1}, {4, 1}, {5, 1}, {6, 1}, {7, 1}}, false}}) ==
+          -2.0);
+}
+
 TEST_CASE("test-substitute-zero-scale", "[highs_test_presolve_rules]") {
   // issue #3633: substituting x0 = 0 x1 + 2 fixes x0 = 2, so no zero
   // coefficients of x1 must be added to the rows of x0

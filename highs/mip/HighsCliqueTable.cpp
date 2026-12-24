@@ -713,6 +713,9 @@ static void printClique(
 HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
                                        HighsInt numcliquevars, bool equality,
                                        HighsInt origin) {
+  // a clique without at least two members says nothing
+  if (numcliquevars < 2) return -1;
+
   HighsInt cliqueid;
 
   if (freeslots.empty()) {
