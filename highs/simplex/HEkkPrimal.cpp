@@ -1300,17 +1300,24 @@ void HEkkPrimal::chooseRow() {
 
   double relaxTheta = 1e100;
   double relaxSpace;
+  HighsInt relaxRow = kNoRowChosen;
   for (HighsInt i = 0; i < col_aq.count; i++) {
     HighsInt iRow = col_aq.index[i];
     double alpha = col_aq.array[iRow] * move_in;
     if (alpha > alphaTol) {
       relaxSpace =
           baseValue[iRow] - baseLower[iRow] + primal_feasibility_tolerance;
-      if (relaxSpace < relaxTheta * alpha) relaxTheta = relaxSpace / alpha;
+      if (relaxSpace < relaxTheta * alpha) {
+        relaxTheta = relaxSpace / alpha;
+        relaxRow = iRow;
+      }
     } else if (alpha < -alphaTol) {
       relaxSpace =
           baseValue[iRow] - baseUpper[iRow] - primal_feasibility_tolerance;
-      if (relaxSpace > relaxTheta * alpha) relaxTheta = relaxSpace / alpha;
+      if (relaxSpace > relaxTheta * alpha) {
+        relaxTheta = relaxSpace / alpha;
+        relaxRow = iRow;
+      }
     }
   }
   analysis->simplexTimerStop(Chuzr1Clock);
@@ -1340,6 +1347,10 @@ void HEkkPrimal::chooseRow() {
       }
     }
   }
+  // The distance to a bound can be so large that it doesn't change when the
+  // tolerance is added. Then the row that limits the step can fail the test
+  // above, by the rounding of relaxTheta
+  if (row_out == kNoRowChosen) row_out = relaxRow;
   analysis->simplexTimerStop(Chuzr2Clock);
 }
 

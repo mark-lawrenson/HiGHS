@@ -806,6 +806,36 @@ TEST_CASE("primal-cycling-across-phases", "[highs_lp_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("primal-ratio-test-large-side", "[highs_lp_solver]") {
+  // max x + y,  3 x + 2 y <= 1e12,  x >= 0,  y >= 0
+  // The distance of 1e12 to the side doesn't change when the feasibility
+  // tolerance is added to it. So the ratio test of the primal simplex solver
+  // found no row that limits the step, and HiGHS returned unbounded
+  for (const double sign : {1, -1}) {
+    HighsLp lp;
+    lp.num_col_ = 2;
+    lp.num_row_ = 1;
+    lp.sense_ = ObjSense::kMaximize;
+    lp.col_cost_ = {1, 1};
+    lp.col_lower_ = {0, 0};
+    lp.col_upper_ = {kHighsInf, kHighsInf};
+    lp.row_lower_ = {sign > 0 ? -kHighsInf : -1e12};
+    lp.row_upper_ = {sign > 0 ? 1e12 : kHighsInf};
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = {0, 2};
+    lp.a_matrix_.index_ = {0, 1};
+    lp.a_matrix_.value_ = {3 * sign, 2 * sign};
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value == Approx(5e11));
+  }
+}
+
 TEST_CASE("limit-basic-point-feasibility", "[highs_lp_solver]") {
   // At a limit the simplex solver reports its basic point. Its row values
   // say x0 + x1 >= 1 holds, but x gives A*x = 0.99999, as error in the solves
