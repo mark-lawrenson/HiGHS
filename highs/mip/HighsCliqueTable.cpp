@@ -757,6 +757,9 @@ HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
     CliqueVar v = cliquevars[i];
 
     resolveSubstitution(v);
+    // presolve may have applied the substitution the other way round, and then
+    // the column that replaces this one is gone
+    if (colDeleted[v.col]) v = cliquevars[i];
 
     if (fixtozero) {
       infeasvertexstack.push_back(v);

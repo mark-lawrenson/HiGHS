@@ -2191,6 +2191,44 @@ TEST_CASE("test-clique-loses-all-members", "[highs_test_presolve_rules]") {
           -2.0);
 }
 
+TEST_CASE("test-clique-table-substitution-other-way-round",
+          "[highs_test_presolve_rules]") {
+  // the clique table holds x1 = 1 - x0. x0 is in no other row, so presolve
+  // applies row 0 as x0 = 1 - x1 and removes x0. the clique of row 1 is added
+  // again without x2 = x3, and must keep x1. with x0 for x1 it lost this member
+  // when x4 = x5 left it as well, and x6 = 1 followed, at a cost of 10
+  //   min x1 + 3 (x2 + x3 + x4 + x5) + 10 x6
+  //   x0 + x1 = 1
+  //   x1 + x2 + x3 + x4 + x5 + x6 = 1
+  //   x2 - x3 = 0
+  //   x4 - x5 = 0
+  //   x0, ..., x6 binary
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0.0, 1.0, 3.0, 3.0, 3.0, 3.0, 10.0};
+  lp.col_lower_.assign(7, 0.0);
+  lp.col_upper_.assign(7, 1.0);
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.row_lower_ = {1.0, 1.0, 0.0, 0.0};
+  lp.row_upper_ = {1.0, 1.0, 0.0, 0.0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.num_col_ = 7;
+  lp.a_matrix_.num_row_ = 4;
+  lp.a_matrix_.start_ = {0, 2, 8, 10, 12};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 3, 4, 5, 6, 2, 3, 4, 5};
+  lp.a_matrix_.value_ = {1.0, 1.0, 1.0, 1.0,  1.0, 1.0,
+                         1.0, 1.0, 1.0, -1.0, 1.0, -1.0};
+  lp.a_matrix_.ensureColwise();
+
+  REQUIRE(presolveWithCliqueTable(
+              lp, 1,
+              {{{{0, 0}, {1, 0}}, false},
+               {{{0, 1}, {1, 1}}, false},
+               {{{1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}, {6, 1}}, true}}) ==
+          1.0);
+}
+
 TEST_CASE("test-substitute-zero-scale", "[highs_test_presolve_rules]") {
   // issue #3633: substituting x0 = 0 x1 + 2 fixes x0 = 2, so no zero
   // coefficients of x1 must be added to the rows of x0
