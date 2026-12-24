@@ -4294,6 +4294,35 @@ TEST_CASE("sparsify-small-coefficient-difference", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 24);
 }
 
+TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
+  // min 7 b + 3 c
+  //           1.7 b         - 8.5 d            + 1e7 z =  4.16e12
+  // -7e5 a +      b - 7e5 c -   5 d - 0.7291 y +     z = -284003.28095
+  //    2 a +    2 b                 +   1.23 y        <=  7.535
+  // with a, b, c and d binary. The optimum is 0, with a = 1, y = 4.5 and
+  // z = 416000. Presolve subtracted a multiple of the first row from the second
+  // one to cancel b and d. The side of the second row became -2.4e12, where
+  // doubles are 4.9e-4 apart. y could then not be 4.5, and the optimum became 3
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 3;
+  // a, b, c, d, y, z
+  lp.col_cost_ = {0, 7, 3, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 3.5, 415999};
+  lp.col_upper_ = {1, 1, 1, 1, 5.5, 416001};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {4.16e12, -284003.28095, -kHighsInf};
+  lp.row_upper_ = {4.16e12, -284003.28095, 7.535};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 9, 12};
+  lp.a_matrix_.index_ = {1, 3, 5, 0, 1, 2, 3, 4, 5, 0, 1, 4};
+  lp.a_matrix_.value_ = {1.7, -8.5,    1e7, -7e5, 1, -7e5,
+                         -5,  -0.7291, 1,   2,    2, 1.23};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("clique-of-row-within-tolerance", "[highs_test_mip_solver]") {
   // min -2 x + 9 y + 8 z
   //  2 u x - (3 + 0.7 u) y +     (1 + 1.7 u) z <= -3 - 0.7 u

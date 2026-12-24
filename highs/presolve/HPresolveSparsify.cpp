@@ -32,6 +32,12 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
                        Aerror[pos] + std::abs(scale) * Aerror[eqPos]);
   };
 
+  // whether the rounding error of a large side of the equation would be too
+  // much for the row. the row would lose digits of its own side
+  auto losesSide = [&](HighsInt eqrow, HighsInt row, double scale) {
+    return sideError(eqrow) * std::abs(scale) > rowTolerance(row);
+  };
+
   for (const auto& eq : equations) tmpEquations.emplace_back(eq.second);
   for (HighsInt eqrow : tmpEquations) {
     if (rowDeleted[eqrow]) continue;
@@ -144,7 +150,8 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
 
       // cancels at least one nonzero if the scale cancels more than there is
       // fillin
-      if (numCancel > misses) sparsifyRows.emplace_back(candRow, scale);
+      if (numCancel > misses && !losesSide(eqrow, candRow, scale))
+        sparsifyRows.emplace_back(candRow, scale);
     }
 
     if (model->integrality_[sparsestCol] != HighsVarType::kInteger ||
@@ -226,7 +233,8 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
 
         // cancels at least one nonzero if the scale cancels more than there
         // is fillin
-        if (numCancel > 1) sparsifyRows.emplace_back(candRow, scale);
+        if (numCancel > 1 && !losesSide(eqrow, candRow, scale))
+          sparsifyRows.emplace_back(candRow, scale);
       }
     }
 
