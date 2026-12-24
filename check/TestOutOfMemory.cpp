@@ -6,12 +6,15 @@
 #include <cstdlib>
 #include <functional>
 #include <new>
+#include <stdexcept>
 #include <thread>
 
 #include "HCheckConfig.h"
 #include "Highs.h"
 #include "SpecialLps.h"
 #include "catch.hpp"
+#include "mip/HighsMipSolverData.h"
+#include "parallel/HighsParallel.h"
 
 const bool dev_run = false;
 
@@ -138,6 +141,115 @@ TEST_CASE("mip-strong-branching-out-of-memory", "[highs_test_mip_solver]") {
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
     REQUIRE(std::fabs(h.getInfo().objective_function_value - 5375) < 1e-6);
+  }
+  Highs::resetThreadScheduler(true);
+}
+
+// Runs a task on this thread while an exception passes: a helper takes a task,
+// spawns the given one and leaves it to this thread, which waits for the helper
+struct StolenWhileUnwinding {
+  const std::function<void()>& task;
+  ~StolenWhileUnwinding() {
+    std::atomic<bool> started{false};
+    std::atomic<bool> done{false};
+    highs::parallel::TaskGroup tg;
+    tg.spawn([&]() {
+      highs::parallel::TaskGroup inner;
+      inner.spawn([&]() {
+        task();
+        done = true;
+      });
+      started = true;
+      while (!done) HighsSpinMutex::yieldProcessor();
+      inner.taskWait();
+    });
+    while (!started) HighsSpinMutex::yieldProcessor();
+    tg.taskWait();
+  }
+};
+
+TEST_CASE("mip-strong-branching-restore-fails", "[highs_test_mip_solver]") {
+  // min -2 x - 3 y,  3 x + 2 y <= 5,  x + 4 y <= 6,  x, y in {0, 1, 2}
+  // The LP has x = 0.8 and the objective -5.5. If it can't be restored after
+  // strong branching, then who called it must get to know. A thread can take a
+  // task while an exception of its own passes, and that must not hide it
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-2, -3};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {2, 2};
+  lp.row_lower_.assign(2, -kHighsInf);
+  lp.row_upper_ = {5, 6};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {3, 1, 2, 4};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  Highs::resetThreadScheduler(true);
+  highs::parallel::initialize_scheduler(2);
+  failure_lasts = false;
+  for (const bool kernel : {false, true}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_node_lp_kernel", kernel);
+    highs.passModel(lp);
+    HighsCallback callback(&highs);
+    const HighsOptions& options = highs.getOptions();
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, options, lp, solution);
+    HighsProfiling profiling;
+    profiling.multi_threaded = false;
+    profiling.initialize(mipsolver.timer_, true);
+    mipsolver.setProfiling(&profiling);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+    mipdata.feastol = 1e-6;
+    mipdata.epsilon = 1e-9;
+    mipdata.rowintegral.assign(lp.num_row_, false);
+    mipdata.setupDomainPropagation();
+    mipdata.integral_cols = {0, 1};
+    HighsLpRelaxation& relaxation = mipdata.getLp();
+    relaxation.setProfiling(&profiling);
+    relaxation.loadModel();
+    relaxation.run();
+
+    bool on_main_thread = false;
+    bool restore_reported = false;
+    auto branch = [&](const bool fail) {
+      on_main_thread = std::this_thread::get_id() == main_thread;
+      HighsDomain localdom = mipdata.getDomain();
+      {
+        HighsLpRelaxation::Playground playground = relaxation.playground();
+        localdom.changeBound(HighsBoundType::kUpper, 0, 0.0);
+        playground.solveLp(localdom);
+        localdom.backtrack();
+        relaxation.flushDomain(localdom);
+        allocation_failed = false;
+        if (fail) num_allocation_before_failure = 0;
+      }
+      num_allocation_before_failure = -1;
+      try {
+        relaxation.rethrowRestoreException();
+      } catch (const std::bad_alloc&) {
+        restore_reported = true;
+      }
+    };
+    branch(false);
+    REQUIRE(!restore_reported);
+    REQUIRE(std::fabs(relaxation.getSolution().col_value[0] - 0.8) < 1e-9);
+
+    const std::function<void()> task = [&]() { branch(true); };
+    try {
+      StolenWhileUnwinding stolen{task};
+      throw std::runtime_error("passes");
+    } catch (const std::runtime_error&) {
+    }
+    REQUIRE(on_main_thread);
+    REQUIRE(allocation_failed);
+    REQUIRE(restore_reported);
+    // It is reported once
+    relaxation.rethrowRestoreException();
   }
   Highs::resetThreadScheduler(true);
 }

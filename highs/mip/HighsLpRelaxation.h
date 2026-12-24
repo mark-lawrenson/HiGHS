@@ -10,12 +10,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <utility>
 
 #include "Highs.h"
 #include "mip/HighsConflictPool.h"
 #include "mip/HighsMipSolver.h"
-#include "parallel/HighsParallel.h"
 
 class HighsDomain;
 struct HighsCutCopy;
@@ -126,6 +127,8 @@ class HighsLpRelaxation {
   // follows it
   HighsInt handoff_iters = 0;
   HighsMipWorker* worker_;
+  // What ~Playground() could not throw
+  std::exception_ptr restore_exception;
   // The kernel for warm re-solves (mip_node_lp_kernel), the version of the rows
   // that it must hold, and whether it solved the last LP
   std::shared_ptr<NodeLpHook> nodeLp;
@@ -225,22 +228,32 @@ class HighsLpRelaxation {
     Playground(const Playground& other) = delete;
     Playground& operator=(const Playground& other) = delete;
 
-    // Restoring the iterate can run out of memory. If an exception is already
-    // on its way, a second one would end the process, so it is dropped
-    ~Playground() noexcept(false) {
+    // Restoring the iterate can run out of memory. Whether an exception is
+    // already on its way doesn't say whether this one may be dropped: the task
+    // may have been stolen by a thread that waits while its own exception
+    // passes. So keep it for rethrowRestoreException()
+    ~Playground() {
       if (!iterateStored) return;
-      const bool unwinding = highs::parallel::exceptionUnwinding();
       try {
         getIterate();
         lp->run();
         // If desired, here is the place to clear the stored iterate
       } catch (...) {
-        if (!unwinding) throw;
+        lp->restore_exception = std::current_exception();
       }
     }
   };
 
   Playground playground() { return Playground(this); }
+
+  // To be called once a playground is gone: if its iterate was not restored,
+  // the LP solver has no valid one
+  void rethrowRestoreException() {
+    if (!restore_exception) return;
+    std::exception_ptr exception;
+    std::swap(exception, restore_exception);
+    std::rethrow_exception(exception);
+  }
 
   void loadModel();
 

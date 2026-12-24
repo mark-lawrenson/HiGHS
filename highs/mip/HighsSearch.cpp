@@ -1289,6 +1289,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
     double upNodeLb = getCurrentLowerBound();
     HighsInt branchcand =
         selectBranchingCandidate(sbmaxiters, downNodeLb, upNodeLb);
+    lp->rethrowRestoreException();
     // if (!mipsolver.submip)
     //   printf("branching cand returned as %d\n", branchcand);
     NodeData& currnode = nodestack.back();
