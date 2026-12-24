@@ -7058,6 +7058,101 @@ TEST_CASE("node-lp-kernel-scaled-tolerance", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-ray-units", "[highs_test_mip_solver]") {
+  // -8 x0 + 86.9 x1 <= 38779238752.1 and x1 >= 446251309, with integers
+  // -2 <= x0 <= 0 and x1 >= 0. The point (0, 446251309) has no slack in the
+  // first row, and as doubles the row misses it by 4.1e-6. So the LP is
+  // infeasible for x0 <= -1, and the proof is x0 >= 5.1e-7, which is within the
+  // tolerance of the bound x0 <= 0. The third row is never active, but makes the
+  // node LP kernel scale the column of x0. Its proof used to be 64 times this
+  // one, which the bound x0 <= 0 seemed to violate: the conflict had no reason,
+  // and that closed the whole search
+  const double kSide = 38779238752.1;
+  const double kLeast = 446251309;
+  const double kMiss =
+      static_cast<double>(HighsCDouble(86.9) * kLeast - HighsCDouble(kSide)) /
+      8;
+  REQUIRE(kMiss > 5e-7);
+  REQUIRE(kMiss < 6e-7);
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {2, 4};
+  lp.col_lower_ = {-2, 0};
+  lp.col_upper_ = {0, kHighsInf};
+  lp.row_lower_ = {-kHighsInf, kLeast, -kHighsInf};
+  lp.row_upper_ = {kSide, kHighsInf, 2e8};
+  lp.a_matrix_.start_ = {0, 2, 5};
+  lp.a_matrix_.index_ = {0, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {-8, -800, 86.9, 1, 0.3};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+
+  for (const bool kernel : {false, true}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_node_lp_kernel", kernel);
+    highs.passModel(lp);
+
+    HighsCallback callback(&highs);
+    const HighsOptions& options = highs.getOptions();
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, options, lp, solution);
+    HighsProfiling profiling;
+    profiling.multi_threaded = false;
+    profiling.initialize(mipsolver.timer_, true);
+    mipsolver.setProfiling(&profiling);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+    mipdata.feastol = 1e-6;
+    mipdata.epsilon = 1e-9;
+    mipdata.rowintegral.assign(lp.num_row_, false);
+    highs::parallel::initialize_scheduler(1);
+    mipdata.setupDomainPropagation();
+    mipdata.integral_cols = {0, 1};
+    mipdata.getPseudoCost() = HighsPseudocost(mipsolver);
+    mipdata.nodequeue.setNumCol(lp.num_col_);
+
+    HighsLpRelaxation& lprelaxation = mipdata.getLp();
+    lprelaxation.setProfiling(&profiling);
+    lprelaxation.loadModel();
+    lprelaxation.getLpSolver().setOptionValue("presolve", kHighsOffString);
+    REQUIRE(lprelaxation.resolveLp() == HighsLpRelaxation::Status::kOptimal);
+
+    // The node, whose LP is solved from the basis of the root LP
+    HighsDomain& domain = mipdata.getDomain();
+    HighsDomain localdom = domain;
+    localdom.changeBound({-1.0, 0, HighsBoundType::kUpper});
+    REQUIRE(lprelaxation.resolveLp(&localdom) ==
+            HighsLpRelaxation::Status::kInfeasible);
+
+    // The proof is -x0 <= -kMiss
+    std::vector<HighsInt> inds;
+    std::vector<double> vals;
+    double rhs;
+    REQUIRE(lprelaxation.computeDualInfProof(domain, inds, vals, rhs));
+    REQUIRE(inds == std::vector<HighsInt>{0});
+    REQUIRE(vals == std::vector<double>{-1});
+    REQUIRE(rhs == Approx(-kMiss));
+
+    // The only reason for the conflict is x0 <= -1. A conflict without a reason
+    // closes the whole search
+    localdom.conflictAnalysis(inds.data(), vals.data(), 1, rhs,
+                              mipdata.getConflictPool(), domain,
+                              mipdata.getPseudoCost());
+    const HighsConflictPool& pool = mipdata.getConflictPool();
+    REQUIRE(pool.getNumConflicts() == 1);
+    REQUIRE(pool.getConflictRanges()[0].second ==
+            pool.getConflictRanges()[0].first + 1);
+    const HighsDomainChange& reason =
+        pool.getConflictEntryVector()[pool.getConflictRanges()[0].first];
+    REQUIRE(reason.column == 0);
+    REQUIRE(reason.boundtype == HighsBoundType::kUpper);
+    REQUIRE(reason.boundval == -1);
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("node-lp-kernel-nearly-singular", "[highs_test_mip_solver]") {
   // x + y = 8 and x + (1 + delta) y = 8 + 5 delta, so that x = 3 and y = 5. The
   // second pivot is delta. HFactor takes a pivot of at least 1e-10, and the

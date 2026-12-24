@@ -68,7 +68,8 @@ struct NodeLpHook {
 
   const HighsInt* basicVariables();
   const double* edgeWeights() const { return basic_weight_.data(); }
-  // The certified row multipliers: duals, or the ray of an infeasible LP
+  // The certified row multipliers: duals, or the ray of an infeasible LP in
+  // units of its infeasible basic variable
   const std::vector<double>& rowMultipliers() const { return y_; }
 
   // Returns false if HiGHS has to solve this LP. If branching is true, the
@@ -210,6 +211,11 @@ inline double NodeLpHook::largestBound(const HighsLp& lp, const HighsInt j) {
 // The multipliers are rounded too, which can hide a small d_j of a column with
 // a large bound. So the gap is also charged for the rounding of every d_j. On
 // an infinite bound no charge is enough: a ray that needs one proves nothing.
+//
+// The ray of the kernel is in its scaled units. It is taken in units of the
+// infeasible basic variable, whose multiplier is then one, as in the ray of the
+// simplex solver: the tolerances here are absolute, and so are those of the
+// conflict that HighsLpRelaxation derives from the multipliers.
 inline NodeLpHook::Certificate NodeLpHook::certifyRay(
     const HighsLp& lp, const double primal_tolerance) {
   const HighsInt n = lp.num_col_;
@@ -226,7 +232,7 @@ inline NodeLpHook::Certificate NodeLpHook::certifyRay(
     terms += std::fabs(static_cast<double>(term));
   };
   for (HighsInt i = 0; i < m; i++) {
-    y_[i] = -K.ray[i];
+    y_[i] = -K.ray[i] * K.rayUnit;
     if (y_[i] == 0) continue;
     const double side = y_[i] > 0 ? lp.row_lower_[i] : lp.row_upper_[i];
     if (std::fabs(side) >= kHighsInf)
@@ -250,11 +256,9 @@ inline NodeLpHook::Certificate NodeLpHook::certifyRay(
     if (std::fabs(side) >= kHighsInf) return Certificate::kRay;
     add(d, side);
   }
-  // In units of the infeasible basic variable, whose multiplier is then one
-  const double unit = K.rayUnit;
   const double proven =
-      (static_cast<double>(gap) - kHighsMacheps * terms - cancelled) * unit;
-  const double required = primal_tolerance * std::max(1.0, 1e-3 * size * unit);
+      static_cast<double>(gap) - kHighsMacheps * terms - cancelled;
+  const double required = primal_tolerance * std::max(1.0, 1e-3 * size);
   return proven > required ? Certificate::kOk : Certificate::kRay;
 }
 
