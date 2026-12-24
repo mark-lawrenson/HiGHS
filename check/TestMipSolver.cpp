@@ -6966,6 +6966,7 @@ TEST_CASE("node-lp-kernel-integral-solution", "[highs_test_mip_solver]") {
   REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_abs_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_node_lp_kernel", true) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_max_nodes", 1000) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   for (HighsInt seed = 0; seed < 10; seed++) {
