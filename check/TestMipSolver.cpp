@@ -6940,6 +6940,44 @@ TEST_CASE("node-lp-kernel-rounding", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-integral-solution", "[highs_test_mip_solver]") {
+  // min 2e8 x0 + 1e9 x1 + 1e8 x2 + 1e8 z,  6 x0 + x1 + z >= 14.5,  x2 >= 0.5
+  // x0 + 8 x1 >= 17.5,  y >= x0,  0 <= z <= 1.5,  x and y >= 0 integer
+  // The optimum is 2.55e9. The certified bound of a node LP allows for rounding
+  // errors of more than the 1e-6 by which a solution has to be better at zero
+  // gaps. So a node whose LP solution is an optimal one stayed open, and the
+  // search branched on y without end
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 4, 6, 8};
+  lp.a_matrix_.index_ = {0, 1, 4, 2, 0, 1, 0, 3};
+  lp.a_matrix_.value_ = {6, 1, 1, 1, 1, 8, -1, 1};
+  lp.col_cost_ = {2e8, 1e9, 1e8, 0, 1e8};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1.5};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.row_lower_ = {14.5, 0.5, 17.5, 0};
+  lp.row_upper_.assign(4, kHighsInf);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_abs_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_max_nodes", 1000) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  for (HighsInt seed = 0; seed < 10; seed++) {
+    REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+    REQUIRE(h.clearSolver() == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value == Approx(2.55e9));
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-big-m-integers", "[highs_test_mip_solver]") {
   // Fixed charges: min c'x + f'y with x <= upper y, each such row scaled, and
   // the sum of x at least a demand. The node LP kernel used to return points

@@ -1132,7 +1132,15 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
           currnode.lower_bound = std::max(
               lp->certifiedBound(currnode.lp_objective), currnode.lower_bound);
 
-          if (currnode.lower_bound > getCutoffBound()) {
+          // There is nothing to branch on at an integral solution, so the
+          // objective closes the node there. The certified bound is below it by
+          // a charge for rounding errors, and the objective itself may be a
+          // rounding error below that of the incumbent
+          if (currnode.lower_bound > getCutoffBound() ||
+              (lp->getFractionalIntegers().empty() &&
+               currnode.lp_objective +
+                       kHighsTiny * std::fabs(currnode.lp_objective) >
+                   getCutoffBound())) {
             result = NodeResult::kBoundExceeding;
             addBoundExceedingConflict();
           } else if (getUpperLimit() != kHighsInf) {
