@@ -381,6 +381,10 @@ TEST_CASE("3015", "[highs_test_semi_variables]") {
     Highs highs;
     const HighsInfo& info = highs.getInfo();
     highs.setOptionValue("output_flag", dev_run);
+    // With the default gap, how far the final point is from the optimum
+    // depends on the number of threads
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
     REQUIRE(highs.setOptionValue("mip_node_lp_kernel", node_lp_kernel) ==
             HighsStatus::kOk);
     // Disable Fourier-Motzkin presolve so that the semi-variable
