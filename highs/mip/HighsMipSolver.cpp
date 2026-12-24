@@ -20,6 +20,7 @@
 #include "presolve/HighsPostsolveStack.h"
 #include "presolve/PresolveComponent.h"
 #include "util/HighsCDouble.h"
+#include "util/HighsLinearSumBounds.h"
 
 using std::fabs;
 
@@ -312,6 +313,117 @@ bool HighsMipSolver::resultInDoubt() const {
           droppedBetterSolution());
 }
 
+// Whether the bounds that the rows imply leave no point, even if each row, each
+// bound and each integer value may be missed by the tolerance
+static bool propagationProvesInfeasible(const HighsLp& lp,
+                                        const double tolerance) {
+  const HighsInt max_passes = 20;
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  assert(matrix.isColwise());
+  // The tolerance, and the rounding errors of values of this size. The default
+  // tolerance alone does not change a double above 2e10
+  auto room = [&](const double size) { return tolerance + 1e-14 * size; };
+  // The bound of a column that values from `value` on allow. A value of an
+  // integer column is within the tolerance of an integer
+  auto widestLower = [&](HighsInt col, double value) {
+    if (lp.integrality_[col] == HighsVarType::kInteger)
+      value = std::ceil(value - room(std::fabs(value)));
+    return value - room(std::fabs(value));
+  };
+  auto widestUpper = [&](HighsInt col, double value) {
+    if (lp.integrality_[col] == HighsVarType::kInteger)
+      value = std::floor(value + room(std::fabs(value)));
+    return value + room(std::fabs(value));
+  };
+  std::vector<double> lower(lp.num_col_);
+  std::vector<double> upper(lp.num_col_);
+  for (HighsInt col = 0; col < lp.num_col_; ++col) {
+    lower[col] = widestLower(col, lp.col_lower_[col] - tolerance);
+    upper[col] = widestUpper(col, lp.col_upper_[col] + tolerance);
+    if (lower[col] > upper[col]) return true;
+  }
+  const std::vector<double> no_lower(lp.num_col_, -kHighsInf);
+  const std::vector<double> no_upper(lp.num_col_, kHighsInf);
+  const std::vector<HighsInt> no_source(lp.num_col_, -1);
+  HighsLinearSumBounds activity;
+  activity.setNumSums(lp.num_row_);
+  activity.setBoundArrays(lower.data(), upper.data(), no_lower.data(),
+                          no_upper.data(), no_source.data(), no_source.data());
+  for (HighsInt col = 0; col < lp.num_col_; ++col)
+    for (HighsInt el = matrix.start_[col]; el < matrix.start_[col + 1]; ++el)
+      activity.add(matrix.index_[el], col, matrix.value_[el]);
+  // The largest activity that the upper side of a row allows, and the smallest
+  // that its lower side allows, next to an activity of the given size
+  auto widestRowUpper = [&](const HighsInt row, const double value) {
+    const double side = lp.row_upper_[row];
+    return side + room(std::fabs(side) + std::fabs(value));
+  };
+  auto widestRowLower = [&](const HighsInt row, const double value) {
+    const double side = lp.row_lower_[row];
+    return side - room(std::fabs(side) + std::fabs(value));
+  };
+  auto rowInfeasible = [&](const HighsInt row) {
+    const double min_activity = activity.getSumLower(row);
+    const double max_activity = activity.getSumUpper(row);
+    return min_activity > widestRowUpper(row, min_activity) ||
+           max_activity < widestRowLower(row, max_activity);
+  };
+  for (HighsInt row = 0; row < lp.num_row_; ++row)
+    if (rowInfeasible(row)) return true;
+
+  bool changed = true;
+  for (HighsInt pass = 0; changed && pass < max_passes; ++pass) {
+    changed = false;
+    for (HighsInt col = 0; col < lp.num_col_; ++col) {
+      const HighsInt from_el = matrix.start_[col];
+      const HighsInt to_el = matrix.start_[col + 1];
+      double new_lower = -kHighsInf;
+      double new_upper = kHighsInf;
+      for (HighsInt el = from_el; el < to_el; ++el) {
+        const HighsInt row = matrix.index_[el];
+        const double value = matrix.value_[el];
+        const double min_rest = activity.getResidualSumLower(row, col, value);
+        const double max_rest = activity.getResidualSumUpper(row, col, value);
+        const double at_most =
+            (widestRowUpper(row, min_rest) - min_rest) / value;
+        const double at_least =
+            (widestRowLower(row, max_rest) - max_rest) / value;
+        new_lower = std::max(new_lower, std::min(at_least, at_most));
+        new_upper = std::min(new_upper, std::max(at_least, at_most));
+      }
+      new_lower = widestLower(col, new_lower);
+      new_upper = widestUpper(col, new_upper);
+      if (std::max(new_lower, lower[col]) > std::min(new_upper, upper[col]))
+        return true;
+      // Leave out small changes
+      const double range = upper[col] - lower[col];
+      const double min_change =
+          range < kHighsInf ? std::max(1e-3 * range, 10 * tolerance) : 0;
+      const double old_lower = lower[col];
+      const double old_upper = upper[col];
+      const bool lower_changed = new_lower > old_lower + min_change;
+      const bool upper_changed = new_upper < old_upper - min_change;
+      if (lower_changed) {
+        lower[col] = new_lower;
+        for (HighsInt el = from_el; el < to_el; ++el)
+          activity.updatedVarLower(matrix.index_[el], col, matrix.value_[el],
+                                   old_lower);
+      }
+      if (upper_changed) {
+        upper[col] = new_upper;
+        for (HighsInt el = from_el; el < to_el; ++el)
+          activity.updatedVarUpper(matrix.index_[el], col, matrix.value_[el],
+                                   old_upper);
+      }
+      if (!lower_changed && !upper_changed) continue;
+      changed = true;
+      for (HighsInt el = from_el; el < to_el; ++el)
+        if (rowInfeasible(matrix.index_[el])) return true;
+    }
+  }
+  return false;
+}
+
 bool HighsMipSolver::infeasibleInDoubt() const {
   assert(!submip && options_mip_->objective_bound == kHighsInf);
   // After a restart, infeasible can mean that there is no better solution
@@ -320,6 +432,10 @@ bool HighsMipSolver::infeasibleInDoubt() const {
       mipdata_->numRestarts > 0)
     return false;
   if (haveFeasibleSolution()) return true;
+  // This takes much less time than presolve, and settles most infeasible models
+  if (propagationProvesInfeasible(*orig_model_,
+                                  options_mip_->mip_feasibility_tolerance))
+    return false;
   // Nothing but the status of this presolve is used
   HighsOptions options = *options_mip_;
   options.output_flag = false;

@@ -6343,6 +6343,81 @@ TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-infeasible-by-propagation", "[highs_test_mip_solver]") {
+  // min j,  x + y <= 9.99995,  x >= 5,  y >= 5,  j binary in no row
+  // The row misses by 5e-5. Presolve finds that with a tolerance of 1e-6, but
+  // not with 1e-4, so HiGHS used to solve the MIP again without presolve. The
+  // bounds of x and y prove that it is infeasible
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 0, 1};
+  lp.col_lower_ = {5, 5, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {9.99995};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {1, 1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  auto solve = [&](const HighsLp& model, const HighsInt solved_again) {
+    REQUIRE(h.passModel(model) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+    REQUIRE(h.getInfo().mip_solved_again == solved_again);
+  };
+  SECTION("bounds of the columns") { solve(lp, 0); }
+  SECTION("bound that follows from other rows") {
+    // Now x >= 5 follows from  x - 5 i >= 0  and  -3 i <= -1  with i integer
+    lp.num_col_ = 4;
+    lp.num_row_ = 3;
+    lp.col_cost_ = {0, 0, 1, 0};
+    lp.col_lower_ = {0, 5, 0, 0};
+    lp.col_upper_.push_back(9);
+    lp.integrality_.push_back(HighsVarType::kInteger);
+    lp.row_lower_ = {-kHighsInf, 0, -kHighsInf};
+    lp.row_upper_ = {9.99995, kHighsInf, -1};
+    lp.a_matrix_.start_ = {0, 2, 4, 5};
+    lp.a_matrix_.index_ = {0, 1, 0, 3, 3};
+    lp.a_matrix_.value_ = {1, 1, 1, -5, -3};
+    solve(lp, 0);
+  }
+  // The other models are in doubt, as they have a point within the tolerance
+  SECTION("miss of the row and of two bounds") {
+    // The row misses by 1.5e-6, but x and y may also miss their bounds
+    lp.row_upper_[0] = 9.9999985;
+    solve(lp, 1);
+  }
+  SECTION("miss of a bound and of integrality") {
+    // x + y <= 5.4,  x >= 5.0000015 integer,  y >= 0
+    // x = 5.0000005 misses the bound by 1e-6 and an integer by 5e-7
+    lp.col_lower_ = {5.0000015, 0, 0};
+    lp.integrality_[0] = HighsVarType::kInteger;
+    lp.row_upper_[0] = 5.4;
+    solve(lp, 1);
+  }
+  SECTION("bound that is much larger than the tolerance") {
+    // 3 x >= 6e10 - 1  with x integer,  y <= 2e10,  x - y <= -1.5e-6
+    // So x >= 2e10. The doubles next to 2e10 differ by 4e-6, and the miss of
+    // 1e-6 that x and y may have must not be lost in rounding
+    lp.num_row_ = 2;
+    lp.col_lower_ = {0, 0, 0};
+    lp.col_upper_[1] = 2e10;
+    lp.integrality_[0] = HighsVarType::kInteger;
+    lp.row_lower_ = {6e10 - 1, -kHighsInf};
+    lp.row_upper_ = {kHighsInf, -1.5e-6};
+    lp.a_matrix_.start_ = {0, 1, 3};
+    lp.a_matrix_.index_ = {0, 0, 1};
+    lp.a_matrix_.value_ = {3, 1, -1};
+    solve(lp, 1);
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("integral-row-tiny-coefficient", "[highs_test_mip_solver]") {
   // min x,  100 x + 1e-8 y = 500000000.2
   // x <= 1e7,  19999999 <= y <= 20000001,  x, y integer
