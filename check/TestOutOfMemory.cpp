@@ -199,4 +199,25 @@ TEST_CASE("lp-simplex-out-of-memory", "[highs_lp_solver]") {
                      0);
   Highs::resetThreadScheduler(true);
 }
+
+TEST_CASE("lp-basis-out-of-memory", "[highs_lp_solver]") {
+  SpecialLps special_lps;
+  HighsLp lp;
+  HighsModelStatus model_status;
+  double optimal_objective;
+  special_lps.blendingLp(lp, model_status, optimal_objective);
+  // Both calls factorize the basis matrix. They have no catch, so the
+  // exception leaves them
+  auto call = [](Highs& h) {
+    HighsBasis basis;
+    basis.col_status.assign(h.getNumCol(), HighsBasisStatus::kBasic);
+    basis.row_status.assign(h.getNumRow(), HighsBasisStatus::kUpper);
+    h.setBasis(basis);
+    std::vector<HighsInt> basic_variables(h.getNumRow());
+    h.getBasicVariables(basic_variables.data());
+  };
+  failEachAllocation(lp, kHighsOptionOff, false, model_status,
+                     optimal_objective, call);
+  Highs::resetThreadScheduler(true);
+}
 #endif

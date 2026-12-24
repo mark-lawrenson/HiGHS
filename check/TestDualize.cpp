@@ -33,6 +33,43 @@ TEST_CASE("Dualize", "[highs_test_dualize]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("dualize-more-rows-than-columns", "[highs_test_dualize]") {
+  // The LP is solved from the basis of its dual, which has a row for each of
+  // the 3 columns, so nothing of that size may be used for the 40 rows
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 40;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {3, 8, 6};
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_ = {4, inf, 4};
+  lp.row_lower_.assign(lp.num_row_, -inf);
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt col = 0; col < lp.num_col_; col++) {
+    for (HighsInt row = 0; row < lp.num_row_; row++) {
+      lp.a_matrix_.index_.push_back(row);
+      lp.a_matrix_.value_.push_back(1 + (7 * row + 5 * col + row * col) % 11);
+    }
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  }
+  for (HighsInt row = 0; row < lp.num_row_; row++)
+    lp.row_upper_.push_back(20 + (13 * row) % 17);
+  Highs highs;
+  if (!dev_run) highs.setOptionValue("output_flag", false);
+  highs.setOptionValue("presolve", "off");
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  // Dualize in the first solve, before anything has the size of the rows
+  highs.setOptionValue("simplex_dualize_strategy", kHighsOptionOn);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  const double dual_objective = highs.getInfo().objective_function_value;
+  highs.setOptionValue("simplex_dualize_strategy", kHighsOptionOff);
+  highs.setBasis();
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(fabs(highs.getInfo().objective_function_value - dual_objective) <
+          double_equal_tolerance);
+  highs.resetThreadScheduler(true);
+}
+
 void dualizeTest(Highs& highs) {
   const HighsInfo& info = highs.getInfo();
   highs.setOptionValue("presolve", "off");

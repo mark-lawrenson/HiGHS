@@ -1199,8 +1199,11 @@ HighsStatus Highs::presolve() {
     return_status = this->initializeMultiThreading();
     if (return_status != HighsStatus::kOk) return return_status;
     HighsProfiling profiling;
-    const bool already_profiling = this->profiling_;
-    if (!already_profiling) this->initializeProfiling(&profiling);
+    HighsUndoStack profiling_undo;
+    if (!this->profiling_) {
+      profiling_undo.save(this->profiling_);
+      this->initializeProfiling(&profiling);
+    }
     // If problem is a MIP and solve_relaxation is true, it's natural
     // to force LP presolve. It means that someone wanting the
     // presolved relaxation of a MIP just has to set solve_relaxation
@@ -1208,7 +1211,6 @@ HighsStatus Highs::presolve() {
     // #2234)
     const bool force_lp_presolve = options_.solve_relaxation;
     model_presolve_status_ = runPresolve(force_lp_presolve, force_presolve);
-    if (!already_profiling) this->clearProfiling();
   }
 
   bool using_reduced_lp = false;
@@ -2710,10 +2712,12 @@ HighsStatus Highs::getPrimalRay(bool& has_primal_ray,
 HighsStatus Highs::getRanging(HighsRanging& ranging) {
   this->logHeader();
   HighsProfiling profiling;
-  const bool already_profiling = this->profiling_;
-  if (!already_profiling) this->initializeSingleThreadedProfiling(&profiling);
+  HighsUndoStack profiling_undo;
+  if (!this->profiling_) {
+    profiling_undo.save(this->profiling_);
+    this->initializeSingleThreadedProfiling(&profiling);
+  }
   HighsStatus return_status = getRangingInterface();
-  if (!already_profiling) this->clearProfiling();
   ranging = this->ranging_;
   return return_status;
 }
@@ -2782,10 +2786,12 @@ HighsStatus Highs::getBasicVariables(HighsInt* basic_variables) {
     return HighsStatus::kError;
   }
   HighsProfiling profiling;
-  const bool already_profiling = this->profiling_;
-  if (!already_profiling) this->initializeSingleThreadedProfiling(&profiling);
+  HighsUndoStack profiling_undo;
+  if (!this->profiling_) {
+    profiling_undo.save(this->profiling_);
+    this->initializeSingleThreadedProfiling(&profiling);
+  }
   HighsStatus status = getBasicVariablesInterface(basic_variables);
-  if (!already_profiling) this->clearProfiling();
   return status;
 }
 
@@ -3269,15 +3275,16 @@ HighsStatus Highs::setBasis(const HighsBasis& basis,
       // before Highs::run, so have to do it here, and has to be
       // single-threaded
       HighsProfiling profiling;
-      const bool already_profiling = this->profiling_;
-      if (!already_profiling)
+      HighsUndoStack profiling_undo;
+      if (!this->profiling_) {
+        profiling_undo.save(this->profiling_);
         this->initializeSingleThreadedProfiling(&profiling);
+      }
       HighsLpSolverObject solver_object(lp, modifiable_basis, solution_, info_,
                                         ekk_instance_, callback_, options_,
                                         timer_);
       solver_object.setProfiling(this->profiling_);
       HighsStatus return_status = formSimplexLpBasisAndFactor(solver_object);
-      if (!already_profiling) this->clearProfiling();
       if (return_status != HighsStatus::kOk) return HighsStatus::kError;
       // Update the HiGHS basis
       basis_ = std::move(modifiable_basis);
@@ -4212,10 +4219,12 @@ HighsStatus Highs::postsolve(const HighsSolution& solution,
     return HighsStatus::kWarning;
   }
   HighsProfiling profiling;
-  const bool already_profiling = this->profiling_;
-  if (!already_profiling) this->initializeSingleThreadedProfiling(&profiling);
+  HighsUndoStack profiling_undo;
+  if (!this->profiling_) {
+    profiling_undo.save(this->profiling_);
+    this->initializeSingleThreadedProfiling(&profiling);
+  }
   HighsStatus return_status = callRunPostsolve(solution, basis);
-  if (!already_profiling) this->clearProfiling();
   return returnFromHighs(return_status);
 }
 

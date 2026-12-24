@@ -1134,9 +1134,11 @@ HighsStatus HEkk::undualize() {
   status_.is_dualized = false;
   // Now solve with this basis. Should just be a case of reinverting
   // and re-solving for optimal primal and dual values, but
-  // numerically marginal LPs will need clean-up
+  // numerically marginal LPs will need clean-up. Any dual steepest
+  // edge weights are for the rows of the dual LP
   status_.has_basis = true;
   status_.has_ar_matrix = false;
+  status_.has_dual_steepest_edge_weights = false;
   status_.has_nla = false;
   status_.has_invert = false;
   HighsInt primal_solve_iteration_count = -iteration_count_;

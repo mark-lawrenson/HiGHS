@@ -283,8 +283,7 @@ inline std::pair<double, double> infeasibility(const double lower,
 }
 
 bool handleExceptionIsOom(const HighsLogOptions& log_options,
-                          const std::string& source,
-                          const std::exception& exception);
+                          const char* source, const std::exception& exception);
 
 inline HighsInt wordIsFiniteDouble(const std::string& word, double& value) {
   // Lambda to trim white space
