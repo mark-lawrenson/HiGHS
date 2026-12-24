@@ -474,6 +474,28 @@ TEST_CASE("test-hipo-invalid-pivot", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-scaling-overflow", "[highs_hipo]") {
+  // At the optimum of this LP, of 173.875, rounding keeps the gap above its
+  // tolerance. HiPO took full steps with mu 100 times smaller in each, past the
+  // point where the scaling of a bound overflows, and never stopped. Seen on
+  // OpenBLAS
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("ipm_iteration_limit", 1000);
+  for (const std::string crossover : {kHighsOnString, kHighsOffString}) {
+    highs.setOptionValue(kRunCrossoverString, crossover);
+    highs.readModel(std::string(HIGHS_DIR) +
+                    "/check/instances/hipo-scaling-overflow.mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::abs(highs.getObjectiveValue() - 173.875) < 1e-6);
+  }
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-blown-direction-step", "[highs_hipo]") {
   // Near the optimum of this LP, of 32.125, one direction blew up and HiPO
   // took almost no step along it. The next, good step looked tiny next to

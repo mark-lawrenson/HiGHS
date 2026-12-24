@@ -864,6 +864,16 @@ bool Iterate::stagnation(std::stringstream& log_stream, double alpha_primal,
                << " (best " << sci(best_dinf_, 0, 1) << ")\n";
   }
 
+  // The scaling z / x of a bound has overflowed, so the Newton system has lost
+  // that bound. By then mu is far too small to matter for any tolerance, yet
+  // the steps may stay full and the infeasibilities may jump by less than the
+  // threshold above, and HiPO would go on without end
+  if (data.back().min_theta == 0.0) {
+    stagnation = true;
+    only_direction_stagnated_ = false;
+    log_stream << "Scaling overflowed, mu " << sci(mu, 0, 1) << "\n";
+  }
+
   return stagnation;
 }
 
