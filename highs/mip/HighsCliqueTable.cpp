@@ -761,6 +761,14 @@ HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
     // the column that replaces this one is gone
     if (colDeleted[v.col]) v = cliquevars[i];
 
+    // leave out a member whose column is deleted, since numZeroFixed only
+    // counts those deleted from now on. the column need not be fixed to zero,
+    // so one of the others need not be one
+    if (colDeleted[v.col]) {
+      cliques[cliqueid].equality = false;
+      continue;
+    }
+
     if (fixtozero) {
       infeasvertexstack.push_back(v);
       continue;

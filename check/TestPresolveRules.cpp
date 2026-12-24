@@ -2229,6 +2229,71 @@ TEST_CASE("test-clique-table-substitution-other-way-round",
           1.0);
 }
 
+TEST_CASE("test-clique-merging-fixes-member", "[highs_test_presolve_rules]") {
+  // clique merging fixes x2 and x3 to zero, as each shares cliques with x0 and
+  // x1. it finds one of them when it extends row 0, and the other one when it
+  // merges the clique of row 1 or 2. that clique is not in the table then, and
+  // must not get the fixed column back
+  //   x0 + x1 = 1
+  //   x0 + x1 + x2 <= 1
+  //   x0 + x1 + x3 <= 1
+  //   x0, ..., x3 binary
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1.0, 2.0, -1.0, -1.0};
+  lp.col_lower_.assign(4, 0.0);
+  lp.col_upper_.assign(4, 1.0);
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {1.0, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {1.0, 1.0, 1.0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.num_col_ = 4;
+  lp.a_matrix_.num_row_ = 3;
+  lp.a_matrix_.start_ = {0, 2, 5, 8};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 0, 1, 3};
+  lp.a_matrix_.value_.assign(8, 1.0);
+  lp.a_matrix_.ensureColwise();
+
+  highs::parallel::initialize_scheduler(1);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsProfiling profiling;
+
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.timer_.start();
+  profiling.initialize(mipsolver.timer_, true, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->init();
+  mipsolver.mipdata_->setupDomainPropagation();
+
+  // rows 1 and 2 are known as cliques of an earlier model (origin -1)
+  HighsCliqueTable& cliquetable = mipsolver.mipdata_->cliquetable;
+  const std::vector<HighsCliqueTable::CliqueVar> cliques[] = {
+      {{0, 1}, {1, 1}}, {{0, 1}, {1, 1}, {2, 1}}, {{0, 1}, {1, 1}, {3, 1}}};
+  cliquetable.doAddClique(cliques[0].data(), 2, true);
+  cliquetable.doAddClique(cliques[1].data(), 3, false, -1);
+  cliquetable.doAddClique(cliques[2].data(), 3, false, -1);
+
+  HighsDomain& domain = mipsolver.mipdata_->getDomain();
+  cliquetable.runCliqueMerging(domain);
+  REQUIRE(!domain.infeasible());
+  for (HighsInt col : {2, 3}) {
+    REQUIRE(domain.isFixedToVal(col, 0));
+    REQUIRE(cliquetable.numCliques(col, true) == 0);
+  }
+
+  HighsTaskExecutor::shutdown(true);
+}
+
 TEST_CASE("test-substitute-zero-scale", "[highs_test_presolve_rules]") {
   // issue #3633: substituting x0 = 0 x1 + 2 fixes x0 = 2, so no zero
   // coefficients of x1 must be added to the rows of x0
