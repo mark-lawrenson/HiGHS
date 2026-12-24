@@ -5849,6 +5849,41 @@ TEST_CASE("reduced-row-missed-by-rounding-of-large-terms",
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("unbounded-only-with-feasible-point", "[highs_test_mip_solver]") {
+  // max w,  960.0006 x = 55891782132.342,  200 x + 7.4 y <= b
+  // 0 <= w,  58220570 <= x <= 58220573,  -7 <= y <= 3,  w and x integer
+  // Only x = 58220570, y = -7 can meet the rows. With b = 11644113948.2 it does
+  // so exactly, and the model is unbounded. With 5e-6 less the model is
+  // infeasible. The point is then accepted all the same, since the row has
+  // terms of 1e10, but HiGHS must not conclude from it that the model is
+  // unbounded
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {0, 58220570, -7};
+  lp.col_upper_ = {kHighsInf, 58220573, 3};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {55891782132.342, -kHighsInf};
+  lp.row_upper_ = {55891782132.342, 11644113948.2};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3};
+  lp.a_matrix_.index_ = {1, 1, 2};
+  lp.a_matrix_.value_ = {960.0006, 200, 7.4};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+  REQUIRE(h.changeRowBounds(1, -kHighsInf, 11644113948.199995) ==
+          HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+}
+
 TEST_CASE("node-closed-by-rounding-of-large-terms", "[highs_test_mip_solver]") {
   // min 4 x - y,  x and y integer,  x >= -502096176,  y <= 3
   // 72 x + 0.00004 y = -36150924671.99996,  -85 x + 0.004 y = 42678174960.004

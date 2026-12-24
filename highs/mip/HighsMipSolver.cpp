@@ -298,6 +298,24 @@ bool HighsMipSolver::haveFeasibleSolution() const {
          integrality_violation_ <= tolerance && row_violation_ <= tolerance;
 }
 
+HighsModelStatus HighsMipSolver::statusWithRay() const {
+  // A solution that misses a row by more than the tolerance, and only has the
+  // room for the rounding errors of its large terms, does not show that the
+  // model has a feasible point
+  bool feasible = haveFeasibleSolution();
+  if (feasible) {
+    const HighsLp& lp = *orig_model_;
+    std::vector<double> row_value;
+    calculateRowValuesQuad(lp, solution_, row_value);
+    for (HighsInt i = 0; feasible && i != lp.num_row_; ++i)
+      feasible =
+          mipRowFeasible(lp.row_lower_[i], row_value[i], lp.row_upper_[i],
+                         options_mip_->mip_feasibility_tolerance);
+  }
+  return feasible ? HighsModelStatus::kUnbounded
+                  : HighsModelStatus::kUnboundedOrInfeasible;
+}
+
 bool HighsMipSolver::improvedOnLastRun() const {
   return haveFeasibleSolution() && solution_objective_ != last_objective_;
 }
@@ -492,9 +510,7 @@ void HighsMipSolver::cleanupSolve() {
   if (mipdata_->unbounded_node_found.load(std::memory_order_relaxed) &&
       (modelstatus_ == HighsModelStatus::kNotset ||
        modelstatus_ == HighsModelStatus::kInfeasible)) {
-    modelstatus_ = haveFeasibleSolution()
-                       ? HighsModelStatus::kUnbounded
-                       : HighsModelStatus::kUnboundedOrInfeasible;
+    modelstatus_ = statusWithRay();
     mipdata_->lower_bound = -kHighsInf;
   }
 

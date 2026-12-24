@@ -2366,11 +2366,7 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
                       lower_bound);
           return HighsLpRelaxation::Status::kError;
         }
-        if (mipsolver.haveFeasibleSolution())
-          mipsolver.modelstatus_ = HighsModelStatus::kUnbounded;
-        else
-          mipsolver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
-
+        mipsolver.modelstatus_ = mipsolver.statusWithRay();
         pruned_treeweight = 1.0;
         num_nodes += 1;
         num_leaves += 1;

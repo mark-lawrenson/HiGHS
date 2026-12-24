@@ -169,6 +169,9 @@ class HighsMipSolver {
   void cleanupSolve();
   // Whether there is a solution, and it does not violate the model
   bool haveFeasibleSolution() const;
+  // The status of a model whose LP relaxation has a ray that improves the
+  // objective
+  HighsModelStatus statusWithRay() const;
   // Whether that is better than the solution of the last run
   bool improvedOnLastRun() const;
   // Whether a solution of the reduced model that violates the model was
