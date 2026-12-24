@@ -26,6 +26,7 @@
 #include "mip/HighsPseudocost.h"
 #include "mip/HighsRedcostFixing.h"
 #include "mip/HighsSearch.h"
+#include "mip/HighsSearchControl.h"
 #include "mip/HighsSeparation.h"
 #include "mip/HighsWorkClock.h"
 #include "parallel/HighsParallel.h"
@@ -187,6 +188,8 @@ struct HighsMipSolverData {
 
   HighsPrimaDualIntegral primal_dual_integral;
 
+  HighsSearchTelemetry telemetry;
+
   HighsDebugSol debugSolution;
 
   HighsMipSolverData(HighsMipSolver& mipsolver);
@@ -229,7 +232,12 @@ struct HighsMipSolverData {
   }
   double computeNewUpperLimit(double upper_bound, double mip_abs_gap,
                               double mip_rel_gap) const;
-  bool moreHeuristicsAllowed() const;
+  // Whether the heuristics have effort left, and whether they run: the same,
+  // unless a policy decides otherwise
+  bool heuristicsWithinEffort() const;
+  bool moreHeuristicsAllowed(const HighsMipWorker& worker) const;
+  // Brings the telemetry up to date, on the main thread and between rounds
+  void updateTelemetry();
   void removeFixedIndices();
   void init();
   void continueCounts(const HighsMipSolverData& last_run);

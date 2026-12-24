@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -16,6 +17,7 @@
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsNodeLp.h"
 #include "mip/HighsNodeLpHook.h"
+#include "mip/HighsSearchControl.h"
 #include "mip/HighsTransformedLp.h"
 #include "util/HFactor.h"
 #include "util/HighsRandom.h"
@@ -8958,4 +8960,278 @@ TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
     h.stopCallback(kCallbackMipInterrupt);
   }
   h.resetThreadScheduler(true);
+}
+
+namespace {
+
+// Counts what it is asked, and refuses or changes what one hook decides
+class OneHookPolicy : public HighsSearchPolicy {
+ public:
+  enum Hook {
+    kRootCutRound,
+    kRootRestart,
+    kNodeCuts,
+    kNodeCutRound,
+    kHeuristics,
+    kSubMipAdded,
+    kSubMipRefused,
+    kMinReliable,
+    kNumHooks
+  };
+  explicit OneHookPolicy(HighsInt hook) : hook_(hook) {
+    for (std::atomic<HighsInt>& num : asked) num = 0;
+  }
+  // The search stays repeatable, since no answer depends on these
+  mutable std::atomic<HighsInt> asked[kNumHooks];
+
+  bool rootCutRound(const View&, HighsInt) const override {
+    return !changes(kRootCutRound);
+  }
+  bool rootRestart(const View&, double) const override {
+    return !changes(kRootRestart);
+  }
+  bool nodeCuts(const View&, HighsInt) const override {
+    return !changes(kNodeCuts);
+  }
+  bool nodeCutRound(const View&, HighsInt) const override {
+    return !changes(kNodeCutRound);
+  }
+  bool heuristics(const View&, bool allowed) const override {
+    return changes(kHeuristics) ? !allowed : allowed;
+  }
+  // Counts a sub-MIP that the search wouldn't start as asked at the first of
+  // its two entries, and one that it would start at the second
+  bool subMip(const View&, double, bool allowed) const override {
+    return changes(allowed ? kSubMipRefused : kSubMipAdded) ? !allowed
+                                                            : allowed;
+  }
+  HighsInt minReliable(const View&, HighsInt num) const override {
+    return changes(kMinReliable) ? 1 : num;
+  }
+
+ private:
+  bool changes(Hook hook) const {
+    ++asked[hook];
+    return hook == hook_;
+  }
+  const HighsInt hook_;
+};
+
+// Decides at random, by a hash of all that it sees. So the search repeats only
+// if nothing of that depends on timing
+class HashPolicy : public HighsSearchPolicy {
+ public:
+  bool rootCutRound(const View& view, HighsInt num_rounds) const override {
+    return hash(view, 1, num_rounds) % 8 != 0;
+  }
+  bool rootRestart(const View& view, double) const override {
+    return hash(view, 2, 0) % 2 != 0;
+  }
+  bool nodeCuts(const View& view, HighsInt depth) const override {
+    return hash(view, 3, depth) % 2 != 0;
+  }
+  bool nodeCutRound(const View& view, HighsInt num_rounds) const override {
+    return hash(view, 4, num_rounds) % 2 != 0;
+  }
+  bool heuristics(const View& view, bool allowed) const override {
+    return hash(view, 5, allowed) % 2 != 0;
+  }
+  bool subMip(const View& view, double, bool allowed) const override {
+    return hash(view, 7, allowed) % 2 != 0;
+  }
+  HighsInt minReliable(const View& view, HighsInt num) const override {
+    return static_cast<HighsInt>(hash(view, 6, num) % 100) - 10;
+  }
+
+ private:
+  static uint64_t hash(const View& view, uint64_t hook, int64_t argument) {
+    uint64_t h = hook;
+    const auto add = [&](double value) {
+      uint64_t bits;
+      std::memcpy(&bits, &value, sizeof(bits));
+      h = (h ^ bits) * 0x9e3779b97f4a7c15u;
+      h ^= h >> 32;
+    };
+    const HighsSearchTelemetry& state = view.state;
+    add(argument);
+    add(view.submip_level);
+    for (const HighsPayoffs* payoffs : {&state.payoffs, &view.own})
+      for (const HighsPayoff& part : payoffs->parts)
+        for (const double value :
+             {double(part.calls), double(part.paid), double(part.streak),
+              double(part.lp_iterations), double(part.work), part.gain})
+          add(value);
+    for (const HighsSearchTelemetry::Bound* bound :
+         {&state.lower, &state.upper})
+      for (const double value :
+           {bound->value, double(bound->num_gains), double(bound->last_gain)})
+        add(value);
+    for (const int64_t value :
+         {state.num_nodes, state.lp_iterations, state.sb_lp_iterations,
+          state.path, state.num_rounds, state.work_in_rounds,
+          state.wait_in_rounds})
+      add(value);
+    add(state.root_passes.size());
+    return h;
+  }
+};
+
+struct PolicyRun {
+  HighsModelStatus status;
+  double objective;
+  int64_t nodes;
+  int64_t lp_iterations;
+  HighsSearchTelemetry telemetry;
+};
+
+PolicyRun solveWithPolicy(const std::string& model, HighsInt threads,
+                          const HighsSearchPolicy* policy) {
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  REQUIRE(highs.readModel(std::string(HIGHS_DIR) + "/check/instances/" + model +
+                          ".mps") == HighsStatus::kOk);
+  highs.setOptionValue("threads", threads);
+  highs.setOptionValue("mip_rel_gap", 0.0);
+  highs.setOptionValue("mip_abs_gap", 0.0);
+  HighsOptions options = highs.getOptions();
+  Highs::resetGlobalScheduler(true);
+  highs::parallel::initialize_scheduler(threads);
+  HighsCallback callback(&highs);
+  HighsSolution solution;
+  HighsMipSolver solver(callback, options, highs.getLp(), solution);
+  HighsProfiling profiling;
+  profiling.initialize(solver.timer_, false);
+  solver.setProfiling(&profiling);
+  solver.search_policy = policy;
+  solver.run();
+  return {solver.modelstatus_, solver.solution_objective_, solver.node_count_,
+          solver.total_lp_iterations_, solver.mipdata_->telemetry};
+}
+
+}  // namespace
+
+TEST_CASE("mip-search-policy", "[highs_test_mip_solver]") {
+  using Hook = OneHookPolicy::Hook;
+  // The model restarts its root, and its search asks at every hook, but never
+  // whether to add a sub-MIP
+  const std::string model = "lseu";
+  const double optimum = 1120;
+
+  SECTION("a policy that changes nothing leaves the path alone") {
+    for (const HighsInt threads : {1, 8}) {
+      const PolicyRun none = solveWithPolicy(model, threads, nullptr);
+      const HighsSearchPolicy nothing;
+      const PolicyRun same = solveWithPolicy(model, threads, &nothing);
+      REQUIRE(same.nodes == none.nodes);
+      REQUIRE(same.lp_iterations == none.lp_iterations);
+      REQUIRE(same.objective == none.objective);
+    }
+  }
+
+  SECTION("each hook changes the search and not the optimum") {
+    const PolicyRun none = solveWithPolicy(model, 8, nullptr);
+    const PolicyRun noneOfOther = solveWithPolicy("dcmulti", 8, nullptr);
+    for (HighsInt hook = 0; hook != Hook::kNumHooks; ++hook) {
+      const bool other = hook == Hook::kSubMipAdded;
+      const OneHookPolicy policy(hook);
+      const PolicyRun run =
+          solveWithPolicy(other ? "dcmulti" : model, 8, &policy);
+      REQUIRE(policy.asked[hook] > 0);
+      REQUIRE(run.lp_iterations != (other ? noneOfOther : none).lp_iterations);
+      REQUIRE(run.status == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(run.objective - (other ? 188182 : optimum)) < 1e-6);
+      using Payoffs = HighsPayoffs;
+      if (hook == Hook::kRootRestart)
+        REQUIRE(run.telemetry.root_passes.size() == 1);
+      if (hook == Hook::kNodeCuts) {
+        REQUIRE(run.telemetry.payoffs[Payoffs::kNodeCuts].calls == 0);
+        REQUIRE(run.telemetry.payoffs[Payoffs::kPlungeAfterCuts].calls == 0);
+        REQUIRE(run.telemetry.payoffs[Payoffs::kPlungeWithoutCuts].calls > 0);
+      }
+    }
+  }
+
+  SECTION("what a policy sees repeats, whatever the threads do") {
+    const HashPolicy policy;
+    const PolicyRun first = solveWithPolicy(model, 8, &policy);
+    const PolicyRun second = solveWithPolicy(model, 8, &policy);
+    REQUIRE(first.status == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(first.objective - optimum) < 1e-6);
+    REQUIRE(first.nodes == second.nodes);
+    REQUIRE(first.lp_iterations == second.lp_iterations);
+    REQUIRE(first.telemetry.num_rounds > 1);
+    REQUIRE(first.telemetry.path == second.telemetry.path);
+    REQUIRE(first.telemetry.wait_in_rounds == second.telemetry.wait_in_rounds);
+  }
+  Highs::resetGlobalScheduler(true);
+}
+
+TEST_CASE("mip-search-policy-bounds", "[highs_test_mip_solver]") {
+  struct Policy : HighsSearchPolicy {
+    HighsInt observations = 0;
+    bool heuristics(const View&, bool) const override { return true; }
+    bool subMip(const View&, double, bool) const override { return true; }
+    HighsInt minReliable(const View&, HighsInt) const override {
+      return observations;
+    }
+  } policy;
+  const HighsSearchTelemetry state;
+  const HighsPayoffs own;
+  // Where the search would not run heuristics, a policy can't have sub-MIPs
+  // that launch each other without end
+  for (HighsInt level = 0; level != 6; ++level) {
+    const HighsSearchView view{state, own, level};
+    REQUIRE(policy.heuristicsWithinBounds(view, true));
+    REQUIRE(policy.heuristicsWithinBounds(view, false) == (level < 3));
+    REQUIRE(policy.subMipWithinBounds(view, 0.6, true));
+    REQUIRE(policy.subMipWithinBounds(view, 0.6, false) == (level < 3));
+  }
+  const HighsSearchView view{state, own, 0};
+  const auto within = [&](HighsInt asked, HighsInt search) {
+    policy.observations = asked;
+    return policy.minReliableWithinBounds(view, search);
+  };
+  REQUIRE(within(-5, 8) == 1);
+  REQUIRE(within(20, 8) == 20);
+  REQUIRE(within(1000, 8) == 64);
+  // An option can set more, and then the search's own number is no change
+  REQUIRE(within(100, 100) == 100);
+  REQUIRE(within(1000, 100) == 100);
+}
+
+TEST_CASE("mip-search-payoffs", "[highs_test_mip_solver]") {
+  // The state after a round is as if the calls of its workers had come one
+  // after the other, in the order of the workers
+  HighsPayoffs state, first, second, serial;
+  const auto part = HighsPayoffs::kSubMips;
+  const auto call = [&](HighsPayoffs& worker, bool pays, double gain) {
+    worker[part].add(pays, gain, 10, 100);
+    serial[part].add(pays, gain, 10, 100);
+  };
+  const auto same = [&]() {
+    REQUIRE(state[part].calls == serial[part].calls);
+    REQUIRE(state[part].paid == serial[part].paid);
+    REQUIRE(state[part].streak == serial[part].streak);
+    REQUIRE(state[part].lp_iterations == serial[part].lp_iterations);
+    REQUIRE(state[part].work == serial[part].work);
+    REQUIRE(state[part].gain == serial[part].gain);
+  };
+  call(first, true, 2.0);
+  call(first, false, 0.0);
+  call(second, false, 0.0);
+  call(second, false, 0.0);
+  state.take(first);
+  state.take(second);
+  same();
+  REQUIRE(state[part].streak == 3);
+  // What was taken doesn't count again
+  state.take(second);
+  same();
+  call(first, false, 0.0);
+  call(second, true, 1.0);
+  call(second, false, 0.0);
+  state.take(first);
+  state.take(second);
+  same();
+  REQUIRE(state[part].streak == 1);
 }

@@ -36,6 +36,9 @@ class HighsPrimalHeuristics {
                          double fixingrate, double& maxfixingrate,
                          HighsInt& targetdepth);
 
+  // Whether RENS or RINS solves a sub-MIP with this fixing rate, or only dives
+  bool startsSubMip(const HighsMipWorker& worker, double fixingRate) const;
+
  public:
   HighsPrimalHeuristics(HighsMipSolver& mipsolver);
 

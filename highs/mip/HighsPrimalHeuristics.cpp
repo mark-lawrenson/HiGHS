@@ -104,11 +104,24 @@ void HighsPrimalHeuristics::setupIntCols() {
   });
 }
 
+bool HighsPrimalHeuristics::startsSubMip(const HighsMipWorker& worker,
+                                         double fixingRate) const {
+  if (fixingRate < 0.1) return false;
+  const bool allowed =
+      !mipsolver.submip ||
+      (mipsolver.mipdata_->numImprovingSols == 0 && !nestedLnsReturned);
+  const HighsSearchPolicy* const policy = mipsolver.search_policy;
+  return policy ? policy->subMipWithinBounds(worker.searchView(), fixingRate,
+                                             allowed)
+                : allowed;
+}
+
 bool HighsPrimalHeuristics::solveSubMip(
     HighsMipWorker& worker, const HighsLp& lp, const HighsBasis& basis,
     double fixingRate, std::vector<double> colLower,
     std::vector<double> colUpper, HighsInt maxleaves, HighsInt maxnodes,
     HighsInt stallnodes) {
+  const int64_t clock = HighsWorkClock::read();
   HighsOptions submipoptions = *mipsolver.options_mip_;
   HighsLp submip = lp;
 
@@ -178,6 +191,7 @@ bool HighsPrimalHeuristics::solveSubMip(
   submipsolver.pscostinit = &pscostinit;
   submipsolver.clqtableinit = &mipsolver.mipdata_->cliquetable;
   submipsolver.implicinit = &mipsolver.mipdata_->implications;
+  submipsolver.search_policy = mipsolver.search_policy;
   // Solve the sub-MIP
   //
   // Copy the pointer to global sub-solver data into the sub-MIP
@@ -236,6 +250,7 @@ bool HighsPrimalHeuristics::solveSubMip(
     worker.setHeurTerminationStatus(submipsolver.termination_status_);
     return false;
   }
+  int64_t adjusted_lp_iterations = 0;
   if (submipsolver.mipdata_) {
     double numUnfixed = mipsolver.mipdata_->integral_cols.size() +
                         mipsolver.mipdata_->continuous_cols.size();
@@ -244,7 +259,7 @@ bool HighsPrimalHeuristics::solveSubMip(
          mipsolver.mipdata_->continuous_cols.size()) /
         std::max(1.0, numUnfixed);
     // (double)mipsolver.orig_model_->a_matrix_.value_.size();
-    int64_t adjusted_lp_iterations =
+    adjusted_lp_iterations =
         (size_t)(adjustmentfactor * submipsolver.mipdata_->total_lp_iterations);
     worker.updateHeurStatsLpIters(
         adjusted_lp_iterations, submipsolver.mipdata_->total_repair_lp,
@@ -259,10 +274,21 @@ bool HighsPrimalHeuristics::solveSubMip(
   if (submipsolver.modelstatus_ == HighsModelStatus::kInfeasible) {
     worker.updateHeurStatsInfeasObservations(fixingRate);
   }
-  if (submipsolver.node_count_ <= 1 &&
-      submipsolver.modelstatus_ == HighsModelStatus::kInfeasible)
-    return false;
   double oldUpperLimit = worker.upper_limit;
+  const auto countPayoff = [&]() {
+    const bool improved = worker.upper_limit < oldUpperLimit;
+    worker.payoffs[HighsPayoffs::kSubMips].add(
+        improved,
+        improved && oldUpperLimit != kHighsInf
+            ? oldUpperLimit - worker.upper_limit
+            : 0.0,
+        adjusted_lp_iterations, HighsWorkClock::read() - clock);
+  };
+  if (submipsolver.node_count_ <= 1 &&
+      submipsolver.modelstatus_ == HighsModelStatus::kInfeasible) {
+    countPayoff();
+    return false;
+  }
   if (submipsolver.modelstatus_ != HighsModelStatus::kInfeasible &&
       !submipsolver.solution_.empty()) {
     trySolution(submipsolver.solution_, kSolutionSourceSubMip, worker);
@@ -272,6 +298,7 @@ bool HighsPrimalHeuristics::solveSubMip(
     // remember fixing rate as good
     worker.updateHeurStatsSuccessObservations(fixingRate);
   }
+  countPayoff();
 
   return true;
 }
@@ -648,9 +675,7 @@ retry:
 
   fixingrate = neighbourhood.getFixingRate();
   // printf("fixing rate is %g\n", fixingrate);
-  if (fixingrate < 0.1 ||
-      (mipsolver.submip &&
-       (mipsolver.mipdata_->numImprovingSols != 0 || nestedLnsReturned))) {
+  if (!startsSubMip(worker, fixingrate)) {
     // heur.childselrule = ChildSelectionRule::kBestCost;
     heur.setMinReliable(0);
     heur.solveDepthFirst(10, kDepthFirstNodeLimit);
@@ -950,9 +975,7 @@ retry:
 
   // printf("fixing rate is %g\n", fixingrate);
   fixingrate = neighbourhood.getFixingRate();
-  if (fixingrate < 0.1 ||
-      (mipsolver.submip &&
-       (mipsolver.mipdata_->numImprovingSols != 0 || nestedLnsReturned))) {
+  if (!startsSubMip(worker, fixingrate)) {
     // heur.childselrule = ChildSelectionRule::kBestCost;
     heur.setMinReliable(0);
     heur.solveDepthFirst(10, kDepthFirstNodeLimit);

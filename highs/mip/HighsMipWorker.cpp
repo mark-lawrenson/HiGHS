@@ -45,6 +45,10 @@ const HighsMipSolver& HighsMipWorker::getMipSolver() const {
   return mipsolver_;
 }
 
+HighsSearchView HighsMipWorker::searchView() const {
+  return {mipdata_.telemetry, payoffs, mipsolver_.submip_level};
+}
+
 void HighsMipWorker::resetSearch() {
   search_ptr_.reset();
   search_ptr_ =

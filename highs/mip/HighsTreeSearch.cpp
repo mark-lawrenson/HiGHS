@@ -548,10 +548,15 @@ bool HighsTreeSearch::pruneNode(const HighsInt i, bool& infeasible) {
   return pruned;
 }
 
-void HighsTreeSearch::separateAndStoreBasis(const HighsInt i,
+bool HighsTreeSearch::separateAndStoreBasis(const HighsInt i,
                                             bool& infeasible) {
   HighsMipWorker& worker = mipdata_->workers[i];
-  if (options_mip_->mip_allow_cut_separation_at_nodes) {
+  const HighsSearchPolicy* const policy = mipsolver.search_policy;
+  const bool allowCuts =
+      options_mip_->mip_allow_cut_separation_at_nodes &&
+      (!policy || policy->nodeCuts(worker.searchView(),
+                                   worker.search_ptr_->getCurrentDepth()));
+  if (allowCuts) {
     if (!mipdata_->parallelLockActive())
       profiling_->start(kMipClockNodeSearchSeparation);
     worker.sepa_ptr_->separate(worker.search_ptr_->getLocalDomain());
@@ -566,7 +571,7 @@ void HighsTreeSearch::separateAndStoreBasis(const HighsInt i,
     worker.search_ptr_->stashOpenNodes();
     assignEarlyTermination(worker);
     infeasible = true;
-    return;
+    return allowCuts;
   }
 
   if (worker.getLpRelaxation().getStatus() !=
@@ -584,6 +589,7 @@ void HighsTreeSearch::separateAndStoreBasis(const HighsInt i,
     basis = std::make_shared<const HighsBasis>(std::move(b));
     worker.getLpRelaxation().setStoredBasis(basis);
   }
+  return allowCuts;
 }
 
 bool HighsTreeSearch::backtrackPlunge(HighsInt i) {
@@ -736,6 +742,19 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
     while (worker.prepNodeIdx != worker.preparedNodes.size()) {
       int64_t nodes_explored = 0;
       int64_t lastLocalNodeCount = worker.search_ptr_->getLocalNodes();
+      // The payoff of the plunge, which leaves out its heuristics
+      const HighsInt depth = worker.preparedNodes[worker.prepNodeIdx].depth;
+      HighsPayoffs::Part plunge = HighsPayoffs::kNumParts;
+      int64_t plungeWork = -HighsWorkClock::read();
+      int64_t plungeLpIters = 0;
+      HighsCDouble plungeWeight = 0.0;
+      const auto countPlunge = [&](int sign) {
+        plungeLpIters +=
+            sign * (worker.search_ptr_->getLocalLpIterations() +
+                    worker.payoffs[HighsPayoffs::kNodeCuts].lp_iterations);
+        plungeWeight += sign * worker.search_ptr_->treeweight;
+      };
+      countPlunge(-1);
       worker.search_ptr_->installNode(
           std::move(worker.preparedNodes[worker.prepNodeIdx]));
       ++worker.prepNodeIdx;
@@ -756,7 +775,9 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
           break;
         };
         if (!mipdata_->parallelLockActive()) mipdata_->printDisplayLine();
-        separateAndStoreBasis(i, stop);
+        plunge = separateAndStoreBasis(i, stop)
+                     ? HighsPayoffs::kPlungeAfterCuts
+                     : HighsPayoffs::kPlungeWithoutCuts;
         if (stop) break;
       }
       if (withLanes && considerHeuristics &&
@@ -772,9 +793,12 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
       while (true) {
         if (considerHeuristics &&
             (skip_separation || nodeLim == maxNodesPerWorkerLim) &&
-            worker.getAllowHeuristics() && mipdata_->moreHeuristicsAllowed()) {
-          if (runHeuristics(i, stop)) break;
-          if (stop) break;
+            worker.getAllowHeuristics() &&
+            mipdata_->moreHeuristicsAllowed(worker)) {
+          const int64_t clock = HighsWorkClock::read();
+          const bool suboptimal = runHeuristics(i, stop);
+          plungeWork -= HighsWorkClock::read() - clock;
+          if (suboptimal || stop) break;
         }
         considerHeuristics = false;
         if (worker.getGlobalDomain().infeasible()) {
@@ -794,7 +818,9 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
         if (nodes_explored >= plungeLimit || roundOver()) break;
         if (backtrackPlunge(i)) break;
         if (!mipdata_->parallelLockActive()) {
+          countPlunge(1);
           worker.search_ptr_->flushStatistics(mipsolver);
+          countPlunge(-1);
           mipdata_->printDisplayLine();
           lastLocalNodeCount = 0;
         }
@@ -806,6 +832,14 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
       assignEarlyTermination(worker);
       if (worker.early_termination) stop = true;
       worker.search_ptr_->stashOpenNodes();
+      if (plunge != HighsPayoffs::kNumParts) {
+        countPlunge(1);
+        // Of the weight of the node, which is 2^(1 - depth)
+        const double share =
+            std::ldexp(static_cast<double>(plungeWeight), depth - 1);
+        worker.payoffs[plunge].add(share > 0.0, share, plungeLpIters,
+                                   plungeWork + HighsWorkClock::read());
+      }
       if (total_nodes_explored >= nodeLim || stop || roundOver()) {
         break;
       }
@@ -833,8 +867,8 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
     }
     numWorkersDone.fetch_add(1, std::memory_order_relaxed);
   };
+  finish.assign(max_num_workers, 0);
   if (!roundEnd) {
-    std::vector<int64_t> finish(max_num_workers, 0);
     runTask(
         [&](const HighsInt i) {
           // A sub-MIP has one worker, whose work is that of the worker that
@@ -874,6 +908,8 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   takePart(0);
   others.taskWait();
   mipsolver.setParallelLock(false);
+  for (HighsInt i = 0; i != numWorkersInRound; ++i)
+    finish[i] = roundEnd->finishOf(i);
   if (lanes) lanes->count(roundEnd->longest());
   if (withLanes) longestWorkerOfLanes = roundEnd->longest();
 }
@@ -916,6 +952,7 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
             worker.search_ptr_->getLocalHeuristicLpIterations() +
             worker.getHeurLpIterations();
         mipdata_->discarded_sepa_lp_iterations += worker.getSepaLpIterations();
+        worker.payoffs.clear();
         worker.search_ptr_->resetStatistics();
         worker.resetHeurStats();
         worker.resetSepaStats();
@@ -925,6 +962,14 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
       search_indices.emplace_back(early_terminated_worker);
     }
   }
+
+  // If one worker ended the search, the round counts only up to there: how far
+  // the others came depends on timing. A sub-MIP's worker has no clock of its
+  // own, and its work is in that of the main thread.
+  if (early_terminated_worker == -1)
+    mipdata_->telemetry.addRound(finish);
+  else if (!submip)
+    mipdata_->telemetry.addToPath(stop);
 
   // Sync statistics, check infeasibility, and flush nodes from worker queues
   bool infeasible = false;
@@ -950,6 +995,7 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
     worker.search_ptr_->flushStatistics(mipsolver);
     syncSepaStats(worker);
     mipdata_->heuristics.flushStatistics(mipsolver, worker);
+    mipdata_->telemetry.payoffs.take(worker.payoffs);
   }
 
   if (infeasible) {
@@ -1112,6 +1158,7 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
     assert(!nodesInstalled());
 
     if (!syncRound(search_indices)) break;
+    mipdata_->updateTelemetry();
 
     if (nodeLim == maxNodesPerWorkerLim &&
         checkWorkerRestartVotes(workerRestartVotes))

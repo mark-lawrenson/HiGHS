@@ -39,7 +39,8 @@ HighsMipSolver::HighsMipSolver(HighsCallback& callback,
       rootbasis(nullptr),
       pscostinit(nullptr),
       clqtableinit(nullptr),
-      implicinit(nullptr) {
+      implicinit(nullptr),
+      search_policy(nullptr) {
   timer_.setPrintfFlag(options_mip_->output_flag, options_mip_->log_to_console);
   assert(!submip || submip_level > 0);
   max_submip_level = 0;
@@ -496,6 +497,11 @@ void HighsMipSolver::cleanupSolve() {
     }
   }
 
+  // What the root did if there was no round after it
+  if (!mipdata_->workers.empty())
+    mipdata_->telemetry.payoffs.take(mipdata_->workers[0].payoffs);
+  mipdata_->updateTelemetry();
+
   // Force a final logging line
   mipdata_->printDisplayLine(kSolutionSourceCleanup);
   // Stop the solve clock - which won't be running if presolve
@@ -595,6 +601,7 @@ void HighsMipSolver::cleanupSolve() {
     const std::string solutionstatus =
         havesolution ? (feasible ? "feasible" : "infeasible") : "-";
     solvingReport(solutionstatus);
+    mipdata_->telemetry.log(options_mip_->log_options);
   }
 
   assert(modelstatus_ != HighsModelStatus::kNotset);

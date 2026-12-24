@@ -212,6 +212,7 @@ class HighsLanes {
     }
     tg.taskWait();
     count(roundEnd.longest());
+    mipdata_.telemetry.addToPath(roundEnd.longest());
     const double old = mipdata_.upper_bound;
     close(roundEnd.longest());
     return mipdata_.upper_bound < old;

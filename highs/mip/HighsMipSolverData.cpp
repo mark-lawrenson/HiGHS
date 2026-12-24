@@ -700,7 +700,23 @@ double HighsMipSolverData::computeNewUpperLimit(double ub, double mip_abs_gap,
   return new_upper_limit;
 }
 
-bool HighsMipSolverData::moreHeuristicsAllowed() const {
+bool HighsMipSolverData::moreHeuristicsAllowed(
+    const HighsMipWorker& worker) const {
+  const bool allowed = heuristicsWithinEffort();
+  const HighsSearchPolicy* const policy = mipsolver.search_policy;
+  return policy ? policy->heuristicsWithinBounds(worker.searchView(), allowed)
+                : allowed;
+}
+
+void HighsMipSolverData::updateTelemetry() {
+  telemetry.num_nodes = num_nodes;
+  telemetry.lp_iterations = total_lp_iterations;
+  telemetry.sb_lp_iterations = sb_lp_iterations;
+  telemetry.update(lower_bound + mipsolver.model_->offset_,
+                   upper_bound + mipsolver.model_->offset_);
+}
+
+bool HighsMipSolverData::heuristicsWithinEffort() const {
   // in the beginning of the search and in sub-MIP heuristics we only allow
   // what is proportionally for the currently spent effort plus an initial
   // offset. This is because in a sub-MIP we usually do a truncated search and
@@ -871,6 +887,7 @@ void HighsMipSolverData::continueCounts(const HighsMipSolverData& last_run) {
   discarded_heuristic_lp_iterations =
       last_run.discarded_heuristic_lp_iterations;
   discarded_sepa_lp_iterations = last_run.discarded_sepa_lp_iterations;
+  telemetry = last_run.telemetry;
   primal_dual_integral.value = last_run.primal_dual_integral.value;
   primal_dual_integral.prev_lb = -kHighsInf;
   primal_dual_integral.prev_ub = kHighsInf;
@@ -2290,7 +2307,10 @@ void HighsMipSolverData::printDisplayLine(const int solution_source) {
 bool HighsMipSolverData::rootSeparationRound(
     HighsMipWorker& worker, HighsSeparation& sepa, HighsInt& ncuts,
     HighsLpRelaxation::Status& status) {
+  const int64_t clock = HighsWorkClock::read();
+  const double objective = getLp().getObjective();
   int64_t tmpLpIters = -getLp().getNumLpIterations();
+  int64_t allLpIters = tmpLpIters;
   ncuts = sepa.separationRound(getDomain(), status);
   tmpLpIters += getLp().getNumLpIterations();
   avgrootlpiters = getLp().getAvgSolveIters();
@@ -2298,6 +2318,12 @@ bool HighsMipSolverData::rootSeparationRound(
   sepa_lp_iterations += tmpLpIters;
 
   status = evaluateRootLp(worker);
+  allLpIters += getLp().getNumLpIterations();
+  const double gain =
+      getLp().scaledOptimal(status) ? getLp().getObjective() - objective : 0.0;
+  worker.payoffs[HighsPayoffs::kRootCuts].add(
+      gain > feastol || status == HighsLpRelaxation::Status::kInfeasible, gain,
+      allLpIters, HighsWorkClock::read() - clock);
   if (status == HighsLpRelaxation::Status::kInfeasible) return true;
 
   const std::vector<double>& solvals =
@@ -2476,7 +2502,15 @@ void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
                                                    !analyticCenterComputed);
     return lanes->beside(mipsolver.getMaxNumWorkers() - numBusy, work);
   };
+  const HighsSearchPolicy* const policy = mipsolver.search_policy;
+  // Asked where the search would start the root again
+  const auto restartAllowed = [&](double fixingRate) {
+    return !policy || policy->rootRestart(worker.searchView(), fixingRate);
+  };
 restart:
+  updateTelemetry();
+  telemetry.root_passes.push_back(
+      {telemetry.path, num_nodes, total_lp_iterations, numintegercols});
   lanes.reset(withLanes
                   ? new HighsLanes(mipsolver, mipsolver.getMaxNumWorkers())
                   : nullptr);
@@ -2611,7 +2645,8 @@ restart:
   if (mipsolver.options_mip_->mip_allow_restart &&
       mipsolver.options_mip_->presolve != kHighsOffString) {
     double fixingRate = percentageInactiveIntegers();
-    if (fixingRate >= mipsolver.options_mip_->mip_restart_root_fixing_rate) {
+    if (fixingRate >= mipsolver.options_mip_->mip_restart_root_fixing_rate &&
+        restartAllowed(fixingRate)) {
       tg.cancel();
       highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
                    "\n%.1f%% inactive integer columns, restarting\n",
@@ -2663,13 +2698,17 @@ restart:
     }
 
     if (nseparounds == maxSepaRounds) break;
+    updateTelemetry();
+    if (policy && !policy->rootCutRound(worker.searchView(), nseparounds))
+      break;
 
     removeFixedIndices();
 
     if (!mipsolver.submip &&
         mipsolver.options_mip_->presolve != kHighsOffString) {
       double fixingRate = percentageInactiveIntegers();
-      if (fixingRate >= mipsolver.options_mip_->mip_restart_root_fixing_rate) {
+      if (fixingRate >= mipsolver.options_mip_->mip_restart_root_fixing_rate &&
+          restartAllowed(fixingRate)) {
         stall = -1;
         break;
       }
@@ -2860,7 +2899,8 @@ restart:
   do {
     if (rootlpsol.empty()) break;
     // Lanes replace the sub-MIPs of a root that has an incumbent by now
-    if (upper_limit != kHighsInf && (lanes || !moreHeuristicsAllowed())) break;
+    if (upper_limit != kHighsInf && (lanes || !moreHeuristicsAllowed(worker)))
+      break;
 
     if (mipsolver.options_mip_->mip_heuristic_run_root_reduced_cost) {
       profiling->start(kMipClockRootHeuristicsReducedCost);
@@ -2890,7 +2930,7 @@ restart:
       printDisplayLine();
     }
 
-    if (upper_limit != kHighsInf && !moreHeuristicsAllowed()) break;
+    if (upper_limit != kHighsInf && !moreHeuristicsAllowed(worker)) break;
 
     if (checkLimits()) return leaveRootNode();
     if (mipsolver.options_mip_->mip_heuristic_run_rens) {
@@ -2991,12 +3031,13 @@ restart:
         profiling->stop(kMipClockFinishAnalyticCentreComputation);
       }
       double fixingRate = percentageInactiveIntegers();
-      if (fixingRate >=
-              mipsolver.options_mip_->mip_restart_end_root_fixing_rate +
-                  7.5 * mipsolver.submip ||
-          (!mipsolver.submip &&
-           mipsolver.options_mip_->mip_restart_end_root_any_fixing &&
-           fixingRate > 0 && numRestarts == 0)) {
+      if ((fixingRate >=
+               mipsolver.options_mip_->mip_restart_end_root_fixing_rate +
+                   7.5 * mipsolver.submip ||
+           (!mipsolver.submip &&
+            mipsolver.options_mip_->mip_restart_end_root_any_fixing &&
+            fixingRate > 0 && numRestarts == 0)) &&
+          restartAllowed(fixingRate)) {
         tg.cancel();
         highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
                      "\n%.1f%% inactive integer columns, restarting\n",

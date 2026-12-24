@@ -18,6 +18,7 @@ class HighsCutPool;
 struct HighsPseudocostInitialization;
 class HighsCliqueTable;
 class HighsImplications;
+class HighsSearchPolicy;
 
 struct HighsTerminator {
   HighsInt num_instance;
@@ -89,6 +90,8 @@ class HighsMipSolver {
   const HighsPseudocostInitialization* pscostinit;
   const HighsCliqueTable* clqtableinit;
   const HighsImplications* implicinit;
+  // Changes decisions of the search, or nullptr
+  const HighsSearchPolicy* search_policy;
 
   std::unique_ptr<HighsMipSolverData> mipdata_;
 

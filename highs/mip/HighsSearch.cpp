@@ -1255,12 +1255,17 @@ HighsSearch::NodeResult HighsSearch::branch() {
   strip.inds.clear();
 
   HighsInt minrel = pseudocost.getMinReliable();
+  // A policy replaces the number that the search would take, not its own last
+  // answer
+  const HighsSearchPolicy* const policy = mipsolver.search_policy;
+  HighsInt ownMinrel = minrel;
   double childLb = getCurrentLowerBound();
   NodeResult result = NodeResult::kOpen;
   while (nodestack.back().opensubtrees == 2 &&
          lp->scaledOptimal(lp->getStatus()) &&
          !lp->getFractionalIntegers().empty()) {
     int64_t sbmaxiters = 0;
+    if (policy) pseudocost.setMinReliable(ownMinrel);
     if (minrel > 0) {
       int64_t sbiters = getStrongBranchingLpIterations();
       sbmaxiters =
@@ -1282,6 +1287,12 @@ HighsSearch::NodeResult HighsSearch::branch() {
     double degeneracyFac = lp->computeLPDegneracy(localdom);
     pseudocost.setDegeneracyFactor(degeneracyFac);
     if (degeneracyFac >= 10.0) pseudocost.setMinReliable(0);
+    if (policy) {
+      ownMinrel = pseudocost.getMinReliable();
+      if (ownMinrel > 0)
+        pseudocost.setMinReliable(
+            policy->minReliableWithinBounds(mipworker.searchView(), ownMinrel));
+    }
     // if (!mipsolver.submip)
     //  printf("selecting branching cand with minrel=%d\n",
     //         pseudocost.getMinReliable());

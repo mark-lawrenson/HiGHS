@@ -203,6 +203,10 @@ void HighsSeparation::separate(HighsDomain& propdomain) {
   if (lp->scaledOptimal(status) && !lp->getFractionalIntegers().empty()) {
     // double firstobj = lp->getObjective();
     double firstobj = mipsolver.mipdata_->rootlpsolobj;
+    const HighsSearchPolicy* const policy = mipsolver.search_policy;
+    const int64_t clock = HighsWorkClock::read();
+    const double nodeobj = lp->getObjective();
+    int64_t allLpIters = 0;
 
     HighsInt nrounds = 0;
     while (lp->getObjective() < mipworker_.optimality_limit &&
@@ -212,6 +216,7 @@ void HighsSeparation::separate(HighsDomain& propdomain) {
       int64_t nlpiters = -lp->getNumLpIterations();
       HighsInt ncuts = separationRound(propdomain, status);
       nlpiters += lp->getNumLpIterations();
+      allLpIters += nlpiters;
 
       if (mipsolver.mipdata_->parallelLockActive()) {
         mipworker_.getSepaLpIterations() += nlpiters;
@@ -236,7 +241,16 @@ void HighsSeparation::separate(HighsDomain& propdomain) {
           std::max((lastobj - firstobj), mipsolver.mipdata_->feastol) *
               mipsolver.options_mip_->mip_node_sepa_progress_factor)
         break;
+      if (policy && !policy->nodeCutRound(mipworker_.searchView(), nrounds))
+        break;
     }
+
+    const double gain =
+        lp->scaledOptimal(status) ? lp->getObjective() - nodeobj : 0.0;
+    mipworker_.payoffs[HighsPayoffs::kNodeCuts].add(
+        gain > mipsolver.mipdata_->feastol ||
+            status == HighsLpRelaxation::Status::kInfeasible,
+        gain, allLpIters, HighsWorkClock::read() - clock);
 
     // printf("done separating\n");
   } else {

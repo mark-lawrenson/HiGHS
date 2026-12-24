@@ -16,6 +16,7 @@
 #include "mip/HighsNodeQueue.h"
 #include "mip/HighsPrimalHeuristics.h"
 #include "mip/HighsPseudocost.h"
+#include "mip/HighsSearchControl.h"
 #include "mip/HighsSeparation.h"
 
 class HighsSearch;
@@ -82,9 +83,15 @@ class HighsMipWorker {
 
   std::vector<std::tuple<std::vector<double>, double, int>> solutions_;
 
+  // What this worker has done since the last sync
+  HighsPayoffs payoffs;
+
   HighsRandom randgen;
 
   const HighsMipSolver& getMipSolver() const;
+
+  // What a search policy sees when this worker asks it
+  HighsSearchView searchView() const;
 
   HighsMipWorker(const HighsMipSolver& mipsolver, HighsLpRelaxation* lp,
                  HighsDomain* domain, HighsCutPool* cutpool,

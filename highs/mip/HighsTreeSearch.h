@@ -60,6 +60,10 @@ class HighsTreeSearch {
   // The clock of the longest worker in a round that had lanes, or -1
   int64_t longestWorkerOfLanes = -1;
 
+  // The clocks at which the workers of the last round finished, and 0 for a
+  // thread without one
+  std::vector<int64_t> finish;
+
   // What workers and the global data tell each other between rounds
   void syncSolutions();
   void syncPools(std::vector<HighsInt>& indices);
@@ -106,7 +110,8 @@ class HighsTreeSearch {
   bool evaluateNode(HighsInt i);
   void assignEarlyTermination(HighsMipWorker& worker);
   bool pruneNode(const HighsInt i, bool& infeasible);
-  void separateAndStoreBasis(const HighsInt i, bool& infeasible);
+  // Returns whether the node was allowed cuts
+  bool separateAndStoreBasis(const HighsInt i, bool& infeasible);
   bool backtrackPlunge(HighsInt i);
   bool runHeuristics(const HighsInt i, bool& infeasible);
   bool dive(HighsInt i, HighsInt nodeLim);
