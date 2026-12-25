@@ -169,7 +169,8 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   std::vector<double> baseRowVals;
   constexpr HighsInt maxPathLen = 6;
   HighsInt currentPath[maxPathLen];
-  std::vector<std::pair<std::vector<HighsInt>, std::vector<double>>>
+  // the rows of a path, whose memory the next path uses again
+  std::array<std::pair<std::vector<HighsInt>, std::vector<double>>, maxPathLen>
       aggregatedPath;
   std::vector<double> aggregatedPathRhs;
   std::vector<double> aggregatedPathTerms;
@@ -295,7 +296,6 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
             return false;
           };
 
-      aggregatedPath.clear();
       aggregatedPathRhs.clear();
       aggregatedPathTerms.clear();
 
@@ -364,9 +364,11 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
           lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs,
                                              true);
         }
-        if (!aggregatedPath.empty() || bestOutArcCol != -1 ||
+        if (!aggregatedPathRhs.empty() || bestOutArcCol != -1 ||
             bestInArcCol != -1) {
-          aggregatedPath.emplace_back(baseRowInds, baseRowVals);
+          auto& pathRow = aggregatedPath[aggregatedPathRhs.size()];
+          pathRow.first = baseRowInds;
+          pathRow.second = baseRowVals;
           aggregatedPathRhs.push_back(rhs);
           aggregatedPathTerms.push_back(transLp.getTerms(lpAggregator));
         }
@@ -407,7 +409,7 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
       }
 
       // if the path has length at least 2 try to separate a path mixing cut
-      HighsInt pathLen = aggregatedPath.size();
+      HighsInt pathLen = aggregatedPathRhs.size();
 
       // most paths end below at their first or second row, which bounds on the
       // right hand sides show without transforming the rows
