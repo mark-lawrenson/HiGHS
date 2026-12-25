@@ -338,9 +338,10 @@ void HighsCliqueTable::link(HighsInt pos, HighsInt cliqueid) {
   if (!addingKnownEdges)
     literalEdgeEpoch[cliqueentries[pos].index()] = ++edgeEpoch;
 
-  HighsInt cliquelen = cliques[cliqueid].end - cliques[cliqueid].start;
-  if (cliquelen == 2)
-    invertedHashListSizeTwo[cliqueentries[pos].index()].insert(cliqueid);
+  const HighsInt start = cliques[cliqueid].start;
+  if (cliques[cliqueid].end - start == 2)
+    invertedHashListSizeTwo[cliqueentries[pos].index()].insert(
+        cliqueid, cliqueentries[pos == start ? start + 1 : start]);
   else
     invertedHashList[cliqueentries[pos].index()].insert(cliqueid, pos);
 }
@@ -531,7 +532,8 @@ bool HighsCliqueTable::collectCliquesForSubsumption(
       ++cliquehits[cliqueid];
     });
 
-    const HighsHashTree<HighsInt>& sizeTwo = invertedHashListSizeTwo[v.index()];
+    const HighsHashTree<HighsInt, CliqueVar>& sizeTwo =
+        invertedHashListSizeTwo[v.index()];
     if (sizeTwo.empty()) continue;
     const size_t numCollected = cliquehitinds.size();
     // look up the edges if there are fewer than the cliques of the member
@@ -556,11 +558,7 @@ bool HighsCliqueTable::collectCliquesForSubsumption(
       }
     }
     if (walk) {
-      sizeTwo.for_each([&](HighsInt cliqueid) {
-        const HighsInt start = cliques[cliqueid].start;
-        const CliqueVar other = cliqueentries[start] == v
-                                    ? cliqueentries[start + 1]
-                                    : cliqueentries[start];
+      sizeTwo.for_each([&](HighsInt cliqueid, CliqueVar other) {
         if (subsetPos[other.index()] > p && cliques[cliqueid].numZeroFixed == 0)
           addSubset(cliqueid);
       });
@@ -751,6 +749,9 @@ HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
 
   bool fixtozero = false;
   HighsInt k = cliques[cliqueid].start;
+  // where the first literal of a size-two clique keeps the second one. the
+  // second is inserted into another tree, so this stays valid until then
+  CliqueVar* secondOfFirst = nullptr;
   for (HighsInt i = 0; i != numcliquevars; ++i) {
     CliqueVar v = cliquevars[i];
 
@@ -797,10 +798,19 @@ HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
     // we can fix it to zero:  x + x + ... <= 1  <=>  2x <= 1 <=> x <= 0.5 <=>
     // x = 0
     bool inserted;
-    if (numcliquevars == 2)
-      inserted = invertedHashListSizeTwo[v.index()].insert(cliqueid);
-    else
+    if (numcliquevars == 2) {
+      const bool first = k == cliques[cliqueid].start;
+      const std::pair<CliqueVar*, bool> entry =
+          invertedHashListSizeTwo[v.index()].insert_or_get(
+              cliqueid, first ? v : cliqueentries[k - 1]);
+      inserted = entry.second;
+      if (first)
+        secondOfFirst = entry.first;
+      else if (inserted)
+        *secondOfFirst = v;
+    } else {
       inserted = invertedHashList[v.index()].insert(cliqueid, k);
+    }
 
     if (!inserted) {
       infeasvertexstack.push_back(v);
@@ -903,7 +913,8 @@ void HighsCliqueTable::queryNeighbourhood(
         mark[cliqueentries[i].index()] = stamp;
     };
     invertedHashList[v.index()].for_each(markMembers);
-    invertedHashListSizeTwo[v.index()].for_each(markMembers);
+    invertedHashListSizeTwo[v.index()].for_each(
+        [&](HighsInt, CliqueVar other) { mark[other.index()] = stamp; });
 
     for (HighsInt i = 0; i < N; ++i) {
       if (q[i].col == v.col) continue;
@@ -939,17 +950,17 @@ bool HighsCliqueTable::findNeighbourhoodByCliques(
 
   // collect the candidates among the members of the cliques of v
   neighbourhoodInds.clear();
-  auto addNeighbours = [&](HighsInt cliqueid) {
-    for (HighsInt i = cliques[cliqueid].start; i != cliques[cliqueid].end;
-         ++i) {
-      CliqueVar u = cliqueentries[i];
-      if (u.col == v.col) continue;
-      HighsInt pos = vars.pos[u.index()];
-      if (pos >= start && pos < end) neighbourhoodInds.push_back(pos - start);
-    }
+  auto addNeighbour = [&](CliqueVar u) {
+    if (u.col == v.col) return;
+    HighsInt pos = vars.pos[u.index()];
+    if (pos >= start && pos < end) neighbourhoodInds.push_back(pos - start);
   };
-  invertedHashList[v.index()].for_each(addNeighbours);
-  invertedHashListSizeTwo[v.index()].for_each(addNeighbours);
+  invertedHashList[v.index()].for_each([&](HighsInt cliqueid) {
+    for (HighsInt i = cliques[cliqueid].start; i != cliques[cliqueid].end; ++i)
+      addNeighbour(cliqueentries[i]);
+  });
+  invertedHashListSizeTwo[v.index()].for_each(
+      [&](HighsInt, CliqueVar other) { addNeighbour(other); });
 
   // same order as queryNeighbourhood, without duplicates (a candidate may
   // share several cliques with v)
@@ -1081,9 +1092,9 @@ void HighsCliqueTable::replaceLiteral(const CliqueVar substitutedVar,
 
   substList.clear();
 
-  HighsHashTree<HighsInt>& substListSizeTwo =
+  HighsHashTree<HighsInt, CliqueVar>& substListSizeTwo =
       invertedHashListSizeTwo[substitutedVar.index()];
-  HighsHashTree<HighsInt>& replaceListSizeTwo =
+  HighsHashTree<HighsInt, CliqueVar>& replaceListSizeTwo =
       invertedHashListSizeTwo[replacementVar.index()];
 
   substListSizeTwo.for_each([&](HighsInt cliqueid) {
@@ -1092,7 +1103,13 @@ void HighsCliqueTable::replaceLiteral(const CliqueVar substitutedVar,
 
     if (cliqueentries[otherPos] == substitutedVar) std::swap(pos, otherPos);
 
-    replaceListSizeTwo.insert(cliqueid);
+    // the other literal may be the replacement or its complement, or the
+    // substituted one if an earlier substitution left it twice in the clique
+    const CliqueVar other = cliqueentries[otherPos];
+    replaceListSizeTwo.insert(cliqueid, other);
+    CliqueVar* storedAtOther =
+        invertedHashListSizeTwo[other.index()].find(cliqueid);
+    if (storedAtOther != nullptr) *storedAtOther = replacementVar;
     removeSizeTwoClique(cliqueid);
     cliqueentries[pos] = replacementVar;
     addSizeTwoClique(cliqueid);
@@ -2071,7 +2088,7 @@ void HighsCliqueTable::processInfeasibleVertices(HighsDomain& globaldom) {
 
     HighsHashTree<HighsInt, HighsInt> vHashLists =
         std::move(invertedHashList[v.index()]);
-    HighsHashTree<HighsInt> vHashListsSizeTwo =
+    HighsHashTree<HighsInt, CliqueVar> vHashListsSizeTwo =
         std::move(invertedHashListSizeTwo[v.index()]);
 
     bool infeas = vHashLists.for_each([&](HighsInt cliqueid) {
@@ -2397,37 +2414,34 @@ void HighsCliqueTable::addImplications(HighsDomain& domain, HighsInt col,
     }
   }
 
-  auto doFixings = [&](HighsInt cliqueid) {
-    HighsInt start = cliques[cliqueid].start;
-    HighsInt end = cliques[cliqueid].end;
+  // fixes a member of a clique of v to zero, and returns whether that is
+  // infeasible. a member that is zero already needs no look at colDeleted
+  auto fixToZero = [&](CliqueVar u) {
+    if (u.val == 1 ? domain.col_upper_[u.col] == 0.0
+                   : domain.col_lower_[u.col] == 1.0)
+      return false;
+    if (u.col == v.col || colDeleted[u.col]) return false;
 
-    for (HighsInt i = start; i != end; ++i) {
-      if (cliqueentries[i].col == v.col || colDeleted[cliqueentries[i].col])
-        continue;
-
-      if (cliqueentries[i].val == 1) {
-        if (domain.col_upper_[cliqueentries[i].col] == 0.0) continue;
-
-        domain.changeBound(HighsBoundType::kUpper, cliqueentries[i].col, 0.0,
-                           HighsDomain::Reason::cliqueTable(col, val));
-        if (domain.infeasible()) return true;
-      } else {
-        if (domain.col_lower_[cliqueentries[i].col] == 1.0) continue;
-
-        domain.changeBound(HighsBoundType::kLower, cliqueentries[i].col, 1.0,
-                           HighsDomain::Reason::cliqueTable(col, val));
-        if (domain.infeasible()) return true;
-      }
-    }
-
-    return false;
+    if (u.val == 1)
+      domain.changeBound(HighsBoundType::kUpper, u.col, 0.0,
+                         HighsDomain::Reason::cliqueTable(col, val));
+    else
+      domain.changeBound(HighsBoundType::kLower, u.col, 1.0,
+                         HighsDomain::Reason::cliqueTable(col, val));
+    return domain.infeasible();
   };
 
-  bool infeas = invertedHashList[v.index()].for_each(doFixings);
+  bool infeas = invertedHashList[v.index()].for_each([&](HighsInt cliqueid) {
+    const HighsInt end = cliques[cliqueid].end;
+    for (HighsInt i = cliques[cliqueid].start; i != end; ++i)
+      if (fixToZero(cliqueentries[i])) return true;
+    return false;
+  });
 
   if (infeas) return;
 
-  invertedHashListSizeTwo[v.index()].for_each(doFixings);
+  invertedHashListSizeTwo[v.index()].for_each(
+      [&](HighsInt, CliqueVar other) { return fixToZero(other); });
 }
 
 void HighsCliqueTable::cleanupFixed(HighsDomain& globaldom) {

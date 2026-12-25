@@ -75,7 +75,9 @@ class HighsCliqueTable {
   std::vector<CliqueVar> cliqueentries;
 
   std::vector<HighsHashTree<HighsInt, HighsInt>> invertedHashList;
-  std::vector<HighsHashTree<HighsInt>> invertedHashListSizeTwo;
+  // the size-two cliques of each literal, with the other literal of each, so
+  // that a walk over the neighbours need not look the cliques up
+  std::vector<HighsHashTree<HighsInt, CliqueVar>> invertedHashListSizeTwo;
   HighsHashTable<std::pair<CliqueVar, CliqueVar>, HighsInt> sizeTwoCliques;
   // the clique table may contain several size-two cliques on the same edge;
   // sizeTwoCliques stores one of them, and all of them are kept in a doubly
