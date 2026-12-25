@@ -9235,3 +9235,53 @@ TEST_CASE("mip-search-payoffs", "[highs_test_mip_solver]") {
   same();
   REQUIRE(state[part].streak == 1);
 }
+
+
+TEST_CASE("mip-presolve-time-limit", "[highs_test_mip_solver]") {
+  // The limit is reached in presolve, so the search must not be set up, which
+  // takes long for a large model
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("time_limit", 0.0);
+  const double inf = highs.getInfinity();
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {10, 10};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+
+  SECTION("setup would find that the model is infeasible") {
+    // x - y >= 5 and 2x - 3y <= -9: no row shows it alone, propagation does
+    lp.a_matrix_.value_ = {1, -1, 2, -3};
+    lp.row_lower_ = {5, -inf};
+    lp.row_upper_ = {inf, -9};
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    highs.run();
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kTimeLimit);
+    highs.setOptionValue("time_limit", inf);
+    highs.run();
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+  }
+
+  SECTION("a start solution is kept") {
+    lp.offset_ = 7;
+    lp.a_matrix_.value_ = {1, 1, 1, -1};
+    lp.row_lower_ = {3, -inf};
+    lp.row_upper_ = {inf, 4};
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    HighsSolution start;
+    start.col_value = {4, 1};
+    REQUIRE(highs.setSolution(start) == HighsStatus::kOk);
+    highs.run();
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kTimeLimit);
+    REQUIRE(highs.getInfo().primal_solution_status == kSolutionStatusFeasible);
+    REQUIRE(highs.getInfo().objective_function_value == 12);
+    REQUIRE(highs.getSolution().col_value == start.col_value);
+  }
+  highs.resetThreadScheduler(true);
+}

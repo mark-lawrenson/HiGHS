@@ -263,13 +263,14 @@ class HighsSymmetryDetection {
   bool mergeOrbits(HighsInt v1, HighsInt v2);
   HighsInt getOrbit(HighsInt vertex);
 
-  void initializeHashValues();
+  bool initializeHashValues(const HighsTimer* timer, double timeLimit);
   void clearRefinementState();
   void swapInPartition(HighsInt i, HighsInt j);
   void clearTouched();
   u64& touchVertex(HighsInt vertex);
   bool isomorphicToFirstLeave();
-  bool partitionRefinement();
+  bool partitionRefinement(const HighsTimer* timer = nullptr,
+                           double timeLimit = kHighsInf);
   bool checkStoredAutomorphism(HighsInt vertex) const;
   u64 getVertexHash(HighsInt vertex);
   HighsInt selectTargetCell() const;
@@ -342,7 +343,10 @@ class HighsSymmetryDetection {
 
   void loadModelAsGraph(const HighsLp& model, double epsilon);
 
-  bool initializeDetection();
+  /// false if no columns are interchangeable, or if the time limit is reached,
+  /// after which the object can't be used
+  bool initializeDetection(const HighsTimer* timer = nullptr,
+                           double timeLimit = kHighsInf);
 
   /// whether color refinement leaves binary columns that may be interchangeable
   bool hasBinaryCandidates() const;

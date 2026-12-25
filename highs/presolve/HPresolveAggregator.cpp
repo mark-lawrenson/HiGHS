@@ -198,7 +198,8 @@ HPresolve::Result HPresolve::aggregatorCheckingSymmetry(
   auto refine = [&](HighsSymmetryDetection& detection, const HighsLp& lp) {
     detection.loadModelAsGraph(lp, options->small_matrix_value);
     const bool candidates =
-        detection.initializeDetection() && detection.hasBinaryCandidates();
+        detection.initializeDetection(timer, options->time_limit) &&
+        detection.hasBinaryCandidates();
     aggregatorSymmetryWork += lp.a_matrix_.index_.size() + detection.work;
     return candidates;
   };
@@ -206,6 +207,7 @@ HPresolve::Result HPresolve::aggregatorCheckingSymmetry(
   const HighsLp modelBefore = getCurrentModel();
   HighsSymmetryDetection detectionBefore;
   if (!refine(detectionBefore, modelBefore)) {
+    HPRESOLVE_CHECKED_CALL(checkTimeLimit());
     checkAggregatorSymmetry = false;
     return aggregator(postsolve_stack);
   }

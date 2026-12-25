@@ -12,6 +12,7 @@
 #include "parallel/HighsTaskExecutor.h"
 #include "presolve/HighsSymmetry.h"
 #include "util/HighsRandom.h"
+#include "util/HighsTimer.h"
 
 const bool dev_run = false;
 
@@ -39,6 +40,19 @@ static HighsLp buildAssignmentModel() {
                          1, 5, 1, 6, 2, 3, 2, 4, 2, 5, 2, 6};
   lp.a_matrix_.value_.assign(24, 1.0);
   return lp;
+}
+
+TEST_CASE("symmetry-time-limit", "[highs_test_symmetry]") {
+  // The first refinement of a large model takes minutes
+  const HighsLp lp = buildAssignmentModel();
+  HighsTimer timer;
+  timer.start();
+  for (const double time_limit : {0.0, kHighsInf}) {
+    HighsSymmetryDetection detection;
+    detection.loadModelAsGraph(lp, 1e-8);
+    REQUIRE(detection.initializeDetection(&timer, time_limit) ==
+            (time_limit > 0));
+  }
 }
 
 TEST_CASE("symmetry-orbitope-detection", "[highs_test_symmetry]") {

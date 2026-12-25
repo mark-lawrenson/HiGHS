@@ -133,13 +133,9 @@ void HighsMipSolver::run(const bool again) {
     highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                  "MIP-Timing: %11.2g - completed presolve\n", timer_.read());
   if (modelstatus_ == HighsModelStatus::kNotset) {
-    // Time limit has been reached (in presolve)
-    if (mipdata_->presolve_status == HighsPresolveStatus::kTimeout
-        // I think this is a legacy timeout check dataing from before there was
-        // a timeout in presolve
-        //
-        // || timer_.read() >= options_mip_->time_limit
-    ) {
+    // Time limit has been reached (in presolve). Presolve has no status for it,
+    // and setting up the search takes long for a large model
+    if (timer_.read() >= options_mip_->time_limit) {
       modelstatus_ = HighsModelStatus::kTimeLimit;
     } else if (mipdata_->presolve_status == HighsPresolveStatus::kOutOfMemory ||
                mipdata_->presolve_status == HighsPresolveStatus::kException ||

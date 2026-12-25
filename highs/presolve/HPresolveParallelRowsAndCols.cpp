@@ -33,6 +33,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
   // Step 1: Determine scales for rows and columns
   for (HighsInt i = 0; i != nnz; ++i) {
+    if ((i & 0xfffff) == 0) HPRESOLVE_CHECKED_CALL(checkTimeLimit());
     if (Avalue[i] == 0.0) continue;
     assert(!colDeleted[Acol[i]]);
     if (colsize[Acol[i]] == 1) {
@@ -74,6 +75,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
     sparseMonomials.push_back(
         HighsHashHelpers::sparse_monomial(static_cast<HighsInt>(i)));
   for (HighsInt i = 0; i != nnz; ++i) {
+    if ((i & 0xfffff) == 0) HPRESOLVE_CHECKED_CALL(checkTimeLimit());
     if (Avalue[i] == 0.0) continue;
     assert(!rowDeleted[Arow[i]] && !colDeleted[Acol[i]]);
     if (colsize[Acol[i]] == 1) {

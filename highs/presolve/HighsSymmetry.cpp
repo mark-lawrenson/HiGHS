@@ -738,8 +738,11 @@ HighsInt HighsSymmetryDetection::getOrbit(HighsInt vertex) {
   return orbit;
 }
 
-void HighsSymmetryDetection::initializeHashValues() {
+bool HighsSymmetryDetection::initializeHashValues(const HighsTimer* timer,
+                                                  double timeLimit) {
   for (HighsInt i = 0; i != numVertices; ++i) {
+    if (timer != nullptr && i % 1024 == 0 && timer->read() >= timeLimit)
+      return false;
     HighsInt cell = vertexToCell[i];
     for (HighsInt j = Gstart[i]; j != Gend[i]; ++j) {
       HighsHashHelpers::sparse_combine(touchVertex(Gedge[j].first), cell,
@@ -747,6 +750,7 @@ void HighsSymmetryDetection::initializeHashValues() {
     }
     markCellForRefinement(cell);
   }
+  return true;
 }
 
 bool HighsSymmetryDetection::updateCellMembership(HighsInt i, HighsInt cell,
@@ -868,8 +872,19 @@ HighsSymmetryDetection::u64 HighsSymmetryDetection::getVertexHash(HighsInt v) {
   return vertexHash[v];
 }
 
-bool HighsSymmetryDetection::partitionRefinement() {
+bool HighsSymmetryDetection::partitionRefinement(const HighsTimer* timer,
+                                                 double timeLimit) {
+  // the first refinement of a large model takes minutes
+  int64_t nextTimeCheck = work;
+  auto outOfTime = [&]() {
+    if (timer == nullptr || work < nextTimeCheck) return false;
+    nextTimeCheck = work + 1000000;
+    return timer->read() >= timeLimit;
+  };
+
   while (!refinementQueue.empty()) {
+    if (outOfTime()) return false;
+
     std::pop_heap(refinementQueue.begin(), refinementQueue.end(),
                   std::greater<HighsInt>());
 
@@ -949,6 +964,7 @@ bool HighsSymmetryDetection::partitionRefinement() {
 
       // update membership of vertex to new cell
       updateCellMembership(i, cellStart);
+      if (outOfTime()) return false;
     }
 
     if (prune) {
@@ -1762,9 +1778,11 @@ bool HighsSymmetryDetection::isFullOrbitope(const ComponentData& componentData,
   return true;
 }
 
-bool HighsSymmetryDetection::initializeDetection() {
-  initializeHashValues();
-  partitionRefinement();
+bool HighsSymmetryDetection::initializeDetection(const HighsTimer* timer,
+                                                 double timeLimit) {
+  if (!initializeHashValues(timer, timeLimit) ||
+      !partitionRefinement(timer, timeLimit))
+    return false;
   removeFixPoints();
   if (numActiveCols == 0) return false;
   return true;

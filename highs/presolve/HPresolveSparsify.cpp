@@ -41,6 +41,7 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
   for (const auto& eq : equations) tmpEquations.emplace_back(eq.second);
   for (HighsInt eqrow : tmpEquations) {
     if (rowDeleted[eqrow]) continue;
+    HPRESOLVE_CHECKED_CALL(checkTimeLimit());
 
     assert(!rowDeleted[eqrow]);
     assert(isEquation(eqrow));

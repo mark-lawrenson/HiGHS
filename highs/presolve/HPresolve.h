@@ -124,6 +124,7 @@ class HPresolve {
   bool shrinkProblemEnabled;
   size_t reductionLimit;
   size_t last_reduction_;
+  size_t num_check_limits_;
 
   // vectors storing singleton rows and columns
   std::vector<HighsInt> singletonRows;

@@ -569,7 +569,8 @@ void HighsMipSolverData::startSymmetryDetection(
   symData->symDetection.loadModelAsGraph(
       mipsolver.mipdata_->presolvedModel,
       mipsolver.options_mip_->small_matrix_value);
-  detectSymmetries = symData->symDetection.initializeDetection();
+  detectSymmetries = symData->symDetection.initializeDetection(
+      &mipsolver.timer_, mipsolver.options_mip_->time_limit);
 
   if (detectSymmetries) {
     taskGroup.spawn([&]() {

@@ -95,6 +95,7 @@ void HPresolve::setInput(HighsLp& model_, const HighsOptions& options_,
   // last_reduction_ is used to identify when HPresolve::checkLimits
   // is called for the first time following a reduction
   this->last_reduction_ = 0;
+  this->num_check_limits_ = 0;
 }
 
 // for MIP presolve
@@ -4250,7 +4251,7 @@ HPresolve::Result HPresolve::colPresolve(HighsPostsolveStack& postsolve_stack,
   if (model->integrality_[col] != HighsVarType::kInteger)
     updateRowDualImpliedBounds(col);
 
-  return Result::kOk;
+  return checkLimits(postsolve_stack);
 }
 
 HPresolve::Result HPresolve::detectDominatedCol(
@@ -4939,7 +4940,9 @@ HPresolve::Result HPresolve::checkLimits(HighsPostsolveStack& postsolve_stack) {
     postsolve_stack.debug_prev_numreductions = numreductions;
   }
 
-  if ((numreductions & 1023u) == 0) HPRESOLVE_CHECKED_CALL(checkTimeLimit());
+  // Rows and columns without a reduction take time too
+  if ((numreductions & 1023u) == 0 || (++num_check_limits_ & 1023u) == 0)
+    HPRESOLVE_CHECKED_CALL(checkTimeLimit());
 
   // Record the value of numreductions so that the next call with an
   // increase in numreductions can be identified
