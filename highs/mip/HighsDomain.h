@@ -508,6 +508,10 @@ class HighsDomain {
   // Bound changes that propagate has found but not yet applied. Keeps its
   // memory between calls, and is not copied with the domain.
   std::vector<HighsDomainChange> propChangedBounds_;
+  // What scanRow() finds. Not copied either. The rows and cuts of propagate()
+  // share this list and the one above, so they must go one after the other: a
+  // parallel loop over them would be a data race
+  std::vector<HighsInt> largeEntries_;
 
   std::vector<HighsDomainChange> domchgstack_;
   std::vector<Reason> domchgreason_;
@@ -551,8 +555,11 @@ class HighsDomain {
   void updateThresholdUbChange(HighsInt col, double newbound, double val,
                                double& threshold) const;
 
-  double computeCapacityThreshold(const HighsInt* Rindex, const double* Rvalue,
-                                  HighsInt Rlen) const;
+  // Goes over a row or a cut once before it is propagated. Returns its capacity
+  // threshold, and puts the positions of the entries that do not fit in the
+  // room, see fitsInRow(), into largeEntries_
+  double scanRow(const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen,
+                 double room);
 
   void recomputeCapacityThreshold(HighsInt row);
 
@@ -693,15 +700,20 @@ class HighsDomain {
   bool withinRowTolerance(HighsInt col, double colBound, double boundVal,
                           double val) const;
 
+  // These two get the whole row, and look for new bounds of the columns at the
+  // given positions of it. The others have to fit in the room of the row
   HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue,
-                             HighsInt Rlen, double Rupper,
-                             const HighsCDouble& minactivity, HighsInt ninfmin,
-                             HighsDomainChange* boundchgs,
+                             HighsInt Rlen,
+                             const std::vector<HighsInt>& entries,
+                             double Rupper, const HighsCDouble& minactivity,
+                             HighsInt ninfmin, HighsDomainChange* boundchgs,
                              bool isConflictCut) const;
 
   HighsInt propagateRowLower(const HighsInt* Rindex, const double* Rvalue,
-                             HighsInt Rlen, double Rlower,
-                             const HighsCDouble& maxactivity, HighsInt ninfmax,
+                             HighsInt Rlen,
+                             const std::vector<HighsInt>& entries,
+                             double Rlower, const HighsCDouble& maxactivity,
+                             HighsInt ninfmax,
                              HighsDomainChange* boundchgs) const;
 
   const std::vector<HighsInt>& getChangedCols() const { return changedcols_; }
