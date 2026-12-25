@@ -926,13 +926,21 @@ class HighsDomain {
                         HighsConflictPool& conflictPool, HighsDomain& globaldom,
                         HighsPseudocost& pseudocost);
 
-  void conflictAnalyzeReconvergence(const HighsDomainChange& domchg,
-                                    const HighsInt* proofinds,
-                                    const double* proofvals, HighsInt prooflen,
-                                    double proofrhs,
-                                    HighsConflictPool& conflictPool,
-                                    HighsDomain& globaldom,
-                                    HighsPseudocost& pseudocost);
+  // The least activity of a proof in the global domain. It stays the same until
+  // the global domain has more bound changes
+  struct ProofActivity {
+    HighsCDouble finite = 0.0;
+    HighsInt numInf = 0;
+    HighsInt numDomchgs = -1;
+  };
+
+  // If several bound changes follow from the same proof, the calls can share
+  // its activity
+  void conflictAnalyzeReconvergence(
+      const HighsDomainChange& domchg, const HighsInt* proofinds,
+      const double* proofvals, HighsInt prooflen, double proofrhs,
+      HighsConflictPool& conflictPool, HighsDomain& globaldom,
+      HighsPseudocost& pseudocost, ProofActivity* sharedActivity = nullptr);
 
   void tightenCoefficients(HighsInt* inds, double* vals, HighsInt len,
                            double& rhs) const;

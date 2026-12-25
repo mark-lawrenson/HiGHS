@@ -152,12 +152,13 @@ void HighsRedcostFixing::propagateRedCost(const HighsMipSolver& mipsolver,
       bool addedConstraints = false;
 
       HighsInt oldNumConflicts = conflictpool.getNumConflicts();
+      HighsDomain::ProofActivity proofActivity;
       for (const HighsDomainChange& domchg : boundChanges) {
         if (localdomain.isActive(domchg)) continue;
         localdomain.conflictAnalyzeReconvergence(
             domchg, inds.data(), vals.data(),
             static_cast<HighsInt>(inds.size()), rhs, conflictpool, globaldom,
-            pseudocost);
+            pseudocost, &proofActivity);
       }
       addedConstraints = conflictpool.getNumConflicts() != oldNumConflicts;
 

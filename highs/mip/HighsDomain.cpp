@@ -3113,7 +3113,7 @@ void HighsDomain::conflictAnalyzeReconvergence(
     const HighsDomainChange& domchg, const HighsInt* proofinds,
     const double* proofvals, HighsInt prooflen, double proofrhs,
     HighsConflictPool& conflictPool, HighsDomain& globaldom,
-    HighsPseudocost& pseudocost) {
+    HighsPseudocost& pseudocost, ProofActivity* sharedActivity) {
   if (&globaldom == this) return;
 
   if (globaldom.infeasible()) return;
@@ -3121,20 +3121,25 @@ void HighsDomain::conflictAnalyzeReconvergence(
   globaldom.propagate();
   if (globaldom.infeasible()) return;
 
-  ConflictSet conflictSet(*this, globaldom);
+  ProofActivity ownActivity;
+  ProofActivity& activitymin = sharedActivity ? *sharedActivity : ownActivity;
+  const HighsInt numDomchgs =
+      static_cast<HighsInt>(globaldom.domchgstack_.size());
+  if (activitymin.numDomchgs != numDomchgs) {
+    globaldom.computeMinActivity(0, prooflen, proofinds, proofvals,
+                                 activitymin.numInf, activitymin.finite);
+    activitymin.numDomchgs = numDomchgs;
+  }
+  if (activitymin.numInf != 0) return;
 
-  HighsInt ninfmin;
-  HighsCDouble activitymin;
-  globaldom.computeMinActivity(0, prooflen, proofinds, proofvals, ninfmin,
-                               activitymin);
-  if (ninfmin != 0) return;
+  ConflictSet conflictSet(*this, globaldom);
 
   if (!conflictSet.explainBoundChangeLeq(
           conflictSet.reconvergenceFrontier,
           ConflictSet::LocalDomChg{static_cast<HighsInt>(domchgstack_.size()),
                                    domchg},
           proofinds, proofvals, prooflen, proofrhs,
-          static_cast<double>(activitymin)))
+          static_cast<double>(activitymin.finite)))
     return;
 
   if (10 * conflictSet.resolvedDomainChanges.size() >
