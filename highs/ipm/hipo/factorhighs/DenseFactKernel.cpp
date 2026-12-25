@@ -90,7 +90,8 @@ static bool blockBunchKaufman(const Int j, Int n, double* A, Int lda,
   double gamma_j = res.second;
   const Int r = res.first;
   const Int sign_j = sign[j] != 0 ? sign[j] : (A[j + lda * j] > 0 ? 1 : -1);
-  double Ajj = sign_j > 0 ? A[j + lda * j] + options.reg_d
+  const double reg_d_test = std::max(options.reg_d, options.reg_d_test);
+  double Ajj = sign_j > 0 ? A[j + lda * j] + reg_d_test
                           : A[j + lda * j] - options.reg_p;
 
   // r < 0 when no entry off the diagonal is a number, so there is no other

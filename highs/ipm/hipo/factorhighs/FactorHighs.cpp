@@ -19,9 +19,11 @@ FHsolver::~FHsolver() {
 
 void FHsolver::newIter() { data_.append(); }
 
-void FHsolver::setRegularisation(double reg_p, double reg_d) {
+void FHsolver::setRegularisation(double reg_p, double reg_d,
+                                 double reg_d_test) {
   options_.reg_p = reg_p;
   options_.reg_d = reg_d;
+  options_.reg_d_test = reg_d_test;
 }
 
 Int FHsolver::analyse(Symbolic& S, Int n, Int nz, const Int* rows,

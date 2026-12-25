@@ -371,6 +371,18 @@ TEST_CASE("test-hipo-elastic-infeasible-equality", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-raised-pivots-infeasible", "[highs_hipo]") {
+  // An LP that misses feasibility by 3.8e-6 in one row. Its multipliers grow by
+  // that miss divided by the row's pivot in each iteration. With the pivots of
+  // the normal equations raised, they grew too slowly to certify infeasibility.
+  Highs highs;
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  runHipoTest(highs, "hipo-raised-pivots.mps", 0, HighsModelStatus::kInfeasible,
+              kHighsOffString);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-presolve-offset-gap", "[highs_hipo]") {
   // Presolve removes a column of this LP and moves about 1445 into the
   // objective offset, where the optimum is 0. Relative to the objective less
@@ -1130,7 +1142,8 @@ struct DenseKernelTest {
 
   DenseKernelTest(const std::vector<double>& matrix,
                   const std::vector<hipo::Int>& signs, double reg_p,
-                  double reg_d, bool pivoting = true, double thresh = 1e-8)
+                  double reg_d, bool pivoting = true, double thresh = 1e-8,
+                  double reg_d_test = 0.0)
       : A(matrix), sign(signs) {
     const hipo::Int n = signs.size();
     totalreg.assign(n, 0.0);
@@ -1140,6 +1153,7 @@ struct DenseKernelTest {
     hipo::FHoptions options;
     options.reg_p = reg_p;
     options.reg_d = reg_d;
+    options.reg_d_test = reg_d_test;
     options.pivoting = pivoting;
     REQUIRE(hipo::denseFactK('U', n, A.data(), n, sign.data(), thresh,
                              totalreg.data(), swaps.data(), pivot_2x2.data(),
@@ -1163,6 +1177,15 @@ TEST_CASE("test-hipo-dense-kernel-regularises-once", "[highs_hipo]") {
   DenseKernelTest small({0.0}, {1}, reg, reg, true, 0.5);
   REQUIRE(small.pivot(0) == 0.5);
   REQUIRE(small.totalreg[0] == 0.5);
+}
+
+// The normal equations test a pivot with a larger regularisation than they add,
+// so this one is not too small and keeps what was added
+TEST_CASE("test-hipo-dense-kernel-pivot-test", "[highs_hipo]") {
+  const double reg = 0.25;
+  DenseKernelTest kept({0.0}, {1}, reg, reg, true, 0.5, 0.75);
+  REQUIRE(kept.pivot(0) == reg);
+  REQUIRE(kept.totalreg[0] == reg);
 }
 
 // Pivots with positive expected sign take +reg_d and those with negative

@@ -146,8 +146,11 @@ Int FactorHighsSolver::factorNE(const std::vector<double>& scaling) {
 
   // set static regularisation, since it may have changed. Every pivot is
   // positive here and would take the dual one, which is too much for the normal
-  // equations
-  FH_.setRegularisation(regul_.primal, regul_.primal);
+  // equations. The test for a pivot that is too small still counts the dual
+  // one: the row multipliers of an LP that is infeasible by little grow by the
+  // violation divided by the pivot, and a raised pivot can hold them back until
+  // HiPO stops
+  FH_.setRegularisation(regul_.primal, regul_.primal, regul_.dual);
 
   Clock clock;
   if (Int error = factoriseError(

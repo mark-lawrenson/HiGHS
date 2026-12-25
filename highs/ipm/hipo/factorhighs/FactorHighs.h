@@ -68,6 +68,10 @@ with positive expected sign are regularised with +reg_d. If the sign is unknown,
 the computed sign of the pivot is used to determine which regularisation to
 apply.
 
+A pivot is tested for its size with its static regularisation. If reg_d_test is
+larger than reg_d, pivots with positive expected sign are tested with
++reg_d_test instead, so that fewer of them count as too small.
+
 Notice that this sign convention corresponds to a saddle point system with
 negative (1,1) block and positive (2,2) block.
 
@@ -135,7 +139,8 @@ class FHsolver {
 
   // Set values for static regularisation to be added when a pivot is selected.
   // If regularisation is already added to the matrix, ignore.
-  void setRegularisation(double reg_p = 0.0, double reg_d = 0.0);
+  void setRegularisation(double reg_p = 0.0, double reg_d = 0.0,
+                         double reg_d_test = 0.0);
 
   // Extract the regularisation values used, including static and dynamic.
   void getRegularisation(double* reg);

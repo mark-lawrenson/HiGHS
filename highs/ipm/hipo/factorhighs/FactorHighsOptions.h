@@ -15,6 +15,7 @@ struct FHoptions {
   bool stopRequested() const { return should_stop && should_stop(stop_data); }
   double reg_p = 0.0;
   double reg_d = 0.0;
+  double reg_d_test = 0.0;
   Int nb = kBlockSize;
   bool pivoting = true;
   bool one_indexing = false;
