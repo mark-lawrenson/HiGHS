@@ -203,9 +203,40 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     vals[numNz] = 0;
   };
 
+  // With these settings, screen() stores what becomes of most columns
+  const bool useStored = integersPositive && !preferVbds && !enforceSameBds;
+  if (useStored) refreshScreenTerms();
+
   HighsInt i = 0;
   while (i < numNz) {
     HighsInt col = inds[i];
+
+    if (useStored) {
+      const double val = vals[i];
+      const HighsInt k = 2 * col + (val < 0);
+      if (screenKinds[k] == ScreenKind::kUnknown) setScreenTerms(col);
+      const ScreenKind kind = screenKinds[k];
+      if (kind == ScreenKind::kInteger) {
+        // shifted or complemented below
+        boundTypes[col] = BoundType::kUnused;
+        i++;
+        continue;
+      }
+      // a value that is not a number is left to the code below
+      if (kind == ScreenKind::kContinuous && std::abs(val) > 0.0) {
+        const ScreenTerm& term = screenTerms[k];
+        if (term.weight == 0.0) {
+          // fixed, or relaxed away
+          tmpRhs -= term.constant * val;
+          remove(i);
+        } else {
+          boundTypes[col] =
+              val > 0 ? BoundType::kSimpleUb : BoundType::kSimpleLb;
+          i++;
+        }
+        continue;
+      }
+    }
 
     double lb = getLb(col);
     double ub = getUb(col);
@@ -442,6 +473,33 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
   for (HighsInt j = 0; j != numNz; ++j) {
     HighsInt col = inds[j];
 
+    if (useStored) {
+      const double val = vals[j];
+      const HighsInt k = 2 * col + (val < 0);
+      const ScreenKind kind = screenKinds[k];
+      const ScreenTerm& term = screenTerms[k];
+      BoundType& type = boundTypes[col];
+      if (kind == ScreenKind::kInteger && std::abs(val) > 0.0 &&
+          type != BoundType::kVariableLb && type != BoundType::kVariableUb) {
+        type = val > 0 ? BoundType::kSimpleLb : BoundType::kSimpleUb;
+        tmpRhs -= term.constant * val;
+        vals[j] = std::abs(val);
+        upper[j] = term.range;
+        solval[j] = term.value;
+        continue;
+      }
+      if (kind == ScreenKind::kContinuous && std::abs(val) > 0.0 &&
+          term.weight != 0.0 &&
+          type == (val > 0 ? BoundType::kSimpleUb : BoundType::kSimpleLb)) {
+        // the slack to the bound that it was not relaxed to
+        tmpRhs -= term.constant * val;
+        vals[j] = -std::abs(val);
+        upper[j] = term.range;
+        solval[j] = term.value;
+        continue;
+      }
+    }
+
     double lb = getLb(col);
     double ub = getUb(col);
     assert(lb != -kHighsInf || ub != kHighsInf);
@@ -501,6 +559,25 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
   return true;
 }
 
+void HighsTransformedLp::refreshScreenTerms() {
+  // The stored terms hold as long as the bounds do not change. Those of slacks
+  // of cuts are for one call, since the activity bound of a cut can get lost
+  // when the cut pool changes.
+  if (screenDomainChanges != globaldom_.getNumDomainChanges()) {
+    const size_t dim = boundTypes.size();
+    if (!screenTerms) {
+      screenTerms.reset(new ScreenTerm[2 * dim]);
+      screenVarBounds.reset(new ScreenVarBound[2 * dim]);
+      screenSums.resize(dim);
+    }
+    screenKinds.assign(2 * dim, ScreenKind::kUnknown);
+    screenDomainChanges = globaldom_.getNumDomainChanges();
+  }
+  for (HighsInt col : screenCutSlacks)
+    screenKinds[2 * col] = screenKinds[2 * col + 1] = ScreenKind::kUnknown;
+  screenCutSlacks.clear();
+}
+
 void HighsTransformedLp::setScreenTerms(HighsInt col) {
   const HighsMipSolver& mip = lprelaxation.getMipSolver();
   const double feastol = mip.mipdata_->feastol;
@@ -515,6 +592,7 @@ void HighsTransformedLp::setScreenTerms(HighsInt col) {
   ScreenTerm* const terms = &screenTerms[2 * col];
   ScreenVarBound* const varBounds = &screenVarBounds[2 * col];
   kinds[0] = kinds[1] = ScreenKind::kOther;
+  if (row >= 0 && !lprelaxation.isModelRow(row)) screenCutSlacks.push_back(col);
 
   if (range < mip.options_mip_->small_matrix_value) {
     kinds[0] = kinds[1] = ScreenKind::kContinuous;
@@ -703,25 +781,9 @@ HighsTransformedLp::Screen HighsTransformedLp::screen(
   const HighsMipSolver& mip = lprelaxation.getMipSolver();
   const double feastol = mip.mipdata_->feastol;
   const double epsilon = mip.mipdata_->epsilon;
-  const HighsInt slackOffset = lprelaxation.numCols();
   const HighsInt len = inds.size();
 
-  // The stored terms hold as long as the bounds do not change. Those of slacks
-  // of cuts are for one call, since the activity bound of a cut can get lost
-  // when the cut pool changes.
-  if (screenDomainChanges != globaldom_.getNumDomainChanges()) {
-    const size_t dim = boundTypes.size();
-    if (!screenTerms) {
-      screenTerms.reset(new ScreenTerm[2 * dim]);
-      screenVarBounds.reset(new ScreenVarBound[2 * dim]);
-      screenSums.resize(dim);
-    }
-    screenKinds.assign(2 * dim, ScreenKind::kUnknown);
-    screenDomainChanges = globaldom_.getNumDomainChanges();
-  }
-  for (HighsInt col : screenCutSlacks)
-    screenKinds[2 * col] = screenKinds[2 * col + 1] = ScreenKind::kUnknown;
-  screenCutSlacks.clear();
+  refreshScreenTerms();
   if (static_cast<HighsInt>(screenPositions.size()) < len) {
     screenPositions.resize(len);
     screenTouched.resize(len);
@@ -777,10 +839,7 @@ HighsTransformedLp::Screen HighsTransformedLp::screen(
     }
     if (i == len) break;
     if (kind == ScreenKind::kUnknown) {
-      const HighsInt col = cols[i];
-      setScreenTerms(col);
-      if (col >= slackOffset && !lprelaxation.isModelRow(col - slackOffset))
-        screenCutSlacks.push_back(col);
+      setScreenTerms(cols[i]);
     } else if (kind == ScreenKind::kFree) {
       isFree = true;
       ++i;

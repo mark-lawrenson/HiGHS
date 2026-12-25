@@ -59,6 +59,7 @@ class HighsTransformedLp {
 
   // What transform() makes of a column with a positive coefficient, and at the
   // next position of one with a negative one. Stored on first use by screen()
+  // and transform()
   enum class ScreenKind : uint8_t {
     kContinuous,  // replaced by a simple bound and a slack, or by its value
     kVariable,    // replaced by a variable bound and a slack
@@ -86,6 +87,8 @@ class HighsTransformedLp {
   std::vector<HighsInt> screenTouched;
   std::vector<HighsInt> screenPositions;
   std::vector<std::pair<double, double>> screenFractions;
+
+  void refreshScreenTerms();
 
   void setScreenTerms(HighsInt col);
 
