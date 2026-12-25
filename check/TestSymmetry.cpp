@@ -55,6 +55,22 @@ TEST_CASE("symmetry-time-limit", "[highs_test_symmetry]") {
   }
 }
 
+TEST_CASE("symmetry-work-limit", "[highs_test_symmetry]") {
+  // The refinement of a model that is symmetric stops at the limit, and does
+  // not when its work stays below it
+  const HighsLp lp = buildAssignmentModel();
+  HighsSymmetryDetection unlimited;
+  unlimited.loadModelAsGraph(lp, 1e-8);
+  REQUIRE(unlimited.initializeDetection());
+  for (const int64_t limit : {unlimited.work / 2, unlimited.work + 1}) {
+    HighsSymmetryDetection detection;
+    detection.workLimit = static_cast<double>(limit);
+    detection.loadModelAsGraph(lp, 1e-8);
+    REQUIRE(detection.initializeDetection() == (limit > unlimited.work));
+    REQUIRE((detection.work < unlimited.work) == (limit < unlimited.work));
+  }
+}
+
 TEST_CASE("symmetry-orbitope-detection", "[highs_test_symmetry]") {
   HighsLp lp = buildAssignmentModel();
 

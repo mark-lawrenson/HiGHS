@@ -269,7 +269,8 @@ class HighsSymmetryDetection {
   void clearTouched();
   u64& touchVertex(HighsInt vertex);
   bool isomorphicToFirstLeave();
-  bool partitionRefinement(const HighsTimer* timer = nullptr,
+  bool partitionRefinement(double maxWork = kHighsInf,
+                           const HighsTimer* timer = nullptr,
                            double timeLimit = kHighsInf);
   bool checkStoredAutomorphism(HighsInt vertex) const;
   u64 getVertexHash(HighsInt vertex);
@@ -336,15 +337,16 @@ class HighsSymmetryDetection {
 
  public:
   // Vertices refined and edges touched by the search, a deterministic count,
-  // and the count at which run() stops and reports workLimitReached
+  // and the count at which initializeDetection() and run() stop. run() reports
+  // workLimitReached then
   int64_t work = 0;
   double workLimit = kHighsInf;
   bool workLimitReached = false;
 
   void loadModelAsGraph(const HighsLp& model, double epsilon);
 
-  /// false if no columns are interchangeable, or if the time limit is reached,
-  /// after which the object can't be used
+  /// false if no columns are interchangeable, or if workLimit or the time limit
+  /// is reached, after which the object can't be used
   bool initializeDetection(const HighsTimer* timer = nullptr,
                            double timeLimit = kHighsInf);
 

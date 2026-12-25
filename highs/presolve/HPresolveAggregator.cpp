@@ -193,14 +193,24 @@ HPresolve::Result HPresolve::aggregatorCheckingSymmetry(
   // seconds. Once it is reached the aggregator runs unchecked.
   constexpr int64_t kMaxWork = 2000000;
 
+  // The confirmation below has no work left if the refinements reach the limit,
+  // and then never finds a symmetry. So they can stop there
+  if (numNonzeros() >= kMaxWork - aggregatorSymmetryWork) {
+    checkAggregatorSymmetry = false;
+    return aggregator(postsolve_stack);
+  }
+
   // Color refinement is cheap, and proves for most models that there is no
   // symmetry which could be lost
   auto refine = [&](HighsSymmetryDetection& detection, const HighsLp& lp) {
+    aggregatorSymmetryWork += lp.a_matrix_.index_.size();
+    detection.workLimit =
+        static_cast<double>(kMaxWork - aggregatorSymmetryWork);
     detection.loadModelAsGraph(lp, options->small_matrix_value);
     const bool candidates =
         detection.initializeDetection(timer, options->time_limit) &&
         detection.hasBinaryCandidates();
-    aggregatorSymmetryWork += lp.a_matrix_.index_.size() + detection.work;
+    aggregatorSymmetryWork += detection.work;
     return candidates;
   };
 

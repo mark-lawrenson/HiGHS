@@ -872,18 +872,20 @@ HighsSymmetryDetection::u64 HighsSymmetryDetection::getVertexHash(HighsInt v) {
   return vertexHash[v];
 }
 
-bool HighsSymmetryDetection::partitionRefinement(const HighsTimer* timer,
+bool HighsSymmetryDetection::partitionRefinement(double maxWork,
+                                                 const HighsTimer* timer,
                                                  double timeLimit) {
   // the first refinement of a large model takes minutes
   int64_t nextTimeCheck = work;
-  auto outOfTime = [&]() {
+  auto limitReached = [&]() {
+    if (work >= maxWork) return true;
     if (timer == nullptr || work < nextTimeCheck) return false;
     nextTimeCheck = work + 1000000;
     return timer->read() >= timeLimit;
   };
 
   while (!refinementQueue.empty()) {
-    if (outOfTime()) return false;
+    if (limitReached()) return false;
 
     std::pop_heap(refinementQueue.begin(), refinementQueue.end(),
                   std::greater<HighsInt>());
@@ -964,7 +966,7 @@ bool HighsSymmetryDetection::partitionRefinement(const HighsTimer* timer,
 
       // update membership of vertex to new cell
       updateCellMembership(i, cellStart);
-      if (outOfTime()) return false;
+      if (limitReached()) return false;
     }
 
     if (prune) {
@@ -1781,7 +1783,7 @@ bool HighsSymmetryDetection::isFullOrbitope(const ComponentData& componentData,
 bool HighsSymmetryDetection::initializeDetection(const HighsTimer* timer,
                                                  double timeLimit) {
   if (!initializeHashValues(timer, timeLimit) ||
-      !partitionRefinement(timer, timeLimit))
+      !partitionRefinement(workLimit, timer, timeLimit))
     return false;
   removeFixPoints();
   if (numActiveCols == 0) return false;
