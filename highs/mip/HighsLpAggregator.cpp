@@ -53,41 +53,50 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
       lprelaxation.getMipSolver().options_mip_->small_matrix_value;
   const HighsDomain& domain = lprelaxation.getMipSolver().mipdata_->getDomain();
   const HighsInt numCol = lprelaxation.numCols();
+  const double cancelled = std::numeric_limits<double>::min();
   // termIsZero is false for values above both droptol and the smallest normal
   // double, so only smaller ones need the call.
-  const double maxZero = std::max(droptol, std::numeric_limits<double>::min());
-  vectorsum.cleanup([&](const HighsInt col, const double val) {
+  const double maxZero = std::max(droptol, cancelled);
+  const double sign = negate ? -1.0 : 1.0;
+  HighsInt len = vectorsum.nonzeroinds.size();
+  vals.resize(len);
+  HighsCDouble* const sums = vectorsum.values.data();
+  HighsInt* const cols = vectorsum.nonzeroinds.data();
+  double* const coefs = vals.data();
+  // Backwards, so that the last entry, which fills the gap of a dropped one, is
+  // done already
+  for (HighsInt i = len - 1; i >= 0; --i) {
+    const HighsInt col = cols[i];
+    const double val = static_cast<double>(sums[col]);
+    const double absVal = std::abs(val);
+    coefs[i] = sign * val;
     // only drop values for columns and not for slack variables of rows as the
     // former are the only ones which might be subject to numerical error. The
     // values for row slack variables are exact copies of the weights used
     // (assuming that separators only add each row once). Also all the
     // separators will only allow rows that do have meaningful coefficient
     // contributions with the used weight
-    if (col >= numCol || std::abs(val) > maxZero ||
-        !termIsZero(val, domain.col_lower_[col], domain.col_upper_[col],
-                    droptol))
-      return false;
+    if (absVal > maxZero || col >= numCol) continue;
     // A value this small marks a sum that cancelled, so there is no term.
-    // Otherwise termIsZero keeps the term unless both bounds are finite.
-    if (std::abs(val) > std::numeric_limits<double>::min()) {
-      const double atLower = val * domain.col_lower_[col];
-      const double atUpper = val * domain.col_upper_[col];
-      dropped += std::max(0.0, -std::min(atLower, atUpper));
-      droppedNegated += std::max(0.0, std::max(atLower, atUpper));
+    // Otherwise termIsZero keeps the term unless both bounds are finite. It
+    // also keeps a sum that is not a number.
+    if (!(absVal <= cancelled)) {
+      const double lb = domain.col_lower_[col];
+      const double ub = domain.col_upper_[col];
+      if (!termIsZero(val, lb, ub, droptol)) continue;
+      dropped += std::max(0.0, -std::min(val * lb, val * ub));
+      droppedNegated += std::max(0.0, std::max(val * lb, val * ub));
     }
-    return true;
-  });
+    sums[col] = 0.0;
+    --len;
+    cols[i] = cols[len];
+    coefs[i] = coefs[len];
+  }
+  vectorsum.nonzeroinds.resize(len);
+  vals.resize(len);
+  inds = vectorsum.nonzeroinds;
   // The entries are gone for later calls, so both sides are kept until clear()
   rhs = negate ? droppedNegated : dropped;
-
-  inds = vectorsum.getNonzeros();
-  HighsInt len = inds.size();
-  vals.resize(len);
-
-  if (negate)
-    for (HighsInt i = 0; i != len; ++i) vals[i] = -vectorsum.getValue(inds[i]);
-  else
-    for (HighsInt i = 0; i != len; ++i) vals[i] = vectorsum.getValue(inds[i]);
 }
 
 void HighsLpAggregator::clear() {
