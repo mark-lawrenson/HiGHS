@@ -96,16 +96,13 @@ struct Move {
   }
 };
 
-// Represents a modification of the LHS in a constraint, for a specific
-// variable/constraint combination.The `modifyMove` function below is used to
-// update the score of a `Move` to reflect the LHS modification.
+// Represents a modification of the LHS in a constraint. It is used to update
+// the score of the moves of the constraint's other variables.
 struct LhsModification {
-  uint32_t varIdx;
   uint32_t constraintIdx;
-  double coeff;
   double oldLhs;
   double newLhs;
-  // The constraint's score at oldLhs and newLhs, the same for every variable.
+  // The constraint's score at oldLhs and newLhs.
   double oldScore;
   double newScore;
 };
@@ -283,35 +280,18 @@ class Problem {
 
       // Now, report the changes in LHS for other variables.
       dt += constraints[cstrCoeff.idx].coeffs.size();
-      double oldScore = constraints[cstrCoeff.idx].score(oldLhs);
-      for (auto& varCoeff : constraints[cstrCoeff.idx].coeffs) {
-        if (varCoeff.idx != varIdx) {
-          LhsModification m;
-          m.varIdx = varCoeff.idx;
-          m.constraintIdx = cstrCoeff.idx;
-          m.coeff = varCoeff.coeff;
-          m.oldLhs = oldLhs;
-          m.newLhs = newLhs;
-          m.oldScore = oldScore;
-          m.newScore = newCost;
-          f(m);
-        }
-      }
+      LhsModification m;
+      m.constraintIdx = cstrCoeff.idx;
+      m.oldLhs = oldLhs;
+      m.newLhs = newLhs;
+      m.oldScore = constraints[cstrCoeff.idx].score(oldLhs);
+      m.newScore = newCost;
+      f(m);
     }
 
     return dt;
   }
 };
-
-static void modifyMove(LhsModification mod, Problem& problem, Move& move) {
-  Constraint& c = problem.constraints[mod.constraintIdx];
-  auto incumbent = problem.incumbentAssignment[mod.varIdx];
-  double oldModifiedLhs = mod.oldLhs + mod.coeff * (move.value - incumbent);
-  double oldScoreTerm = c.weight * (c.score(oldModifiedLhs) - mod.oldScore);
-  double newModifiedLhs = mod.newLhs + mod.coeff * (move.value - incumbent);
-  double newScoreTerm = c.weight * (c.score(newModifiedLhs) - mod.newScore);
-  move.score += newScoreTerm - oldScoreTerm;
-}
 
 // Stores current moves and computes updated jump values for
 // the "Jump" move type.
@@ -723,16 +703,58 @@ class FeasibilityJumpSolver {
     // printf("Setting var %d from %g to %g for a score of %g\n", varIdx,
     // oldValue, newValue, m.score);
 
-    totalEffort += problem.setValue(varIdx, newValue, [&](LhsModification mod) {
-      forEachMove(mod.varIdx, [&](Move& m) { modifyMove(mod, problem, m); });
-      updateGoodMoves(mod.varIdx);
-    });
+    totalEffort +=
+        problem.setValue(varIdx, newValue, [&](const LhsModification& mod) {
+          switch (problem.constraints[mod.constraintIdx].sense) {
+            case RowType::Equal:
+              return modifyMoves<RowType::Equal>(mod, varIdx);
+            case RowType::Lte:
+              return modifyMoves<RowType::Lte>(mod, varIdx);
+            case RowType::Gte:
+              return modifyMoves<RowType::Gte>(mod, varIdx);
+          }
+        });
 
     resetMoves(varIdx);
   }
 
+  // Updates the moves of all variables of a constraint but `varIdx` when its
+  // LHS changes. What does not depend on the variable is read before the loop.
+  template <RowType sense>
+  void modifyMoves(const LhsModification& mod, uint32_t varIdx) {
+    const Constraint& constraint = problem.constraints[mod.constraintIdx];
+    const double weight = constraint.weight;
+    const double rhs = constraint.rhs;
+    const double oldLhs = mod.oldLhs;
+    const double newLhs = mod.newLhs;
+    // the constraint's violation, which is its score with the other sign
+    const double oldViolation = -mod.oldScore;
+    const double newViolation = -mod.newScore;
+    auto violation = [rhs](double lhs) {
+      return sense == RowType::Equal ? fabs(lhs - rhs)
+             : sense == RowType::Lte ? std::max(0., lhs - rhs)
+                                     : std::max(0., rhs - lhs);
+    };
+    for (const auto& cell : constraint.coeffs) {
+      if (cell.idx == varIdx) continue;
+      const double incumbent = problem.incumbentAssignment[cell.idx];
+      forEachMove(cell.idx, [&](Move& move) {
+        const double shift = cell.coeff * (move.value - incumbent);
+        const double oldTerm =
+            weight * (oldViolation - violation(oldLhs + shift));
+        const double newTerm =
+            weight * (newViolation - violation(newLhs + shift));
+        move.score += newTerm - oldTerm;
+      });
+      updateGoodMoves(cell.idx);
+    }
+  }
+
   void updateGoodMoves(int32_t varIdx) {
-    bool anyGoodMoves = bestMove(varIdx).score > 0.;
+    bool anyGoodMoves = false;
+    forEachMove(varIdx, [&](const Move& move) {
+      anyGoodMoves = anyGoodMoves || move.score > 0.;
+    });
     if (anyGoodMoves && goodVarsSetIdx[varIdx] == -1) {
       // Became good, add to good set.
       goodVarsSetIdx[varIdx] = goodVarsSet.size();
