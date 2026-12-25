@@ -408,7 +408,30 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
       // if the path has length at least 2 try to separate a path mixing cut
       HighsInt pathLen = aggregatedPath.size();
-      if (pathLen > 1) {
+
+      // most paths end below at their first or second row, which bounds on the
+      // right hand sides show without transforming the rows
+      auto endsEarly = [&]() {
+        double lower;
+        double upper;
+        if (!transLp.boundPathRhs(aggregatedPath[0].first,
+                                  aggregatedPath[0].second,
+                                  aggregatedPathRhs[0], lower, upper))
+          return false;
+        if (lower > kHighsTiny) return true;
+        const double feastol = mip.mipdata_->feastol;
+        const double maxFirst = upper < -feastol ? upper : 0.0;
+        return transLp.boundPathRhs(aggregatedPath[1].first,
+                                    aggregatedPath[1].second,
+                                    aggregatedPathRhs[1], lower, upper) &&
+               lower >= maxFirst - feastol;
+      };
+
+      // also for a path that ends early: a type of bound that is left over from
+      // an earlier row changes how transform() treats a later one
+      if (pathLen > 1) transLp.initMultiRowTransform();
+
+      if (pathLen > 1 && !endsEarly()) {
         // generate path mixing cut
         HighsHashTable<HighsInt, HighsInt> indexPos;
 
@@ -426,8 +449,6 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         std::vector<double> tmpSolval;
 
         double delta = 1.0;
-
-        transLp.initMultiRowTransform();
 
         for (HighsInt k = 0; k < pathLen; ++k) {
           bool integralPositive = false;

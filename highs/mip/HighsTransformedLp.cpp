@@ -863,6 +863,140 @@ HighsTransformedLp::Screen HighsTransformedLp::screen(
   return draws ? Screen::kNoCutDraw : Screen::kNoCut;
 }
 
+void HighsTransformedLp::setPathTerm(HighsInt col) {
+  const HighsMipSolver& mip = lprelaxation.getMipSolver();
+  const double feastol = mip.mipdata_->feastol;
+  const HighsInt slackOffset = lprelaxation.numCols();
+  PathTerm& term = pathTerms[col];
+  term = PathTerm{0.0, kHighsInf, 0};
+
+  auto getLb = [&](HighsInt j) {
+    return j < slackOffset
+               ? globaldom_.col_lower_[j]
+               : lprelaxation.slackLower(j - slackOffset, globaldom_);
+  };
+  auto getUb = [&](HighsInt j) {
+    return j < slackOffset
+               ? globaldom_.col_upper_[j]
+               : lprelaxation.slackUpper(j - slackOffset, globaldom_);
+  };
+
+  // the range of what may be subtracted, and the size of the terms in it
+  double lower = kHighsInf;
+  double upper = -kHighsInf;
+  double size = 0.0;
+  auto include = [&](double constant, double product) {
+    const double value = constant + product;
+    const bool finite = std::abs(value) < kHighsInf;
+    lower = finite ? std::min(lower, value) : -kHighsInf;
+    upper = finite ? std::max(upper, value) : kHighsInf;
+    size = std::max(size, std::abs(constant) + std::abs(product));
+  };
+
+  // An integer column gets the simple bound that is closer to the LP solution.
+  // If none clearly is, that depends on its sign and on the rows before.
+  // Returns false if the column may be replaced by a variable bound.
+  auto includeInteger = [&](HighsInt j, double constant, double coef) {
+    const double lb = getLb(j);
+    const double ub = getUb(j);
+    if (!lprelaxation.isColIntegral(j) || (lb == -kHighsInf && ub == kHighsInf))
+      return false;
+    if (ub - lb > 1.5 && boundDist[j] == 0.0 && simpleLbDist[j] != 0 &&
+        simpleUbDist[j] != 0)
+      return false;
+    const bool closerLb = lbDist[j] < ubDist[j];
+    if (!closerLb || simpleLbDist[j] >= simpleUbDist[j] - feastol)
+      include(constant, coef * ub);
+    if (closerLb || simpleUbDist[j] >= simpleLbDist[j] - feastol)
+      include(constant, coef * lb);
+    return true;
+  };
+
+  const double lb = getLb(col);
+  const double ub = getUb(col);
+  const bool hasVub = bestVub[col].first != -1;
+  const bool hasVlb = bestVlb[col].first != -1;
+  if (ub - lb < mip.options_mip_->small_matrix_value) {
+    // transform() subtracts one of the two bounds
+    include(0.0, std::min(lb, ub));
+    include(0.0, std::max(lb, ub));
+  } else if ((lb == -kHighsInf && ub == kHighsInf) ||
+             (hasVub && bestVub[col].second.maxValue() > ub + feastol) ||
+             (hasVlb && bestVlb[col].second.minValue() < lb - feastol)) {
+    return;
+  } else if (lprelaxation.isColIntegral(col)) {
+    if (!includeInteger(col, 0.0, 1.0)) return;
+  } else {
+    // A continuous column gets the closer bound. Of its simple bound and an
+    // equally close variable bound, its sign and the rows before decide.
+    if (lbDist[col] <= ubDist[col] + feastol) {
+      if (!hasVlb || simpleLbDist[col] <= lbDist[col] + feastol)
+        include(0.0, lb);
+      if (hasVlb) {
+        if (!includeInteger(bestVlb[col].first, bestVlb[col].second.constant,
+                            bestVlb[col].second.coef))
+          return;
+        ++term.varBounds;
+      }
+    }
+    if (ubDist[col] <= lbDist[col] + feastol) {
+      if (!hasVub || simpleUbDist[col] <= ubDist[col] + feastol)
+        include(0.0, ub);
+      if (hasVub) {
+        if (!includeInteger(bestVub[col].first, bestVub[col].second.constant,
+                            bestVub[col].second.coef))
+          return;
+        ++term.varBounds;
+      }
+    }
+  }
+
+  const double radius = 0.5 * (upper - lower);
+  if (!(radius >= 0.0 && radius < kHighsInf)) return;
+  term.value = lower + radius;
+  // with room for the rounding errors here, in transform() and in the sum over
+  // a row
+  term.radius = radius + kHighsTiny * 100 * size;
+}
+
+bool HighsTransformedLp::boundPathRhs(const std::vector<HighsInt>& inds,
+                                      const std::vector<double>& vals,
+                                      double rhs, double& lower,
+                                      double& upper) {
+  // The stored terms hold as long as those of screen()
+  if (pathDomainChanges != globaldom_.getNumDomainChanges()) {
+    pathTerms.assign(boundTypes.size(), PathTerm{0.0, -1.0, 0});
+    pathDomainChanges = globaldom_.getNumDomainChanges();
+  }
+  for (HighsInt col : pathCutSlacks) pathTerms[col].radius = -1.0;
+  pathCutSlacks.clear();
+
+  const HighsInt len = inds.size();
+  if (len > 5000) return false;
+  const HighsInt slackOffset = lprelaxation.numCols();
+  const double epsilon = lprelaxation.getMipSolver().mipdata_->epsilon;
+  double value = rhs;
+  double error = kHighsTiny * 100 * std::abs(rhs);
+  HighsInt numDropped = 0;  // terms that transform() may drop as almost zero
+  for (HighsInt i = 0; i != len; ++i) {
+    const HighsInt col = inds[i];
+    if (pathTerms[col].radius < 0.0) {
+      setPathTerm(col);
+      if (col >= slackOffset && !lprelaxation.isModelRow(col - slackOffset))
+        pathCutSlacks.push_back(col);
+    }
+    const PathTerm& term = pathTerms[col];
+    const double absVal = std::abs(vals[i]);
+    value -= vals[i] * term.value;
+    error += absVal * term.radius;
+    numDropped += term.varBounds + (absVal <= epsilon);
+  }
+  error += numDropped * epsilon;
+  lower = value - error;
+  upper = value + error;
+  return error < kHighsInf;
+}
+
 bool HighsTransformedLp::untransform(std::vector<double>& vals,
                                      std::vector<HighsInt>& inds, double& rhs,
                                      bool integral) {

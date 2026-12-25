@@ -89,6 +89,20 @@ class HighsTransformedLp {
 
   void setScreenTerms(HighsInt col);
 
+  // What the rows of a path subtract from their right hand sides for a column,
+  // per unit of its coefficient. Stored on first use by boundPathRhs()
+  struct PathTerm {
+    double value;
+    double radius;  // the most by which value is off, or negative
+    HighsInt
+        varBounds;  // number of variable bounds that may replace the column
+  };
+  std::vector<PathTerm> pathTerms;
+  std::vector<HighsInt> pathCutSlacks;
+  HighsInt pathDomainChanges = -1;
+
+  void setPathTerm(HighsInt col);
+
  public:
   // Result of screen()
   enum class Screen : uint8_t {
@@ -111,6 +125,13 @@ class HighsTransformedLp {
   /// still find a cut that is violated by the LP solution
   Screen screen(const std::vector<HighsInt>& inds,
                 const std::vector<double>& vals, double rhs);
+
+  /// bounds the right hand side that transform() gives a row of a path with
+  /// enforceSameBds, whatever bounds the rows before it use. Returns false if
+  /// it can't, or if transform() would tighten a variable bound
+  bool boundPathRhs(const std::vector<HighsInt>& inds,
+                    const std::vector<double>& vals, double rhs, double& lower,
+                    double& upper);
 
   bool untransform(std::vector<double>& vals, std::vector<HighsInt>& inds,
                    double& rhs, bool integral = false);
