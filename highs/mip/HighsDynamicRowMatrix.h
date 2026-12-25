@@ -24,20 +24,40 @@ class HighsDynamicRowMatrix {
   /// values for each nonzero in AR
   std::vector<double> ARvalue_;
 
-  std::vector<HighsInt> ARrowindex_;
-  std::vector<HighsInt> AnextPos_;
-  std::vector<HighsInt> AprevPos_;
-  std::vector<HighsInt> AnextNeg_;
-  std::vector<HighsInt> AprevNeg_;
+  /// A nonzero of a linked row as its column stores it. The position of the
+  /// nonzero in the row arrays finds its slot again
+  struct ColumnEntry {
+    double value;
+    HighsInt row;
+    HighsInt pos;
+  };
 
-  /// vector of pointers to the head/tail of the nonzero block list for each
-  /// column
-  std::vector<HighsInt> AheadPos_;
-  std::vector<HighsInt> AheadNeg_;
+  /// The place of a column's entries, and how many of them are left from rows
+  /// that have been unlinked. Their row is -1. They stay until the column is
+  /// tidied up
+  struct Column {
+    HighsInt start = 0;
+    HighsInt size = 0;
+    HighsInt capacity = 0;
+    HighsInt numUnlinked = 0;
+  };
+
+  /// The columns with their entries of one sign, side by side in the order in
+  /// which the rows were linked. They are visited from the back, the latest row
+  /// first
+  struct Columns {
+    std::vector<ColumnEntry> entries;
+    std::vector<Column> cols;
+
+    explicit Columns(HighsInt ncols) : cols(ncols) {}
+  };
+  Columns colsPos_;
+  Columns colsNeg_;
+
+  /// slot in its column for each nonzero of a linked row
+  std::vector<HighsInt> colSlot_;
 
   std::vector<HighsBool> colsLinked;
-
-  /// vector of column sizes
 
   /// keep an ordered set of free spaces in the row arrays so that they can be
   /// reused efficiently
@@ -45,6 +65,23 @@ class HighsDynamicRowMatrix {
 
   /// vector of deleted rows so that their indices can be reused
   std::vector<HighsInt> deletedrows_;
+
+  Columns& columnsOf(double value) { return value > 0 ? colsPos_ : colsNeg_; }
+
+  void linkEntry(HighsInt rowindex, HighsInt pos);
+
+  void unlinkEntries(HighsInt rowindex);
+
+  void dropUnlinked(Column& col, ColumnEntry* entries);
+
+  template <typename Func>
+  static void forEachEntry(const Columns& columns, HighsInt col, Func&& f) {
+    const HighsInt start = columns.cols[col].start;
+    for (HighsInt k = start + columns.cols[col].size; k != start;) {
+      const ColumnEntry& entry = columns.entries[--k];
+      if (entry.row != -1 && !f(entry.row, entry.value)) break;
+    }
+  }
 
  public:
   HighsDynamicRowMatrix(HighsInt ncols);
@@ -68,22 +105,12 @@ class HighsDynamicRowMatrix {
   /// the nonzero value of the column in that row as the second argument.
   template <typename Func>
   void forEachPositiveColumnEntry(HighsInt col, Func&& f) const {
-    HighsInt iter = AheadPos_[col];
-
-    while (iter != -1) {
-      if (!f(ARrowindex_[iter], ARvalue_[iter])) break;
-      iter = AnextPos_[iter];
-    }
+    forEachEntry(colsPos_, col, f);
   }
 
   template <typename Func>
   void forEachNegativeColumnEntry(HighsInt col, Func&& f) const {
-    HighsInt iter = AheadNeg_[col];
-
-    while (iter != -1) {
-      if (!f(ARrowindex_[iter], ARvalue_[iter])) break;
-      iter = AnextNeg_[iter];
-    }
+    forEachEntry(colsNeg_, col, f);
   }
 
   HighsInt getNumRows() const { return ARrange_.size(); }

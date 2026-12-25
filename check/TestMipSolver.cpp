@@ -10,6 +10,7 @@
 #include "mip/HighsBoxSearch.h"
 #include "mip/HighsCliqueTable.h"
 #include "mip/HighsConflictPool.h"
+#include "mip/HighsDynamicRowMatrix.h"
 #include "mip/HighsImplications.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
@@ -4849,6 +4850,65 @@ TEST_CASE("mip-transformed-lp-tightened-bound", "[highs_test_mip_solver]") {
   REQUIRE(rhs == -145.0);
 
   highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("dynamic-row-matrix-columns", "[highs_test_mip_solver]") {
+  // Rows are added, unlinked from the columns and removed at random. Each
+  // column has to give the entries of its linked rows, the latest row first
+  const HighsInt num_col = 6;
+  struct Row {
+    HighsInt index;
+    std::vector<double> values;
+    bool linked;
+  };
+  std::vector<Row> rows;  // in the order in which they were added
+  HighsDynamicRowMatrix matrix(num_col);
+  HighsRandom random(1);
+  for (HighsInt step = 0; step < 2000; step++) {
+    // many rows at first, then few
+    const bool add = random.integer(1000) < (step < 1000 ? 700 : 450);
+    if (add || rows.empty()) {
+      Row row{0, std::vector<double>(num_col), random.integer(8) != 0};
+      std::vector<HighsInt> index;
+      std::vector<double> value;
+      for (HighsInt col = 0; col < num_col; col++) {
+        if (random.integer(3) == 0) continue;
+        row.values[col] = random.integer(2) ? step + 1 : -step - 1;
+        index.push_back(col);
+        value.push_back(row.values[col]);
+      }
+      row.index =
+          matrix.addRow(index.data(), value.data(), index.size(), row.linked);
+      rows.push_back(row);
+    } else {
+      const HighsInt k = random.integer(rows.size());
+      if (random.integer(2)) {
+        matrix.unlinkColumns(rows[k].index);
+        rows[k].linked = false;
+      } else {
+        matrix.removeRow(rows[k].index);
+        rows.erase(rows.begin() + k);
+      }
+    }
+    for (HighsInt col = 0; col < num_col; col++) {
+      std::vector<std::pair<HighsInt, double>> positive, negative;
+      for (auto row = rows.rbegin(); row != rows.rend(); ++row) {
+        if (!row->linked || row->values[col] == 0) continue;
+        (row->values[col] > 0 ? positive : negative)
+            .emplace_back(row->index, row->values[col]);
+      }
+      std::vector<std::pair<HighsInt, double>> visited;
+      const auto visit = [&](HighsInt row, double value) {
+        visited.emplace_back(row, value);
+        return true;
+      };
+      matrix.forEachPositiveColumnEntry(col, visit);
+      REQUIRE(visited == positive);
+      visited.clear();
+      matrix.forEachNegativeColumnEntry(col, visit);
+      REQUIRE(visited == negative);
+    }
+  }
 }
 
 TEST_CASE("mip-conflict-reason-in-reused-cut-slot", "[highs_test_mip_solver]") {
