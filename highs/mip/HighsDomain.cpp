@@ -472,23 +472,9 @@ HighsDomain::CutpoolPropagation::~CutpoolPropagation() {
 void HighsDomain::CutpoolPropagation::recomputeCapacityThreshold(HighsInt cut) {
   HighsInt start = cutpool->getMatrix().getRowStart(cut);
   HighsInt end = cutpool->getMatrix().getRowEnd(cut);
-  const HighsInt* arindex = cutpool->getMatrix().getARindex();
-  const double* arvalue = cutpool->getMatrix().getARvalue();
-  const double tolerance = domain->feastol();
-
-  double capacityThreshold = -tolerance;
-  for (HighsInt i = start; i < end; ++i) {
-    if (domain->col_upper_[arindex[i]] == domain->col_lower_[arindex[i]])
-      continue;
-
-    double threshold = std::fabs(arvalue[i]) *
-                       boundRange(domain->col_upper_[arindex[i]],
-                                  domain->col_lower_[arindex[i]], tolerance,
-                                  domain->variableType(arindex[i]));
-
-    capacityThreshold = std::max({capacityThreshold, threshold, tolerance});
-  }
-  capacityThreshold_[cut] = capacityThreshold;
+  capacityThreshold_[cut] = domain->computeCapacityThreshold(
+      cutpool->getMatrix().getARindex() + start,
+      cutpool->getMatrix().getARvalue() + start, end - start);
 }
 
 void HighsDomain::CutpoolPropagation::cutAdded(HighsInt cut, bool propagate) {
@@ -2286,26 +2272,37 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
   }
 }
 
+double HighsDomain::computeCapacityThreshold(const HighsInt* Rindex,
+                                             const double* Rvalue,
+                                             HighsInt Rlen) const {
+  const double tolerance = feastol();
+  HighsInt i = 0;
+  while (i != Rlen && col_upper_[Rindex[i]] == col_lower_[Rindex[i]]) ++i;
+  if (i == Rlen) return -tolerance;
+
+  // Only a column with a larger product of coefficient and range can raise the
+  // threshold, because boundRange() is never more than the range. That holds
+  // for few columns of a long row, and the others need no look at their type
+  double capacityThreshold = tolerance;
+  for (; i != Rlen; ++i) {
+    const HighsInt col = Rindex[i];
+    const double val = std::fabs(Rvalue[i]);
+    const double lb = col_lower_[col];
+    const double ub = col_upper_[col];
+    if (val * (ub - lb) <= capacityThreshold) continue;
+    capacityThreshold =
+        std::max(capacityThreshold,
+                 val * boundRange(ub, lb, tolerance, variableType(col)));
+  }
+  return capacityThreshold;
+}
+
 void HighsDomain::recomputeCapacityThreshold(HighsInt row) {
   HighsInt start = mipsolver->mipdata_->ARstart_[row];
   HighsInt end = mipsolver->mipdata_->ARstart_[row + 1];
-  const HighsInt* ARindex = mipsolver->mipdata_->ARindex_.data();
-  const double* ARvalue = mipsolver->mipdata_->ARvalue_.data();
-  const double tolerance = feastol();
-
-  double capacityThreshold = -tolerance;
-  for (HighsInt i = start; i < end; ++i) {
-    HighsInt col = ARindex[i];
-
-    if (col_upper_[col] == col_lower_[col]) continue;
-
-    double threshold =
-        std::fabs(ARvalue[i]) * boundRange(col_upper_[col], col_lower_[col],
-                                           tolerance, variableType(col));
-
-    capacityThreshold = std::max({capacityThreshold, threshold, tolerance});
-  }
-  capacityThreshold_[row] = capacityThreshold;
+  capacityThreshold_[row] = computeCapacityThreshold(
+      mipsolver->mipdata_->ARindex_.data() + start,
+      mipsolver->mipdata_->ARvalue_.data() + start, end - start);
 }
 
 void HighsDomain::updateRedundantRows(HighsInt row) {

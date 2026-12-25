@@ -551,6 +551,9 @@ class HighsDomain {
   void updateThresholdUbChange(HighsInt col, double newbound, double val,
                                double& threshold) const;
 
+  double computeCapacityThreshold(const HighsInt* Rindex, const double* Rvalue,
+                                  HighsInt Rlen) const;
+
   void recomputeCapacityThreshold(HighsInt row);
 
   void updateRedundantRows(HighsInt row);
